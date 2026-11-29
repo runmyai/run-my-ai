@@ -1,8 +1,8 @@
 // The Benchmark tab as widgets, with made-up numbers: every part draws without an error at a desktop width and at a
 // narrow one; the live cards (one per row, bars against the limits the PC reports, the speed of the phase); a run that
 // ends stays on Live with its result, the same result a history row opens (the chosen tests' numbers only); no
-// disturbance message is shown; and the setup (three drop-downs and the tests, a line on what they do, Start; a test that
-// does not fit the context is greyed; a saved setup of an older version opens). No engine runs and no machine is read.
+// disturbance message is shown; and the setup (three drop-downs and a button per test, a line on what they do, Start; a
+// test that does not fit the context is greyed; a saved setup of an older version opens). No engine runs and no machine is read.
 // Run: flutter test test/benchmark_tab_test.dart
 import 'dart:async';
 import 'dart:io';
@@ -447,18 +447,33 @@ void _tab() {
   /// Whether a drop-down's entry can be chosen.
   bool chosable(WidgetTester tester, String key) => tester.widget<MenuItemButton>(find.byKey(Key(key))).onPressed != null;
 
-  testWidgets('the setup is four choices and one Start: model, context length, KV cache, tests', (tester) async {
+  /// A test's button in the setup.
+  OptionPill testButton(WidgetTester tester, String id) => tester.widget<OptionPill>(find.byKey(Key('benchmark-test-$id')));
+
+  /// The tests whose buttons are on, in order.
+  String chosenTests(WidgetTester tester) => [
+    for (final t in BenchmarkTest.all)
+      if (testButton(tester, t.id).chosen) t.label,
+  ].join(', ');
+
+  /// Clicks a test's button.
+  Future<void> toggleTest(WidgetTester tester, String id) async {
+    await tester.tap(find.byKey(Key('benchmark-test-$id')));
+    await tester.pump();
+  }
+
+  testWidgets('the setup is three choices, the tests as buttons, and one Start', (tester) async {
     await pump(tester, const BenchmarkState());
     final panel = find.byKey(const Key('benchmark-setup'));
     for (final label in ['Model', 'Context length', 'KV cache', 'Tests']) {
       expect(find.descendant(of: panel, matching: find.text(label)), findsOneWidget, reason: label);
     }
-    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], [
+    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) faceText(tester, k)], [
       'Test Model  q',
       '65k',
       'Balanced (Q8_0)',
-      'Reply speed, Prompt 25k',
     ]);
+    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
     expect(
       find.text('Two warm-up messages, then a long story; a story of 25k tokens and a short review. Each test starts from right after the warm-ups.'),
       findsOneWidget,
@@ -481,7 +496,7 @@ void _tab() {
       expect(find.byKey(Key(key)), findsNothing, reason: key);
     }
     expect(find.descendant(of: panel, matching: find.byType(TextField)), findsNothing);
-    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNothing);
+    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNWidgets(5), reason: 'one button per test');
     expect(find.descendant(of: panel, matching: find.byType(Fold)), findsNothing);
     final words = [for (final t in tester.widgetList<Text>(find.descendant(of: panel, matching: find.byType(Text)))) (t.data ?? '').toLowerCase()];
     expect(words.where((w) => w.contains('profile') || w.contains('flags') || w.trim() == 'test mode'), isEmpty);
@@ -495,13 +510,15 @@ void _tab() {
     await pump(tester, const BenchmarkState());
     final labels = [for (final l in ['Model', 'Context length', 'KV cache', 'Tests']) tester.getTopLeft(find.text(l))];
     expect(labels.map((o) => o.dx).toSet(), hasLength(1), reason: 'all labels on one left edge');
-    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) tester.getRect(find.byKey(Key(k)))];
+    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) tester.getRect(find.byKey(Key(k)))];
     expect(boxes.map((r) => r.left).toSet(), hasLength(1), reason: 'all drop-downs start at one edge');
     expect(boxes.map((r) => r.width).toSet(), hasLength(1), reason: 'all drop-downs are as wide as each other');
     expect(boxes.first.left, greaterThan(labels.first.dx + 100), reason: 'the labels have a column of their own');
     expect(boxes.map((r) => r.height).toSet(), {SelectBox.height});
+    final tests = tester.getRect(find.byKey(const Key('benchmark-test')));
+    expect(tests.left, boxes.first.left, reason: 'the tests\' buttons start where the drop-downs do');
     final line = tester.getRect(find.byKey(const Key('benchmark-test-line')));
-    expect(line.top, greaterThan(boxes.last.bottom), reason: 'the line is under the rows');
+    expect(line.top, greaterThan(tests.bottom), reason: 'the line is under the rows');
     final status = tester.getRect(find.byKey(const Key('benchmark-status')));
     final start = tester.getRect(find.byKey(const Key('benchmark-start')));
     expect(status.top, greaterThan(line.bottom + 10), reason: 'the footer is under the line, with the divider between');
@@ -528,12 +545,11 @@ void _tab() {
     addTearDown(() => FlutterError.onError = original);
     for (final width in [700.0, 500.0, 380.0]) {
       await pump(tester, const BenchmarkState(), width: width);
-      await open(tester, 'benchmark-test');
-      expect(find.byKey(const Key('benchmark-test-prompt-8k')), findsOneWidget, reason: '$width');
+      expect(find.byKey(const Key('benchmark-test-prompt-100k')), findsOneWidget, reason: '$width');
       await tester.pumpWidget(const SizedBox());
     }
     FlutterError.onError = original;
-    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox')), isEmpty, reason: problems.join('\n'));
+    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox') || p.contains('OptionPill')), isEmpty, reason: problems.join('\n'));
   });
 
   testWidgets('the context length lists the preset\'s lengths, each one to be chosen', (tester) async {
@@ -550,31 +566,24 @@ void _tab() {
     expect(Storage(dir).readBenchmarkSetup()!['contextLength'], 4096, reason: 'kept for next time');
   });
 
-  testWidgets('several tests are chosen in one list; one that does not fit the context length is greyed, with the reason', (tester) async {
+  testWidgets('the tests are five buttons, each on or off; one that does not fit the context length is greyed, with the reason', (tester) async {
     await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 4096)));
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, false, false, false, false]);
-    expect(find.text('Needs a longer context'), findsNWidgets(4));
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-8k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    // A greyed test cannot be chosen, and the chosen one that does not fit is not named.
-    expect(faceText(tester, 'benchmark-test'), 'Reply speed');
+    // (The test font is wider than the app's: the row wraps here; on screen the five fit on one line.)
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, false, false, false, false]);
+    final reasons = [for (final t in tester.widgetList<Tooltip>(find.ancestor(of: find.byType(OptionPill), matching: find.byType(Tooltip)))) t.message];
+    expect(reasons.where((r) => r == 'Needs a longer context'), hasLength(4));
+    // A greyed test cannot be chosen, and the chosen one that does not fit is not on.
+    await toggleTest(tester, 'prompt-8k');
+    expect(chosenTests(tester), 'Reply speed');
     expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
     // A longer context, and the tests that fit are open; the 25k chosen by default is back.
-    await tester.tapAt(const Offset(5, 5));
-    await tester.pump(const Duration(milliseconds: 250));
     await choose(tester, 'benchmark-context', '65536');
-    expect(faceText(tester, 'benchmark-test'), 'Reply speed, Prompt 25k');
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, true, true, true, false]);
-    expect(find.text('Needs a longer context'), findsOneWidget);
-    // Each click turns one on or off, and the list stays open; they run in the list's order.
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-8k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.tap(find.byKey(const Key('benchmark-test-reply')));
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-test'), 'Prompt 8k, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
+    // Each click turns one on or off; they run in the row's order.
+    await toggleTest(tester, 'prompt-8k');
+    await toggleTest(tester, 'reply');
+    expect(chosenTests(tester), 'Prompt 8k, Prompt 25k');
     expect(
       find.text(
         'Two warm-up messages, then a story of 8k tokens and a short review; a story of 25k tokens and a short review. '
@@ -593,7 +602,7 @@ void _tab() {
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNull);
     expect(find.text('Close other apps for accurate results.'), findsNothing);
     // The test that fits brings Start back.
-    await choose(tester, 'benchmark-test', 'reply');
+    await toggleTest(tester, 'reply');
     expect(tester.widget<Text>(status).data, 'Close other apps for accurate results.');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
@@ -611,7 +620,7 @@ void _tab() {
     expect(faceText(tester, 'benchmark-kv'), 'Efficient (Q4_0)');
     expect(Storage(dir).readBenchmarkSetup()!['kvCache'], 'q4_0');
     // Nothing else moves: the test, the context length and Start stay as they were.
-    expect((faceText(tester, 'benchmark-context'), faceText(tester, 'benchmark-test')), ('65k', 'Reply speed, Prompt 25k'));
+    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 25k'));
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -669,7 +678,8 @@ void _tab() {
     // (The notifier of a real app reads the saved setup; the tab is given what it makes of it.)
     await pump(tester, BenchmarkState(setup: BenchmarkSetup.fromJson(Storage(dir).readBenchmarkSetup()!)));
     expect(tester.takeException(), isNull);
-    expect([for (final k in ['benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)', 'Reply speed']);
+    expect([for (final k in ['benchmark-context', 'benchmark-kv']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)']);
+    expect(chosenTests(tester), 'Reply speed');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 

@@ -188,10 +188,9 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    shotTest('the setup with the Test drop-down open, $name', (tester) async {
+    shotTest('the setup with a test greyed for the context length, $name', (tester) async {
       await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 16384)), brightness);
-      await open(tester, 'benchmark-test');
-      await save(tester, 'setup-test-open-$name');
+      await save(tester, 'setup-test-greyed-$name');
       expect(tester.takeException(), isNull);
     });
 

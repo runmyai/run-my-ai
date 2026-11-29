@@ -272,9 +272,9 @@ class _Panel extends StatelessWidget {
 }
 
 /// How wide the setup panel is at most.
-const _setupWidth = 560.0;
+const _setupWidth = 700.0;
 
-/// The setup: three choices, a line on what the test does, and Start.
+/// The setup: three choices, the tests as buttons, a line on what the tests do, and Start.
 class _BenchmarkSettings extends ConsumerWidget {
   const _BenchmarkSettings({required this.entry, required this.state});
 
@@ -373,21 +373,24 @@ class _BenchmarkSettings extends ConsumerWidget {
         ),
         row(
           'Tests',
-          SelectBox<BenchmarkTest>.several(
-            id: 'benchmark-test',
-            label: 'Tests',
-            chosen: setup.tests.toSet(),
-            entries: [
+          // Each test is a button that turns on and off; one that does not fit the context length is greyed, with why.
+          Wrap(
+            key: const Key('benchmark-test'),
+            spacing: 6,
+            runSpacing: 6,
+            children: [
               for (final t in BenchmarkTest.all)
-                SelectEntry(
-                  id: t.id,
-                  value: t,
-                  label: t.label,
-                  enabled: t.fits(length),
-                  reason: t.fits(length) ? null : 'Needs a longer context',
+                Tooltip(
+                  message: t.fits(length) ? '' : 'Needs a longer context',
+                  child: OptionPill(
+                    key: Key('benchmark-test-${t.id}'),
+                    label: t.label,
+                    chosen: t.fits(length) && setup.tests.contains(t),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    onTap: busy || !t.fits(length) ? null : () => notifier.setSetup(setup.toggled(t)),
+                  ),
                 ),
             ],
-            onChanged: busy ? null : (t) => notifier.setSetup(setup.toggled(t)),
           ),
         ),
         if (setup.runnable(length) case final tests when tests.isNotEmpty)
