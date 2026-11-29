@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -54,7 +53,7 @@ final Map<int, LineWords> lineWords = {
 };
 
 /// One small, quiet line under the message box at a time; the next allowed one rolls in every [lineEvery], and the
-/// line about slower replies at once when they get slower. Only its link (and the picture beside it) can be clicked.
+/// line about slower replies at once when they get slower. A line with a link can be clicked anywhere on it.
 class ChatLineStrip extends ConsumerStatefulWidget {
   const ChatLineStrip({super.key});
 
@@ -66,7 +65,6 @@ class ChatLineStrip extends ConsumerStatefulWidget {
 }
 
 class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
-  final _tap = TapGestureRecognizer();
   late final Timer _timer;
   EngineControl? _control;
 
@@ -91,7 +89,6 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
   void dispose() {
     _timer.cancel();
     _control?.engineState.removeListener(_changed);
-    _tap.dispose();
     super.dispose();
   }
 
@@ -169,8 +166,7 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
     Widget? line;
     if (words != null) {
       final n = _at;
-      _tap.onTap = () => _open(n);
-      line = Text.rich(
+      final text = Text.rich(
         key: Key('chat-line-$n'),
         TextSpan(
           children: [
@@ -178,22 +174,14 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
             if (words.icon case final icon?)
               WidgetSpan(
                 alignment: PlaceholderAlignment.middle,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () => _open(n),
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: SocialIcon(icon, color: c.textSecondary, size: 12),
-                    ),
-                  ),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: SocialIcon(icon, color: c.textSecondary, size: 12),
                 ),
               ),
             if (words.link case final link?)
               TextSpan(
                 text: link,
-                recognizer: _tap,
-                mouseCursor: SystemMouseCursors.click,
                 style: TextStyle(fontWeight: FontWeight.w600, color: c.textSecondary),
               ),
             TextSpan(text: words.after),
@@ -204,6 +192,13 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
         textAlign: TextAlign.center,
         style: TextStyle(fontSize: 12, color: c.textMuted),
       );
+      line = words.link == null
+          ? text
+          : MouseRegion(
+              key: Key('chat-line-tap-$n'),
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(onTap: () => _open(n), child: text),
+            );
     }
 
     return SizedBox(
