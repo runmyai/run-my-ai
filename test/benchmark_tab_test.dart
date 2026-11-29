@@ -891,7 +891,7 @@ void _tab() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a run in the history is a row; a click opens the same result as right after the run; delete asks twice', (tester) async {
+  testWidgets('a run in the history is a row with Delete only; a click opens the same result as right after the run; delete asks twice', (tester) async {
     final run = _multi(id: 7);
     await pump(tester, BenchmarkState(result: run, live: run.series, history: [run]));
     // Right after the run: what the Live step shows.
@@ -906,6 +906,8 @@ void _tab() {
     expect(find.textContaining('Test Model  ·  Auto  ·  65k  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
     expect(find.textContaining('Disturbed'), findsNothing, reason: 'the run was disturbed, and no row says so');
     expect(find.text('40.0 tokens/s'), findsOneWidget);
+    expect(find.byKey(const Key('history-copy-7')), findsNothing);
+    expect(find.byTooltip('Copy flags'), findsNothing, reason: 'no Copy flags button');
 
     await tester.tap(find.byKey(const Key('history-7')));
     await tester.pump(const Duration(milliseconds: 300));
