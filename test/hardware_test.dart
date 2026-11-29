@@ -209,6 +209,12 @@ void main() {
     expect(none.containsKey('gpu.0.powerTop'), isFalse);
   });
 
+  test('Windows 11 is named so, though the system calls it Windows 10 (only its build tells)', () {
+    expect(osVersionName('"Windows 10 Pro" 10.0 (Build 26200)'), '"Windows 11 Pro" 10.0 (Build 26200)');
+    expect(osVersionName('"Windows 10 Home" 10.0 (Build 19045)'), '"Windows 10 Home" 10.0 (Build 19045)');
+    expect(osVersionName('Linux 6.17.0-8-generic'), 'Linux 6.17.0-8-generic');
+  });
+
   test('the graphics library: read where there is a card, null where there is none', () {
     final nvml = NvmlReader.open();
     if (nvml == null) return; // No NVIDIA driver here: nothing to read, and that is the answer.
