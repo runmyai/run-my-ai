@@ -1063,7 +1063,7 @@ class _ReplySpeedLine extends ConsumerWidget {
       final shown = s.speed;
       return shown != null && shown.chatId == s.openId && (shown.node == null || shown.node == node) ? shown : null;
     }));
-    if (speed == null) return const SizedBox.shrink();
+    if (speed == null || !ref.watch(prefsProvider.select((p) => p.showSpeed))) return const SizedBox.shrink();
     final highlighted = ref.watch(prefsProvider.select((p) => p.speedHighlighted));
     final c = context.colors;
     final color = !highlighted

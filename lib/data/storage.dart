@@ -26,6 +26,7 @@ class PrefsData {
     this.thinking = false,
     this.engineFolder,
     this.speedHighlighted = false,
+    this.showSpeed = false,
     this.stateLimitGiB = defaultStateLimitGiB,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
@@ -59,6 +60,9 @@ class PrefsData {
 
   /// The speed under a reply stands out (blue and bold) instead of looking like normal text.
   final bool speedHighlighted;
+
+  /// The speed (tokens/s) is shown under the latest reply; off by default.
+  final bool showSpeed;
 
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
@@ -140,6 +144,7 @@ class Storage {
       thinking: json['thinking'] as bool? ?? false,
       engineFolder: json['engineFolder'] as String?,
       speedHighlighted: json['speedHighlighted'] as bool? ?? false,
+      showSpeed: json['showSpeed'] as bool? ?? false,
       stateLimitGiB: (json['stateLimitGiB'] as num?)?.toDouble() ?? PrefsData.defaultStateLimitGiB,
       shareBenchmarks: json['shareBenchmarks'] as bool? ?? true,
       vramHeadroomGiB: (json['vramHeadroomGiB'] as num?)?.toDouble(),
@@ -162,6 +167,7 @@ class Storage {
     'thinking': data.thinking,
     'engineFolder': data.engineFolder,
     'speedHighlighted': data.speedHighlighted,
+    'showSpeed': data.showSpeed,
     'stateLimitGiB': data.stateLimitGiB,
     'shareBenchmarks': data.shareBenchmarks,
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,

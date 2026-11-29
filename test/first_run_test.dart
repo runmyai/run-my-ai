@@ -372,6 +372,15 @@ void main() {
     // (The app ends here: the pending timers go with the widgets.)
     Future<void> end(WidgetTester tester) => tester.pumpWidget(const SizedBox());
 
+    testWidgets('the live reply speed is off by default; switching it on is kept', (tester) async {
+      expect(Storage(dir).readPrefs().showSpeed, isFalse);
+      final container = await open(tester, seen: seen);
+      expect(container.read(prefsProvider).showSpeed, isFalse);
+      container.read(prefsProvider.notifier).setShowSpeed(true);
+      expect(Storage(dir).readPrefs().showSpeed, isTrue);
+      await end(tester);
+    });
+
     testWidgets('it shows after the third finished reply, not before and not while a reply is written', (tester) async {
       await open(tester, seen: seen);
       await send(tester, 'one');

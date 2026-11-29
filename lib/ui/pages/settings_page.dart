@@ -169,6 +169,19 @@ class _SettingsList extends ConsumerWidget {
           ),
         ],
         const SizedBox(height: 28),
+        const SettingName(
+          'Show live reply speed',
+          description: 'How fast the model writes, in tokens per second, shown under the latest reply.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(id: 'show-speed-off', label: 'Off', chosen: !prefs.showSpeed, onTap: () => notifier.setShowSpeed(false)),
+            _Choice(id: 'show-speed-on', label: 'On', chosen: prefs.showSpeed, onTap: () => notifier.setShowSpeed(true)),
+          ],
+        ),
+        const SizedBox(height: 28),
         const _Sound(),
         const SizedBox(height: 28),
         const _VramHeadroom(),
