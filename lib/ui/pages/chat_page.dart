@@ -863,8 +863,10 @@ class FindBar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final state = ref.watch(findProvider);
+    // (The open chat, which changes with every piece of a reply, is watched only while a find is on.)
+    if (state == null) return const SizedBox.shrink();
     final chat = ref.watch(chatsProvider.select((s) => s.open));
-    if (state == null || chat == null || state.chatId != chat.id) return const SizedBox.shrink();
+    if (chat == null || state.chatId != chat.id) return const SizedBox.shrink();
     final matches = matchingMessages(chat, state.query);
     if (matches.isEmpty) return const SizedBox.shrink();
     final at = matches.indexOf(state.messageIndex) + 1;
@@ -1652,7 +1654,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     });
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
-    final chats = ref.watch(chatsProvider);
+    // Only what the box shows: not the open chat's messages, which change with every piece of a reply.
+    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing)));
+    final chats = ref.read(chatsProvider);
     final replyingHere = chats.replyingId != null && chats.replyingId == chats.openId;
     final replyingElsewhere = chats.replyingId != null && !replyingHere;
 
