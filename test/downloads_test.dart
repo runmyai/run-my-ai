@@ -358,7 +358,7 @@ void main() {
       expect(await download().run(), isTrue);
       expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights, reason: 'refuse $refuse');
       expect(weightsAsked(), refuse ? ['m.gguf 8000- refused', 'm.gguf 0-19999'] : ['m.gguf 0-19999']);
-      deleteModelFiles('${dir.path}/models', _model);
+      await deleteModelFiles('${dir.path}/models', _model);
       hub.asked.clear();
     }
   });
@@ -378,7 +378,7 @@ void main() {
       expect(await download().run(), isTrue);
       expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
       expect(weightsAsked(), ['m.gguf 8000-19999']);
-      deleteModelFiles('${dir.path}/models', _model);
+      await deleteModelFiles('${dir.path}/models', _model);
       hub.asked.clear();
 
       // parts of 1000 over several connections: 0, 1 and 3 done, 400 bytes of 2 written; part 3 is fetched again
@@ -392,7 +392,7 @@ void main() {
       expect(await download().run(), isTrue);
       expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
       expect(weightsAsked(), ['m.gguf 2400-19999']);
-      deleteModelFiles('${dir.path}/models', _model);
+      await deleteModelFiles('${dir.path}/models', _model);
       hub.asked.clear();
 
       // every part written, the app closed before the check: nothing is fetched again
@@ -451,6 +451,7 @@ void main() {
   group('the Store', () {
     late ProviderContainer container;
     late _Chime chime;
+    late _Backend backend;
     const second = ModelFile(id: 'n/q', quantization: 'q', sizeBytes: 5000, repo: 'o/n', parts: ['n.gguf']);
     final secondBytes = _random(5000, 2);
 
@@ -458,7 +459,7 @@ void main() {
       final c = ProviderContainer(
         overrides: [
           storageProvider.overrideWithValue(Storage(Directory('${dir.path}/data'))),
-          backendProvider.overrideWithValue(_Backend([_model, second])),
+          backendProvider.overrideWithValue(backend = _Backend([_model, second])),
           downloadServerProvider.overrideWithValue(hub.uri),
           chimeProvider.overrideWith((ref) => chime = _Chime(ref)),
         ],
@@ -548,6 +549,42 @@ void main() {
       },
     );
 
+    test('Delete: the model leaves the app at once while its files go; a failed delete brings it back and says why', () async {
+      final file = File('${dir.path}/models/n.gguf')
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(secondBytes);
+      container = open();
+      addTearDown(container.dispose);
+      await container.read(catalogProvider.future);
+      await until(() => library().downloaded.contains('n/q'));
+      final notifier = container.read(libraryProvider.notifier);
+
+      // The files cannot be deleted: downloaded again, with the reason.
+      backend.deleting = (_) async => throw FileSystemException('Access is denied', file.path);
+      await notifier.delete(second);
+      expect(library().downloaded, contains('n/q'));
+      expect(library().removeFailed['n/q'], 'Access is denied');
+      expect(library().removing, isEmpty);
+
+      // Deleting takes a while: gone from the app at once, no download of it meanwhile.
+      final release = Completer<void>();
+      backend.deleting = (_) async {
+        await release.future;
+        file.deleteSync();
+      };
+      final deleting = notifier.delete(second);
+      expect(library().downloaded, isNot(contains('n/q')));
+      expect(library().removing, {'n/q'});
+      expect(library().removeFailed, isEmpty, reason: 'a new try clears the old reason');
+      notifier.download(second);
+      expect(library().downloads.containsKey('n/q'), isFalse, reason: 'not downloaded again while it is removed');
+      release.complete();
+      await deleting;
+      expect(library().removing, isEmpty);
+      expect(library().downloaded, isNot(contains('n/q')));
+      expect(file.existsSync(), isFalse);
+    });
+
     test('a failed download says why and can be resumed', () async {
       container = open();
       addTearDown(container.dispose);
@@ -621,8 +658,11 @@ class _Backend implements Backend {
   @override
   Stream<double> download(ModelFile file) => const Stream.empty();
 
+  /// What a delete does; nothing by default.
+  Future<void> Function(ModelFile file)? deleting;
+
   @override
-  Future<void> deleteDownload(ModelFile file) async {}
+  Future<void> deleteDownload(ModelFile file) async => deleting?.call(file);
 
   @override
   Stream<ReplyEvent> reply({

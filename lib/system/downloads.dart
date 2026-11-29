@@ -158,12 +158,13 @@ int? downloadedBytes(String folder, ModelFile file) {
 
 /// Deletes [file]'s files in [folder]: the finished ones, an unfinished download's `.part` file and record, and what
 /// the engine learned about the model next to it (`<name>.usage.json`).
-void deleteModelFiles(String folder, ModelFile file) {
+Future<void> deleteModelFiles(String folder, ModelFile file) async {
   for (final name in file.parts) {
     for (final path in [name, '$name.part', '$name.part.json', '$name.part.json.tmp', '$name.usage.json']) {
       final f = File(_join(folder, path));
       _hashers.remove(f.path)?.close();
-      if (f.existsSync()) f.deleteSync();
+      // (Not on the screen's thread: removing a file of tens of GB can take a while.)
+      if (await f.exists()) await f.delete();
     }
   }
 }

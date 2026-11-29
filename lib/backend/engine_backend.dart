@@ -787,7 +787,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   @override
   Future<void> deleteDownload(ModelFile file) async {
     if (_engine?.modelId == file.id || _loadingEngine?.modelId == file.id) await stopEngine();
-    deleteModelFiles(_folders.models, file);
+    // (An engine still ending may have the file open: Windows does not delete an open file.)
+    await _ending;
+    await deleteModelFiles(_folders.models, file);
   }
 
   @override
