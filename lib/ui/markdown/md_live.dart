@@ -38,8 +38,8 @@ class _MarkdownLiveState extends State<MarkdownLive> {
   int _readTo = -1;
   Widget? _open;
 
-  /// The finished groups of lines of the code block being written (see [MdBuilder.codeGroups]).
-  final _codeGroups = <(int, int), Widget>{};
+  /// The finished parts of the block being written (see [MdBuilder.finished]).
+  final _finished = <Object, Widget>{};
 
   @override
   Widget build(BuildContext context) {
@@ -52,7 +52,7 @@ class _MarkdownLiveState extends State<MarkdownLive> {
       _notes.clear();
       _from = 0;
       _readTo = -1;
-      _codeGroups.clear();
+      _finished.clear();
     }
     final text = widget.text;
     var to = text.indexOf('\n', widget.edge.floor().clamp(0, text.length));
@@ -68,9 +68,9 @@ class _MarkdownLiveState extends State<MarkdownLive> {
         }
         _doneLayer = null;
         _from = blocks.last.start;
-        _codeGroups.clear();
+        _finished.clear();
       }
-      final open = MdBuilder(text: text, reveal: widget.reveal, liveEnd: writing ? to : null, codeGroups: _codeGroups);
+      final open = MdBuilder(text: text, reveal: widget.reveal, liveEnd: writing ? to : null, finished: _finished);
       _open = blocks.isEmpty ? open.leaf(const [], look.base, _from, look) : open.block(blocks.last, look);
       _openNote = blocks.isNotEmpty && blocks.last is MdFootnote;
     }

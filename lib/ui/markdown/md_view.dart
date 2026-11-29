@@ -139,7 +139,7 @@ class MdBuilder {
     this.taps,
     this.reveal,
     this.liveEnd,
-    this.codeGroups,
+    this.finished,
   });
 
   final String text;
@@ -149,8 +149,10 @@ class MdBuilder {
   final Reveal? reveal;
   final int? liveEnd;
 
-  /// The finished groups of lines of code blocks being written, kept by their place in the text between builds.
-  final Map<(int, int), Widget>? codeGroups;
+  /// The finished parts of the block being written, kept by their place in the text between builds (the text before
+  /// them no longer changes): groups of lines of a code block, the items of a list before its last one, the cells of a
+  /// table's rows before its last one. Built once each, so a long block costs no more per token than a short one.
+  final Map<Object, Widget>? finished;
 
   List<Widget> blocks(List<MdBlock> blocks, MdLook look, {int depth = 0}) => [
     for (final b in blocks) block(b, look, depth: depth),
@@ -379,7 +381,7 @@ class MdBuilder {
   Widget _code(MdCode b, MdLook look) {
     final start = b.lines.isEmpty ? b.end : b.lines.first.start;
     final Widget body;
-    final groups = codeGroups;
+    final groups = finished;
     if (reveal != null && groups != null && b.lines.length > _codeGroup) {
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -416,16 +418,23 @@ class MdBuilder {
           decoration: r == 0 ? BoxDecoration(color: Color.alphaBlend(c.text.withValues(alpha: 0.05), c.page)) : null,
           children: [
             for (var k = 0; k < t.aligns.length; k++)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                child: leaf(
-                  _inline([t.rows[r][k]]),
-                  r == 0 ? bold : look.base,
-                  t.rows[r][k].start,
-                  look,
-                  align: align[k],
-                ),
-              ),
+              () {
+                Widget build() => Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  child: leaf(
+                    _inline([t.rows[r][k]]),
+                    r == 0 ? bold : look.base,
+                    t.rows[r][k].start,
+                    look,
+                    align: align[k],
+                  ),
+                );
+                // Finished: a row comes after it, so its text no longer changes.
+                final cells = finished;
+                if (reveal == null || cells == null || r == t.rows.length - 1) return build();
+                final cell = t.rows[r][k];
+                return cells.putIfAbsent((#cell, cell.start, cell.end, r == 0, align[k]), build);
+              }(),
           ],
         ),
     ];
@@ -456,9 +465,9 @@ class MdBuilder {
               color: look.base.color,
             )
           : Text(l.ordered ? '${l.first + i}.' : const ['•', '◦', '▪'][depth % 3], style: look.base);
-      final children = blocks(item.children, look, depth: depth + 1);
-      rows.add(
-        Row(
+      Widget build() {
+        final children = blocks(item.children, look, depth: depth + 1);
+        return Row(
           crossAxisAlignment: CrossAxisAlignment.baseline,
           textBaseline: TextBaseline.alphabetic,
           children: [
@@ -477,8 +486,17 @@ class MdBuilder {
             ),
             Expanded(child: mdColumn(children, gap, empty: leaf(const [], look.base, item.at, look))),
           ],
-        ),
-      );
+        );
+      }
+
+      // Finished: an item comes after it, so its text no longer changes (its marker's room can, as the list grows).
+      final items = finished;
+      if (reveal == null || items == null || i == l.items.length - 1) {
+        rows.add(build());
+      } else {
+        final end = item.children.isEmpty ? item.at : item.children.last.end;
+        rows.add(items.putIfAbsent((#item, item.at, end, width, gap, depth, l.ordered), build));
+      }
     }
     return mdColumn(rows, gap);
   }
