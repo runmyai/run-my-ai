@@ -1,8 +1,8 @@
 // The Benchmark tab as widgets, with made-up numbers: every part draws without an error at a desktop width and at a
 // narrow one; the live cards (one per row, bars against the limits the PC reports, the speed of the phase); a run that
 // ends stays on Live with its result, the same result a history row opens (the chosen tests' numbers only); no
-// disturbance message is shown; and the setup (three drop-downs and the tests, a line on what they do, Start; a test that
-// does not fit the context is greyed; a saved setup of an older version opens). No engine runs and no machine is read.
+// disturbance message is shown; and the setup (three drop-downs and a button per test, a line on what they do, Start; a
+// test that does not fit the context is greyed; a saved setup of an older version opens). No engine runs and no machine is read.
 // Run: flutter test test/benchmark_tab_test.dart
 import 'dart:async';
 import 'dart:io';
@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
+import 'package:runmyai/ui/benchmark/metric_cards.dart' show warnsNearLimit;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/benchmark/benchmark.dart';
 import 'package:runmyai/benchmark/hardware.dart';
@@ -98,6 +99,12 @@ class _Fake extends BenchmarkNotifier {
 
   /// Moves the state on, as a run does while the tab is on screen.
   void put(BenchmarkState next) => state = next;
+
+  /// How many times Stop was pressed.
+  var stops = 0;
+
+  @override
+  void stop() => stops++;
 }
 
 /// A run of [seconds] with every series the live view draws.
@@ -144,6 +151,7 @@ RunSeries _series(double seconds) {
       'ram.swapActivity': t % 5,
       'ssd.read': 3 + (t % 4),
       'ssd.readMax': 7.9,
+      'ssd.readTop': 5.6,
       'ssd.busy': 60,
       'ssd.iops': 5000 + t,
       'ssd.queue': 12,
@@ -318,6 +326,7 @@ BenchmarkResult _multi({
   int id = 1,
   List<String> tests = const ['reply', 'prompt-8k', 'prompt-25k'],
   Map<String, double> parts = const {'SSD wait': 5.4, 'CPU': 10.0, 'GPU': 9.0, 'CPU-GPU sync': 4.0, 'Other': 1.0},
+  Map<String, (double, double)> readings = const {},
 }) {
   TurnRecord prompt(int tokens, double millis, int ttft) => TurnRecord(
     warmup: false,
@@ -339,8 +348,8 @@ BenchmarkResult _multi({
     tokenMillis: const [20, 21, 22, 70],
   );
   final all = {
-    'reply': TestResult(testId: 'reply', label: 'Reply speed', turn: turn, timeParts: parts),
-    'prompt-8k': TestResult(testId: 'prompt-8k', label: 'Prompt 8k', turn: prompt(8000, 4000, 4100)),
+    'reply': TestResult(testId: 'reply', label: 'Reply speed', turn: turn, timeParts: parts, readings: readings),
+    'prompt-8k': TestResult(testId: 'prompt-8k', label: 'Prompt 8k', turn: prompt(8000, 4000, 4100), readings: readings),
     'prompt-25k': TestResult(testId: 'prompt-25k', label: 'Prompt 25k', turn: prompt(25000, 20000, 20200)),
   };
   final chosen = [for (final t in tests) all[t]!];
@@ -447,18 +456,33 @@ void _tab() {
   /// Whether a drop-down's entry can be chosen.
   bool chosable(WidgetTester tester, String key) => tester.widget<MenuItemButton>(find.byKey(Key(key))).onPressed != null;
 
-  testWidgets('the setup is four choices and one Start: model, context length, KV cache, tests', (tester) async {
+  /// A test's button in the setup.
+  OptionPill testButton(WidgetTester tester, String id) => tester.widget<OptionPill>(find.byKey(Key('benchmark-test-$id')));
+
+  /// The tests whose buttons are on, in order.
+  String chosenTests(WidgetTester tester) => [
+    for (final t in BenchmarkTest.all)
+      if (testButton(tester, t.id).chosen) t.label,
+  ].join(', ');
+
+  /// Clicks a test's button.
+  Future<void> toggleTest(WidgetTester tester, String id) async {
+    await tester.tap(find.byKey(Key('benchmark-test-$id')));
+    await tester.pump();
+  }
+
+  testWidgets('the setup is three choices, the tests as buttons, and one Start', (tester) async {
     await pump(tester, const BenchmarkState());
     final panel = find.byKey(const Key('benchmark-setup'));
     for (final label in ['Model', 'Context length', 'KV cache', 'Tests']) {
       expect(find.descendant(of: panel, matching: find.text(label)), findsOneWidget, reason: label);
     }
-    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], [
+    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) faceText(tester, k)], [
       'Test Model  q',
       '65k',
       'Balanced (Q8_0)',
-      'Reply speed, Prompt 25k',
     ]);
+    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
     expect(
       find.text('Two warm-up messages, then a long story; a story of 25k tokens and a short review. Each test starts from right after the warm-ups.'),
       findsOneWidget,
@@ -481,7 +505,7 @@ void _tab() {
       expect(find.byKey(Key(key)), findsNothing, reason: key);
     }
     expect(find.descendant(of: panel, matching: find.byType(TextField)), findsNothing);
-    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNothing);
+    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNWidgets(5), reason: 'one button per test');
     expect(find.descendant(of: panel, matching: find.byType(Fold)), findsNothing);
     final words = [for (final t in tester.widgetList<Text>(find.descendant(of: panel, matching: find.byType(Text)))) (t.data ?? '').toLowerCase()];
     expect(words.where((w) => w.contains('profile') || w.contains('flags') || w.trim() == 'test mode'), isEmpty);
@@ -495,13 +519,15 @@ void _tab() {
     await pump(tester, const BenchmarkState());
     final labels = [for (final l in ['Model', 'Context length', 'KV cache', 'Tests']) tester.getTopLeft(find.text(l))];
     expect(labels.map((o) => o.dx).toSet(), hasLength(1), reason: 'all labels on one left edge');
-    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) tester.getRect(find.byKey(Key(k)))];
+    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) tester.getRect(find.byKey(Key(k)))];
     expect(boxes.map((r) => r.left).toSet(), hasLength(1), reason: 'all drop-downs start at one edge');
     expect(boxes.map((r) => r.width).toSet(), hasLength(1), reason: 'all drop-downs are as wide as each other');
     expect(boxes.first.left, greaterThan(labels.first.dx + 100), reason: 'the labels have a column of their own');
     expect(boxes.map((r) => r.height).toSet(), {SelectBox.height});
+    final tests = tester.getRect(find.byKey(const Key('benchmark-test')));
+    expect(tests.left, boxes.first.left, reason: 'the tests\' buttons start where the drop-downs do');
     final line = tester.getRect(find.byKey(const Key('benchmark-test-line')));
-    expect(line.top, greaterThan(boxes.last.bottom), reason: 'the line is under the rows');
+    expect(line.top, greaterThan(tests.bottom), reason: 'the line is under the rows');
     final status = tester.getRect(find.byKey(const Key('benchmark-status')));
     final start = tester.getRect(find.byKey(const Key('benchmark-start')));
     expect(status.top, greaterThan(line.bottom + 10), reason: 'the footer is under the line, with the divider between');
@@ -528,12 +554,11 @@ void _tab() {
     addTearDown(() => FlutterError.onError = original);
     for (final width in [700.0, 500.0, 380.0]) {
       await pump(tester, const BenchmarkState(), width: width);
-      await open(tester, 'benchmark-test');
-      expect(find.byKey(const Key('benchmark-test-prompt-8k')), findsOneWidget, reason: '$width');
+      expect(find.byKey(const Key('benchmark-test-prompt-100k')), findsOneWidget, reason: '$width');
       await tester.pumpWidget(const SizedBox());
     }
     FlutterError.onError = original;
-    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox')), isEmpty, reason: problems.join('\n'));
+    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox') || p.contains('OptionPill')), isEmpty, reason: problems.join('\n'));
   });
 
   testWidgets('the context length lists the preset\'s lengths, each one to be chosen', (tester) async {
@@ -550,31 +575,24 @@ void _tab() {
     expect(Storage(dir).readBenchmarkSetup()!['contextLength'], 4096, reason: 'kept for next time');
   });
 
-  testWidgets('several tests are chosen in one list; one that does not fit the context length is greyed, with the reason', (tester) async {
+  testWidgets('the tests are five buttons, each on or off; one that does not fit the context length is greyed, with the reason', (tester) async {
     await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 4096)));
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, false, false, false, false]);
-    expect(find.text('Needs a longer context'), findsNWidgets(4));
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-8k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    // A greyed test cannot be chosen, and the chosen one that does not fit is not named.
-    expect(faceText(tester, 'benchmark-test'), 'Reply speed');
+    // (The test font is wider than the app's: the row wraps here; on screen the five fit on one line.)
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, false, false, false, false]);
+    final reasons = [for (final t in tester.widgetList<Tooltip>(find.ancestor(of: find.byType(OptionPill), matching: find.byType(Tooltip)))) t.message];
+    expect(reasons.where((r) => r == 'Needs a longer context'), hasLength(4));
+    // A greyed test cannot be chosen, and the chosen one that does not fit is not on.
+    await toggleTest(tester, 'prompt-8k');
+    expect(chosenTests(tester), 'Reply speed');
     expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
     // A longer context, and the tests that fit are open; the 25k chosen by default is back.
-    await tester.tapAt(const Offset(5, 5));
-    await tester.pump(const Duration(milliseconds: 250));
     await choose(tester, 'benchmark-context', '65536');
-    expect(faceText(tester, 'benchmark-test'), 'Reply speed, Prompt 25k');
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, true, true, true, false]);
-    expect(find.text('Needs a longer context'), findsOneWidget);
-    // Each click turns one on or off, and the list stays open; they run in the list's order.
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-8k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.tap(find.byKey(const Key('benchmark-test-reply')));
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-test'), 'Prompt 8k, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
+    // Each click turns one on or off; they run in the row's order.
+    await toggleTest(tester, 'prompt-8k');
+    await toggleTest(tester, 'reply');
+    expect(chosenTests(tester), 'Prompt 8k, Prompt 25k');
     expect(
       find.text(
         'Two warm-up messages, then a story of 8k tokens and a short review; a story of 25k tokens and a short review. '
@@ -593,7 +611,7 @@ void _tab() {
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNull);
     expect(find.text('Close other apps for accurate results.'), findsNothing);
     // The test that fits brings Start back.
-    await choose(tester, 'benchmark-test', 'reply');
+    await toggleTest(tester, 'reply');
     expect(tester.widget<Text>(status).data, 'Close other apps for accurate results.');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
@@ -611,7 +629,7 @@ void _tab() {
     expect(faceText(tester, 'benchmark-kv'), 'Efficient (Q4_0)');
     expect(Storage(dir).readBenchmarkSetup()!['kvCache'], 'q4_0');
     // Nothing else moves: the test, the context length and Start stay as they were.
-    expect((faceText(tester, 'benchmark-context'), faceText(tester, 'benchmark-test')), ('65k', 'Reply speed, Prompt 25k'));
+    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 25k'));
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -669,7 +687,8 @@ void _tab() {
     // (The notifier of a real app reads the saved setup; the tab is given what it makes of it.)
     await pump(tester, BenchmarkState(setup: BenchmarkSetup.fromJson(Storage(dir).readBenchmarkSetup()!)));
     expect(tester.takeException(), isNull);
-    expect([for (final k in ['benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)', 'Reply speed']);
+    expect([for (final k in ['benchmark-context', 'benchmark-kv']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)']);
+    expect(chosenTests(tester), 'Reply speed');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -709,11 +728,28 @@ void _tab() {
     }
     final words = pageTexts(tester);
     expect(words.where((w) => w.toLowerCase().contains('package') || w.contains('–') || w.trim() == '-'), isEmpty, reason: '$words');
-    // Bars where there is a limit: the highest power limit seen, the target temperature, the memory totals, 100 % of a load.
-    for (final id in ['gpu.0.load', 'gpu.0.power', 'gpu.0.temp', 'gpu.0.vram', 'cpu.load', 'ram.used', 'ram.swap', 'ssd.busy', 'ssd.temp']) {
+    // Bars where there is a limit: the highest power limit seen, the target temperature, the memory totals, 100 % of a
+    // load, the card's and the processor's highest clocks, the drive's top read speed as the autotuner measured it.
+    for (final id in [
+      'gpu.0.load',
+      'gpu.0.power',
+      'gpu.0.clock',
+      'gpu.0.temp',
+      'gpu.0.vram',
+      'cpu.load',
+      'cpu.mhz',
+      'ram.used',
+      'ram.swap',
+      'ssd.read',
+      'ssd.busy',
+      'ssd.temp',
+    ]) {
       expect(find.byKey(Key('bar-$id')), findsOneWidget, reason: id);
     }
-    for (final id in ['gpu.0.clock', 'cpu.mhz', 'ssd.read', 'ssd.iops', 'ssd.queue']) {
+    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.clock')), matching: find.textContaining('of 3285 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-cpu.mhz')), matching: find.text('3200 of 5100 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-ssd.read')), matching: find.textContaining('of 5.60 GB/s')), findsOneWidget);
+    for (final id in ['ssd.iops', 'ssd.queue']) {
       expect(find.byKey(Key('bar-$id')), findsNothing, reason: id);
     }
     // This CPU reports no power or temperature limit: plain values.
@@ -761,8 +797,9 @@ void _tab() {
     final shown = _multi(id: 2);
     await pump(tester, BenchmarkState(result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]));
     expect(tester.takeException(), isNull);
-    expect(find.text('LIVE'), findsOneWidget);
-    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'the cards are the live readings');
+    expect(find.text('RESULT'), findsOneWidget);
+    expect(find.text('LIVE'), findsNothing, reason: 'a finished result is not live');
+    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'a run that kept no readings has no hardware summary');
     expect(find.textContaining('Test Model  ·  65k  ·  Auto  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
     // The time per token comes first.
     final time = tester.getRect(find.text('Where the time per token went'));
@@ -777,6 +814,55 @@ void _tab() {
     expect(line('prompt-8k'), '8k → ${formatNumber(2000, 0)} tokens/s  ·  TTFT 4.10 s');
     expect(line('prompt-25k'), '25k → ${formatNumber(1250, 0)} tokens/s  ·  TTFT 20.20 s');
     nothingRemoved(tester);
+  });
+
+  testWidgets('under the tiles, the hardware during each test: the live view\'s cards, each value\'s average with its peak under it', (tester) async {
+    final shown = _multi(
+      id: 9,
+      readings: const {
+        'gpu.0.load': (62, 97),
+        'gpu.0.power': (80, 94),
+        'gpu.0.powerTop': (95, 95),
+        'gpu.0.vram': (9.8, 10.2),
+        'gpu.0.vramTotal': (11.9, 11.9),
+        'cpu.load': (45, 88),
+        'cpu.mhz': (3200, 4900),
+        'cpu.mhzMax': (5100, 5100),
+        'ram.used': (15, 16.5),
+        'ram.cache': (5, 5),
+        'ram.total': (30, 30),
+        'ssd.read': (3.2, 5.4),
+        'ssd.readTop': (5.6, 5.6),
+      },
+    );
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    expect(tester.takeException(), isNull);
+    expect(find.text('The hardware during each test: averages, with the peak under each value'), findsOneWidget);
+    // The tests that kept readings, in order, under the tiles; one without readings has none.
+    final reply = find.byKey(const Key('readings-reply'));
+    final eight = find.byKey(const Key('readings-prompt-8k'));
+    expect(reply, findsOneWidget);
+    expect(eight, findsOneWidget);
+    expect(find.byKey(const Key('readings-prompt-25k')), findsNothing);
+    expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
+    expect(tester.getRect(eight).top, greaterThan(tester.getRect(reply).bottom));
+    // The same cards as the live view, no Speed card; each value its average against its limit, the peak under it.
+    Finder inReply(Finder f) => find.descendant(of: reply, matching: f);
+    for (final id in ['gpu.0', 'cpu', 'ram', 'ssd']) {
+      expect(inReply(find.byKey(Key('card-$id'))), findsOneWidget, reason: id);
+    }
+    expect(inReply(find.byKey(const Key('card-speed'))), findsNothing);
+    Finder meter(String id, String text) => inReply(find.descendant(of: find.byKey(Key('meter-$id')), matching: find.text(text)));
+    expect(meter('gpu.0.power', '80 of 95 W'), findsOneWidget);
+    expect(meter('gpu.0.power', 'peak 94 W'), findsOneWidget);
+    expect(meter('gpu.0.load', 'peak 97 %'), findsOneWidget);
+    expect(meter('cpu.mhz', '3200 of 5100 MHz'), findsOneWidget);
+    expect(meter('ram.used', '15.0 / 5.0 of 30.0 GB'), findsOneWidget);
+    expect(meter('ram.used', 'peak 16.5 GB'), findsOneWidget);
+    expect(meter('ssd.read', '3.20 of 5.60 GB/s'), findsOneWidget);
+    expect(meter('ssd.read', 'peak 5.40 GB/s'), findsOneWidget);
+    expect(inReply(find.byKey(const Key('meter-ssd.temp'))), findsNothing, reason: 'not read: not shown');
+    expect(find.text('LIVE'), findsNothing);
   });
 
   testWidgets('only the chosen tests\' numbers: no prompt speed without a prompt test, no reply speed or time split without the reply test', (tester) async {
@@ -806,7 +892,7 @@ void _tab() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a run in the history is a row; a click opens the same result as right after the run; delete asks twice', (tester) async {
+  testWidgets('a run in the history is a row with Delete only; a click opens the same result as right after the run; delete asks twice', (tester) async {
     final run = _multi(id: 7);
     await pump(tester, BenchmarkState(result: run, live: run.series, history: [run]));
     // Right after the run: what the Live step shows.
@@ -821,6 +907,8 @@ void _tab() {
     expect(find.textContaining('Test Model  ·  Auto  ·  65k  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
     expect(find.textContaining('Disturbed'), findsNothing, reason: 'the run was disturbed, and no row says so');
     expect(find.text('40.0 tokens/s'), findsOneWidget);
+    expect(find.byKey(const Key('history-copy-7')), findsNothing);
+    expect(find.byTooltip('Copy flags'), findsNothing, reason: 'no Copy flags button');
 
     await tester.tap(find.byKey(const Key('history-7')));
     await tester.pump(const Duration(milliseconds: 300));
@@ -839,14 +927,14 @@ void _tab() {
   testWidgets('History toggles back to the view that was on screen: the live step after a run, the setup', (tester) async {
     final shown = _result();
     await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     expect(find.text('HISTORY'), findsOneWidget);
-    expect(find.text('LIVE'), findsNothing);
+    expect(find.text('RESULT'), findsNothing);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(find.text('HISTORY'), findsNothing);
 
     // From the setup step it goes back to the setup step.
@@ -866,12 +954,12 @@ void _tab() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-step-2')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -911,32 +999,86 @@ void _tab() {
     await tester.pump();
     expect(title(), 'Warm-up 2 of 2');
 
-    // A test reading its prompt: only the prompt's speed.
+    // A test reading its prompt, from an engine that does not say how far: no speed, its time so far.
     final reading = _series(60)..add(60.5, {'speed.prompt': 420});
     fake.put(
-      BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: reading, revision: 7, turns: turns.sublist(0, 2), tests: tests, promptProgress: (1000, 25000)),
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: reading,
+        revision: 7,
+        turns: turns.sublist(0, 2),
+        tests: tests,
+        promptProgress: (1000, 25000),
+        turnStartSeconds: 48.0,
+      ),
     );
     await tester.pump();
     expect(title(), 'Reply speed (1 of 2)');
     expect(find.text('Reading the prompt: 1000 of ${formatNumber(25000, 0)} tokens…'), findsOneWidget);
-    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing, reason: 'no live prompt speed');
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing, reason: 'no bar without the engine\'s layer count');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('12.5 s'))), findsOneWidget);
     expect(inSpeed(find.text('warming up')), findsNothing);
 
-    // Writing its reply: only the reply's speed.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12));
+    // Writing its reply: the reply's speed, the tokens written so far and the time.
+    fake.put(
+      BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12, turnStartSeconds: 10.0),
+    );
     await tester.pump();
     expect(find.text('Writing the reply: 12 tokens…'), findsOneWidget);
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsOneWidget);
-    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing);
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.written')), matching: find.text('12'))), findsOneWidget);
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('50.0 s'))), findsOneWidget);
 
-    // The next test.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 9, turns: turns, tests: tests, testIndex: 1));
+    // The next test reads its prompt layer by layer: a bar of the layers done, and the finished test's speed stays.
+    fake.put(
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: live,
+        revision: 9,
+        turns: turns,
+        tests: tests,
+        testIndex: 1,
+        promptProgress: (0, 25000),
+        promptPass: (18, 47),
+        turnStartSeconds: 0.0,
+      ),
+    );
     await tester.pump();
     expect(title(), 'Prompt 25k (2 of 2)');
+    expect(find.text('Reading the prompt…'), findsOneWidget, reason: 'the token count only moves at the end of such a pass');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.pass')), matching: find.text('38 %'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('bar-speed.pass'))), findsOneWidget);
+    expect(find.byKey(const Key('near-speed.pass')), findsNothing, reason: 'progress is not a limit');
+    final done = find.byKey(const Key('meter-done-reply'));
+    expect(find.descendant(of: done, matching: find.text('REPLY SPEED')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('40.0 tokens/s')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('10.0 s')), findsOneWidget, reason: 'the finished test\'s time');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('1 min 00 s'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
+
+  testWidgets('while a run goes on, Stop is in the live heading; a finished result has none', (tester) async {
+    await pump(tester, replying(_series(60)));
+    final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
+    final stop = find.byKey(const Key('benchmark-live-stop'));
+    expect(stop, findsOneWidget);
+    final heading = tester.getRect(find.byKey(const Key('live-title')));
+    expect(tester.getRect(stop).center.dy, closeTo(heading.center.dy, 4), reason: 'on the heading\'s line');
+    expect(tester.getRect(stop).top, lessThan(tester.getRect(find.byKey(const Key('card-speed'))).top), reason: 'above the cards');
+    await tester.tap(stop);
+    expect(fake.stops, 1);
+    final shown = _multi();
+    fake.put(BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    await tester.pump();
+    expect(stop, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('a run that is loading shows the cards; a stopped one keeps none', (tester) async {
     await pump(tester, BenchmarkState(live: _series(20), revision: 3));
@@ -972,7 +1114,7 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: shown, live: shown.series, revision: 6, turns: turns, history: [shown]));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
 
     // A run that was stopped has no result: the page goes to setup.
@@ -1005,7 +1147,7 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: run, live: run.series, revision: 6, turns: run.turns, history: [run], disturbed: run.disturbed));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     none();
 
     await tester.tap(find.byKey(const Key('bench-history')));
@@ -1045,5 +1187,13 @@ void _tab() {
     expect(tester.takeException(), isNull);
     expect(find.byKey(const Key('result-prompt-speed')), findsOneWidget);
   });
-}
 
+  test('only temperatures, memory and swap warn near their limit', () {
+    for (final id in ['gpu.0.temp', 'cpu.temp', 'ssd.temp', 'gpu.0.vram', 'ram.used', 'ram.swap']) {
+      expect(warnsNearLimit(id), isTrue, reason: id);
+    }
+    for (final id in ['gpu.0.load', 'gpu.0.clock', 'gpu.0.power', 'cpu.load', 'cpu.mhz', 'cpu.power', 'ssd.read', 'ssd.busy']) {
+      expect(warnsNearLimit(id), isFalse, reason: id);
+    }
+  });
+}

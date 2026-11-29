@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../benchmark/benchmark.dart';
 import '../../engine/commands.dart';
@@ -11,7 +10,7 @@ import '../clicky.dart';
 import 'result_view.dart';
 
 /// One past run as a compact row: the model, profile, context, tests, its main figure and date. A click opens its
-/// result, the same as right after the run; the row also has Copy flags and Delete.
+/// result, the same as right after the run; the row also has Delete.
 class HistoryRow extends StatefulWidget {
   const HistoryRow({super.key, required this.result, required this.onDelete});
 
@@ -95,16 +94,6 @@ class _HistoryRowState extends State<HistoryRow> {
                     ),
                   ),
                 ),
-              ),
-              AppIconButton(
-                key: Key('history-copy-${r.id ?? r.at.millisecondsSinceEpoch}'),
-                size: 26,
-                iconSize: 14,
-                radius: 6,
-                muted: true,
-                icon: Icons.copy_outlined,
-                tooltip: 'Copy flags',
-                onTap: () => Clipboard.setData(ClipboardData(text: r.flags)),
               ),
               if (_sure)
                 AppButton(

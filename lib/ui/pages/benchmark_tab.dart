@@ -67,9 +67,10 @@ class _BenchmarkTabState extends ConsumerState<_BenchmarkTab> {
         ),
         const SizedBox(height: 14),
         switch (view) {
+          // (A finished run's result is no longer live.)
           _View.live => _Panel(
-            title: 'Live',
-            child: _LivePanel(state: state),
+            title: !state.running && result != null ? 'Result' : 'Live',
+            child: _LivePanel(state: state, onStop: notifier.stop),
           ),
           _View.history => _Panel(
             title: 'History',
@@ -272,9 +273,9 @@ class _Panel extends StatelessWidget {
 }
 
 /// How wide the setup panel is at most.
-const _setupWidth = 560.0;
+const _setupWidth = 700.0;
 
-/// The setup: three choices, a line on what the test does, and Start.
+/// The setup: three choices, the tests as buttons, a line on what the tests do, and Start.
 class _BenchmarkSettings extends ConsumerWidget {
   const _BenchmarkSettings({required this.entry, required this.state});
 
@@ -373,21 +374,24 @@ class _BenchmarkSettings extends ConsumerWidget {
         ),
         row(
           'Tests',
-          SelectBox<BenchmarkTest>.several(
-            id: 'benchmark-test',
-            label: 'Tests',
-            chosen: setup.tests.toSet(),
-            entries: [
+          // Each test is a button that turns on and off; one that does not fit the context length is greyed, with why.
+          Wrap(
+            key: const Key('benchmark-test'),
+            spacing: 6,
+            runSpacing: 6,
+            children: [
               for (final t in BenchmarkTest.all)
-                SelectEntry(
-                  id: t.id,
-                  value: t,
-                  label: t.label,
-                  enabled: t.fits(length),
-                  reason: t.fits(length) ? null : 'Needs a longer context',
+                Tooltip(
+                  message: t.fits(length) ? '' : 'Needs a longer context',
+                  child: OptionPill(
+                    key: Key('benchmark-test-${t.id}'),
+                    label: t.label,
+                    chosen: t.fits(length) && setup.tests.contains(t),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    onTap: busy || !t.fits(length) ? null : () => notifier.setSetup(setup.toggled(t)),
+                  ),
                 ),
             ],
-            onChanged: busy ? null : (t) => notifier.setSetup(setup.toggled(t)),
           ),
         ),
         if (setup.runnable(length) case final tests when tests.isNotEmpty)
@@ -442,12 +446,13 @@ class _BenchmarkSettings extends ConsumerWidget {
   }
 }
 
-/// The run as it goes on and after it: while it goes on, what it is doing and the live cards; once it has ended, its
-/// result (the same page the history opens).
+/// The run as it goes on and after it: while it goes on, what it is doing (with Stop) and the live cards; once it has
+/// ended, its result (the same page the history opens).
 class _LivePanel extends StatelessWidget {
-  const _LivePanel({required this.state});
+  const _LivePanel({required this.state, required this.onStop});
 
   final BenchmarkState state;
+  final VoidCallback onStop;
 
   @override
   Widget build(BuildContext context) {
@@ -471,10 +476,13 @@ class _LivePanel extends StatelessWidget {
               Container(width: 8, height: 8, decoration: const BoxDecoration(color: Colors.greenAccent, shape: BoxShape.circle)),
               const SizedBox(width: 8),
               Text(_liveTitle(state), key: const Key('live-title'), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.text)),
-              if (_liveLine(state) case final line?) ...[
-                const SizedBox(width: 12),
-                Flexible(child: Text(line, style: TextStyle(fontSize: 12.5, color: c.textMuted))),
-              ],
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 12, right: 12),
+                  child: Text(_liveLine(state) ?? '', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                ),
+              ),
+              AppButton(key: const Key('benchmark-live-stop'), label: 'Stop', dense: true, onTap: onStop),
             ],
           ),
           const SizedBox(height: 12),
@@ -486,8 +494,9 @@ class _LivePanel extends StatelessWidget {
               rows: metricRows(
                 series,
                 gpuNames: state.hardware.gpus,
-                speed: state.phase != BenchmarkPhase.measuring ? null : (state.replyTokens > 0 ? 'speed.tokens' : 'speed.prompt'),
+                speed: state.phase == BenchmarkPhase.measuring && state.replyTokens > 0 ? 'speed.tokens' : null,
               ),
+              speedFields: _speedFields(state),
               speedNote: switch (state.phase) {
                 BenchmarkPhase.loading => 'loading the model',
                 BenchmarkPhase.warmingUp => 'warming up',
@@ -511,11 +520,42 @@ class _LivePanel extends StatelessWidget {
     };
   }
 
+  /// The Speed card's fields besides the reply speed: each finished test's speed and time, then the test going on's
+  /// tokens written (or, while it reads its prompt layer by layer, how far it is) and its time so far.
+  static List<SpeedField> _speedFields(BenchmarkState state) {
+    if (state.phase != BenchmarkPhase.measuring) return const [];
+    final measured = [for (final t in state.turns) if (!t.warmup) t];
+    final start = state.turnStartSeconds;
+    final pass = state.promptPass;
+    return [
+      for (var i = 0; i < state.testIndex && i < measured.length && i < state.tests.length; i++)
+        SpeedField(
+          'done-${state.tests[i].id}',
+          state.tests[i].label,
+          state.tests[i].isReplySpeed
+              ? '${measured[i].tokensPerSecond.toStringAsFixed(1)} tokens/s'
+              : '${formatNumber(measured[i].promptTokensPerSecond, 0)} tokens/s',
+          note: _duration(measured[i].totalMillis / 1000),
+        ),
+      if (state.replyTokens > 0)
+        SpeedField('speed.written', 'Tokens written', '${state.replyTokens}')
+      else if (pass != null)
+        SpeedField('speed.pass', 'Reading the prompt', '${100 * pass.$1 ~/ pass.$2} %', share: pass.$1 / pass.$2),
+      if (start != null && state.live != null)
+        SpeedField('speed.time', 'Time', _duration((state.live!.end - start).clamp(0, double.infinity).toDouble())),
+    ];
+  }
+
+  /// [seconds] as a time: "12.3 s", "4 min 05 s".
+  static String _duration(double seconds) =>
+      seconds < 60 ? '${seconds.toStringAsFixed(1)} s' : '${seconds ~/ 60} min ${(seconds % 60).floor().toString().padLeft(2, '0')} s';
+
   /// How far the test going on is; null at other times.
   static String? _liveLine(BenchmarkState state) {
     if (state.phase != BenchmarkPhase.measuring) return null;
     if (state.replyTokens > 0) return 'Writing the reply: ${state.replyTokens} tokens…';
-    final p = state.promptProgress;
+    // (A prompt read layer by layer has its progress in the Speed card; the token count only moves at its end.)
+    final p = state.promptPass != null ? null : state.promptProgress;
     return p == null
         ? 'Reading the prompt…'
         : 'Reading the prompt: ${formatNumber(p.$1.toDouble(), 0)} of ${formatNumber(p.$2.toDouble(), 0)} tokens…';

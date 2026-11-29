@@ -157,6 +157,20 @@ class _InsightBackend extends _Backend implements EngineInsight {
   Future<int?> countTokens(String text) async => text.length ~/ 4;
 }
 
+/// An engine with the autotuner's measurement of the drive.
+class _TunedBackend extends _Backend implements TuneControl {
+  @override
+  List<({String key, String name, String desc, int mib})> get cards => const [];
+  @override
+  bool get sharesRam => false;
+  @override
+  ValueListenable<String?> get tuning => ValueNotifier(null);
+  @override
+  Map<String, dynamic>? savedTune(ModelFile file) => {'threads': 8, 'read_gbps': [1.5, 3.0, 5.5, 5.4, 5.2, 5.0]};
+  @override
+  Future<Map<String, dynamic>?> tune(ModelFile file) async => null;
+}
+
 /// An engine whose automatic preset already sets the timing flag.
 class _TimedPresetBackend extends _InsightBackend {
   @override
@@ -401,6 +415,13 @@ void main() {
       expect(state.history.single.id, result.id);
     });
 
+    test('the drive\'s top read speed the autotuner measured is the read speed\'s limit', () async {
+      await open(_TunedBackend());
+      await container.read(benchmarkProvider.notifier).start(_file, 'M', 4096);
+      final tops = container.read(benchmarkProvider).result!.series!.series('ssd.readTop')!;
+      expect(tops.whereType<double>().toSet(), {5.5});
+    });
+
     test('it keeps the engine\'s token times, how the reply ended, the phases, the machine and the record', () async {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
@@ -558,6 +579,9 @@ void main() {
       expect([for (final t in again.testResults) (t.testId, t.turn.promptTokens, t.timeParts.keys.length)], [
         for (final t in r.tests) (t.testId, t.turn.promptTokens, t.timeParts.keys.length),
       ]);
+      // Each test keeps the machine's readings over its own turn, as averages and peaks.
+      expect([for (final t in r.tests) t.readings['cpu.load']], everyElement((5.0, 5.0)));
+      expect([for (final t in again.testResults) t.readings], [for (final t in r.tests) t.readings]);
     });
 
     test('a test that does not fit the context is left out of the run; the others run', () async {

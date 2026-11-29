@@ -35,6 +35,13 @@ void main() {
         ['-c', '8192', '-t', '4', '--moe-stream', 'model', '-tb', '11']);
   });
 
+  test("the drive's top read speed is the best the autotuner measured; none without a measurement", () {
+    expect(topReadSpeed({'read_gbps': [1.2, 3.4, 5.6, 5.5, 0.0, 5.1]}), 5.6);
+    expect(topReadSpeed({'threads': 8}), isNull);
+    expect(topReadSpeed({'read_gbps': [0, 0]}), isNull);
+    expect(topReadSpeed(null), isNull);
+  });
+
   test('cards are ranked by measured speed, then size', () {
     expect(cardsFrom({'gpus': [{'name': 'A', 'mib': 24576, 'gbps': 300}, {'name': 'B', 'mib': 12288, 'gbps': 700}]}),
         [(name: 'B', mib: 12288), (name: 'A', mib: 24576)]);
