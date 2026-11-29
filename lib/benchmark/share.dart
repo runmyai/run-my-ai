@@ -15,6 +15,7 @@ import '../state/providers.dart';
 import '../system/firebase.dart';
 import '../system/folders.dart';
 import 'benchmark.dart';
+import 'hardware.dart' show osVersionName;
 
 // A finished Benchmark run, shared (when the user allows it) so the engine can be made faster on every kind of PC:
 // the PC, the engine and its settings, the autotuner's measurements and every number the run measured. Never any chat
@@ -296,7 +297,7 @@ Map<String, Object?> readMachine(String modelsFolder) {
     }
   }
 
-  final out = <String, Object?>{'system': Platform.operatingSystem, 'systemVersion': Platform.operatingSystemVersion};
+  final out = <String, Object?>{'system': Platform.operatingSystem, 'systemVersion': osVersionName(Platform.operatingSystemVersion)};
   if (!Platform.isLinux) return out;
   out['os'] = parseOsRelease(read('/etc/os-release') ?? '');
   out['kernel'] = read('/proc/sys/kernel/osrelease');

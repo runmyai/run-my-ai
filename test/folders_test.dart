@@ -140,14 +140,15 @@ void main() {
     expect(chooseMainFolderWindows([drive('E:', 'FAT32', 9, DriveKind.ssd)]), r'C:\Run My AI');
   });
 
-  test('Windows: Get-PhysicalDisk\'s answer gives the kind', () {
-    expect(parseWindowsKind('SSD/NVMe\r\n'), DriveKind.ssd);
-    expect(parseWindowsKind('SSD/SATA'), DriveKind.ssd);
-    expect(parseWindowsKind('Unspecified/NVMe'), DriveKind.ssd);
-    expect(parseWindowsKind('HDD/SATA'), DriveKind.hardDisk);
-    expect(parseWindowsKind('SSD/USB'), DriveKind.usb);
-    expect(parseWindowsKind('Unspecified/SATA'), DriveKind.unknown);
-    expect(parseWindowsKind(''), DriveKind.unknown);
+  test('Windows: what the disk says of itself gives the kind', () {
+    const sata = 11, nvme = 17, usb = 7;
+    expect(windowsDriveKind(busType: nvme, seekPenalty: false), DriveKind.ssd);
+    expect(windowsDriveKind(busType: sata, seekPenalty: false), DriveKind.ssd);
+    expect(windowsDriveKind(busType: nvme), DriveKind.ssd); // an NVMe disk that does not report a seek penalty
+    expect(windowsDriveKind(busType: sata, seekPenalty: true), DriveKind.hardDisk);
+    expect(windowsDriveKind(busType: usb, seekPenalty: false), DriveKind.usb); // USB first, even an SSD
+    expect(windowsDriveKind(busType: sata), DriveKind.unknown);
+    expect(windowsDriveKind(), DriveKind.unknown);
   });
 
   test('Linux: the kind of the drive that holds a folder', () {

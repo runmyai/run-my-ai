@@ -189,7 +189,8 @@ exit "\$code"
         await exited.timeout(const Duration(seconds: _graceSeconds));
       } on TimeoutException {
         _win32Job?.close();
-        await exited;
+        // as on Linux: stop waiting for an engine that does not end even then, so no later start waits forever
+        await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);
       }
       return;
     }

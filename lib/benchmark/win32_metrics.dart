@@ -47,7 +47,8 @@ class Win32Metrics {
   int? _prevBusy;
   int? _prevTotal;
 
-  ({double totalGiB, double availGiB, double swapUsedGiB, double swapTotalGiB})? memory() {
+  /// Physical memory: all of it and what is available (the page files: [pageFiles]).
+  ({double totalGiB, double availGiB})? memory() {
     final k32 = _k32;
     if (k32 == null) return null;
     final fn = k32.lookupFunction<Int32 Function(Pointer<_MemoryStatusEx>), int Function(Pointer<_MemoryStatusEx>)>(
@@ -58,16 +59,7 @@ class Win32Metrics {
       st.ref.dwLength = sizeOf<_MemoryStatusEx>();
       if (fn(st) == 0) return null;
       const gib = 1073741824.0;
-      final totalPhys = st.ref.ullTotalPhys / gib;
-      final availPhys = st.ref.ullAvailPhys / gib;
-      final pageTotal = (st.ref.ullTotalPageFile - st.ref.ullTotalPhys).clamp(0, 1 << 60) / gib;
-      final pageAvail = (st.ref.ullAvailPageFile - st.ref.ullAvailPhys).clamp(0, 1 << 60) / gib;
-      return (
-        totalGiB: totalPhys,
-        availGiB: availPhys,
-        swapUsedGiB: (pageTotal - pageAvail).clamp(0, pageTotal),
-        swapTotalGiB: pageTotal,
-      );
+      return (totalGiB: st.ref.ullTotalPhys / gib, availGiB: st.ref.ullAvailPhys / gib);
     } finally {
       calloc.free(st);
     }
@@ -143,5 +135,159 @@ class Win32Metrics {
       // Fall back to environment below.
     }
     return Platform.environment['PROCESSOR_IDENTIFIER'] ?? '';
+  }
+
+  /// The page files: bytes in use and their size, from the system's own count of their pages. (The commit charge above
+  /// the physical memory, the reading before, counted memory a program reserved and never used as swap: the engine's
+  /// pools made the bar show swap that was not there.) Null when it cannot be read.
+  ({double usedGiB, double totalGiB})? pageFiles() {
+    if (!Platform.isWindows) return null;
+    final buf = calloc<Uint8>(4096);
+    final returned = calloc<Uint32>();
+    try {
+      final ntdll = DynamicLibrary.open('ntdll.dll');
+      final query = ntdll.lookupFunction<
+        Int32 Function(Int32, Pointer<Void>, Uint32, Pointer<Uint32>),
+        int Function(int, Pointer<Void>, int, Pointer<Uint32>)
+      >('NtQuerySystemInformation');
+      // SystemPageFileInformation: one entry per page file - next entry's offset, its size and pages in use, ...
+      if (query(18, buf.cast(), 4096, returned) != 0) return null;
+      var total = 0, used = 0, off = 0;
+      for (var i = 0; i < 26 && off + 16 <= returned.value; i++) {
+        final entry = (buf + off).cast<Uint32>();
+        total += entry[1];
+        used += entry[2];
+        if (entry[0] == 0) break;
+        off += entry[0];
+      }
+      const pageGiB = 4096 / 1073741824.0;
+      return (usedGiB: used * pageGiB, totalGiB: total * pageGiB);
+    } on ArgumentError {
+      return null;
+    } finally {
+      calloc.free(buf);
+      calloc.free(returned);
+    }
+  }
+
+  /// The engine's processes (llama-server.exe): their CPU time (100 ns units, summed over the processors) and the
+  /// memory they hold in RAM, in bytes. Null when the processes cannot be listed.
+  ({int cpu, int ram})? engineUsage() {
+    final k32 = _k32;
+    if (k32 == null) return null;
+    // PROCESSENTRY32W: 568 bytes; the process id at byte 8, the program's name (260 UTF-16 units) at byte 44
+    final entry = calloc<Uint8>(568);
+    final times = calloc<Uint64>(4);
+    final mem = calloc<Uint64>(10);   // PROCESS_MEMORY_COUNTERS: 72 bytes, its WorkingSetSize at byte 16
+    var snap = -1;
+    try {
+      final snapshot = k32.lookupFunction<IntPtr Function(Uint32, Uint32), int Function(int, int)>('CreateToolhelp32Snapshot');
+      final first = k32.lookupFunction<Int32 Function(IntPtr, Pointer<Uint8>), int Function(int, Pointer<Uint8>)>('Process32FirstW');
+      final next = k32.lookupFunction<Int32 Function(IntPtr, Pointer<Uint8>), int Function(int, Pointer<Uint8>)>('Process32NextW');
+      final openProcess = k32.lookupFunction<IntPtr Function(Uint32, Int32, Uint32), int Function(int, int, int)>('OpenProcess');
+      final processTimes = k32.lookupFunction<
+        Int32 Function(IntPtr, Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>),
+        int Function(int, Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>)
+      >('GetProcessTimes');
+      final memoryInfo = k32.lookupFunction<Int32 Function(IntPtr, Pointer<Uint64>, Uint32), int Function(int, Pointer<Uint64>, int)>(
+        'K32GetProcessMemoryInfo',
+      );
+      final closeHandle = k32.lookupFunction<Int32 Function(IntPtr), int Function(int)>('CloseHandle');
+      snap = snapshot(2, 0);   // TH32CS_SNAPPROCESS
+      if (snap == -1) return null;
+      entry.cast<Uint32>()[0] = 568;
+      var cpu = 0, ram = 0;
+      for (var ok = first(snap, entry); ok != 0; ok = next(snap, entry)) {
+        if ((entry + 44).cast<Utf16>().toDartString().toLowerCase() != 'llama-server.exe') continue;
+        final process = openProcess(0x1000, 0, entry.cast<Uint32>()[2]);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == 0) continue;
+        try {
+          if (processTimes(process, times, times + 1, times + 2, times + 3) != 0) cpu += times[2] + times[3];
+          if (memoryInfo(process, mem, 72) != 0) ram += mem[2];
+        } finally {
+          closeHandle(process);
+        }
+      }
+      return (cpu: cpu, ram: ram);
+    } on ArgumentError {
+      return null;
+    } finally {
+      if (snap != -1) {
+        try {
+          k32.lookupFunction<Int32 Function(IntPtr), int Function(int)>('CloseHandle')(snap);
+        } on ArgumentError {
+          // nothing to close with
+        }
+      }
+      calloc.free(entry);
+      calloc.free(times);
+      calloc.free(mem);
+    }
+  }
+
+  /// The system's CPU times now (100 ns units, summed over the processors): busy and all.
+  ({int busy, int total})? systemTimes() {
+    final k32 = _k32;
+    if (k32 == null) return null;
+    final t = calloc<Uint64>(3);
+    try {
+      final fn = k32.lookupFunction<
+        Int32 Function(Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>),
+        int Function(Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>)
+      >('GetSystemTimes');
+      if (fn(t, t + 1, t + 2) == 0) return null;
+      final total = t[1] + t[2];   // the kernel time includes the idle time
+      return (busy: total - t[0], total: total);
+    } on ArgumentError {
+      return null;
+    } finally {
+      calloc.free(t);
+    }
+  }
+
+  /// The physical disks' counters summed (\\.\PhysicalDrive0..15, each opened without any access right): bytes and
+  /// reads so far, the time spent on transfers and idle, and when they were read (100 ns units). Null when no disk answers.
+  ({int bytesRead, int reads, int ioTime, int idleTime, int queryTime, int disks})? diskTotals() {
+    final k32 = _k32;
+    if (k32 == null) return null;
+    final perf = calloc<Uint8>(88);   // DISK_PERFORMANCE: 88 bytes
+    final returned = calloc<Uint32>();
+    try {
+      final createFile = k32.lookupFunction<
+        IntPtr Function(Pointer<Utf16>, Uint32, Uint32, Pointer<Void>, Uint32, Uint32, IntPtr),
+        int Function(Pointer<Utf16>, int, int, Pointer<Void>, int, int, int)
+      >('CreateFileW');
+      final ioctl = k32.lookupFunction<
+        Int32 Function(IntPtr, Uint32, Pointer<Void>, Uint32, Pointer<Void>, Uint32, Pointer<Uint32>, Pointer<Void>),
+        int Function(int, int, Pointer<Void>, int, Pointer<Void>, int, Pointer<Uint32>, Pointer<Void>)
+      >('DeviceIoControl');
+      final closeHandle = k32.lookupFunction<Int32 Function(IntPtr), int Function(int)>('CloseHandle');
+      var bytes = 0, reads = 0, io = 0, idle = 0, query = 0, disks = 0;
+      for (var n = 0; n < 16; n++) {
+        final name = '\\\\.\\PhysicalDrive$n'.toNativeUtf16();
+        final h = createFile(name, 0, 3, nullptr, 3, 0, 0);
+        calloc.free(name);
+        if (h == -1) continue;
+        try {
+          // IOCTL_DISK_PERFORMANCE: bytes read and written, read / write / idle time, read and write counts, ...
+          if (ioctl(h, 0x00070020, nullptr, 0, perf.cast(), 88, returned, nullptr) == 0) continue;
+          final q = perf.cast<Uint64>(), d = perf.cast<Uint32>();
+          bytes += q[0];
+          io += q[2] + q[3];
+          idle += q[4];
+          reads += d[10];
+          query = q[7] > query ? q[7] : query;
+          disks++;
+        } finally {
+          closeHandle(h);
+        }
+      }
+      return disks == 0 ? null : (bytesRead: bytes, reads: reads, ioTime: io, idleTime: idle, queryTime: query, disks: disks);
+    } on ArgumentError {
+      return null;
+    } finally {
+      calloc.free(perf);
+      calloc.free(returned);
+    }
   }
 }
