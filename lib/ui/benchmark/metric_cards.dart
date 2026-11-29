@@ -25,14 +25,16 @@ class SpeedField {
 /// The live cards of a run, one per row: Speed, each graphics card, CPU, RAM and SSD, at the latest reading. Each value
 /// that has one is drawn with a thin bar against its limit; a value the PC does not give is left out, and so is a card
 /// with none. The Speed card stays, with [speedFields] after its series and [speedNote] under its name when it has
-/// nothing to show (warming up).
+/// nothing to show (warming up). With [peaks] (a finished test: [series] holds the averages) each value has its peak
+/// under it.
 class MetricCards extends StatelessWidget {
-  const MetricCards({super.key, required this.series, required this.rows, this.speedNote, this.speedFields = const []});
+  const MetricCards({super.key, required this.series, required this.rows, this.speedNote, this.speedFields = const [], this.peaks});
 
   final RunSeries series;
   final List<MetricRow> rows;
   final String? speedNote;
   final List<SpeedField> speedFields;
+  final RunSeries? peaks;
 
   @override
   Widget build(BuildContext context) {
@@ -47,6 +49,7 @@ class MetricCards extends StatelessWidget {
               row: row,
               lines: [for (final l in row.lines) if (shown(l)) l],
               series: series,
+              peaks: peaks,
               index: index,
               extra: row.id == 'speed' ? speedFields : const [],
               note: row.id == 'speed' && !row.lines.any(shown) && speedFields.isEmpty ? speedNote : null,
@@ -57,11 +60,20 @@ class MetricCards extends StatelessWidget {
 }
 
 class _MetricCard extends StatelessWidget {
-  const _MetricCard({required this.row, required this.lines, required this.series, required this.index, this.extra = const [], this.note});
+  const _MetricCard({
+    required this.row,
+    required this.lines,
+    required this.series,
+    required this.index,
+    this.peaks,
+    this.extra = const [],
+    this.note,
+  });
 
   final MetricRow row;
   final List<MetricLine> lines;
   final RunSeries series;
+  final RunSeries? peaks;
   final int index;
   final List<SpeedField> extra;
   final String? note;
@@ -100,7 +112,7 @@ class _MetricCard extends StatelessWidget {
               spacing: 24,
               runSpacing: 12,
               children: [
-                for (final line in lines) _Field(line: line, series: series, index: index),
+                for (final line in lines) _Field(line: line, series: series, index: index, peak: peaks?.at(line.id, index)),
                 for (final f in extra) Meter(id: f.id, label: f.label, text: f.text, share: f.share, note: f.note),
               ],
             ),
@@ -113,11 +125,14 @@ class _MetricCard extends StatelessWidget {
 
 /// One value of a card: its name, the value (with its limit, where it has one) and a thin bar against that limit.
 class _Field extends StatelessWidget {
-  const _Field({required this.line, required this.series, required this.index});
+  const _Field({required this.line, required this.series, required this.index, this.peak});
 
   final MetricLine line;
   final RunSeries series;
   final int index;
+
+  /// The highest value over a finished test, written under the value (its average).
+  final double? peak;
 
   @override
   Widget build(BuildContext context) {
@@ -143,6 +158,7 @@ class _Field extends StatelessWidget {
       rest: second == null || share == null ? 0 : (second / max!).clamp(0.0, 1.0 - share),
       warn: share != null && share >= nearLimit,
       wide: second != null,
+      note: peak == null ? null : 'peak ${n(peak!)}$unit',
     );
   }
 }

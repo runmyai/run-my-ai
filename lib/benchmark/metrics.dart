@@ -161,3 +161,13 @@ List<MetricRow> metricRows(RunSeries series, {List<String> gpuNames = const [], 
     ]),
   ];
 }
+
+/// Each value of the cards (and the limit it is shown against) from [from] to [to] seconds of [series], as its average
+/// and its peak, by series id: a test's readings, kept with its result.
+Map<String, (double, double)> readingsBetween(RunSeries series, double from, double to) => {
+  for (final row in metricRows(series))
+    if (row.id != 'speed')
+      for (final line in row.lines)
+        for (final id in [line.id, ?line.limit, ?line.second])
+          if (series.average(id, from: from, to: to) case final average?) id: (average, series.peak(id, from: from, to: to)!),
+};

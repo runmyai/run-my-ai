@@ -10,6 +10,7 @@ import '../benchmark/disturbance.dart';
 import '../benchmark/engine_stats.dart';
 import '../benchmark/hardware.dart';
 import '../benchmark/memory_layout.dart';
+import '../benchmark/metrics.dart' show readingsBetween;
 import '../benchmark/prompts.dart';
 import '../benchmark/series.dart';
 import '../benchmark/share.dart';
@@ -553,6 +554,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
             replyText: reply.length > 4000 ? reply.substring(0, 4000) : reply,
             timeParts: parts,
             layers: layers,
+            readings: turn.startSeconds == null ? const {} : readingsBetween(series, turn.startSeconds!, turn.endSeconds ?? now()),
           ),
         );
       }

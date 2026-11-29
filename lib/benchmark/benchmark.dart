@@ -329,6 +329,7 @@ class TestResult {
     this.replyText = '',
     this.timeParts = const {},
     this.layers = const [],
+    this.readings = const {},
   });
 
   /// The test's id and name ([BenchmarkTest]).
@@ -342,6 +343,10 @@ class TestResult {
   final Map<String, double> timeParts;
   final List<Map<String, double>> layers;
 
+  /// The machine during the test: each value of the live cards (and the limit it is shown against) as its average and
+  /// its peak, by series id ([readingsBetween]); empty in a run saved before they were kept.
+  final Map<String, (double, double)> readings;
+
   BenchmarkTest get test => BenchmarkTest.byId(testId);
   bool get isReplySpeed => test.isReplySpeed;
 
@@ -353,7 +358,10 @@ class TestResult {
     if (replyText.isNotEmpty) 'replyText': replyText,
     if (timeParts.isNotEmpty) 'timeParts': timeParts,
     if (layers.isNotEmpty) 'layers': layers,
+    if (readings.isNotEmpty) 'readings': {for (final e in readings.entries) e.key: [_two(e.value.$1), _two(e.value.$2)]},
   };
+
+  static double _two(double v) => double.parse(v.toStringAsFixed(2));
 
   factory TestResult.fromJson(Map<String, Object?> j) => TestResult(
     testId: j['testId']! as String,
@@ -366,6 +374,10 @@ class TestResult {
       for (final l in (j['layers'] as List?) ?? const [])
         {for (final e in (l as Map).entries) e.key as String: (e.value as num).toDouble()},
     ],
+    readings: {
+      for (final e in ((j['readings'] as Map?) ?? const {}).entries)
+        e.key as String: (((e.value as List)[0] as num).toDouble(), ((e.value as List)[1] as num).toDouble()),
+    },
   );
 }
 

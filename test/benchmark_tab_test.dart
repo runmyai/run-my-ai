@@ -325,6 +325,7 @@ BenchmarkResult _multi({
   int id = 1,
   List<String> tests = const ['reply', 'prompt-8k', 'prompt-25k'],
   Map<String, double> parts = const {'SSD wait': 5.4, 'CPU': 10.0, 'GPU': 9.0, 'CPU-GPU sync': 4.0, 'Other': 1.0},
+  Map<String, (double, double)> readings = const {},
 }) {
   TurnRecord prompt(int tokens, double millis, int ttft) => TurnRecord(
     warmup: false,
@@ -346,8 +347,8 @@ BenchmarkResult _multi({
     tokenMillis: const [20, 21, 22, 70],
   );
   final all = {
-    'reply': TestResult(testId: 'reply', label: 'Reply speed', turn: turn, timeParts: parts),
-    'prompt-8k': TestResult(testId: 'prompt-8k', label: 'Prompt 8k', turn: prompt(8000, 4000, 4100)),
+    'reply': TestResult(testId: 'reply', label: 'Reply speed', turn: turn, timeParts: parts, readings: readings),
+    'prompt-8k': TestResult(testId: 'prompt-8k', label: 'Prompt 8k', turn: prompt(8000, 4000, 4100), readings: readings),
     'prompt-25k': TestResult(testId: 'prompt-25k', label: 'Prompt 25k', turn: prompt(25000, 20000, 20200)),
   };
   final chosen = [for (final t in tests) all[t]!];
@@ -795,8 +796,9 @@ void _tab() {
     final shown = _multi(id: 2);
     await pump(tester, BenchmarkState(result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]));
     expect(tester.takeException(), isNull);
-    expect(find.text('LIVE'), findsOneWidget);
-    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'the cards are the live readings');
+    expect(find.text('RESULT'), findsOneWidget);
+    expect(find.text('LIVE'), findsNothing, reason: 'a finished result is not live');
+    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'a run that kept no readings has no hardware summary');
     expect(find.textContaining('Test Model  ·  65k  ·  Auto  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
     // The time per token comes first.
     final time = tester.getRect(find.text('Where the time per token went'));
@@ -811,6 +813,55 @@ void _tab() {
     expect(line('prompt-8k'), '8k → ${formatNumber(2000, 0)} tokens/s  ·  TTFT 4.10 s');
     expect(line('prompt-25k'), '25k → ${formatNumber(1250, 0)} tokens/s  ·  TTFT 20.20 s');
     nothingRemoved(tester);
+  });
+
+  testWidgets('under the tiles, the hardware during each test: the live view\'s cards, each value\'s average with its peak under it', (tester) async {
+    final shown = _multi(
+      id: 9,
+      readings: const {
+        'gpu.0.load': (62, 97),
+        'gpu.0.power': (80, 94),
+        'gpu.0.powerTop': (95, 95),
+        'gpu.0.vram': (9.8, 10.2),
+        'gpu.0.vramTotal': (11.9, 11.9),
+        'cpu.load': (45, 88),
+        'cpu.mhz': (3200, 4900),
+        'cpu.mhzMax': (5100, 5100),
+        'ram.used': (15, 16.5),
+        'ram.cache': (5, 5),
+        'ram.total': (30, 30),
+        'ssd.read': (3.2, 5.4),
+        'ssd.readTop': (5.6, 5.6),
+      },
+    );
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    expect(tester.takeException(), isNull);
+    expect(find.text('The hardware during each test: averages, with the peak under each value'), findsOneWidget);
+    // The tests that kept readings, in order, under the tiles; one without readings has none.
+    final reply = find.byKey(const Key('readings-reply'));
+    final eight = find.byKey(const Key('readings-prompt-8k'));
+    expect(reply, findsOneWidget);
+    expect(eight, findsOneWidget);
+    expect(find.byKey(const Key('readings-prompt-25k')), findsNothing);
+    expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
+    expect(tester.getRect(eight).top, greaterThan(tester.getRect(reply).bottom));
+    // The same cards as the live view, no Speed card; each value its average against its limit, the peak under it.
+    Finder inReply(Finder f) => find.descendant(of: reply, matching: f);
+    for (final id in ['gpu.0', 'cpu', 'ram', 'ssd']) {
+      expect(inReply(find.byKey(Key('card-$id'))), findsOneWidget, reason: id);
+    }
+    expect(inReply(find.byKey(const Key('card-speed'))), findsNothing);
+    Finder meter(String id, String text) => inReply(find.descendant(of: find.byKey(Key('meter-$id')), matching: find.text(text)));
+    expect(meter('gpu.0.power', '80 of 95 W'), findsOneWidget);
+    expect(meter('gpu.0.power', 'peak 94 W'), findsOneWidget);
+    expect(meter('gpu.0.load', 'peak 97 %'), findsOneWidget);
+    expect(meter('cpu.mhz', '3200 of 5100 MHz'), findsOneWidget);
+    expect(meter('ram.used', '15.0 / 5.0 of 30.0 GB'), findsOneWidget);
+    expect(meter('ram.used', 'peak 16.5 GB'), findsOneWidget);
+    expect(meter('ssd.read', '3.20 of 5.60 GB/s'), findsOneWidget);
+    expect(meter('ssd.read', 'peak 5.40 GB/s'), findsOneWidget);
+    expect(inReply(find.byKey(const Key('meter-ssd.temp'))), findsNothing, reason: 'not read: not shown');
+    expect(find.text('LIVE'), findsNothing);
   });
 
   testWidgets('only the chosen tests\' numbers: no prompt speed without a prompt test, no reply speed or time split without the reply test', (tester) async {
@@ -873,14 +924,14 @@ void _tab() {
   testWidgets('History toggles back to the view that was on screen: the live step after a run, the setup', (tester) async {
     final shown = _result();
     await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     expect(find.text('HISTORY'), findsOneWidget);
-    expect(find.text('LIVE'), findsNothing);
+    expect(find.text('RESULT'), findsNothing);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(find.text('HISTORY'), findsNothing);
 
     // From the setup step it goes back to the setup step.
@@ -900,12 +951,12 @@ void _tab() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-step-2')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -1060,7 +1111,7 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: shown, live: shown.series, revision: 6, turns: turns, history: [shown]));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
 
     // A run that was stopped has no result: the page goes to setup.
@@ -1093,7 +1144,7 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: run, live: run.series, revision: 6, turns: run.turns, history: [run], disturbed: run.disturbed));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     none();
 
     await tester.tap(find.byKey(const Key('bench-history')));

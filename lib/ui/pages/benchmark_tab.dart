@@ -67,8 +67,9 @@ class _BenchmarkTabState extends ConsumerState<_BenchmarkTab> {
         ),
         const SizedBox(height: 14),
         switch (view) {
+          // (A finished run's result is no longer live.)
           _View.live => _Panel(
-            title: 'Live',
+            title: !state.running && result != null ? 'Result' : 'Live',
             child: _LivePanel(state: state, onStop: notifier.stop),
           ),
           _View.history => _Panel(

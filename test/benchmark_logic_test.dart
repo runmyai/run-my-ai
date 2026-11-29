@@ -547,6 +547,23 @@ void main() {
       expect(rows.map((r) => r.id), ['speed', 'gpu.0', 'cpu', 'ram', 'ssd']);
     });
 
+    test('a test\'s readings: each card value and its limit over the test\'s time, as the average and the peak', () {
+      final s = _ticks(6, (i) => {'gpu.0.power': [10.0, 40.0, 60.0, 50.0, 90.0, 10.0][i], 'gpu.0.powerTop': 95, 'cpu.core.0.load': 50, 'speed.tokens': 40});
+      final r = readingsBetween(s, s.times[1], s.times[4]);
+      expect(r['gpu.0.power'], (60.0, 90.0));
+      expect(r['gpu.0.powerTop'], (95.0, 95.0), reason: 'the limit it is shown against');
+      expect(r.keys.where((k) => k.startsWith('speed') || k.startsWith('cpu.core')), isEmpty, reason: 'only what the cards show');
+      // Kept with the test's result, and read back.
+      final t = TestResult(
+        testId: 'reply',
+        label: 'Reply speed',
+        turn: const TurnRecord(warmup: false, firstTokenMillis: 1, promptTokens: 1, promptMillis: 1, replyTokens: 1, replyMillis: 1, totalMillis: 1),
+        readings: {'gpu.0.power': (60.123, 90.0)},
+      );
+      expect(TestResult.fromJson(t.toJson()).readings, {'gpu.0.power': (60.12, 90.0)});
+      expect(TestResult.fromJson({...t.toJson()}..remove('readings')).readings, isEmpty, reason: 'a run saved before');
+    });
+
     test('a line without a limit is measured against its own highest value', () {
       final s = _ticks(3, (i) => {'ssd.iops': [100.0, 400.0, 200.0][i]});
       final line = metricRows(s).firstWhere((r) => r.id == 'ssd').lines.firstWhere((l) => l.id == 'ssd.iops');

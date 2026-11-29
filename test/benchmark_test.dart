@@ -579,6 +579,9 @@ void main() {
       expect([for (final t in again.testResults) (t.testId, t.turn.promptTokens, t.timeParts.keys.length)], [
         for (final t in r.tests) (t.testId, t.turn.promptTokens, t.timeParts.keys.length),
       ]);
+      // Each test keeps the machine's readings over its own turn, as averages and peaks.
+      expect([for (final t in r.tests) t.readings['cpu.load']], everyElement((5.0, 5.0)));
+      expect([for (final t in again.testResults) t.readings], [for (final t in r.tests) t.readings]);
     });
 
     test('a test that does not fit the context is left out of the run; the others run', () async {
