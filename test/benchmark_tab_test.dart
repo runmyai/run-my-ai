@@ -1015,7 +1015,7 @@ void _tab() {
     );
     await tester.pump();
     expect(title(), 'Reply speed (1 of 2)');
-    expect(find.text('Reading the prompt: 1000 of ${formatNumber(25000, 0)} tokens…'), findsOneWidget);
+    expect(find.text('Reading the prompt… 4 %'), findsOneWidget);
     expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing, reason: 'no live prompt speed');
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
     expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing);

@@ -435,7 +435,7 @@ class _BenchmarkSettings extends ConsumerWidget {
 
   static String _phaseText(BenchmarkState state) {
     final progress = state.promptProgress;
-    final read = progress == null ? '' : ' (${formatNumber(progress.$1.toDouble(), 0)} of ${formatNumber(progress.$2.toDouble(), 0)} tokens)';
+    final read = progress == null || progress.$2 <= 0 ? '' : ' ${100 * progress.$1 ~/ progress.$2} %';
     return switch (state.phase) {
       BenchmarkPhase.loading => 'Starting the engine and loading the model…',
       BenchmarkPhase.warmingUp => 'Warm-up ${state.warmup + 1} of ${state.setup.warmups.length}$read…',
@@ -547,10 +547,8 @@ class _LivePanel extends StatelessWidget {
     if (state.replyTokens > 0) return 'Writing the reply: ${state.replyTokens} tokens…';
     // (A prompt read layer by layer says how far it is in layers; its token count only moves at its end.)
     final pass = state.promptPass;
-    if (pass != null) return 'Reading the prompt… ${100 * pass.$1 ~/ pass.$2} %';
+    if (pass != null && pass.$2 > 0) return 'Reading the prompt… ${100 * pass.$1 ~/ pass.$2} %';
     final p = state.promptProgress;
-    return p == null
-        ? 'Reading the prompt…'
-        : 'Reading the prompt: ${formatNumber(p.$1.toDouble(), 0)} of ${formatNumber(p.$2.toDouble(), 0)} tokens…';
+    return p == null || p.$2 <= 0 ? 'Reading the prompt…' : 'Reading the prompt… ${100 * p.$1 ~/ p.$2} %';
   }
 }
