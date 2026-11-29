@@ -67,7 +67,15 @@ Future<void> _restore(WindowData saved) async {
     await windowManager.setSize(size);
     if (_canPlace) await windowManager.center();
   }
-  if (saved.maximized) await windowManager.maximize();
+  if (saved.maximized) {
+    // On Windows maximizing shows the window at once, before Flutter has drawn anything (a blank window): there it is
+    // maximized once the first frame is drawn (windows/runner/flutter_window.cpp leaves a visible window as it is)
+    if (Platform.isWindows) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => windowManager.maximize());
+    } else {
+      await windowManager.maximize();
+    }
+  }
 }
 
 /// Whether the window's top row would be on a screen (a screen may have been unplugged since).
