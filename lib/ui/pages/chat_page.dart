@@ -24,6 +24,7 @@ import '../../state/section.dart';
 import '../../state/serve.dart';
 import '../../theme.dart';
 import '../buttons.dart';
+import '../chat_lines.dart';
 import '../folded_text.dart';
 import '../follow.dart';
 import '../live_reply.dart';
@@ -636,11 +637,12 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
-              child: const _MessageBox(),
+              // The lines take the room under the box that was empty, so the box stays where it was.
+              child: const Column(mainAxisSize: MainAxisSize.min, children: [_MessageBox(), ChatLineStrip()]),
             ),
           ),
         ),

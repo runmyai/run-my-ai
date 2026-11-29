@@ -10,6 +10,7 @@ import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
 import '../system/chime.dart';
 import 'benchmark.dart';
+import 'chat_lines.dart';
 import 'prefs.dart';
 import 'profiles.dart';
 import 'library.dart';
@@ -692,6 +693,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     List<ChatMessage> marked(List<ChatMessage> messages) =>
         [for (var i = 0; i < messages.length; i++) messages[i].node == node ? messages[i].withBookmark(bookmark) : messages[i]];
     ref.read(chatStoreProvider).setBookmark(chat.id, node, bookmark);
+    if (bookmark) ref.read(chatLinesProvider.notifier).bookmarked();
     // The chat being replied to keeps its own copy of the messages: marked there too.
     if (_replying?.id == chat.id) _replying = _replying!.copyWith(messages: marked(_replying!.messages));
     state = state.copyWith(open: () => chat.copyWith(messages: marked(chat.messages)));
@@ -919,6 +921,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (finished) {
       ref.read(chimeProvider).replyDone();
       ref.read(prefsProvider.notifier).countReply();
+      if ((stats?.modelName, stats?.contextLength) case (final model?, final length?)) {
+        ref.read(chatLinesProvider.notifier).replied(model, length, stats!);
+      }
     }
     state = state.copyWith(
       replyingId: () => null,

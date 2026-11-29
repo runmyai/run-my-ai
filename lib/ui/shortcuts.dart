@@ -162,10 +162,7 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
       if (mounted) focusMessageBox();
       return;
     }
-    if (_sidebarHidden) ref.read(prefsProvider.notifier).toggleSidebar();
-    ref.read(searchProvider.notifier).open();
-    await SchedulerBinding.instance.endOfFrame;
-    if (mounted) focusSearchBox();
+    await openSearch(ref);
   }
 
   /// Esc, when nothing that closes with it has the keys: closes the search, else the open chat's match highlights,
@@ -244,6 +241,14 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
       child: FocusScope(node: _scope, onKeyEvent: _typed, child: widget.child),
     );
   }
+}
+
+/// Opens the sidebar's search box (the sidebar shown first if hidden), its text chosen.
+Future<void> openSearch(WidgetRef ref) async {
+  if (ref.read(prefsProvider).sidebarHidden) ref.read(prefsProvider.notifier).toggleSidebar();
+  ref.read(searchProvider.notifier).open();
+  await SchedulerBinding.instance.endOfFrame;
+  focusSearchBox();
 }
 
 /// The list of the keyboard shortcuts (Ctrl+/): one column, each shortcut on a row of its own with its keys at the

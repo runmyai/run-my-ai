@@ -1,10 +1,12 @@
 // The first-start screens: the welcome screen (shown once, with the benchmark sharing choice), the Settings switch for
 // the same choice, the chat window without a model (Send off), the bubble at the Store (shown once), the chat's
-// texts before the very first message, the top bar's feedback button, the one-time star card and the Community page.
+// texts before the very first message, the lines under the message box, the top bar's feedback button, the one-time
+// star card and the Community page.
 // Run: flutter test test/first_run_test.dart
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,7 +16,9 @@ import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/reply_stats.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/state/chat_lines.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/first_run.dart';
 import 'package:runmyai/state/prefs.dart';
@@ -24,6 +28,7 @@ import 'package:runmyai/state/today.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
+import 'package:runmyai/ui/chat_lines.dart';
 import 'package:runmyai/ui/community_links.dart';
 import 'package:runmyai/ui/settings/privacy_section.dart';
 import 'package:runmyai/ui/shell.dart';
@@ -246,6 +251,59 @@ void main() {
     await tester.tap(find.byKey(const Key('feedback-close')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('feedback-title')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('one line under the message box: the next allowed one every 10 minutes; only its link opens; a click hides it', (
+    tester,
+  ) async {
+    Storage(dir).writeChatLines({'firstUse': DateTime.now().toIso8601String(), 'at': 1});
+    final container = await open(tester, seen: sent);
+    final strip = find.byType(ChatLineStrip);
+    expect(tester.getSize(strip).height, ChatLineStrip.height);
+    expect(find.descendant(of: strip, matching: find.byKey(const Key('chat-line-1'))), findsOneWidget);
+    expect(tester.getRect(strip).top, greaterThanOrEqualTo(tester.getRect(find.byKey(const Key('send'))).bottom));
+
+    // Ten minutes on, the next line rolls in.
+    await tester.pump(lineEvery);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat-line-1')), findsNothing);
+    expect(find.byKey(const Key('chat-line-2')), findsOneWidget);
+    expect(tester.getSize(strip).height, ChatLineStrip.height, reason: 'no jump');
+
+    // Its words do nothing; its icon opens the Discord, and the line goes for 3 days: the next one takes its place.
+    await tester.tapOnText(find.textRange.ofSubstring('Join us on'));
+    expect(opened, isEmpty);
+    await tester.tap(find.descendant(of: find.byKey(const Key('chat-line-2')), matching: find.byType(SocialIcon)));
+    await tester.pumpAndSettle();
+    expect(opened, [discordUrl]);
+    expect(find.byKey(const Key('chat-line-2')), findsNothing);
+    expect(find.byKey(const Key('chat-line-3')), findsOneWidget);
+    expect((Storage(dir).readChatLines()['clicks']! as Map)['2'], hasLength(1));
+
+    // The bold words open the feedback box.
+    await tester.tapOnText(find.textRange.ofSubstring('Tell us'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('feedback-title')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('feedback-close')));
+    await tester.pumpAndSettle();
+
+    // Replies slower than usual bring the line about tuning at once.
+    final lines = container.read(chatLinesProvider.notifier);
+    for (final speed in const <double>[40, 40, 40, 40, 40, 20, 20, 20]) {
+      lines.replied('M', 4096, ReplyStats(wordsPerSecond: speed, replyTokens: 100));
+    }
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat-line-1')), findsOneWidget);
+    // (The test font is wider than the app's: the line is cut before its link, so the link's own tap is called.)
+    final line = tester.widget<Text>(find.byKey(const Key('chat-line-1'))).textSpan!;
+    final link = <TextSpan>[];
+    line.visitChildren((span) {
+      if (span is TextSpan && span.text == 'Store') link.add(span);
+      return true;
+    });
+    (link.single.recognizer! as TapGestureRecognizer).onTap!();
+    expect(container.read(sectionProvider), Section.store);
     await tester.pumpWidget(const SizedBox());
   });
 

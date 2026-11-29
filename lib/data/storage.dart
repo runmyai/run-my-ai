@@ -103,6 +103,7 @@ class WindowData {
 ///   library.json       downloaded model files and the picked one
 ///   folds.json         the chat list's folded groups, by section
 ///   first_run.json     which first-start screens and hints have been seen
+///   chat_lines.json    the lines under the message box: the first day of use, the links clicked, the usual reply speeds
 ///   serve.json         the Serve panel's port and API key
 ///   power_limits.json  the highest power limit each graphics card has been given (the Benchmark page's bars)
 ///   chat-index.db      the index of the chats (the list and the search), made from the chat files
@@ -238,6 +239,11 @@ class Storage {
   Map<String, Object?> readFirstRun() => _readJson(File(_path('first_run.json'))) ?? const {};
 
   void writeFirstRun(Map<String, Object?> seen) => _writeJson(File(_path('first_run.json')), seen);
+
+  /// What the lines under the message box go by, as written by [writeChatLines].
+  Map<String, Object?> readChatLines() => _readJson(File(_path('chat_lines.json'))) ?? const {};
+
+  void writeChatLines(Map<String, Object?> lines) => _writeJson(File(_path('chat_lines.json')), lines);
 
   /// Each model's engine profiles, as written by [writeProfiles].
   Map<String, Object?> readProfiles() => _readJson(File(_path('profiles.json'))) ?? const {};
