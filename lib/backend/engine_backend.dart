@@ -382,6 +382,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// How many times the engine has been stopped, so a load can tell it was stopped on purpose.
   var _stops = 0;
 
+  /// The engines told to stop that have not ended yet. The app counts an engine as stopped the moment it is told to
+  /// stop; a new one starts only after these have ended, so two never hold the memory (or the port) at once.
+  Future<void> _ending = Future.value();
+
   /// How many of each chat's oldest messages are left out, by chat and context length.
   final _leftOut = <String, int>{};
 
@@ -465,8 +469,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required String apiKey,
     void Function(EngineFailure ended)? onEnded,
   }) async {
-    await stopEngine();
+    // (Waits for every engine still ending, which may hold the port; a Stop meanwhile calls this start off.)
+    final ending = stopEngine();
     final stops = _stops;
+    await ending;
+    if (stops != _stops) throw const EngineStopped();
     try {
       final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       await socket.close();
@@ -763,13 +770,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   }
 
   @override
-  Future<void> stopEngine() async {
+  Future<void> stopEngine() {
     _stops++;
     final engine = _engine;
     _engine = null;
     final loading = _loadingEngine;
-    await Future.wait([?engine?.stop(), ?loading?.stop()]);
     _engineState.value = const EngineState(EnginePhase.stopped);
+    // (A busy engine can take seconds to end: the app does not wait for it, the next start does. The returned future
+    // ends when every engine told to stop has ended, for a caller that needs the files or the memory free.)
+    final before = _ending;
+    return _ending = Future.wait([before, ?engine?.stop(), ?loading?.stop()]);
   }
 
   /// Deletes the model's files from the models folder (never from a folder models are only read from), after
@@ -972,13 +982,15 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// when the engine is stopped while this one loads.
   Future<EngineProcess> _engineFor(_LocalModel local, EngineRun run) {
     final before = _loading;
+    // (A stop from now on calls this start off, also while it waits for the one before it.)
+    final stops = _stops;
     return _loading = () async {
       try {
         await before;
       } on Exception {
         // That load failed and whoever asked for it has reported it.
       }
-      final stops = _stops;
+      if (stops != _stops) throw const EngineStopped();
       final id = local.model.files.first.id;
       final current = _engine;
       if (isRunning(current, id, run)) return current!;
@@ -986,6 +998,8 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       await current?.stop();
       if (stops != _stops) throw const EngineStopped();
       _engineState.value = EngineState(EnginePhase.loading, modelId: id, run: run);
+      await _ending;
+      if (stops != _stops) throw const EngineStopped();
       try {
         final engine = await _start(local, run);
         if (stops != _stops) {
@@ -1020,7 +1034,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final program = '$folder/llama-server${Platform.isWindows ? '.exe' : ''}';
     if (!File(program).existsSync()) throw EngineFailure('The engine is not in this folder: $folder');
     if (!File(_modelPath(local)).existsSync()) throw EngineFailure('The model file is not on this computer: ${_modelPath(local)}');
+    final stops = _stops;
     final tuned = await _tuned(local);
+    if (stops != _stops) throw const EngineStopped();
     // the Auto command as the autotuner's card list makes it now (the first start may have shown another), with the
     // user's context cache type from the Settings
     final row = _flagsFor(local, run.vramHeadroom)[run.contextLength];

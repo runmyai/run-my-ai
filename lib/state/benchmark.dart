@@ -185,7 +185,9 @@ final runVersionsProvider = Provider<Future<({String? engine, String? app})> Fun
 class BenchmarkNotifier extends Notifier<BenchmarkState> {
   StreamSubscription<ReplyEvent>? _reply;
   Completer<String>? _replied;
-  var _stopped = false;
+  /// The run going on. Stop moves it on, so nothing a stopped run does afterwards reaches the page, or the engine of a
+  /// run started after it.
+  var _run = 0;
   EngineControl? _control;
 
   @override
@@ -266,7 +268,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
     var run = profiles.runWith(file, autoProfileId, contextLength);
     final profileName = profiles.auto(file).name;
 
-    _stopped = false;
+    final myRun = ++_run;
+    bool stopped() => myRun != _run;
     final series = RunSeries();
     state = state.copyWith(
       phase: BenchmarkPhase.loading,
@@ -328,7 +331,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       // The drive's top read speed, as the autotuner measured it for this model: the read speed's limit.
       final ssdTop = backend is TuneControl ? topReadSpeed((backend as TuneControl).savedTune(file)) : null;
       watching = monitor.samples.listen((s) {
-        if (!ref.mounted) return;
+        if (!ref.mounted || stopped()) return;
         final stale = runClock.elapsed - engineSeen > const Duration(seconds: 4);
         final values = {...s.values};
         if (addHighestPowerLimits(values, monitor.info.gpus, highestPower)) storage.writePowerLimits(highestPower);
@@ -354,7 +357,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       Future<EngineSnapshot?> poll() async {
         final json = await insight?.liveStats();
         final snapshot = json == null ? null : EngineSnapshot.parse(json);
-        if (!ref.mounted) return snapshot;
+        if (!ref.mounted || stopped()) return snapshot;
         if (snapshot == null) {
           if (++missing >= 3 && state.counters != EngineCounters.available) {
             polling?.cancel();
@@ -369,10 +372,12 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         return snapshot;
       }
 
+      // (Stopped during the checks before it: no model is loaded.)
+      if (stopped()) return;
       final loadClock = Stopwatch()..start();
       await control.startEngine(file, run);
       final loadMillis = loadClock.elapsedMilliseconds;
-      if (_stopped) return;
+      if (stopped()) return;
       if (insight != null) {
         polling = Timer.periodic(const Duration(seconds: 1), (_) async {
           if (asking) return;
@@ -463,7 +468,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
           liveTokens = null;
           livePrompt = null;
           // The turn's record: the engine's own figures for it first, the app's times as the fallback.
-          if (!_stopped) {
+          if (!stopped()) {
             double n(String key) => (turnTimings[key] as num?)?.toDouble() ?? 0;
             final promptMillis = n('prompt_ms');
             final record = TurnRecord(
@@ -492,11 +497,11 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
 
       // (The warm-ups' replies may be as long as the first test's, as they were when a run took one test.)
       if (setup.warmups.isNotEmpty) series.beginPhase(PhaseBand.warmUp, now());
-      for (var i = 0; i < setup.warmups.length && !_stopped; i++) {
+      for (var i = 0; i < setup.warmups.length && !stopped(); i++) {
         state = state.copyWith(phase: BenchmarkPhase.warmingUp, warmup: i, promptProgress: () => null);
         await say(setup.warmups[i], warmup: true, maxTokens: tests.first.replyCap);
       }
-      if (_stopped) return;
+      if (stopped()) return;
 
       // Each test starts from the conversation as it was right after the warm-ups: the engine reuses what it has of
       // that start by itself.
@@ -513,7 +518,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         EngineSnapshot? atReplyStart;
         state = state.copyWith(phase: BenchmarkPhase.measuring, testIndex: i, replyTokens: 0, promptProgress: () => null, promptPass: () => null);
         final prompt = await _prompt(test, insight);
-        if (_stopped) return;
+        if (stopped()) return;
         final clock = Stopwatch()..start();
         series.beginPhase(PhaseBand.prompt, now());
         final reply = await say(
@@ -536,7 +541,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
             }
           },
         );
-        if (_stopped) return;
+        if (stopped()) return;
         final turn = state.turns.last;
         end = insight == null ? null : await poll();
         final moeStream = turn.engineStats;
@@ -631,21 +636,24 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       // Shared in the background when the user allows it; it never holds up the page.
       unawaited(ref.read(benchmarkSharerProvider).share(saved, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
     } on EngineFailure catch (failure) {
-      state = state.copyWith(error: () => failure.message);
+      if (!stopped()) state = state.copyWith(error: () => failure.message);
     } on Exception catch (e) {
-      state = state.copyWith(error: () => 'The run could not be finished: $e');
+      if (!stopped()) state = state.copyWith(error: () => 'The run could not be finished: $e');
     } finally {
       polling?.cancel();
       await watching?.cancel();
       await monitor.stop();
       // The engine is not left running behind a run, and the run's conversation is not kept. The engine stops first:
       // it answers a request to delete the conversation only once the prompt it reads is done (minutes on a long
-      // prompt), and with no engine running the app deletes the files itself.
-      await control.stopEngine();
+      // prompt), and with no engine running the app deletes the files itself. (A stopped run: Stop has stopped the
+      // engine and reset the page already, and a run started since may own both.)
+      if (!stopped()) await control.stopEngine();
       if (chatId != null) await control.eraseChatState(chatId);
-      _reply = null;
-      _replied = null;
-      if (ref.mounted) {
+      if (!stopped()) {
+        _reply = null;
+        _replied = null;
+      }
+      if (ref.mounted && !stopped()) {
         state = state.copyWith(
           phase: BenchmarkPhase.idle,
           modelId: () => null,
@@ -653,20 +661,31 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
           promptProgress: () => null,
           promptPass: () => null,
           turnStartSeconds: () => null,
-          note: _stopped ? () => 'Stopped. Nothing was saved.' : null,
         );
       }
     }
   }
 
-  /// Stops the run; nothing of it is kept.
+  /// Stops the run; nothing of it is kept. The page is back at once; the engine ends and the run tidies up in the
+  /// background.
   void stop() {
-    _stopped = true;
+    if (!state.running) return;
+    _run++;
     final replied = _replied;
     unawaited(_reply?.cancel());
+    _reply = null;
+    _replied = null;
     if (replied != null && !replied.isCompleted) replied.complete('');
-    // (Still loading: the engine is told to stop, and the load ends.)
-    if (state.phase == BenchmarkPhase.loading) unawaited(_control?.stopEngine());
+    unawaited(_control?.stopEngine());
+    state = state.copyWith(
+      phase: BenchmarkPhase.idle,
+      modelId: () => null,
+      profileId: () => null,
+      promptProgress: () => null,
+      promptPass: () => null,
+      turnStartSeconds: () => null,
+      note: () => 'Stopped. Nothing was saved.',
+    );
   }
 }
 

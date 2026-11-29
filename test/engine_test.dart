@@ -363,6 +363,67 @@ void main() {
     expect(backend.engineState.value.phase, EnginePhase.stopped);
   });
 
+  test('Stop counts at once while a slow engine still ends; a new start waits for it; Stop calls a waiting start off', () async {
+    final dir = Directory.systemTemp.createTempSync('runmyai-slowstop-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    // An engine that never becomes ready and ignores the polite stop, so it ends only when forced, seconds later. Each
+    // start leaves a line in a file.
+    final folder = Directory('${dir.path}/engine')..createSync();
+    final program = File('${folder.path}/llama-server')
+      ..writeAsStringSync("#!/bin/sh\necho started >> '${dir.path}/starts'\ntrap '' TERM\nwhile :; do sleep 1; done\n");
+    await Process.run('chmod', ['+x', program.path]);
+    int starts() => File('${dir.path}/starts').existsSync() ? File('${dir.path}/starts').readAsLinesSync().length : 0;
+    final storage = Storage(dir)..writePrefs(PrefsData(engineFolder: folder.path));
+    final backend = EngineBackend(storage);
+    final file = (await backend.loadCatalog()).first.files.first;
+    if (!await backend.download(file).first.then((_) => true, onError: (Object _) => false)) {
+      markTestSkipped('the model file is not on this computer');
+      return;
+    }
+    const run = EngineRun(flags: '-c 4096', contextLength: 4096);
+    Future<void> waitFor(int n) async {
+      while (starts() < n) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+
+    unawaited(backend.startEngine(file, run));
+    await waitFor(1);
+    final clock = Stopwatch()..start();
+    var ended = false;
+    final ending = backend.stopEngine().then((_) => ended = true);
+    expect(backend.engineState.value.phase, EnginePhase.stopped, reason: 'at once, not when the process has ended');
+
+    // A start right away: no new process before the old one has gone.
+    final second = backend.startEngine(file, run);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(starts(), ended ? 2 : 1, reason: 'the second engine starts only once the first has ended');
+    await ending.timeout(const Duration(seconds: 15));
+    expect(clock.elapsedMilliseconds, greaterThan(1000), reason: 'the stand-in really took its time to end');
+    await waitFor(2);
+
+    // Stop the second, start a third while the second still ends, then Stop again: the third is called off.
+    final secondEnding = backend.stopEngine();
+    final third = backend.startEngine(file, run);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    final lastEnding = backend.stopEngine();
+    await Future.wait([second, third, secondEnding, lastEnding]).timeout(const Duration(seconds: 20));
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(starts(), 2, reason: 'no third engine');
+    expect(backend.engineState.value.phase, EnginePhase.stopped);
+
+    // Hosting right after a stop waits for the old engine (it may hold the port); Stop hosting meanwhile calls it off.
+    unawaited(backend.startEngine(file, run));
+    await waitFor(3);
+    final hosting = backend.startServing(file, run, port: await EngineProcess.freePort(), alias: 'm', apiKey: 'key-123456');
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    unawaited(backend.stopServing());
+    await expectLater(hosting.timeout(const Duration(seconds: 20)), throwsA(isA<EngineStopped>()));
+    await backend.stopEngine().timeout(const Duration(seconds: 20));
+    expect(starts(), 3, reason: 'no engine started for the hosting');
+  }, timeout: const Timeout(Duration(seconds: 90)), skip: !Platform.isLinux);
+
   test('a failed reply keeps what it wrote, and Try again replaces it', () async {
     final dir = Directory.systemTemp.createTempSync('runmyai-engine-');
     final store = await ChatStore.open(dir);
