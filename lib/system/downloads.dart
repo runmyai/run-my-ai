@@ -131,8 +131,12 @@ class PartRecord {
     return null;
   }
 
-  void write(File file) {
-    final tmp = File('${file.path}.tmp')..writeAsStringSync(jsonEncode(toJson()), flush: true);
+  /// Writes the record (through a temporary file, so it is never half written). [flush] waits until it is on the disk:
+  /// not for the writes while a file streams in (a wait for the disk behind gigabytes being written can take a moment
+  /// on the screen's thread), only for the last one of a file; a record not yet on the disk after a crash is at most
+  /// behind, and one ahead of the file is cut back to the file's length when the download continues.
+  void write(File file, {bool flush = true}) {
+    final tmp = File('${file.path}.tmp')..writeAsStringSync(jsonEncode(toJson()), flush: flush);
     tmp.renameSync(file.path);
   }
 }
@@ -238,6 +242,9 @@ class ModelDownload {
   HttpClient? _client;
   var _stopped = false;
   var _base = 0, _total = 0, _flowing = 0, _saved = 0;
+
+  /// Whether the record last written ([_saved] bytes) was waited for until it was on the disk.
+  var _savedOnDisk = true;
   PartRecord? _record;
   FileHasher? _hasher;
   // the last file's check after its last byte: the Store says "Checking..." then
@@ -294,7 +301,7 @@ class ModelDownload {
       }
       ticks = Timer.periodic(const Duration(milliseconds: 500), (_) {
         _tell();
-        _save();
+        _save(flush: false);
       });
       _tell();
       for (final f in files) {
@@ -316,13 +323,14 @@ class ModelDownload {
     return whole.existsSync() && whole.lengthSync() == f.size && !File('${whole.path}.part.json').existsSync();
   }
 
-  /// Writes the file's record when it has changed since it was last written.
-  void _save() {
+  /// Writes the file's record when it has changed since it was last written ([flush]: see [PartRecord.write]).
+  void _save({bool flush = true}) {
     final record = _record, file = _recordFile;
-    if (record == null || file == null || record.written == _saved) return;
+    if (record == null || file == null || (record.written == _saved && (_savedOnDisk || !flush))) return;
     try {
-      record.write(file);
+      record.write(file, flush: flush);
       _saved = record.written;
+      _savedOnDisk = flush;
     } on FileSystemException {
       // The drive is gone or full: the file's own writes fail and say so.
     }
@@ -364,6 +372,7 @@ class ModelDownload {
     _record = _kept[f.name] = record;
     _recordFile = recordFile;
     _saved = record.written;
+    _savedOnDisk = true;
     // git's checksum is for small files only: those are checked whole at the end
     if (f.sha256 != null) {
       // a running checksum that went past the bytes kept starts again
