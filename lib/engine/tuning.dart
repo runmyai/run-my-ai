@@ -15,6 +15,13 @@ Map<String, dynamic>? parseAutotunerJson(String stdout) {
   return null;
 }
 
+/// The drive's top read speed in GB/s that the autotuner measured for the model (the best of its `read_gbps` at each
+/// number of readers); null when it measured none.
+double? topReadSpeed(Map<String, dynamic>? t) {
+  final speeds = [for (final v in (t?['read_gbps'] as List?) ?? const []) if (v is num && v > 0) v.toDouble()];
+  return speeds.isEmpty ? null : speeds.reduce((a, b) => a > b ? a : b);
+}
+
 /// [args] with the flags the autotuner recommends for this PC and model put in (`recommended_args` of its result [t]:
 /// `--moe-stream model`, the thread counts for replies and prompts, the fast cores, the SSD readers, the card of the
 /// expert pool or the shared-memory mode). A flag the command names already keeps the command's value. Without a result

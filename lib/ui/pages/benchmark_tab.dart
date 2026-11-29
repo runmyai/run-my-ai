@@ -489,8 +489,9 @@ class _LivePanel extends StatelessWidget {
               rows: metricRows(
                 series,
                 gpuNames: state.hardware.gpus,
-                speed: state.phase != BenchmarkPhase.measuring ? null : (state.replyTokens > 0 ? 'speed.tokens' : 'speed.prompt'),
+                speed: state.phase == BenchmarkPhase.measuring && state.replyTokens > 0 ? 'speed.tokens' : null,
               ),
+              speedFields: _speedFields(state),
               speedNote: switch (state.phase) {
                 BenchmarkPhase.loading => 'loading the model',
                 BenchmarkPhase.warmingUp => 'warming up',
@@ -514,11 +515,42 @@ class _LivePanel extends StatelessWidget {
     };
   }
 
+  /// The Speed card's fields besides the reply speed: each finished test's speed and time, then the test going on's
+  /// tokens written (or, while it reads its prompt layer by layer, how far it is) and its time so far.
+  static List<SpeedField> _speedFields(BenchmarkState state) {
+    if (state.phase != BenchmarkPhase.measuring) return const [];
+    final measured = [for (final t in state.turns) if (!t.warmup) t];
+    final start = state.turnStartSeconds;
+    final pass = state.promptPass;
+    return [
+      for (var i = 0; i < state.testIndex && i < measured.length && i < state.tests.length; i++)
+        SpeedField(
+          'done-${state.tests[i].id}',
+          state.tests[i].label,
+          state.tests[i].isReplySpeed
+              ? '${measured[i].tokensPerSecond.toStringAsFixed(1)} tokens/s'
+              : '${formatNumber(measured[i].promptTokensPerSecond, 0)} tokens/s',
+          note: _duration(measured[i].totalMillis / 1000),
+        ),
+      if (state.replyTokens > 0)
+        SpeedField('speed.written', 'Tokens written', '${state.replyTokens}')
+      else if (pass != null)
+        SpeedField('speed.pass', 'Reading the prompt', '${100 * pass.$1 ~/ pass.$2} %', share: pass.$1 / pass.$2),
+      if (start != null && state.live != null)
+        SpeedField('speed.time', 'Time', _duration((state.live!.end - start).clamp(0, double.infinity).toDouble())),
+    ];
+  }
+
+  /// [seconds] as a time: "12.3 s", "4 min 05 s".
+  static String _duration(double seconds) =>
+      seconds < 60 ? '${seconds.toStringAsFixed(1)} s' : '${seconds ~/ 60} min ${(seconds % 60).floor().toString().padLeft(2, '0')} s';
+
   /// How far the test going on is; null at other times.
   static String? _liveLine(BenchmarkState state) {
     if (state.phase != BenchmarkPhase.measuring) return null;
     if (state.replyTokens > 0) return 'Writing the reply: ${state.replyTokens} tokens…';
-    final p = state.promptProgress;
+    // (A prompt read layer by layer has its progress in the Speed card; the token count only moves at its end.)
+    final p = state.promptPass != null ? null : state.promptProgress;
     return p == null
         ? 'Reading the prompt…'
         : 'Reading the prompt: ${formatNumber(p.$1.toDouble(), 0)} of ${formatNumber(p.$2.toDouble(), 0)} tokens…';

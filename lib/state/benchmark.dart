@@ -16,6 +16,7 @@ import '../benchmark/share.dart';
 import '../data/chat_db.dart' show ChatDb;
 import '../data/models.dart';
 import '../engine/engine_flags.dart';
+import '../engine/tuning.dart' show topReadSpeed;
 import '../engine/engine_process.dart';
 import 'about.dart';
 import 'chats.dart';
@@ -39,6 +40,7 @@ class BenchmarkState {
     this.revision = 0,
     this.replyTokens = 0,
     this.promptProgress,
+    this.promptPass,
     this.disturbed = const [],
     this.counters = EngineCounters.unknown,
     this.note,
@@ -72,6 +74,10 @@ class BenchmarkState {
   /// tokens in all).
   final int replyTokens;
   final (int, int)? promptProgress;
+
+  /// How far the engine is in a prompt it reads layer by layer (layers finished, layers in all), from its live counters;
+  /// null when it is not reading one that way, or does not say.
+  final (int, int)? promptPass;
 
   /// Why this run is not a fair one, as far as it has shown.
   final List<String> disturbed;
@@ -119,6 +125,7 @@ class BenchmarkState {
     int? revision,
     int? replyTokens,
     (int, int)? Function()? promptProgress,
+    (int, int)? Function()? promptPass,
     List<String>? disturbed,
     EngineCounters? counters,
     String? Function()? note,
@@ -141,6 +148,7 @@ class BenchmarkState {
     revision: revision ?? this.revision,
     replyTokens: replyTokens ?? this.replyTokens,
     promptProgress: promptProgress != null ? promptProgress() : this.promptProgress,
+    promptPass: promptPass != null ? promptPass() : this.promptPass,
     disturbed: disturbed ?? this.disturbed,
     counters: counters ?? this.counters,
     note: note != null ? note() : this.note,
@@ -266,6 +274,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       revision: 0,
       replyTokens: 0,
       promptProgress: () => null,
+      promptPass: () => null,
       disturbed: const [],
       counters: EngineCounters.unknown,
       note: () => null,
@@ -315,6 +324,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       var tickCount = 0;
       final storage = ref.read(storageProvider);
       final highestPower = storage.readPowerLimits();
+      // The drive's top read speed, as the autotuner measured it for this model: the read speed's limit.
+      final ssdTop = backend is TuneControl ? topReadSpeed((backend as TuneControl).savedTune(file)) : null;
       watching = monitor.samples.listen((s) {
         if (!ref.mounted) return;
         final stale = runClock.elapsed - engineSeen > const Duration(seconds: 4);
@@ -323,6 +334,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         series.add(now(), {
           ...values,
           if (!stale) ...engineValues,
+          'ssd.readTop': ssdTop,
           'speed.tokens': liveTokens,
           'speed.prompt': livePrompt,
           'speed.ttft': firstToken,
@@ -352,7 +364,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         missing = 0;
         engineValues = tracker.add(snapshot);
         engineSeen = runClock.elapsed;
-        if (state.counters != EngineCounters.available) state = state.copyWith(counters: EngineCounters.available);
+        state = state.copyWith(counters: EngineCounters.available, promptPass: () => snapshot.promptPass);
         return snapshot;
       }
 
@@ -471,7 +483,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               startSeconds: startSeconds,
               endSeconds: endSeconds,
             );
-            state = state.copyWith(turns: [...state.turns, record], turnStartSeconds: () => null);
+            state = state.copyWith(turns: [...state.turns, record], turnStartSeconds: () => null, promptPass: () => null);
           }
           return reply;
         });
@@ -498,7 +510,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         replyTokens = 0;
         firstToken = null;
         EngineSnapshot? atReplyStart;
-        state = state.copyWith(phase: BenchmarkPhase.measuring, testIndex: i, replyTokens: 0, promptProgress: () => null);
+        state = state.copyWith(phase: BenchmarkPhase.measuring, testIndex: i, replyTokens: 0, promptProgress: () => null, promptPass: () => null);
         final prompt = await _prompt(test, insight);
         if (_stopped) return;
         final clock = Stopwatch()..start();
@@ -635,6 +647,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
           modelId: () => null,
           profileId: () => null,
           promptProgress: () => null,
+          promptPass: () => null,
           turnStartSeconds: () => null,
           note: _stopped ? () => 'Stopped. Nothing was saved.' : null,
         );

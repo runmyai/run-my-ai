@@ -144,6 +144,7 @@ RunSeries _series(double seconds) {
       'ram.swapActivity': t % 5,
       'ssd.read': 3 + (t % 4),
       'ssd.readMax': 7.9,
+      'ssd.readTop': 5.6,
       'ssd.busy': 60,
       'ssd.iops': 5000 + t,
       'ssd.queue': 12,
@@ -719,11 +720,28 @@ void _tab() {
     }
     final words = pageTexts(tester);
     expect(words.where((w) => w.toLowerCase().contains('package') || w.contains('–') || w.trim() == '-'), isEmpty, reason: '$words');
-    // Bars where there is a limit: the highest power limit seen, the target temperature, the memory totals, 100 % of a load.
-    for (final id in ['gpu.0.load', 'gpu.0.power', 'gpu.0.temp', 'gpu.0.vram', 'cpu.load', 'ram.used', 'ram.swap', 'ssd.busy', 'ssd.temp']) {
+    // Bars where there is a limit: the highest power limit seen, the target temperature, the memory totals, 100 % of a
+    // load, the card's and the processor's highest clocks, the drive's top read speed as the autotuner measured it.
+    for (final id in [
+      'gpu.0.load',
+      'gpu.0.power',
+      'gpu.0.clock',
+      'gpu.0.temp',
+      'gpu.0.vram',
+      'cpu.load',
+      'cpu.mhz',
+      'ram.used',
+      'ram.swap',
+      'ssd.read',
+      'ssd.busy',
+      'ssd.temp',
+    ]) {
       expect(find.byKey(Key('bar-$id')), findsOneWidget, reason: id);
     }
-    for (final id in ['gpu.0.clock', 'cpu.mhz', 'ssd.read', 'ssd.iops', 'ssd.queue']) {
+    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.clock')), matching: find.textContaining('of 3285 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-cpu.mhz')), matching: find.text('3200 of 5100 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-ssd.read')), matching: find.textContaining('of 5.60 GB/s')), findsOneWidget);
+    for (final id in ['ssd.iops', 'ssd.queue']) {
       expect(find.byKey(Key('bar-$id')), findsNothing, reason: id);
     }
     // This CPU reports no power or temperature limit: plain values.
@@ -921,29 +939,66 @@ void _tab() {
     await tester.pump();
     expect(title(), 'Warm-up 2 of 2');
 
-    // A test reading its prompt: only the prompt's speed.
+    // A test reading its prompt, from an engine that does not say how far: no speed, its time so far.
     final reading = _series(60)..add(60.5, {'speed.prompt': 420});
     fake.put(
-      BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: reading, revision: 7, turns: turns.sublist(0, 2), tests: tests, promptProgress: (1000, 25000)),
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: reading,
+        revision: 7,
+        turns: turns.sublist(0, 2),
+        tests: tests,
+        promptProgress: (1000, 25000),
+        turnStartSeconds: 48.0,
+      ),
     );
     await tester.pump();
     expect(title(), 'Reply speed (1 of 2)');
     expect(find.text('Reading the prompt: 1000 of ${formatNumber(25000, 0)} tokens…'), findsOneWidget);
-    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing, reason: 'no live prompt speed');
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing, reason: 'no bar without the engine\'s layer count');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('12.5 s'))), findsOneWidget);
     expect(inSpeed(find.text('warming up')), findsNothing);
 
-    // Writing its reply: only the reply's speed.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12));
+    // Writing its reply: the reply's speed, the tokens written so far and the time.
+    fake.put(
+      BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12, turnStartSeconds: 10.0),
+    );
     await tester.pump();
     expect(find.text('Writing the reply: 12 tokens…'), findsOneWidget);
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsOneWidget);
-    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing);
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.written')), matching: find.text('12'))), findsOneWidget);
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('50.0 s'))), findsOneWidget);
 
-    // The next test.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 9, turns: turns, tests: tests, testIndex: 1));
+    // The next test reads its prompt layer by layer: a bar of the layers done, and the finished test's speed stays.
+    fake.put(
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: live,
+        revision: 9,
+        turns: turns,
+        tests: tests,
+        testIndex: 1,
+        promptProgress: (0, 25000),
+        promptPass: (18, 47),
+        turnStartSeconds: 0.0,
+      ),
+    );
     await tester.pump();
     expect(title(), 'Prompt 25k (2 of 2)');
+    expect(find.text('Reading the prompt…'), findsOneWidget, reason: 'the token count only moves at the end of such a pass');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.pass')), matching: find.text('38 %'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('bar-speed.pass'))), findsOneWidget);
+    expect(find.byKey(const Key('near-speed.pass')), findsNothing, reason: 'progress is not a limit');
+    final done = find.byKey(const Key('meter-done-reply'));
+    expect(find.descendant(of: done, matching: find.text('REPLY SPEED')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('40.0 tokens/s')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('10.0 s')), findsOneWidget, reason: 'the finished test\'s time');
+    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('1 min 00 s'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

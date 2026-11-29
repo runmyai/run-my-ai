@@ -8,15 +8,31 @@ import 'chart_colors.dart';
 /// The share of its limit from which a value's bar turns amber.
 const nearLimit = 0.9;
 
+/// A value of the Speed card that is not a series: a finished test's speed, the tokens written so far, the time, how
+/// far the prompt is read ([share] draws its bar).
+class SpeedField {
+  const SpeedField(this.id, this.label, this.text, {this.share, this.note});
+
+  final String id;
+  final String label;
+  final String text;
+  final double? share;
+
+  /// A smaller line under the value (a finished test's time).
+  final String? note;
+}
+
 /// The live cards of a run, one per row: Speed, each graphics card, CPU, RAM and SSD, at the latest reading. Each value
 /// that has one is drawn with a thin bar against its limit; a value the PC does not give is left out, and so is a card
-/// with none. The Speed card stays, with [speedNote] under its name when it has nothing to show (warming up).
+/// with none. The Speed card stays, with [speedFields] after its series and [speedNote] under its name when it has
+/// nothing to show (warming up).
 class MetricCards extends StatelessWidget {
-  const MetricCards({super.key, required this.series, required this.rows, this.speedNote});
+  const MetricCards({super.key, required this.series, required this.rows, this.speedNote, this.speedFields = const []});
 
   final RunSeries series;
   final List<MetricRow> rows;
   final String? speedNote;
+  final List<SpeedField> speedFields;
 
   @override
   Widget build(BuildContext context) {
@@ -32,7 +48,8 @@ class MetricCards extends StatelessWidget {
               lines: [for (final l in row.lines) if (shown(l)) l],
               series: series,
               index: index,
-              note: row.id == 'speed' && !row.lines.any(shown) ? speedNote : null,
+              extra: row.id == 'speed' ? speedFields : const [],
+              note: row.id == 'speed' && !row.lines.any(shown) && speedFields.isEmpty ? speedNote : null,
             ),
       ],
     );
@@ -40,12 +57,13 @@ class MetricCards extends StatelessWidget {
 }
 
 class _MetricCard extends StatelessWidget {
-  const _MetricCard({required this.row, required this.lines, required this.series, required this.index, this.note});
+  const _MetricCard({required this.row, required this.lines, required this.series, required this.index, this.extra = const [], this.note});
 
   final MetricRow row;
   final List<MetricLine> lines;
   final RunSeries series;
   final int index;
+  final List<SpeedField> extra;
   final String? note;
 
   @override
@@ -76,12 +94,15 @@ class _MetricCard extends StatelessWidget {
               ],
             ],
           ),
-          if (lines.isNotEmpty) ...[
+          if (lines.isNotEmpty || extra.isNotEmpty) ...[
             const SizedBox(height: 10),
             Wrap(
               spacing: 24,
               runSpacing: 12,
-              children: [for (final line in lines) _Field(line: line, series: series, index: index)],
+              children: [
+                for (final line in lines) _Field(line: line, series: series, index: index),
+                for (final f in extra) Meter(id: f.id, label: f.label, text: f.text, share: f.share, note: f.note),
+              ],
             ),
           ],
         ],
@@ -98,11 +119,8 @@ class _Field extends StatelessWidget {
   final RunSeries series;
   final int index;
 
-  static const width = 170.0;
-
   @override
   Widget build(BuildContext context) {
-    final c = context.colors;
     final v = series.at(line.id, index)!;
     final max = line.limitAt(series, index);
     final second = line.second == null ? null : series.at(line.second!, index);
@@ -117,16 +135,57 @@ class _Field extends StatelessWidget {
       text = '${n(v)}$unit';
     }
     final share = max == null ? null : (v / max).clamp(0.0, 1.0);
-    final near = share != null && share >= nearLimit;
-    final fill = near ? ChartColors.of(context, 2) : c.textSecondary;
+    return Meter(
+      id: line.id,
+      label: line.label,
+      text: text,
+      share: share,
+      rest: second == null || share == null ? 0 : (second / max!).clamp(0.0, 1.0 - share),
+      warn: share != null && share >= nearLimit,
+      wide: second != null,
+    );
+  }
+}
+
+/// One value as the cards draw it: its name, the value, a smaller [note] under it, and a thin bar filled to [share]
+/// (with a fainter [rest] after it), amber when [warn].
+class Meter extends StatelessWidget {
+  const Meter({
+    super.key,
+    required this.id,
+    required this.label,
+    required this.text,
+    this.share,
+    this.rest = 0,
+    this.warn = false,
+    this.wide = false,
+    this.note,
+  });
+
+  final String id;
+  final String label;
+  final String text;
+  final double? share;
+  final double rest;
+  final bool warn;
+  final bool wide;
+  final String? note;
+
+  static const width = 170.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final share = this.share;
+    final fill = warn ? ChartColors.of(context, 2) : c.textSecondary;
     return SizedBox(
-      key: Key('meter-${line.id}'),
-      width: second != null ? width * 1.5 : width,
+      key: Key('meter-$id'),
+      width: wide ? width * 1.5 : width,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            line.label.toUpperCase(),
+            label.toUpperCase(),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.5, color: c.textMuted),
@@ -138,17 +197,17 @@ class _Field extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: c.text, fontFeatures: const [FontFeature.tabularFigures()]),
           ),
+          if (note != null)
+            Text(note!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: c.textMuted)),
           if (share != null) ...[
             const SizedBox(height: 6),
             ClipRRect(
-              key: Key('bar-${line.id}'),
+              key: Key('bar-$id'),
               borderRadius: BorderRadius.circular(2),
               child: SizedBox(
                 height: 4,
                 child: LayoutBuilder(
-                  builder: (context, box) {
-                    final rest = second == null ? 0.0 : (second / max!).clamp(0.0, 1.0 - share);
-                    return Stack(
+                  builder: (context, box) => Stack(
                       children: [
                         Container(color: c.text.withValues(alpha: 0.08)),
                         if (rest > 0)
@@ -164,11 +223,10 @@ class _Field extends StatelessWidget {
                           width: box.maxWidth * share,
                           top: 0,
                           bottom: 0,
-                          child: Container(key: near ? Key('near-${line.id}') : null, color: fill),
+                          child: Container(key: warn ? Key('near-$id') : null, color: fill),
                         ),
                       ],
-                    );
-                  },
+                    ),
                 ),
               ),
             ),

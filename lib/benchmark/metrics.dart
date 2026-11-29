@@ -120,8 +120,8 @@ String formatNumber(double v, int digits) {
 }
 
 /// The rows to show for [series]: speed, one row per graphics card found, CPU, RAM and SSD. A line has a limit only
-/// where the PC reports one. [speed] is the speed line to show (`speed.prompt` while a prompt is read, `speed.tokens`
-/// while a reply is written); none during the warm-ups.
+/// where the PC reports one. [speed] is the speed line to show (`speed.tokens` while a reply is written); none during the
+/// warm-ups and while a prompt is read (its progress is a field of the Speed card of its own).
 List<MetricRow> metricRows(RunSeries series, {List<String> gpuNames = const [], String? speed}) {
   final cards = {
     for (final id in series.ids)
@@ -137,13 +137,13 @@ List<MetricRow> metricRows(RunSeries series, {List<String> gpuNames = const [], 
         MetricLine('gpu.$n.load', 'Load', '%', fixedMax: 100),
         // (The top is the highest power limit the card has been given on this PC, not the limit of the mode it is in.)
         MetricLine('gpu.$n.power', 'Power', 'W', limit: 'gpu.$n.powerTop'),
-        MetricLine('gpu.$n.clock', 'Clock', 'MHz'),
+        MetricLine('gpu.$n.clock', 'Clock', 'MHz', limit: 'gpu.$n.clockMax'),
         MetricLine('gpu.$n.temp', 'Temperature', '°C', limit: 'gpu.$n.tempMax'),
         MetricLine('gpu.$n.vram', 'Video memory', 'GB', limit: 'gpu.$n.vramTotal', digits: 1),
       ]),
     const MetricRow('cpu', 'CPU', [
       MetricLine('cpu.load', 'Load', '%', fixedMax: 100),
-      MetricLine('cpu.mhz', 'Clock (average)', 'MHz'),
+      MetricLine('cpu.mhz', 'Clock (average)', 'MHz', limit: 'cpu.mhzMax'),
       MetricLine('cpu.power', 'Power', 'W', limit: 'cpu.powerLimit', digits: 1),
       MetricLine('cpu.temp', 'Temperature', '°C', limit: 'cpu.tempMax'),
     ]),
@@ -152,7 +152,8 @@ List<MetricRow> metricRows(RunSeries series, {List<String> gpuNames = const [], 
       MetricLine('ram.swap', 'Swap', 'GB', limit: 'ram.swapTotal', digits: 1),
     ]),
     const MetricRow('ssd', 'SSD', [
-      MetricLine('ssd.read', 'Read speed', 'GB/s', digits: 2),
+      // (The top is the drive's read speed as the autotuner measured it, where it has.)
+      MetricLine('ssd.read', 'Read speed', 'GB/s', limit: 'ssd.readTop', digits: 2),
       MetricLine('ssd.busy', 'Busy', '%', fixedMax: 100),
       MetricLine('ssd.iops', 'Reads', 'per second'),
       MetricLine('ssd.queue', 'Queue', 'requests', digits: 1),

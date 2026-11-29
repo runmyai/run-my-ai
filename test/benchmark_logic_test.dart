@@ -695,6 +695,19 @@ void main() {
       expect(EngineSnapshot.parse('text'), isNull);
     });
 
+    test('a prompt read layer by layer says how far it is; none when it is not, nor from an older engine', () {
+      final total = {'tokens': 10, 'stall_ms': 50};
+      final reading = EngineSnapshot.parse({
+        'total': total,
+        'prompt_pass': {'active': true, 'layer': 18, 'layers': 47, 'tokens': 25000},
+      })!;
+      expect(reading.promptPass, (18, 47));
+      expect(EngineSnapshot.parse({'total': total, 'prompt_pass': {'active': false}})!.promptPass, isNull);
+      expect(EngineSnapshot.parse({'total': total})!.promptPass, isNull, reason: 'an engine without it');
+      expect(EngineSnapshot.parse({'total': total, 'prompt_pass': {'active': true, 'layer': 3, 'layers': 0}})!.promptPass, isNull);
+      expect(EngineSnapshot.parse({'total': total, 'prompt_pass': {'active': true, 'layer': 60, 'layers': 47}})!.promptPass, (47, 47));
+    });
+
     test('per token and per share, from one reading to the next', () {
       final tracker = EngineStatsTracker();
       final first = tracker.add(EngineSnapshot.parse({
