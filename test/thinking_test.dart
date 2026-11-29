@@ -1,6 +1,7 @@
 // The thinking block (lib/ui/thinking_block.dart) and what it remembers per message (lib/state/thinking.dart).
 // Run: flutter test test/thinking_test.dart
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/state/thinking.dart';
@@ -192,7 +193,7 @@ void main() {
     testWidgets('shows no line before the first sentence ends, then that sentence at once', (tester) async {
       await start(tester, text: 'Let me think about');
       expect(preview, findsNothing);
-      expect(find.byType(SelectableText), findsNothing);
+      expect(find.byType(SelectionArea), findsNothing);
 
       now = const Duration(milliseconds: 300);
       update(text: 'Let me think about this. Then');
@@ -259,7 +260,7 @@ void main() {
       await settle(tester);
       expect(preview, findsNothing);
       expect(titleText(tester), 'Thought for 3 s');
-      expect(find.byType(SelectableText), findsNothing);
+      expect(find.byType(SelectionArea), findsNothing);
       await end(tester);
     });
 
@@ -267,20 +268,51 @@ void main() {
       await start(tester, text: 'One\nTwo');
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
       expect(preview, findsNothing);
 
       update(thinking: false, millis: 3000);
       await settle(tester);
       // It stays open as the user left it.
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
 
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsNothing);
+      expect(find.byType(SelectionArea), findsNothing);
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
+      await end(tester);
+    });
+
+    testWidgets('opened, a long thought is in groups of lines, the finished ones kept; copied whole, it is the thought', (
+      tester,
+    ) async {
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      final text = List.generate(20, (i) => i.isEven ? 'Line $i of the thought.' : '').join('\n');
+      await start(tester, text: text);
+      await tester.tap(title);
+      await settle(tester);
+      final groups = find.descendant(of: find.byType(SelectionArea), matching: find.byType(Text));
+      expect(groups, findsNWidgets(3));
+      final first = tester.widget<Text>(groups.first).data;
+
+      final grown = '$text\nMore at the end.';
+      update(text: grown);
+      await tester.pump();
+      expect(tester.widget<Text>(groups.first).data, first, reason: 'a finished group stays as it was');
+
+      final region = tester.state<SelectableRegionState>(find.byType(SelectableRegion));
+      region.selectAll(SelectionChangedCause.keyboard);
+      await tester.pump();
+      region.copySelection(SelectionChangedCause.keyboard);
+      await tester.pump();
+      expect(copied, grown, reason: 'with the line breaks between the groups');
       await end(tester);
     });
 
@@ -297,7 +329,7 @@ void main() {
       update(show: true);
       await settle(tester);
       expect(titleText(tester), 'Thinking… 7 s');
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
       await end(tester);
     });
 
@@ -340,5 +372,12 @@ void main() {
       expect(position().pixels, 0);
       await end(tester);
     });
+  });
+
+  test('a thought in groups of lines, joined with line breaks, is the thought', () {
+    for (final text in ['', 'one line', 'a\nb', List.generate(17, (i) => 'line $i').join('\n'), 'ends with a break\n', '\n\n\n']) {
+      expect(thoughtGroups(text).join('\n'), text);
+    }
+    expect(thoughtGroups(List.generate(17, (i) => 'l$i').join('\n')), hasLength(3));
   });
 }
