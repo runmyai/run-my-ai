@@ -177,6 +177,30 @@ class _TimedPresetBackend extends _InsightBackend {
   Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --auto --moe-stream-timing 0'};
 }
 
+/// An engine that answers a request to erase a conversation only once it has stopped (a running one would be reading
+/// a long prompt).
+class _BusyEraseBackend extends _Backend {
+  var _running = false;
+
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    _running = true;
+    await super.startEngine(file, run, restart: restart);
+  }
+
+  @override
+  Future<void> stopEngine() async {
+    _running = false;
+    await super.stopEngine();
+  }
+
+  @override
+  Future<void> eraseChatState(String chatId) async {
+    if (_running) await Completer<void>().future;
+    await super.eraseChatState(chatId);
+  }
+}
+
 /// An engine whose [holdAt]-th reply never ends by itself; the ones before it do.
 class _HoldAtBackend extends _Backend {
   _HoldAtBackend(this.holdAt);
@@ -402,7 +426,7 @@ void main() {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
       await notifier.start(_file, 'M', 4096);
-      expect(backend.calls, ['stop', 'start:-c 4096 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'erase', 'stop']);
+      expect(backend.calls, ['stop', 'start:-c 4096 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'stop', 'erase']);
       expect(backend.prompts, [1, 3, 5], reason: 'one conversation');
       expect(backend.runs.every((r) => !r.keepState && r.reportProgress), isTrue, reason: 'nothing is saved for a run');
       final state = container.read(benchmarkProvider);
@@ -563,9 +587,9 @@ void main() {
         expect([for (final m in later.take(4)) (m.role, m.text)], [for (final m in backend.asked[2].take(4)) (m.role, m.text)]);
       }
       expect(backend.caps, [2000, 2000, 2000, 200, 200]);
-      // The run's conversation is erased once, at its end, and the engine stopped.
+      // The engine is stopped at the run's end, then its conversation erased, once.
       expect(backend.calls.where((c) => c == 'erase'), hasLength(1));
-      expect(backend.calls.last, 'stop');
+      expect(backend.calls.sublist(backend.calls.length - 2), ['stop', 'erase']);
       final r = container.read(benchmarkProvider).result!;
       expect([for (final t in r.tests) t.testId], ['reply', 'prompt-8k', 'prompt-25k']);
       expect(r.turns.map((t) => t.warmup), [true, true, false, false, false]);
@@ -660,6 +684,22 @@ void main() {
       expect((state.running, state.result), (false, null));
       expect(state.note, contains('Nothing was saved'));
       expect(await store.benchmarks(), isEmpty);
+    });
+
+    test('Stop during a long prompt ends the run at once, though the engine would answer the erase only after the prompt', () async {
+      final busy = _BusyEraseBackend();
+      await open(busy);
+      final notifier = container.read(benchmarkProvider.notifier);
+      busy.hold = true;
+      final run = notifier.start(_file, 'M', 4096);
+      while (container.read(benchmarkProvider).phase != BenchmarkPhase.warmingUp) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      notifier.stop();
+      await run.timeout(const Duration(seconds: 2));
+      expect(container.read(benchmarkProvider).running, isFalse);
+      expect(busy.calls.sublist(busy.calls.length - 2), ['stop', 'erase'], reason: 'the engine stops first, then the files go');
     });
 
     test('every message is a turn with its own numbers: the warm-ups marked, the measured one last, kept with the result', () async {

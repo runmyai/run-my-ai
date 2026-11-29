@@ -749,10 +749,13 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     try {
       final request = await client.postUrl(engine.uri('/cache-disk/erase'));
       request.headers.set('X-Conversation-Id', chatId);
-      final response = await request.close();
-      await response.drain<void>();
+      // The engine answers only between its passes over a prompt, which can be minutes away.
+      final response = await request.close().timeout(const Duration(seconds: 5));
+      await response.drain<void>().timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } on IOException {
+      return false;
+    } on TimeoutException {
       return false;
     } finally {
       client.close(force: true);

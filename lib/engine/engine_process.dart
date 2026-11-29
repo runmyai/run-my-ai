@@ -181,7 +181,7 @@ exit "\$code"
     }
   }
 
-  /// Stops the engine and returns when it has ended.
+  /// Stops the engine and returns when it has ended, or soon after it was forced to.
   Future<void> stop() async {
     if (Platform.isWindows) {
       _process.kill();
@@ -198,7 +198,19 @@ exit "\$code"
     } on IOException {
       // The watcher is already gone.
     }
-    await exited;
+    // The watcher forces the engine after its grace; past that, the app forces it (and the watcher) itself, and stops
+    // waiting for an engine that does not end even then.
+    try {
+      await exited.timeout(const Duration(seconds: _graceSeconds + 2));
+    } on TimeoutException {
+      try {
+        await Process.run('pkill', ['-KILL', '-P', '${_process.pid}']);
+      } on ProcessException {
+        // No pkill: the watcher alone is stopped.
+      }
+      _process.kill(ProcessSignal.sigkill);
+      await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);
+    }
   }
 
   /// A port nothing is using now.
