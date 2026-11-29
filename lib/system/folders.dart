@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../benchmark/hardware.dart';
 import '../state/providers.dart';
+import 'win32_drives.dart';
 
 /// The name of the app's main folder, on the drive it is put on.
 const mainFolderName = 'Run My AI';
@@ -259,20 +260,13 @@ String chooseMainFolderLinux({
 /// One Windows drive: its letter ("D:"), filesystem, free bytes and kind.
 typedef WindowsDrive = ({String letter, String fileSystem, int free, DriveKind kind});
 
-/// The kind of a Windows disk from what PowerShell's Get-PhysicalDisk says, `MediaType/BusType` (for example
-/// `SSD/NVMe` or `HDD/SATA`); unknown when it says neither.
-DriveKind parseWindowsKind(String text) {
-  final parts = text.trim().split('/');
-  if (parts.length != 2) return DriveKind.unknown;
-  final (media, bus) = (parts[0].toLowerCase(), parts[1].toLowerCase());
-  if (bus == 'usb') return DriveKind.usb;
-  if (media == 'ssd' || bus == 'nvme') return DriveKind.ssd;
-  return media == 'hdd' ? DriveKind.hardDisk : DriveKind.unknown;
+/// The kind of a Windows disk from what it says of itself ([Win32Drives.diskFacts]): its bus ([busType], Windows'
+/// STORAGE_BUS_TYPE: 7 USB, 17 NVMe) and whether it incurs a seek penalty (a spinning disk); unknown when neither tells.
+DriveKind windowsDriveKind({int? busType, bool? seekPenalty}) {
+  if (busType == 7) return DriveKind.usb;
+  if (seekPenalty == false || busType == 17) return DriveKind.ssd;
+  return seekPenalty == true ? DriveKind.hardDisk : DriveKind.unknown;
 }
-
-/// PowerShell: the physical disk behind the drive letter in `$l`, as `MediaType/BusType`; empty when it fails.
-const _psKindOfLetter =
-    r"try { $d = Get-Partition -DriveLetter $l -ErrorAction Stop | Get-Disk | Get-PhysicalDisk; $d.MediaType + '/' + $d.BusType } catch { '' }";
 
 /// Where the main folder goes on Windows: `<drive>:\Run My AI` on the fixed NTFS drive with the most free space,
 /// SSDs before hard disks; USB drives are left out.
@@ -317,36 +311,26 @@ String defaultMainFolder() {
 
 /// The fixed drives (Windows' type 3) with their filesystem, free bytes and kind.
 List<WindowsDrive> _windowsDrives() {
-  final r = Process.runSync('powershell', [
-    '-NoProfile',
-    '-Command',
-    [
-      r"Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $l = $_.DeviceID.Substring(0,1); ",
-      r"$_.DeviceID + '|' + $_.FileSystem + '|' + $_.FreeSpace + '|' + $( ",
-      _psKindOfLetter,
-      r" ) }",
-    ].join(),
-  ]);
+  final w = Win32Drives.open();
+  if (w == null) return const [];
   return [
-    for (final line in const LineSplitter().convert(r.stdout as String))
-      if (line.trim().split('|') case [final letter, final fs, final free, final kind] when int.tryParse(free) != null)
-        (letter: letter, fileSystem: fs, free: int.parse(free), kind: parseWindowsKind(kind)),
+    for (final d in w.fixedDrives())
+      (letter: d.letter, fileSystem: d.fileSystem, free: d.free, kind: _windowsKindOf(w, d.letter)),
   ];
 }
 
-/// The kind of the drive that holds [path] (which may not exist yet); unknown when the system cannot say. On Windows
-/// it asks PowerShell for the physical disk behind the drive letter, for at most 8 seconds.
+DriveKind _windowsKindOf(Win32Drives w, String letter) {
+  final facts = w.diskFacts(letter.substring(0, 1));
+  return windowsDriveKind(busType: facts.busType, seekPenalty: facts.seekPenalty);
+}
+
+/// The kind of the drive that holds [path] (which may not exist yet); unknown when the system cannot say.
 Future<DriveKind> driveKindOf(String path) async {
   try {
     if (Platform.isWindows) {
       final letter = RegExp(r'^([A-Za-z]):').firstMatch(path)?[1];
-      if (letter == null) return DriveKind.unknown;
-      final r = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        "\$l = '$letter'; $_psKindOfLetter",
-      ]).timeout(const Duration(seconds: 8));
-      return parseWindowsKind(r.stdout as String);
+      final w = Win32Drives.open();
+      return letter == null || w == null ? DriveKind.unknown : _windowsKindOf(w, letter);
     }
     if (!Platform.isLinux) return DriveKind.unknown;
     var dir = Directory(path);
@@ -370,15 +354,7 @@ Future<int?> freeBytes(String path) async {
     dir = dir.parent;
   }
   try {
-    if (Platform.isWindows) {
-      final quoted = dir.path.replaceAll("'", "''");
-      final r = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        "[System.IO.DriveInfo]::new('$quoted').AvailableFreeSpace",
-      ]);
-      return int.tryParse((r.stdout as String).trim());
-    }
+    if (Platform.isWindows) return Win32Drives.open()?.freeBytes(dir.path);
     final r = await Process.run('df', ['-PB1', '--', dir.path]);
     return parseDf(r.stdout as String).values.firstOrNull;
   } on ProcessException {
