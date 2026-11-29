@@ -55,7 +55,7 @@ class _ThinkingBlockState extends ConsumerState<ThinkingBlock> with TickerProvid
   Timer? _tick;
 
   /// The closed line changes at most this often, so it can be read.
-  static const _pulseEvery = Duration(milliseconds: 1200);
+  static const _pulseEvery = Duration(milliseconds: 1500);
 
   /// How long the old sentence fades out and the new one in.
   static const _pulse = Duration(milliseconds: 260);

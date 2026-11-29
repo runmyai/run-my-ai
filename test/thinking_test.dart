@@ -201,7 +201,7 @@ void main() {
       await end(tester);
     });
 
-    testWidgets('a newer sentence within 1.2 s waits until 1.2 s, and nothing changes without one', (tester) async {
+    testWidgets('a newer sentence within 1.5 s waits until 1.5 s, and nothing changes without one', (tester) async {
       await start(tester, text: 'One. ');
       expect(lineText(tester).data, 'One.');
 
@@ -212,6 +212,10 @@ void main() {
 
       now = const Duration(milliseconds: 1200);
       await tester.pump(const Duration(milliseconds: 700));
+      expect(lineText(tester).data, 'One.', reason: 'not yet at 1.2 s');
+
+      now = const Duration(milliseconds: 1500);
+      await tester.pump(const Duration(milliseconds: 300));
       await settle(tester);
       expect(lineText(tester).data, 'Two?');
       expect(find.descendant(of: preview, matching: find.text('One.')), findsNothing);
