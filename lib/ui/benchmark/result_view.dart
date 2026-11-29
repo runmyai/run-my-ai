@@ -6,28 +6,43 @@ import '../../benchmark/metrics.dart';
 import '../../benchmark/series.dart';
 import '../../engine/commands.dart';
 import '../../theme.dart';
+import '../buttons.dart';
 import 'metric_cards.dart';
 import 'result_charts.dart';
 
-/// The result of a run, the same right after it and in the history: where the time per token went (with the reply
-/// speed test, when the engine split it), then the numbers of the chosen tests only: the reply speed, and a line per
-/// prompt test with its prompt speed and time to first token; under them, the machine during each test (the live view's
-/// cards, each value's average with its peak under it). Everything else measured stays in the saved run.
-class ResultView extends StatelessWidget {
+/// The result of a run, the same right after it and in the history: the numbers of the chosen tests only (the reply
+/// speed, and a line per prompt test with its prompt speed and time to first token), then each test's own part: where
+/// the time per token went (with the reply speed test, when the engine split it) and the machine during that test (the
+/// live view's cards, each value's average with its peak under it). With more than one test, a tab per test shows one
+/// test's part at a time. Everything else measured stays in the saved run.
+class ResultView extends StatefulWidget {
   const ResultView({super.key, required this.result});
 
   final BenchmarkResult result;
 
   @override
+  State<ResultView> createState() => _ResultViewState();
+}
+
+class _ResultViewState extends State<ResultView> {
+  int _tab = 0;
+
+  @override
+  void didUpdateWidget(ResultView old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.result, widget.result)) _tab = 0;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final r = result;
+    final r = widget.result;
     final tests = r.testResults;
     final reply = tests.where((t) => t.isReplySpeed).firstOrNull;
     final prompts = [for (final t in tests) if (!t.isReplySpeed) t];
-    final perToken = reply == null || reply.turn.replyTokens == 0 ? 0.0 : reply.turn.replyMillis / reply.turn.replyTokens;
-    final split = reply != null && perToken > 0 && hasTimeSplit(reply.timeParts);
-    final read = [for (final t in tests) if (t.readings.isNotEmpty) t];
+    final shown = tests[_tab.clamp(0, tests.length - 1)];
+    final perToken = shown.turn.replyTokens == 0 ? 0.0 : shown.turn.replyMillis / shown.turn.replyTokens;
+    final split = shown.isReplySpeed && perToken > 0 && hasTimeSplit(shown.timeParts);
 
     Widget tile(String key, String name, Widget body) => Container(
       key: Key('result-$key'),
@@ -50,11 +65,6 @@ class ResultView extends StatelessWidget {
           style: TextStyle(fontSize: 13, color: c.textSecondary),
         ),
         const SizedBox(height: 12),
-        if (split) ...[
-          const SectionLabel('Where the time per token went'),
-          TimePerToken(total: perToken, parts: reply.timeParts),
-          const SizedBox(height: 18),
-        ],
         Wrap(
           spacing: 10,
           runSpacing: 10,
@@ -108,17 +118,34 @@ class ResultView extends StatelessWidget {
               ),
           ],
         ),
-        if (read.isNotEmpty) ...[
+        if (tests.length > 1) ...[
           const SizedBox(height: 22),
-          const SectionLabel('The hardware during each test: averages, with the peak under each value'),
-          for (final t in read) ...[
-            Padding(
-              padding: const EdgeInsets.only(top: 6, bottom: 8),
-              child: Text(t.label, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text)),
-            ),
-            _Readings(key: Key('readings-${t.testId}'), readings: t.readings, gpuNames: r.environment.hardware.gpus),
-          ],
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final (i, t) in tests.indexed)
+                OptionPill(
+                  key: Key('result-tab-${t.testId}'),
+                  label: t.label,
+                  chosen: t == shown,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  onTap: () => setState(() => _tab = i),
+                ),
+            ],
+          ),
         ],
+        const SizedBox(height: 18),
+        if (split) ...[
+          const SectionLabel('Where the time per token went'),
+          TimePerToken(total: perToken, parts: shown.timeParts),
+          const SizedBox(height: 18),
+        ],
+        if (shown.readings.isNotEmpty) ...[
+          const SectionLabel('The hardware during the test: averages, with the peak under each value'),
+          _Readings(key: Key('readings-${shown.testId}'), readings: shown.readings, gpuNames: r.environment.hardware.gpus),
+        ] else if (!split && tests.length > 1)
+          Text('No hardware readings were kept for this test.', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
       ],
     );
   }

@@ -90,7 +90,7 @@ class CommunityPage extends ConsumerWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      _SocialIcon(name.toLowerCase().replaceAll(' ', ''), color: c.textSecondary),
+                      SocialIcon(name.toLowerCase().replaceAll(' ', ''), color: c.textSecondary),
                       const SizedBox(width: 8),
                       Text(name, style: TextStyle(fontSize: 14, color: c.text)),
                     ],
@@ -135,7 +135,7 @@ class _Card extends StatelessWidget {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _SocialIcon(icon, color: c.text, size: 22),
+              SocialIcon(icon, color: c.text, size: 22),
               const SizedBox(height: 12),
               Text(title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: c.text)),
               const SizedBox(height: 6),
@@ -148,22 +148,4 @@ class _Card extends StatelessWidget {
       ),
     );
   }
-}
-
-/// A monochrome picture from assets/social, in [color].
-class _SocialIcon extends StatelessWidget {
-  const _SocialIcon(this.name, {required this.color, this.size = 16});
-
-  final String name;
-  final Color color;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) => Image.asset(
-    'assets/social/$name.png',
-    width: size,
-    height: size,
-    color: color,
-    filterQuality: FilterQuality.medium,
-  );
 }

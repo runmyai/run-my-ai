@@ -482,9 +482,9 @@ void _tab() {
       '65k',
       'Balanced (Q8_0)',
     ]);
-    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect(
-      find.text('Two warm-up messages, then a long story; a story of 25k tokens and a short review. Each test starts from right after the warm-ups.'),
+      find.text('Two warm-up messages, then a long story; a story of 8k tokens and a short review. Each test starts from right after the warm-ups.'),
       findsOneWidget,
     );
     // Everything else that was on the setup is gone.
@@ -585,12 +585,12 @@ void _tab() {
     await toggleTest(tester, 'prompt-8k');
     expect(chosenTests(tester), 'Reply speed');
     expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
-    // A longer context, and the tests that fit are open; the 25k chosen by default is back.
+    // A longer context, and the tests that fit are open; the 8k chosen by default is back.
     await choose(tester, 'benchmark-context', '65536');
-    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
     // Each click turns one on or off; they run in the row's order.
-    await toggleTest(tester, 'prompt-8k');
+    await toggleTest(tester, 'prompt-25k');
     await toggleTest(tester, 'reply');
     expect(chosenTests(tester), 'Prompt 8k, Prompt 25k');
     expect(
@@ -629,7 +629,7 @@ void _tab() {
     expect(faceText(tester, 'benchmark-kv'), 'Efficient (Q4_0)');
     expect(Storage(dir).readBenchmarkSetup()!['kvCache'], 'q4_0');
     // Nothing else moves: the test, the context length and Start stay as they were.
-    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 25k'));
+    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 8k'));
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -793,7 +793,7 @@ void _tab() {
     }
   }
 
-  testWidgets('a run that has ended is on Live with its result: the time per token on top, then the chosen tests\' numbers', (tester) async {
+  testWidgets('a run that has ended is on Live with its result: the chosen tests\' numbers, then the time per token', (tester) async {
     final shown = _multi(id: 2);
     await pump(tester, BenchmarkState(result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]));
     expect(tester.takeException(), isNull);
@@ -801,10 +801,10 @@ void _tab() {
     expect(find.text('LIVE'), findsNothing, reason: 'a finished result is not live');
     expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'a run that kept no readings has no hardware summary');
     expect(find.textContaining('Test Model  ·  65k  ·  Auto  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
-    // The time per token comes first.
+    // The time per token is under the tiles.
     final time = tester.getRect(find.text('Where the time per token went'));
     final tiles = tester.getRect(find.byKey(const Key('result-reply-speed')));
-    expect(time.top, lessThan(tiles.top));
+    expect(time.top, greaterThan(tiles.bottom));
     expect(find.textContaining('Server and streaming'), findsNothing);
     expect(find.textContaining('CPU 10.0 ms'), findsOneWidget);
     // The reply speed, and a line per prompt test with its speed and time to first token.
@@ -837,15 +837,14 @@ void _tab() {
     );
     await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
     expect(tester.takeException(), isNull);
-    expect(find.text('The hardware during each test: averages, with the peak under each value'), findsOneWidget);
-    // The tests that kept readings, in order, under the tiles; one without readings has none.
+    expect(find.text('The hardware during the test: averages, with the peak under each value'), findsOneWidget);
+    // The open tab's test only, under the tiles and the time per token.
     final reply = find.byKey(const Key('readings-reply'));
     final eight = find.byKey(const Key('readings-prompt-8k'));
     expect(reply, findsOneWidget);
-    expect(eight, findsOneWidget);
-    expect(find.byKey(const Key('readings-prompt-25k')), findsNothing);
+    expect(eight, findsNothing);
     expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
-    expect(tester.getRect(eight).top, greaterThan(tester.getRect(reply).bottom));
+    expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.text('Where the time per token went')).bottom));
     // The same cards as the live view, no Speed card; each value its average against its limit, the peak under it.
     Finder inReply(Finder f) => find.descendant(of: reply, matching: f);
     for (final id in ['gpu.0', 'cpu', 'ram', 'ssd']) {
@@ -863,6 +862,50 @@ void _tab() {
     expect(meter('ssd.read', 'peak 5.40 GB/s'), findsOneWidget);
     expect(inReply(find.byKey(const Key('meter-ssd.temp'))), findsNothing, reason: 'not read: not shown');
     expect(find.text('LIVE'), findsNothing);
+    // Another tab shows that test's cards; a test that kept no readings says so.
+    await tester.tap(find.byKey(const Key('result-tab-prompt-8k')));
+    await tester.pump();
+    expect(reply, findsNothing);
+    expect(eight, findsOneWidget);
+    await tester.tap(find.byKey(const Key('result-tab-prompt-25k')));
+    await tester.pump();
+    expect(find.byKey(const Key('readings-prompt-25k')), findsNothing);
+    expect(find.text('No hardware readings were kept for this test.'), findsOneWidget);
+  });
+
+  testWidgets('with several tests, a tab per test in run order under the same tiles; the time per token only on the reply tab', (tester) async {
+    final shown = _multi(id: 8, readings: const {'cpu.load': (45, 88)});
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    final tabs = [for (final id in ['reply', 'prompt-8k', 'prompt-25k']) find.byKey(Key('result-tab-$id'))];
+    expect([for (final t in tabs) tester.widget<OptionPill>(t).label], ['Reply speed', 'Prompt 8k', 'Prompt 25k']);
+    expect([for (final t in tabs) tester.widget<OptionPill>(t).chosen], [true, false, false]);
+    expect(tester.getRect(tabs.first).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
+    List<String> tileTexts() => [
+      for (final k in ['result-reply-speed', 'result-prompt-speed'])
+        for (final t in tester.widgetList<Text>(find.descendant(of: find.byKey(Key(k)), matching: find.byType(Text)))) t.data ?? t.textSpan!.toPlainText(),
+    ];
+    final tiles = tileTexts();
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    for (final (i, id) in [(1, 'prompt-8k'), (2, 'prompt-25k')]) {
+      await tester.tap(tabs[i]);
+      await tester.pump();
+      expect(tester.widget<OptionPill>(tabs[i]).chosen, isTrue, reason: id);
+      expect(tileTexts(), tiles, reason: 'the tiles are the same on every tab');
+      expect(find.text('Where the time per token went'), findsNothing, reason: id);
+    }
+    await tester.tap(tabs.first);
+    await tester.pump();
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    expect(find.byKey(const Key('readings-reply')), findsOneWidget);
+
+    // One test: no tabs, its part right under the tiles.
+    final one = _multi(id: 9, tests: const ['reply'], readings: const {'cpu.load': (45, 88)});
+    await tester.pumpWidget(const SizedBox());
+    await pump(tester, BenchmarkState(result: one, live: one.series, history: [one]));
+    expect(find.byKey(const Key('result-tab-reply')), findsNothing);
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    expect(find.byKey(const Key('readings-reply')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('only the chosen tests\' numbers: no prompt speed without a prompt test, no reply speed or time split without the reply test', (tester) async {
@@ -1048,7 +1091,7 @@ void _tab() {
       ),
     );
     await tester.pump();
-    expect(title(), 'Prompt 25k (2 of 2)');
+    expect(title(), 'Prompt 8k (2 of 2)');
     expect(find.text('Reading the prompt… 38 %'), findsOneWidget, reason: 'in layers: the token count only moves at the end of such a pass');
     expect(find.byKey(const Key('meter-speed.pass')), findsNothing);
     expect(find.byKey(const Key('bar-speed.pass')), findsNothing);

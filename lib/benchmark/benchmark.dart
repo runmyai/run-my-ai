@@ -33,9 +33,11 @@ class BenchmarkTest {
   static const replySpeed = BenchmarkTest._('reply', 'Reply speed', null);
 
   /// A long story to read and a short reply: the prompt processing speed. Each size has a story of its own.
+  static const prompt8k =
+      BenchmarkTest._('prompt-8k', 'Prompt 8k', 8000, 'assets/benchmark/stories/the-fall-of-the-house-of-usher.txt');
   static const prompt25k = BenchmarkTest._('prompt-25k', 'Prompt 25k', 25000, 'assets/benchmark/stories/daisy-miller.txt');
   static const prompts = [
-    BenchmarkTest._('prompt-8k', 'Prompt 8k', 8000, 'assets/benchmark/stories/the-fall-of-the-house-of-usher.txt'),
+    prompt8k,
     prompt25k,
     BenchmarkTest._('prompt-50k', 'Prompt 50k', 50000, 'assets/benchmark/stories/a-study-in-scarlet.txt'),
     BenchmarkTest._('prompt-100k', 'Prompt 100k', 100000, 'assets/benchmark/stories/kidnapped.txt'),
@@ -97,7 +99,7 @@ class BenchmarkSetup {
   const BenchmarkSetup({this.contextLength = defaultContextLength, this.kvCache = KvCache.q8, this.tests = defaultTests});
 
   /// The tests chosen when nothing else was.
-  static const defaultTests = [BenchmarkTest.replySpeed, BenchmarkTest.prompt25k];
+  static const defaultTests = [BenchmarkTest.replySpeed, BenchmarkTest.prompt8k];
 
   /// The context length asked for; a model whose preset lacks it runs the default one ([contextChoice]).
   final int contextLength;

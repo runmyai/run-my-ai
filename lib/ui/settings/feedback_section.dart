@@ -12,7 +12,7 @@ class FeedbackButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) => AppIconButton(
     key: const Key('feedback-open'),
-    icon: Icons.feedback_outlined,
+    icon: Icons.mail_outline,
     tooltip: 'Send feedback',
     onTap: () => showDialog<void>(context: context, builder: (_) => const FeedbackForm()),
     size: 32,

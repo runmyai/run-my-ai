@@ -131,3 +131,21 @@ class StarCard extends ConsumerWidget {
     );
   }
 }
+
+/// A monochrome picture from assets/social, in [color].
+class SocialIcon extends StatelessWidget {
+  const SocialIcon(this.name, {super.key, required this.color, this.size = 16});
+
+  final String name;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Image.asset(
+    'assets/social/$name.png',
+    width: size,
+    height: size,
+    color: color,
+    filterQuality: FilterQuality.medium,
+  );
+}
