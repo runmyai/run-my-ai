@@ -372,6 +372,35 @@ void main() {
     // (The app ends here: the pending timers go with the widgets.)
     Future<void> end(WidgetTester tester) => tester.pumpWidget(const SizedBox());
 
+    testWidgets('while a reply comes in, the sidebar list and the message box are not built again for each piece', (
+      tester,
+    ) async {
+      final container = await open(tester, seen: seen);
+      held = StreamController<ReplyEvent>();
+      await send(tester, 'one');
+      expect(find.byKey(const Key('stop')), findsOneWidget, reason: 'the box shows the reply is being written');
+      final builds = <String, int>{};
+      debugOnRebuildDirtyWidget = (element, _) {
+        final name = element.widget.runtimeType.toString();
+        builds[name] = (builds[name] ?? 0) + 1;
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = null);
+      for (var i = 0; i < 20; i++) {
+        held!.add(ReplyText('word$i '));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(container.read(chatsProvider).open!.messages.last.text, contains('word19'), reason: 'the reply itself grows');
+      expect(builds['LiveReply'] ?? 0, greaterThan(0), reason: 'and is drawn as it grows');
+      expect(builds['ChatList'] ?? 0, 0);
+      expect(builds['_MessageBox'] ?? 0, 0);
+      debugOnRebuildDirtyWidget = null;
+      await held!.close();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(const Key('send')), findsOneWidget, reason: 'the box follows the end of the reply');
+      await end(tester);
+    });
+
     testWidgets('the live reply speed is off by default; switching it on is kept', (tester) async {
       expect(Storage(dir).readPrefs().showSpeed, isFalse);
       final container = await open(tester, seen: seen);
