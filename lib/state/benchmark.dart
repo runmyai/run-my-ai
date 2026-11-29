@@ -638,9 +638,11 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       polling?.cancel();
       await watching?.cancel();
       await monitor.stop();
-      // A run's conversation is not kept, and the engine is not left running behind it.
-      if (chatId != null) await control.eraseChatState(chatId);
+      // The engine is not left running behind a run, and the run's conversation is not kept. The engine stops first:
+      // it answers a request to delete the conversation only once the prompt it reads is done (minutes on a long
+      // prompt), and with no engine running the app deletes the files itself.
       await control.stopEngine();
+      if (chatId != null) await control.eraseChatState(chatId);
       _reply = null;
       _replied = null;
       if (ref.mounted) {

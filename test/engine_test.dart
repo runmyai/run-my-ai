@@ -263,6 +263,28 @@ void main() {
       expect(engine.running, isFalse);
     }, timeout: const Timeout(Duration(seconds: 15)));
 
+    // A stand-in that freezes the watcher beside it (so nothing stops it from there) and ignores the polite stop.
+    test('one the watcher cannot stop is stopped by the app after the grace', () async {
+      final engine = await start(
+        r"trap '' TERM; for p in $(pgrep -P $PPID); do [ $p != $$ ] && kill -STOP $p; done; echo $$; while :; do sleep 1; done",
+        _sleeperWindows,
+      );
+      while (engine.log.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      final pid = engine.log.first;
+      await engine.stop().timeout(const Duration(seconds: 12));
+      expect(engine.running, isFalse);
+      // (It may stay a moment as an ended process until it is collected.)
+      var alive = true;
+      for (var i = 0; i < 40 && alive; i++) {
+        alive = (await Process.run('kill', ['-0', pid])).exitCode == 0 &&
+            !(await File('/proc/$pid/stat').readAsString().then((s) => s.contains(') Z '), onError: (Object _) => true));
+        if (alive) await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(alive, isFalse, reason: 'the stand-in engine was forced');
+    }, timeout: const Timeout(Duration(seconds: 20)), skip: !Platform.isLinux);
+
     test('its exit code and output come through', () async {
       final engine = await start('echo hello; echo oops >&2; exit 7', ['cmd', '/c', 'echo hello& (echo oops)1>&2& exit /b 7']);
       expect(await engine.exited, 7);
