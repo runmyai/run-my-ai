@@ -21,6 +21,7 @@ class Prefs {
     this.thinking = false,
     this.engineFolder,
     this.speedHighlighted = false,
+    this.showSpeed = false,
     this.stateLimitGiB = PrefsData.defaultStateLimitGiB,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
@@ -62,6 +63,9 @@ class Prefs {
   /// The speed under a reply stands out (blue and bold) instead of looking like normal text.
   final bool speedHighlighted;
 
+  /// The speed (tokens/s) is shown under the latest reply; off by default.
+  final bool showSpeed;
+
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
@@ -96,6 +100,7 @@ class Prefs {
     bool? thinking,
     String? Function()? engineFolder,
     bool? speedHighlighted,
+    bool? showSpeed,
     double? stateLimitGiB,
     bool? shareBenchmarks,
     Map<String, double>? vramHeadroom,
@@ -113,6 +118,7 @@ class Prefs {
     thinking: thinking ?? this.thinking,
     engineFolder: engineFolder != null ? engineFolder() : this.engineFolder,
     speedHighlighted: speedHighlighted ?? this.speedHighlighted,
+    showSpeed: showSpeed ?? this.showSpeed,
     stateLimitGiB: stateLimitGiB ?? this.stateLimitGiB,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
@@ -151,6 +157,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       thinking: saved.thinking,
       engineFolder: saved.engineFolder,
       speedHighlighted: saved.speedHighlighted,
+      showSpeed: saved.showSpeed,
       stateLimitGiB: saved.stateLimitGiB,
       shareBenchmarks: saved.shareBenchmarks,
       vramHeadroomGiB: saved.vramHeadroomGiB,
@@ -179,6 +186,8 @@ class PrefsNotifier extends Notifier<Prefs> {
   void setStateLimit(double gib) => _save(state.copyWith(stateLimitGiB: gib));
 
   void setSpeedHighlighted(bool on) => _save(state.copyWith(speedHighlighted: on));
+
+  void setShowSpeed(bool on) => _save(state.copyWith(showSpeed: on));
 
   void setShareBenchmarks(bool on) => _save(state.copyWith(shareBenchmarks: on));
 
@@ -231,6 +240,7 @@ class PrefsNotifier extends Notifier<Prefs> {
             thinking: prefs.thinking,
             engineFolder: prefs.engineFolder,
             speedHighlighted: prefs.speedHighlighted,
+            showSpeed: prefs.showSpeed,
             stateLimitGiB: prefs.stateLimitGiB,
             soundName: prefs.soundName,
             soundFile: prefs.soundFile,
