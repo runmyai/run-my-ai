@@ -482,9 +482,9 @@ void _tab() {
       '65k',
       'Balanced (Q8_0)',
     ]);
-    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect(
-      find.text('Two warm-up messages, then a long story; a story of 25k tokens and a short review. Each test starts from right after the warm-ups.'),
+      find.text('Two warm-up messages, then a long story; a story of 8k tokens and a short review. Each test starts from right after the warm-ups.'),
       findsOneWidget,
     );
     // Everything else that was on the setup is gone.
@@ -585,12 +585,12 @@ void _tab() {
     await toggleTest(tester, 'prompt-8k');
     expect(chosenTests(tester), 'Reply speed');
     expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
-    // A longer context, and the tests that fit are open; the 25k chosen by default is back.
+    // A longer context, and the tests that fit are open; the 8k chosen by default is back.
     await choose(tester, 'benchmark-context', '65536');
-    expect(chosenTests(tester), 'Reply speed, Prompt 25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
     // Each click turns one on or off; they run in the row's order.
-    await toggleTest(tester, 'prompt-8k');
+    await toggleTest(tester, 'prompt-25k');
     await toggleTest(tester, 'reply');
     expect(chosenTests(tester), 'Prompt 8k, Prompt 25k');
     expect(
@@ -629,7 +629,7 @@ void _tab() {
     expect(faceText(tester, 'benchmark-kv'), 'Efficient (Q4_0)');
     expect(Storage(dir).readBenchmarkSetup()!['kvCache'], 'q4_0');
     // Nothing else moves: the test, the context length and Start stay as they were.
-    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 25k'));
+    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 8k'));
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -1048,7 +1048,7 @@ void _tab() {
       ),
     );
     await tester.pump();
-    expect(title(), 'Prompt 25k (2 of 2)');
+    expect(title(), 'Prompt 8k (2 of 2)');
     expect(find.text('Reading the prompt… 38 %'), findsOneWidget, reason: 'in layers: the token count only moves at the end of such a pass');
     expect(find.byKey(const Key('meter-speed.pass')), findsNothing);
     expect(find.byKey(const Key('bar-speed.pass')), findsNothing);
