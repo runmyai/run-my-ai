@@ -253,10 +253,15 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('one line under the message box: the next allowed one every 10 minutes; a line with a link opens it from anywhere on it; a click hides it', (
+  testWidgets('one line under the message box: the next of the round every 10 minutes; a line with a link opens it from anywhere on it; a click hides it', (
     tester,
   ) async {
-    Storage(dir).writeChatLines({'firstUse': DateTime.now().toIso8601String(), 'at': 1});
+    // (A user of some days, so the asks may show; the round's next lines known.)
+    Storage(dir).writeChatLines({
+      'firstUse': DateTime.now().subtract(const Duration(days: 3)).toIso8601String(),
+      'at': 1,
+      'round': [2, 3],
+    });
     final container = await open(tester, seen: sent);
     final strip = find.byType(ChatLineStrip);
     expect(tester.getSize(strip).height, ChatLineStrip.height);
@@ -294,6 +299,26 @@ void main() {
     expect(find.byKey(const Key('chat-line-1')), findsOneWidget);
     await tester.tap(find.byKey(const Key('chat-line-tap-1')));
     expect(container.read(sectionProvider), Section.store);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('opened with 10 chats or more, the search line comes in at once, and only once', (tester) async {
+    Storage(dir).writeChatLines({'firstUse': DateTime.now().toIso8601String(), 'at': 7});
+    // The chats of an earlier session.
+    await tester.runAsync(() async {
+      final earlier = await ChatStore.open(dir);
+      for (var i = 0; i < searchAfterChats; i++) {
+        earlier.createChat(ChatInfo(id: 'c$i', title: 'chat $i', createdAt: DateTime(2026), updatedAt: DateTime(2026)));
+      }
+      await earlier.flush();
+      await earlier.close();
+    });
+    final container = await open(tester, seen: sent);
+    await tester.pumpAndSettle();
+    expect(container.read(chatsProvider).chats, hasLength(searchAfterChats));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('chat-line-15')), findsOneWidget);
+    expect(Storage(dir).readChatLines()['moments'], ['search']);
     await tester.pumpWidget(const SizedBox());
   });
 
