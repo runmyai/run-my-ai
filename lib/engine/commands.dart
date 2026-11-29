@@ -155,6 +155,82 @@ List<String> withModelData(List<String> args, String modelPath, {bool Function(S
   return out;
 }
 
+/// Looks for a multimodal projector (`mmproj`) GGUF file alongside [modelPath]:
+/// 1. `<modelPath>.mmproj.gguf`
+/// 2. Any `*mmproj*.gguf` in the same folder (preferring BF16/F16, and matching the model's stem if multiple exist).
+/// Returns null if none is found.
+String? discoverMmprojPath(String modelPath, {List<String>? directoryFiles}) {
+  final exact = '$modelPath.mmproj.gguf';
+  if (directoryFiles == null && File(exact).existsSync()) return exact;
+  final sep = Platform.pathSeparator;
+  final slash = modelPath.lastIndexOf(RegExp(r'[/\\]'));
+  if (slash < 0) return null;
+  final dirPath = modelPath.substring(0, slash);
+  final modelBase = modelPath.substring(slash + 1).toLowerCase();
+  final candidates = <String>[];
+  if (directoryFiles != null) {
+    for (final name in directoryFiles) {
+      final low = name.toLowerCase();
+      if (low.contains('mmproj') && low.endsWith('.gguf')) {
+        candidates.add('$dirPath$sep$name');
+      }
+    }
+  } else {
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) return null;
+    for (final entry in dir.listSync().whereType<File>()) {
+      final name = entry.path.substring(dir.path.length + 1).toLowerCase();
+      if (name.contains('mmproj') && name.endsWith('.gguf')) {
+        candidates.add(entry.path);
+      }
+    }
+  }
+  if (candidates.isEmpty) return null;
+  // Prefer matching model family prefix (e.g. "qwen3.8"), then BF16/F16 precision.
+  final familyToken = modelBase.split(RegExp(r'[-_.]')).firstWhere((s) => s.length >= 3, orElse: () => '');
+  int score(String path) {
+    final low = path.toLowerCase();
+    var s = 0;
+    if (low == exact.toLowerCase()) s += 100;
+    if (familyToken.isNotEmpty && low.contains(familyToken)) s += 30;
+    if (low.contains('bf16')) s += 10;
+    if (low.contains('f16')) s += 8;
+    if (low.contains('q8')) s += 5;
+    return s;
+  }
+
+  candidates.sort((a, b) => score(b).compareTo(score(a)));
+  return candidates.first;
+}
+
+/// Appends `--mmproj <mmprojPath>` (if found and not already in [args]) and ensures `-ub` / `--ubatch-size` is at
+/// least `min(4096, contextLength)` when multimodal vision is active so Qwen-VL / non-causal vision encoders are not
+/// silently clamped down to the 512-token default ubatch.
+List<String> withVisionArgs(
+  List<String> args,
+  String modelPath, {
+  required int contextLength,
+  String? mmprojPath,
+}) {
+  final out = [...args];
+  bool hasFlag(List<String> names) =>
+      out.any((a) => names.any((n) => a == n || a.startsWith('$n=')));
+
+  var hasMmproj = hasFlag(const ['-mm', '--mmproj', '-mmu', '--mmproj-url']);
+  if (!hasMmproj) {
+    final found = mmprojPath ?? discoverMmprojPath(modelPath);
+    if (found != null) {
+      out.addAll(['--mmproj', found]);
+      hasMmproj = true;
+    }
+  }
+  if (hasMmproj && !hasFlag(const ['-ub', '--ubatch-size'])) {
+    final ub = min(4096, max(512, contextLength));
+    out.addAll(['-ub', '$ub']);
+  }
+  return out;
+}
+
 /// The smallest context length a command may use.
 const minContextLength = 1024;
 

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
+import '../data/attachments.dart';
 import '../data/chat_store.dart';
 import '../data/models.dart';
 import '../data/reply_stats.dart';
@@ -359,35 +360,45 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// reply may start or swap it.
   bool get _benchmarking => ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
 
-  /// Sends [text] in the open chat (a new chat if none is open). Switching chats does not stop the reply.
-  void send(String text, ModelFile model) {
+  /// Sends [text] (and optional [attachments]) in the open chat (a new chat if none is open). Switching chats does not
+  /// stop the reply.
+  void send(String text, ModelFile model, {List<ChatAttachment> attachments = const []}) {
     text = text.trim();
-    if (text.isEmpty || state.replyingId != null || _benchmarking) return;
+    if ((text.isEmpty && attachments.isEmpty) || state.replyingId != null || _benchmarking) return;
     // An opened chat whose messages have not arrived yet (a moment) cannot take a message.
     if (state.openId != null && state.open == null) return;
+    final persisted = attachments.isEmpty
+        ? const <ChatAttachment>[]
+        : persistAttachmentImages(attachments, ref.read(storageProvider).dir);
     final now = DateTime.now();
+    final titleSource = text.isNotEmpty ? text : persisted.first.name;
     final base = state.open ??
         Chat(
           id: '${now.microsecondsSinceEpoch}',
-          title: _titleFrom(text),
+          title: _titleFrom(titleSource),
           createdAt: now,
           updatedAt: now,
           messages: const [],
           kind: state.kind,
         );
-    _post(base, text, model, isNew: state.open == null, now: now);
+    _post(base, text, model, attachments: persisted, isNew: state.open == null, now: now);
   }
 
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
   /// come while another chat is open). [branch]: the message is a new version of one in [base]'s place, written in
   /// that conversation, which starts as a copy of [forkFrom]'s (null: it goes on in [base]'s own conversation).
   void _post(Chat base, String text, ModelFile model,
-      {required bool isNew, DateTime? now, String? branch, String? forkFrom, int versions = 0}) {
+      {List<ChatAttachment> attachments = const [],
+      required bool isNew,
+      DateTime? now,
+      String? branch,
+      String? forkFrom,
+      int versions = 0}) {
     now ??= DateTime.now();
     final conv = branch ?? base.conversationId;
     final stored = conv == base.id ? null : conv;
     final user = ChatMessage(Role.user, text,
-        node: base.nextNode, version: versions, versions: versions + 1, conv: stored);
+        node: base.nextNode, version: versions, versions: versions + 1, conv: stored, attachments: attachments);
     final reply = ChatMessage(Role.assistant, '', node: base.nextNode + 1, conv: stored);
     final chat = base.copyWith(updatedAt: now, messages: [...base.messages, user, reply], nextNode: base.nextNode + 2);
     // (A new version of the chat's first message shares nothing with the old one: no state to copy.)
@@ -507,13 +518,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
     text = text.trim();
     final edit = state.editing;
     final chat = state.open;
-    if (edit == null || chat == null || chat.id != edit.chatId || text.isEmpty) return;
+    if (edit == null || chat == null || chat.id != edit.chatId) return;
     if (state.replyingId != null || _benchmarking) return;
     final index = chat.messages.indexWhere((m) => m.node == edit.node);
     if (index < 0) return cancelEdit();
+    final keptAttachments = chat.messages[index].attachments;
+    if (text.isEmpty && keptAttachments.isEmpty) return;
     editText = null;
     state = state.copyWith(editing: () => null);
     _post(chat.copyWith(messages: chat.messages.sublist(0, index)), text, model,
+        attachments: keptAttachments,
         isNew: false,
         branch: edit.branch,
         forkFrom: chat.conversationId,

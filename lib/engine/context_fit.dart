@@ -18,6 +18,13 @@ class ContextFit {
     var most = 0;
     for (final m in messages) {
       most += m.text.length * 3 + messageOverhead;
+      for (final a in m.attachments) {
+        if (a.sendsImages) {
+          most += a.estimatedTokens + 16;
+        } else if (a.extractedText case final String body) {
+          most += body.length * 3 + 32;
+        }
+      }
     }
     return most <= contextLength - replyRoom(contextLength);
   }

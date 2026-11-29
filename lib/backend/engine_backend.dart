@@ -9,6 +9,7 @@ import '../benchmark/amd_gpu.dart';
 import '../benchmark/share.dart' show installIdIn;
 import '../benchmark/hardware.dart';
 import '../benchmark/nvml.dart';
+import '../data/attachments.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../engine/commands.dart';
@@ -50,10 +51,22 @@ class _LocalModel {
 
 /// The real engine: TokenWing's llama-server, started directly by the app. One model is loaded at a time: the first
 /// message loads it, a message for another model swaps it.
-class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsight, ServeControl, TuneControl {
+class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsight, ServeControl, TuneControl, VisionControl {
   EngineBackend(this._storage);
 
   final Storage _storage;
+
+  final _visionCaps = ValueNotifier<VisionCapabilities>(const VisionCapabilities());
+
+  @override
+  ValueListenable<VisionCapabilities> get visionCapabilities => _visionCaps;
+
+  @override
+  bool hasMmprojOnDisk(ModelFile file) {
+    final local = _models.where((m) => m.model.files.contains(file)).firstOrNull;
+    if (local == null) return false;
+    return discoverMmprojPath(_modelPath(local)) != null;
+  }
 
   /// The app's folders as last set in Settings.
   FolderSet get _folders => FolderSet.load(_storage.dir);
@@ -713,7 +726,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         request.write(
           jsonEncode({
             'messages': [
-              for (final m in fitted) {'role': m.role.name, 'content': m.text},
+              for (final m in fitted)
+                {
+                  'role': m.role.name,
+                  'content': buildOpenAiMessageContent(
+                    m.text,
+                    m.attachments,
+                    dataDir: _storage.dir,
+                    includeImages: _visionCaps.value.visionReady,
+                  ),
+                },
             ],
             'n_predict': 0,
             'cache_prompt': true,
@@ -769,7 +791,34 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _engine = null;
     final loading = _loadingEngine;
     await Future.wait([?engine?.stop(), ?loading?.stop()]);
+    _visionCaps.value = const VisionCapabilities();
     _engineState.value = const EngineState(EnginePhase.stopped);
+  }
+
+  /// Queries `GET /props` on the running engine for active vision modality and Qwen patch/token bounds.
+  static Future<VisionCapabilities> _readVisionCapabilities(EngineProcess engine) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final request = await client.getUrl(engine.uri('/props'));
+      final response = await request.close().timeout(const Duration(seconds: 3));
+      final body = await response.transform(utf8.decoder).join();
+      if (response.statusCode != 200) return const VisionCapabilities();
+      final json = jsonDecode(body);
+      if (json is! Map<String, Object?>) return const VisionCapabilities();
+      final modalities = json['modalities'];
+      final vision = modalities is Map && modalities['vision'] == true;
+      final maxTok = (json['vision_image_max_tokens'] as num?)?.toInt() ?? 4096;
+      final align = (json['vision_patch_align'] as num?)?.toInt() ?? 32;
+      return VisionCapabilities(
+        visionReady: vision,
+        imageMaxTokens: maxTok > 0 ? maxTok : 4096,
+        patchAlign: align > 0 ? align : 32,
+      );
+    } on Exception {
+      return const VisionCapabilities();
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// Deletes the model's files from the models folder (never from a folder models are only read from), after
@@ -865,7 +914,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       request.write(
         jsonEncode({
           'messages': [
-            for (final m in messages) {'role': m.role.name, 'content': m.text},
+            for (final m in messages)
+              {
+                'role': m.role.name,
+                'content': buildOpenAiMessageContent(
+                  m.text,
+                  m.attachments,
+                  dataDir: _storage.dir,
+                  includeImages: _visionCaps.value.visionReady,
+                ),
+              },
           ],
           'stream': true,
           'timings_per_token': true,
@@ -948,7 +1006,8 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final client = HttpClient();
     try {
       final tokens = [
-        for (final m in kept) known[m] ??= await _countTokens(client, engine, m.text),
+        for (final m in kept)
+          known[m] ??= await _countMessageTokens(client, engine, m),
       ];
       final more = ContextFit.toDrop(kept, tokens, engine.contextLength);
       _leftOut[key] = before + more;
@@ -956,6 +1015,18 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<int> _countMessageTokens(HttpClient client, EngineProcess engine, ChatMessage m) async {
+    var total = m.text.isEmpty ? 0 : await _countTokens(client, engine, m.text);
+    for (final a in m.attachments) {
+      if (a.sendsImages) {
+        total += a.estimatedTokens + 8;
+      } else if (a.formattedTextBlock() case final String block) {
+        total += await _countTokens(client, engine, block);
+      }
+    }
+    return total;
   }
 
   static Future<int> _countTokens(HttpClient client, EngineProcess engine, String text) async {
@@ -994,9 +1065,13 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         }
         _engine = engine;
         await _sendPinned(engine);
+        _visionCaps.value = await _readVisionCapabilities(engine);
         _engineState.value = EngineState(EnginePhase.ready, modelId: id, run: run);
         unawaited(engine.exited.then((_) {
-          if (identical(_engine, engine)) _engineState.value = const EngineState(EnginePhase.stopped);
+          if (identical(_engine, engine)) {
+            _visionCaps.value = const VisionCapabilities();
+            _engineState.value = const EngineState(EnginePhase.stopped);
+          }
         }));
         return engine;
       } on Exception {
@@ -1036,12 +1111,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           program,
           '-m',
           _modelPath(local),
-          ...withTuning(
-            withModelData([
-              // the model's data files are next to it
-              for (final a in flags.arguments) a.replaceAll('{models}', _modelFolder(local)),
-            ], _modelPath(local)),
-            tuned,
+          ...withVisionArgs(
+            withTuning(
+              withModelData([
+                // the model's data files are next to it
+                for (final a in flags.arguments) a.replaceAll('{models}', _modelFolder(local)),
+              ], _modelPath(local)),
+              tuned,
+            ),
+            _modelPath(local),
+            contextLength: run.contextLength,
           ),
           '--cache-disk',
           states,

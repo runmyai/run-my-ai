@@ -1,0 +1,865 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+
+import '../data/attachments.dart';
+import 'image_processor.dart';
+import 'supported_formats.dart';
+
+/// Result of extracting text from a PDF file in pure Dart.
+class PdfTextExtraction {
+  const PdfTextExtraction({
+    required this.text,
+    required this.pageCount,
+    required this.likelyScanned,
+    required this.truncated,
+  });
+
+  final String text;
+  final int pageCount;
+
+  /// True when extracted text density is very low (e.g. scanned/image-only PDF).
+  final bool likelyScanned;
+  final bool truncated;
+}
+
+/// Converts attached files (images, PDFs, Office docs, plain text/code) into [ChatAttachment]s ready for
+/// OpenAI `/v1/chat/completions`.
+class FileAttachmentExtractor {
+  /// Default character cap for extracted text files (~30k tokens) so a giant file cannot blow up context silently.
+  static const defaultMaxTextChars = 120000;
+
+  /// Default page cap when rendering a PDF as vision page images.
+  static const defaultMaxPdfImagePages = 8;
+
+  /// Default max rows exported per spreadsheet sheet.
+  static const defaultMaxSpreadsheetRows = 400;
+
+  static int estimateTextTokens(String text) => text.isEmpty ? 0 : max(1, (text.length / 4).ceil());
+
+  /// Processes one local file on disk into a [ChatAttachment].
+  static Future<ChatAttachment> fromFile(
+    File file, {
+    required bool modelSupportsVision,
+    bool preferPdfAsImages = false,
+    ImageQualityMode imageMode = ImageQualityMode.auto,
+    int patchAlign = SmartImageProcessor.defaultPatchAlign,
+    int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    int maxTextChars = defaultMaxTextChars,
+    int maxPdfImagePages = defaultMaxPdfImagePages,
+  }) async {
+    final name = SupportedFormats.baseNameOf(file.path);
+    final bytes = await file.readAsBytes();
+    return fromBytes(
+      name: name,
+      bytes: bytes,
+      sourcePath: file.path,
+      modelSupportsVision: modelSupportsVision,
+      preferPdfAsImages: preferPdfAsImages,
+      imageMode: imageMode,
+      patchAlign: patchAlign,
+      modelMaxTokens: modelMaxTokens,
+      maxTextChars: maxTextChars,
+      maxPdfImagePages: maxPdfImagePages,
+    );
+  }
+
+  /// Processes raw file bytes into a [ChatAttachment].
+  static Future<ChatAttachment> fromBytes({
+    required String name,
+    required Uint8List bytes,
+    String? sourcePath,
+    required bool modelSupportsVision,
+    bool preferPdfAsImages = false,
+    ImageQualityMode imageMode = ImageQualityMode.auto,
+    int patchAlign = SmartImageProcessor.defaultPatchAlign,
+    int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    int maxTextChars = defaultMaxTextChars,
+    int maxPdfImagePages = defaultMaxPdfImagePages,
+  }) async {
+    final id = _newId();
+    final header = bytes.length > 10240 ? bytes.sublist(0, 10240) : bytes;
+    final category = SupportedFormats.classify(name, headerBytes: header);
+    final mime = SupportedFormats.mimeTypeFor(name, category);
+    final label = SupportedFormats.formatLabelFor(name, category);
+
+    switch (category) {
+      case SupportedFileCategory.unsupportedBinary:
+        throw FormatException('"$name" is an unsupported binary file format.');
+
+      case SupportedFileCategory.image:
+        return SmartImageProcessor.processImageBytes(
+          id: id,
+          name: name,
+          bytes: bytes,
+          sourcePath: sourcePath,
+          mimeType: mime,
+          mode: imageMode,
+          patchAlign: patchAlign,
+          modelMaxTokens: modelMaxTokens,
+        );
+
+      case SupportedFileCategory.pdf:
+        return _processPdf(
+          id: id,
+          name: name,
+          bytes: bytes,
+          sourcePath: sourcePath,
+          modelSupportsVision: modelSupportsVision,
+          preferImages: preferPdfAsImages,
+          imageMode: imageMode,
+          patchAlign: patchAlign,
+          modelMaxTokens: modelMaxTokens,
+          maxTextChars: maxTextChars,
+          maxPdfImagePages: maxPdfImagePages,
+        );
+
+      case SupportedFileCategory.officeDocx:
+        final (text, truncated) = _truncate(extractDocxText(bytes), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, 'DOCX', text, truncated, sourcePath);
+
+      case SupportedFileCategory.officeXlsx:
+        final (text, truncated) = _truncate(extractXlsxText(bytes), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, 'XLSX', text, truncated, sourcePath);
+
+      case SupportedFileCategory.officePptx:
+        final (text, truncated) = _truncate(extractPptxText(bytes), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, 'PPTX', text, truncated, sourcePath);
+
+      case SupportedFileCategory.officeOdf:
+        final (text, truncated) = _truncate(extractOdfText(bytes), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, label, text, truncated, sourcePath);
+
+      case SupportedFileCategory.ebookEpub:
+        final (text, truncated) = _truncate(extractEpubText(bytes), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, 'EPUB', text, truncated, sourcePath);
+
+      case SupportedFileCategory.richTextRtf:
+        final raw = const Utf8Decoder(allowMalformed: true).convert(bytes);
+        final (text, truncated) = _truncate(extractRtfText(raw), maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, 'RTF', text, truncated, sourcePath);
+
+      case SupportedFileCategory.plainText:
+        if (!SupportedFormats.isLikelyTextBytes(bytes)) {
+          throw FormatException('"$name" appears to contain binary data rather than readable text.');
+        }
+        final raw = const Utf8Decoder(allowMalformed: true).convert(bytes);
+        final (text, truncated) = _truncate(raw, maxTextChars);
+        return _textAttachment(id, name, mime, bytes.length, label, text, truncated, sourcePath);
+    }
+  }
+
+  /// Re-processes a PDF attachment when the user clicks the `Text <-> Images` mode toggle on its chip.
+  static Future<ChatAttachment> togglePdfMode(
+    ChatAttachment pdf, {
+    required bool asImages,
+    required bool modelSupportsVision,
+    int patchAlign = SmartImageProcessor.defaultPatchAlign,
+    int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+  }) async {
+    final path = pdf.sourcePath;
+    if (path == null || !File(path).existsSync()) {
+      throw const FormatException('Original PDF file is no longer available to re-process.');
+    }
+    final bytes = await File(path).readAsBytes();
+    final updated = await _processPdf(
+      id: pdf.id,
+      name: pdf.name,
+      bytes: bytes,
+      sourcePath: path,
+      modelSupportsVision: modelSupportsVision,
+      preferImages: asImages,
+      forceMode: true,
+      imageMode: pdf.qualityMode,
+      patchAlign: patchAlign,
+      modelMaxTokens: modelMaxTokens,
+      maxTextChars: defaultMaxTextChars,
+      maxPdfImagePages: defaultMaxPdfImagePages,
+    );
+    return updated;
+  }
+
+  /// Re-processes an image attachment when the user cycles `Auto / High Text / Compact` on its chip.
+  static Future<ChatAttachment> changeImageQuality(
+    ChatAttachment image, {
+    required ImageQualityMode mode,
+    int patchAlign = SmartImageProcessor.defaultPatchAlign,
+    int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    Directory? dataDir,
+  }) async {
+    Uint8List? rawBytes;
+    if (image.sourcePath != null && File(image.sourcePath!).existsSync()) {
+      rawBytes = await File(image.sourcePath!).readAsBytes();
+    } else if (image.imageParts.length == 1) {
+      rawBytes = image.imageParts.first.loadBytes(dataDir);
+    }
+    if (rawBytes == null) return image.copyWith(qualityMode: mode);
+    return SmartImageProcessor.processImageBytes(
+      id: image.id,
+      name: image.name,
+      bytes: rawBytes,
+      sourcePath: image.sourcePath,
+      mimeType: image.mimeType,
+      mode: mode,
+      patchAlign: patchAlign,
+      modelMaxTokens: modelMaxTokens,
+    );
+  }
+
+  static ChatAttachment _textAttachment(
+    String id,
+    String name,
+    String mime,
+    int sizeBytes,
+    String label,
+    String text,
+    bool truncated,
+    String? sourcePath,
+  ) {
+    if (text.trim().isEmpty) {
+      throw FormatException('"$name" contains no readable text.');
+    }
+    return ChatAttachment(
+      id: id,
+      name: name,
+      kind: AttachmentKind.text,
+      mimeType: mime,
+      sizeBytes: sizeBytes,
+      formatLabel: label,
+      estimatedTokens: estimateTextTokens(text),
+      extractedText: text,
+      truncated: truncated,
+      sourcePath: sourcePath,
+    );
+  }
+
+  static (String, bool) _truncate(String input, int maxChars) {
+    if (input.length <= maxChars) return (input, false);
+    final cut = input.substring(0, maxChars);
+    return ('$cut\n\n[Truncated: showing first $maxChars of ${input.length} characters]', true);
+  }
+
+  // ---- Dual-mode PDF -------------------------------------------------------------------------------------------
+
+  static Future<ChatAttachment> _processPdf({
+    required String id,
+    required String name,
+    required Uint8List bytes,
+    required String? sourcePath,
+    required bool modelSupportsVision,
+    required bool preferImages,
+    bool forceMode = false,
+    required ImageQualityMode imageMode,
+    required int patchAlign,
+    required int modelMaxTokens,
+    required int maxTextChars,
+    required int maxPdfImagePages,
+  }) async {
+    final textResult = extractPdfText(bytes, maxChars: maxTextChars);
+    final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
+
+    if (wantImages) {
+      final rendered = await renderPdfPagesToPng(
+        bytes: bytes,
+        sourcePath: sourcePath,
+        maxPages: maxPdfImagePages,
+      );
+      if (rendered.isNotEmpty) {
+        final parts = <AttachmentImagePart>[];
+        var totalTokens = 0;
+        for (var i = 0; i < rendered.length; i++) {
+          final processed = await SmartImageProcessor.processImageBytes(
+            id: '${id}_p$i',
+            name: '$name (page ${i + 1})',
+            bytes: rendered[i],
+            mimeType: 'image/png',
+            // PDF pages always contain document text: route through high-text unless user chose compact.
+            mode: imageMode == ImageQualityMode.compact ? ImageQualityMode.compact : ImageQualityMode.highText,
+            patchAlign: patchAlign,
+            modelMaxTokens: min(modelMaxTokens, 2048),
+            forceDocumentHint: true,
+          );
+          parts.addAll(processed.imageParts);
+          totalTokens += processed.estimatedTokens;
+        }
+        return ChatAttachment(
+          id: id,
+          name: name,
+          kind: AttachmentKind.pdf,
+          mimeType: 'application/pdf',
+          sizeBytes: bytes.length,
+          formatLabel: 'PDF',
+          estimatedTokens: totalTokens,
+          extractedText: textResult.text.isEmpty ? null : textResult.text,
+          truncated: textResult.pageCount > rendered.length,
+          sourcePath: sourcePath,
+          qualityMode: imageMode,
+          detectedTextHeavy: true,
+          pdfAsImages: true,
+          pdfPageCount: max(textResult.pageCount, rendered.length),
+          pdfScannedHint: textResult.likelyScanned,
+          imageParts: parts,
+        );
+      }
+      if (forceMode) {
+        throw const FormatException('Could not render PDF pages as images on this computer.');
+      }
+    }
+
+    final fallbackText = textResult.text.trim().isNotEmpty
+        ? textResult.text
+        : '[PDF "$name" (${textResult.pageCount} page(s)) appears to be scanned or uses embedded fonts that could not be extracted as plain text.]';
+
+    return ChatAttachment(
+      id: id,
+      name: name,
+      kind: AttachmentKind.pdf,
+      mimeType: 'application/pdf',
+      sizeBytes: bytes.length,
+      formatLabel: 'PDF',
+      estimatedTokens: estimateTextTokens(fallbackText),
+      extractedText: fallbackText,
+      truncated: textResult.truncated,
+      sourcePath: sourcePath,
+      pdfAsImages: false,
+      pdfPageCount: textResult.pageCount,
+      pdfScannedHint: textResult.likelyScanned,
+    );
+  }
+
+  /// Pure-Dart PDF text extractor: decompresses `FlateDecode` streams via `archive`, parses `BT..ET` text operators
+  /// (`Tj`, `TJ`, `'`, `"`), counts `/Type /Page` entries, and flags scanned/image-only documents.
+  static PdfTextExtraction extractPdfText(Uint8List bytes, {int maxChars = defaultMaxTextChars}) {
+    final latin = latin1.decode(bytes, allowInvalid: true);
+    final pageCount = max(1, RegExp(r'/Type\s*/Page\b(?!s)').allMatches(latin).length);
+
+    final out = StringBuffer();
+    final streamRe = RegExp(r'stream\r?\n');
+    final endStreamToken = 'endstream';
+
+    for (final match in streamRe.allMatches(latin)) {
+      final start = match.end;
+      final end = latin.indexOf(endStreamToken, start);
+      if (end <= start) continue;
+
+      // Look back up to 512 bytes for the stream dictionary to detect FlateDecode / Image streams.
+      final dictStart = max(0, match.start - 512);
+      final dict = latin.substring(dictStart, match.start);
+      if (dict.contains('/Subtype /Image') || dict.contains('/Subtype/Image')) continue;
+
+      Uint8List streamBytes = bytes.sublist(start, end);
+      // Trim trailing CR/LF before endstream.
+      var trimEnd = streamBytes.length;
+      while (trimEnd > 0 && (streamBytes[trimEnd - 1] == 10 || streamBytes[trimEnd - 1] == 13)) {
+        trimEnd--;
+      }
+      if (trimEnd < streamBytes.length) streamBytes = streamBytes.sublist(0, trimEnd);
+
+      String? decoded;
+      if (dict.contains('/FlateDecode')) {
+        try {
+          final inflated = const ZLibDecoder().decodeBytes(streamBytes);
+          decoded = latin1.decode(inflated, allowInvalid: true);
+        } catch (_) {
+          continue;
+        }
+      } else if (!dict.contains('/Filter')) {
+        decoded = latin1.decode(streamBytes, allowInvalid: true);
+      } else {
+        continue;
+      }
+
+      if (!decoded.contains('BT')) continue;
+      final extracted = _extractPdfContentStreamText(decoded);
+      if (extracted.isNotEmpty) {
+        if (out.isNotEmpty) out.writeln();
+        out.write(extracted);
+        if (out.length > maxChars) break;
+      }
+    }
+
+    final raw = out.toString().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    final (text, truncated) = _truncate(raw, maxChars);
+    final avgPerPage = raw.length / pageCount;
+    final likelyScanned = raw.isEmpty || avgPerPage < 40;
+    return PdfTextExtraction(text: text, pageCount: pageCount, likelyScanned: likelyScanned, truncated: truncated);
+  }
+
+  static String _extractPdfContentStreamText(String stream) {
+    final buf = StringBuffer();
+    final btRe = RegExp(r'\bBT\b([\s\S]*?)\bET\b');
+    for (final block in btRe.allMatches(stream)) {
+      final body = block.group(1)!;
+      // Match either [(...) -120 (...)] TJ or (...) Tj / ' / " or <HEX> Tj
+      var i = 0;
+      while (i < body.length) {
+        final ch = body.codeUnitAt(i);
+        if (ch == 0x28) {
+          // '(' literal string
+          final (str, next) = _readPdfLiteralString(body, i);
+          i = next;
+          if (_followedByOp(body, i, const ['Tj', "'", '"'])) {
+            buf.write(str);
+            if (_followedByOp(body, i, const ["'", '"'])) buf.writeln();
+          }
+        } else if (ch == 0x3C && i + 1 < body.length && body.codeUnitAt(i + 1) != 0x3C) {
+          // '<hex>' string
+          final close = body.indexOf('>', i + 1);
+          if (close < 0) break;
+          final hex = body.substring(i + 1, close);
+          i = close + 1;
+          if (_followedByOp(body, i, const ['Tj', "'", '"'])) {
+            buf.write(_decodePdfHexString(hex));
+          }
+        } else if (ch == 0x5B) {
+          // '[' TJ array
+          final arrayBuf = StringBuffer();
+          i++;
+          while (i < body.length && body.codeUnitAt(i) != 0x5D) {
+            final c = body.codeUnitAt(i);
+            if (c == 0x28) {
+              final (str, next) = _readPdfLiteralString(body, i);
+              arrayBuf.write(str);
+              i = next;
+            } else if (c == 0x3C && i + 1 < body.length && body.codeUnitAt(i + 1) != 0x3C) {
+              final close = body.indexOf('>', i + 1);
+              if (close < 0) break;
+              arrayBuf.write(_decodePdfHexString(body.substring(i + 1, close)));
+              i = close + 1;
+            } else if (c == 0x2D || (c >= 0x30 && c <= 0x39)) {
+              final start = i;
+              i++;
+              while (i < body.length &&
+                  ((body.codeUnitAt(i) >= 0x30 && body.codeUnitAt(i) <= 0x39) || body.codeUnitAt(i) == 0x2E)) {
+                i++;
+              }
+              final kern = double.tryParse(body.substring(start, i));
+              if (kern != null && kern <= -180) arrayBuf.write(' ');
+            } else {
+              i++;
+            }
+          }
+          if (i < body.length && body.codeUnitAt(i) == 0x5D) i++;
+          if (_followedByOp(body, i, const ['TJ'])) {
+            buf.write(arrayBuf.toString());
+          }
+        } else if (ch == 0x54 && i + 1 < body.length) {
+          // T* / Td / TD newline hint
+          final next = body.codeUnitAt(i + 1);
+          if (next == 0x2A || next == 0x64 || next == 0x44) {
+            if (buf.isNotEmpty && !buf.toString().endsWith('\n')) buf.writeln();
+          }
+          i++;
+        } else {
+          i++;
+        }
+      }
+      if (buf.isNotEmpty && !buf.toString().endsWith('\n')) buf.writeln();
+    }
+    return buf.toString();
+  }
+
+  static (String, int) _readPdfLiteralString(String s, int start) {
+    final out = StringBuffer();
+    var depth = 0;
+    var i = start;
+    while (i < s.length) {
+      final c = s.codeUnitAt(i);
+      if (c == 0x5C && i + 1 < s.length) {
+        final next = s.codeUnitAt(i + 1);
+        switch (next) {
+          case 0x6E: out.write('\n'); i += 2;
+          case 0x72: out.write('\r'); i += 2;
+          case 0x74: out.write('\t'); i += 2;
+          case 0x62: out.write('\b'); i += 2;
+          case 0x66: out.write('\f'); i += 2;
+          case 0x28: out.write('('); i += 2;
+          case 0x29: out.write(')'); i += 2;
+          case 0x5C: out.write('\\'); i += 2;
+          default:
+            if (next >= 0x30 && next <= 0x37) {
+              var oct = '';
+              var j = i + 1;
+              while (j < s.length && oct.length < 3 && s.codeUnitAt(j) >= 0x30 && s.codeUnitAt(j) <= 0x37) {
+                oct += s[j++];
+              }
+              out.writeCharCode(int.parse(oct, radix: 8));
+              i = j;
+            } else {
+              i += 2;
+            }
+        }
+        continue;
+      }
+      if (c == 0x28) {
+        if (depth > 0) out.write('(');
+        depth++;
+      } else if (c == 0x29) {
+        depth--;
+        if (depth == 0) return (out.toString(), i + 1);
+        out.write(')');
+      } else {
+        out.writeCharCode(c);
+      }
+      i++;
+    }
+    return (out.toString(), i);
+  }
+
+  static String _decodePdfHexString(String hex) {
+    final clean = hex.replaceAll(RegExp(r'\s+'), '');
+    final padded = clean.length.isOdd ? '${clean}0' : clean;
+    final bytes = <int>[];
+    for (var i = 0; i + 1 < padded.length; i += 2) {
+      final v = int.tryParse(padded.substring(i, i + 2), radix: 16);
+      if (v != null) bytes.add(v);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      final units = <int>[];
+      for (var i = 2; i + 1 < bytes.length; i += 2) {
+        units.add((bytes[i] << 8) | bytes[i + 1]);
+      }
+      return String.fromCharCodes(units);
+    }
+    return String.fromCharCodes(bytes.where((b) => b >= 32 || b == 9 || b == 10 || b == 13));
+  }
+
+  static bool _followedByOp(String body, int from, List<String> ops) {
+    var i = from;
+    while (i < body.length && (body.codeUnitAt(i) <= 32)) {
+      i++;
+    }
+    for (final op in ops) {
+      if (body.startsWith(op, i)) return true;
+    }
+    return false;
+  }
+
+  /// Renders up to [maxPages] of a PDF into PNG byte buffers using available system renderers:
+  /// `pdftoppm` (Poppler), `mutool` (MuPDF), Windows built-in WinRT `Windows.Data.Pdf.PdfDocument`, or macOS Swift PDFKit.
+  static Future<List<Uint8List>> renderPdfPagesToPng({
+    required Uint8List bytes,
+    String? sourcePath,
+    int maxPages = defaultMaxPdfImagePages,
+    int dpi = 150,
+  }) async {
+    final tmpDir = await Directory.systemTemp.createTemp('runmyai-pdf-');
+    try {
+      final pdfPath = sourcePath ?? '${tmpDir.path}${Platform.pathSeparator}input.pdf';
+      if (sourcePath == null) {
+        await File(pdfPath).writeAsBytes(bytes, flush: true);
+      }
+
+      // 1. Cross-platform fast path: pdftoppm (Poppler)
+      try {
+        final prefix = '${tmpDir.path}${Platform.pathSeparator}page';
+        final r = await Process.run('pdftoppm', ['-png', '-r', '$dpi', '-f', '1', '-l', '$maxPages', pdfPath, prefix]);
+        if (r.exitCode == 0) {
+          final imgs = await _collectRenderedPngs(tmpDir);
+          if (imgs.isNotEmpty) return imgs;
+        }
+      } on ProcessException {
+        // Not installed.
+      }
+
+      // 2. Cross-platform fast path: mutool (MuPDF)
+      try {
+        final pattern = '${tmpDir.path}${Platform.pathSeparator}page-%03d.png';
+        final r = await Process.run('mutool', ['draw', '-q', '-r', '$dpi', '-o', pattern, pdfPath, '1-$maxPages']);
+        if (r.exitCode == 0) {
+          final imgs = await _collectRenderedPngs(tmpDir);
+          if (imgs.isNotEmpty) return imgs;
+        }
+      } on ProcessException {
+        // Not installed.
+      }
+
+      // 3. Windows 10/11 built-in WinRT Windows.Data.Pdf renderer (zero third-party install required!)
+      if (Platform.isWindows) {
+        final escPdf = pdfPath.replaceAll("'", "''");
+        final escOut = tmpDir.path.replaceAll("'", "''");
+        final ps = r'''
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+function AwaitAction($WinRtTask) {
+  $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+}
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('__PDF__')) ([Windows.Storage.StorageFile])
+$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$n = [Math]::Min([int]$doc.PageCount, __MAX__)
+for ($i = 0; $i -lt $n; $i++) {
+  $page = $doc.GetPage([uint32]$i)
+  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+  $opts.DestinationWidth = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Width * (__DPI__ / 72.0))))
+  $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+  AwaitAction ($page.RenderToStreamAsync($stream, $opts))
+  $stream.Seek(0)
+  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+  $sz = [uint32]$stream.Size
+  Await ($reader.LoadAsync($sz)) ([uint32]) | Out-Null
+  $buf = New-Object byte[] $sz
+  $reader.ReadBytes($buf)
+  $outFile = Join-Path '__OUT__' ('page-{0:D3}.png' -f ($i + 1))
+  [System.IO.File]::WriteAllBytes($outFile, $buf)
+  $reader.Dispose(); $stream.Dispose(); $page.Dispose()
+}
+'''
+            .replaceAll('__PDF__', escPdf)
+            .replaceAll('__OUT__', escOut)
+            .replaceAll('__MAX__', '$maxPages')
+            .replaceAll('__DPI__', '$dpi');
+        try {
+          final r = await Process.run('powershell', ['-NoProfile', '-Command', ps]);
+          if (r.exitCode == 0) {
+            final imgs = await _collectRenderedPngs(tmpDir);
+            if (imgs.isNotEmpty) return imgs;
+          }
+        } on ProcessException {
+          // PowerShell unavailable.
+        }
+      }
+
+      // 4. Python PyMuPDF (`fitz`) or `pypdfium2` fallback if available in environment
+      for (final py in ['python3', 'python']) {
+        try {
+          final r = await Process.run(py, [
+            '-c',
+            'import sys, os; pdf, out, n, dpi = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])\n'
+                'try:\n'
+                ' import fitz\n'
+                ' d = fitz.open(pdf)\n'
+                ' for i in range(min(len(d), n)): d[i].get_pixmap(dpi=dpi).save(os.path.join(out, f"page-{i+1:03d}.png"))\n'
+                'except ImportError:\n'
+                ' import pypdfium2 as p\n'
+                ' d = p.PdfDocument(pdf)\n'
+                ' for i in range(min(len(d), n)): d[i].render(scale=dpi/72).to_pil().save(os.path.join(out, f"page-{i+1:03d}.png"))\n',
+            pdfPath,
+            tmpDir.path,
+            '$maxPages',
+            '$dpi',
+          ]);
+          if (r.exitCode == 0) {
+            final imgs = await _collectRenderedPngs(tmpDir);
+            if (imgs.isNotEmpty) return imgs;
+          }
+        } on ProcessException {
+          // Python unavailable.
+        }
+      }
+
+      return const [];
+    } finally {
+      try {
+        await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  static Future<List<Uint8List>> _collectRenderedPngs(Directory dir) async {
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.png'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    return [for (final f in files) await f.readAsBytes()];
+  }
+
+  // ---- Pure-Dart Office & Document Extractors (using `archive`) ------------------------------------------------
+
+  static String extractDocxText(Uint8List bytes) {
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final doc = zip.findFile('word/document.xml');
+    if (doc == null) throw const FormatException('Invalid .docx file (missing word/document.xml).');
+    final xml = utf8.decode(doc.content as List<int>, allowMalformed: true);
+    // Preserve paragraph breaks, tabs, line breaks, and table cells.
+    final withBreaks = xml
+        .replaceAll(RegExp(r'<w:tab\b[^>]*/?>'), '\t')
+        .replaceAll(RegExp(r'<w:br\b[^>]*/?>'), '\n')
+        .replaceAll(RegExp(r'</w:tc>'), ' | ')
+        .replaceAll(RegExp(r'</w:tr>'), '\n')
+        .replaceAll(RegExp(r'</w:p>'), '\n');
+    return _stripXmlToText(withBreaks);
+  }
+
+  static String extractXlsxText(Uint8List bytes, {int maxRowsPerSheet = defaultMaxSpreadsheetRows}) {
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final sharedStrings = <String>[];
+    final ssFile = zip.findFile('xl/sharedStrings.xml');
+    if (ssFile != null) {
+      final ssXml = utf8.decode(ssFile.content as List<int>, allowMalformed: true);
+      for (final si in RegExp(r'<si\b[^>]*>([\s\S]*?)</si>').allMatches(ssXml)) {
+        sharedStrings.add(_stripXmlToText(si.group(1)!).replaceAll('\n', ' ').trim());
+      }
+    }
+
+    final sheetFiles = zip.files
+        .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
+        .toList()
+      ..sort((a, b) => _trailingNumber(a.name).compareTo(_trailingNumber(b.name)));
+
+    if (sheetFiles.isEmpty) throw const FormatException('Invalid .xlsx file (no worksheets found).');
+
+    final out = StringBuffer();
+    for (var s = 0; s < sheetFiles.length; s++) {
+      final xml = utf8.decode(sheetFiles[s].content as List<int>, allowMalformed: true);
+      if (out.isNotEmpty) out.writeln();
+      out.writeln('## Sheet ${s + 1}');
+      var rowCount = 0;
+      var skippedRows = 0;
+      for (final rowMatch in RegExp(r'<row\b[^>]*>([\s\S]*?)</row>').allMatches(xml)) {
+        if (rowCount >= maxRowsPerSheet) {
+          skippedRows++;
+          continue;
+        }
+        final cells = <String>[];
+        for (final cMatch in RegExp(r'<c\b([^>]*)>([\s\S]*?)</c>').allMatches(rowMatch.group(1)!)) {
+          final attrs = cMatch.group(1)!;
+          final body = cMatch.group(2)!;
+          final isShared = RegExp(r't="s"').hasMatch(attrs);
+          final isInline = RegExp(r't="inlineStr"').hasMatch(attrs);
+          String val = '';
+          if (isInline) {
+            val = _stripXmlToText(body).replaceAll('\n', ' ').trim();
+          } else {
+            final v = RegExp(r'<v>([\s\S]*?)</v>').firstMatch(body)?.group(1)?.trim() ?? '';
+            if (isShared) {
+              final idx = int.tryParse(v);
+              val = (idx != null && idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : v;
+            } else {
+              val = _unescapeXml(v);
+            }
+          }
+          cells.add(val.replaceAll('|', '\\|'));
+        }
+        if (cells.any((c) => c.isNotEmpty)) {
+          out.writeln('| ${cells.join(' | ')} |');
+          if (rowCount == 0) {
+            out.writeln('| ${List.filled(cells.length, '---').join(' | ')} |');
+          }
+          rowCount++;
+        }
+      }
+      if (skippedRows > 0) {
+        out.writeln('... ($skippedRows additional row(s) omitted)');
+      }
+    }
+    return out.toString().trim();
+  }
+
+  static String extractPptxText(Uint8List bytes) {
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final slides = zip.files
+        .where((f) => f.isFile && RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(f.name))
+        .toList()
+      ..sort((a, b) => _trailingNumber(a.name).compareTo(_trailingNumber(b.name)));
+    if (slides.isEmpty) throw const FormatException('Invalid .pptx file (no slides found).');
+
+    final out = StringBuffer();
+    for (var i = 0; i < slides.length; i++) {
+      final slideNum = _trailingNumber(slides[i].name);
+      final xml = utf8.decode(slides[i].content as List<int>, allowMalformed: true);
+      final text = _stripXmlToText(xml.replaceAll(RegExp(r'</a:p>'), '\n').replaceAll(RegExp(r'<a:br\b[^>]*/?>'), '\n'));
+      if (out.isNotEmpty) out.writeln('\n');
+      out.writeln('## Slide $slideNum');
+      out.write(text);
+      final notes = zip.findFile('ppt/notesSlides/notesSlide$slideNum.xml');
+      if (notes != null) {
+        final notesXml = utf8.decode(notes.content as List<int>, allowMalformed: true);
+        final notesText = _stripXmlToText(notesXml.replaceAll(RegExp(r'</a:p>'), '\n'));
+        if (notesText.isNotEmpty) {
+          out.writeln('\n[Speaker notes]\n$notesText');
+        }
+      }
+    }
+    return out.toString().trim();
+  }
+
+  static String extractOdfText(Uint8List bytes) {
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final content = zip.findFile('content.xml');
+    if (content == null) throw const FormatException('Invalid OpenDocument file (missing content.xml).');
+    final xml = utf8.decode(content.content as List<int>, allowMalformed: true);
+    return _stripXmlToText(
+      xml
+          .replaceAll(RegExp(r'<text:tab\b[^>]*/?>'), '\t')
+          .replaceAll(RegExp(r'<text:line-break\b[^>]*/?>'), '\n')
+          .replaceAll(RegExp(r'</table:table-cell>'), ' | ')
+          .replaceAll(RegExp(r'</table:table-row>'), '\n')
+          .replaceAll(RegExp(r'</text:[ph]>'), '\n'),
+    );
+  }
+
+  static String extractEpubText(Uint8List bytes) {
+    final zip = ZipDecoder().decodeBytes(bytes);
+    final htmls = zip.files
+        .where((f) => f.isFile && RegExp(r'\.(xhtml|html|htm)$', caseSensitive: false).hasMatch(f.name))
+        .toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
+    if (htmls.isEmpty) throw const FormatException('Invalid .epub file (no HTML chapters found).');
+    final out = StringBuffer();
+    for (final h in htmls) {
+      final raw = utf8.decode(h.content as List<int>, allowMalformed: true);
+      final cleaned = raw
+          .replaceAll(RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), '')
+          .replaceAll(RegExp(r'</(p|div|h[1-6]|li|tr|br)\b[^>]*>', caseSensitive: false), '\n');
+      final text = _stripXmlToText(cleaned);
+      if (text.isNotEmpty) {
+        if (out.isNotEmpty) out.writeln('\n');
+        out.write(text);
+      }
+    }
+    return out.toString().trim();
+  }
+
+  static String extractRtfText(String rtf) {
+    // Strip RTF destinations, control words, and braces while keeping hex escapes and newlines.
+    var s = rtf.replaceAll(RegExp(r'\{\\\*[^{}]*\}'), '');
+    s = s.replaceAll(RegExp(r'\\(par|line)\b\s?'), '\n');
+    s = s.replaceAll(RegExp(r'\\tab\b\s?'), '\t');
+    s = s.replaceAllMapped(RegExp(r"\\'([0-9a-fA-F]{2})"), (m) => String.fromCharCode(int.parse(m[1]!, radix: 16)));
+    s = s.replaceAll(RegExp(r'\\[a-zA-Z]+-?\d*\s?'), '');
+    s = s.replaceAll(RegExp(r'[{}]'), '');
+    return s.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  }
+
+  static String _stripXmlToText(String xml) {
+    final noTags = xml.replaceAll(RegExp(r'<[^>]+>'), '');
+    final decoded = _unescapeXml(noTags);
+    return decoded
+        .split('\n')
+        .map((l) => l.trimRight())
+        .join('\n')
+        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .trim();
+  }
+
+  static String _unescapeXml(String text) => text
+      .replaceAll('&amp;', '&')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) => String.fromCharCode(int.parse(m[1]!, radix: 16)))
+      .replaceAllMapped(RegExp(r'&#(\d+);'), (m) => String.fromCharCode(int.parse(m[1]!)));
+
+  static int _trailingNumber(String path) =>
+      int.tryParse(RegExp(r'(\d+)(?=\.[^.]+$)').firstMatch(path)?.group(1) ?? '') ?? 0;
+
+  static int _idCounter = 0;
+  static String _newId() => 'att_${DateTime.now().microsecondsSinceEpoch}_${_idCounter++}';
+}
