@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/live_reply.dart';
 import 'package:runmyai/ui/markdown/md_parse.dart';
+import 'package:runmyai/ui/markdown/md_style.dart';
 import 'package:runmyai/ui/markdown/md_view.dart';
 import 'package:runmyai/ui/markdown/reveal_text.dart';
 
@@ -603,5 +604,19 @@ void main() {
         expect(after.last.text.toPlainText().trim(), endsWith(end), reason: start);
       }
     });
+  });
+
+  test('code highlighted once is not highlighted again: the same result, kept for the latest blocks', () {
+    const code = 'def f(x):\n    return x * 2  # double';
+    final first = highlightCode(code, 'python');
+    expect(first.any((p) => p.scope != null), isTrue);
+    expect(identical(highlightCode(code, 'python'), first), isTrue, reason: 'kept');
+    expect(identical(highlightCode(code, 'dart'), first), isFalse, reason: 'another language is another result');
+    for (var i = 0; i < 40; i++) {
+      highlightCode('x = $i', 'python');
+    }
+    final again = highlightCode(code, 'python');
+    expect(identical(again, first), isFalse, reason: 'only the latest are kept');
+    expect([for (final p in again) (p.at, p.length, p.scope)], [for (final p in first) (p.at, p.length, p.scope)]);
   });
 }
