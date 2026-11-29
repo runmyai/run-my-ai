@@ -8,6 +8,11 @@ import 'chart_colors.dart';
 /// The share of its limit from which a value's bar turns amber.
 const nearLimit = 0.9;
 
+/// Whether a value close to its limit is a warning: temperatures, memory and swap. A busy processor or drive, a clock at
+/// its maximum or a card at its power limit is the hardware working at full speed, not a problem.
+bool warnsNearLimit(String id) =>
+    id.endsWith('.temp') || id.endsWith('.vram') || id == 'ram.used' || id == 'ram.swap';
+
 /// A value of the Speed card that is not a series: a finished test's speed, the tokens written so far, the time, how
 /// far the prompt is read ([share] draws its bar).
 class SpeedField {
@@ -156,7 +161,7 @@ class _Field extends StatelessWidget {
       text: text,
       share: share,
       rest: second == null || share == null ? 0 : (second / max!).clamp(0.0, 1.0 - share),
-      warn: share != null && share >= nearLimit,
+      warn: share != null && share >= nearLimit && warnsNearLimit(line.id),
       wide: second != null,
       note: peak == null ? null : 'peak ${n(peak!)}$unit',
     );

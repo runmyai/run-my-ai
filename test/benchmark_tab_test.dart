@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
+import 'package:runmyai/ui/benchmark/metric_cards.dart' show warnsNearLimit;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/benchmark/benchmark.dart';
 import 'package:runmyai/benchmark/hardware.dart';
@@ -1186,5 +1187,13 @@ void _tab() {
     expect(tester.takeException(), isNull);
     expect(find.byKey(const Key('result-prompt-speed')), findsOneWidget);
   });
-}
 
+  test('only temperatures, memory and swap warn near their limit', () {
+    for (final id in ['gpu.0.temp', 'cpu.temp', 'ssd.temp', 'gpu.0.vram', 'ram.used', 'ram.swap']) {
+      expect(warnsNearLimit(id), isTrue, reason: id);
+    }
+    for (final id in ['gpu.0.load', 'gpu.0.clock', 'gpu.0.power', 'cpu.load', 'cpu.mhz', 'cpu.power', 'ssd.read', 'ssd.busy']) {
+      expect(warnsNearLimit(id), isFalse, reason: id);
+    }
+  });
+}
