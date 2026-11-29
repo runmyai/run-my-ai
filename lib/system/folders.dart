@@ -84,6 +84,9 @@ class FolderSet {
     );
   }
 
+  /// Whether folders were saved in [dataDir] already (not the first start).
+  static bool savedIn(Directory dataDir) => File(_join(dataDir.path, 'folders.json')).existsSync();
+
   /// The folders saved in [dataDir] (folders.json), or, the first time, new ones in the main folder chosen for this
   /// computer ([chooseMain], by default [defaultMainFolder]), saved at once so the choice never changes by itself.
   /// Models and saved chat states of an earlier version stay where they are: that models folder is read from, and
@@ -410,20 +413,21 @@ Future<void> moveFolder(
   if (b.startsWith('$a$sep') || a.startsWith('$b$sep')) {
     throw const FolderMoveFailure('The new folder cannot be inside the old one, or the old one inside it.');
   }
-  Directory(b).createSync(recursive: true);
-  if (!Directory(a).existsSync()) return;
+  // (The file work is done off the screen's thread, so the app stays usable and the progress moves, also for a folder
+  // of thousands of files.)
+  await Directory(b).create(recursive: true);
+  if (!await Directory(a).exists()) return;
 
-  final entries = [
-    for (final e in Directory(a).listSync(recursive: true, followLinks: false))
-      if (e is! Directory) e,
-  ];
+  final entries = await Directory(a).list(recursive: true, followLinks: false).where((e) => e is! Directory).toList();
   String target(FileSystemEntity e) => '$b${e.path.substring(a.length)}';
+  final sizes = <FileSystemEntity, int>{};
   for (final e in entries) {
-    if (FileSystemEntity.typeSync(target(e), followLinks: false) != FileSystemEntityType.notFound) {
+    if (await FileSystemEntity.type(target(e), followLinks: false) != FileSystemEntityType.notFound) {
       throw FolderMoveFailure('The new folder already has a file named ${e.path.substring(a.length + 1)}.');
     }
+    sizes[e] = e is File ? await e.length() : 0;
   }
-  int size(FileSystemEntity e) => e is File ? e.lengthSync() : 0;
+  int size(FileSystemEntity e) => sizes[e]!;
   final total = entries.fold<int>(0, (sum, e) => sum + size(e));
   var done = 0;
   progress?.call(0, total);
@@ -433,10 +437,10 @@ Future<void> moveFolder(
   try {
     for (final e in entries) {
       final dest = target(e), bytes = size(e);
-      Directory(File(dest).parent.path).createSync(recursive: true);
+      await Directory(File(dest).parent.path).create(recursive: true);
       if (!copying) {
         try {
-          e.renameSync(dest);
+          await e.rename(dest);
           renamed.add((e.path, dest));
           done += bytes;
           progress?.call(done, total);
@@ -475,7 +479,7 @@ Future<void> moveFolder(
     );
   }
   for (final (src, _) in copied) {
-    _delete(src.path);
+    await _deleteLater(src.path);
   }
   _removeEmpty(Directory(a));
 }
@@ -487,6 +491,17 @@ void _delete(String path) {
     FileSystemEntity.typeSync(path, followLinks: false) == FileSystemEntityType.link
         ? Link(path).deleteSync()
         : File(path).deleteSync();
+  } on FileSystemException {
+    // Already gone.
+  }
+}
+
+/// [_delete] off the screen's thread.
+Future<void> _deleteLater(String path) async {
+  try {
+    await FileSystemEntity.type(path, followLinks: false) == FileSystemEntityType.link
+        ? await Link(path).delete()
+        : await File(path).delete();
   } on FileSystemException {
     // Already gone.
   }

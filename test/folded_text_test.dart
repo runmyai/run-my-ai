@@ -9,7 +9,7 @@ void main() {
   const style = TextStyle(fontSize: 15, height: 1.6);
   const line = 24.0;
 
-  Future<void> show(WidgetTester tester, String text, {required bool open}) => tester.pumpWidget(
+  Future<void> show(WidgetTester tester, String text, {required bool open, double width = 400}) => tester.pumpWidget(
     MaterialApp(
       theme: buildTheme(Brightness.light),
       home: Scaffold(
@@ -17,7 +17,7 @@ void main() {
           child: Align(
             alignment: Alignment.topLeft,
             child: SizedBox(
-              width: 400,
+              width: width,
               child: FoldedText(
                 key: const Key('folded'),
                 text: SelectableText(text, style: style),
@@ -62,5 +62,25 @@ void main() {
     await show(tester, long, open: false);
     await tester.pumpAndSettle();
     expect(textShown(tester), closeTo(8 * line, 0.5), reason: 'folded again');
+  });
+
+  testWidgets('built again with the same text it stays as it was; a new text or width is measured again', (tester) async {
+    await show(tester, long, open: false);
+    for (var i = 0; i < 5; i++) {
+      await show(tester, long, open: false);
+    }
+    expect(find.byKey(const Key('arrow')), findsOneWidget);
+    expect(textShown(tester), closeTo(8 * line, 0.5));
+
+    // A short text in the same place: shown in full, no arrow.
+    await show(tester, 'Short now.', open: false);
+    expect(find.byKey(const Key('arrow')), findsNothing);
+
+    // A text that fits 8 lines at one width but not at a narrower one.
+    final medium = List.filled(10, 'ten chars.').join(' ');
+    await show(tester, medium, open: false);
+    expect(find.byKey(const Key('arrow')), findsNothing);
+    await show(tester, medium, open: false, width: 120);
+    expect(find.byKey(const Key('arrow')), findsOneWidget, reason: 'measured again for the new width');
   });
 }

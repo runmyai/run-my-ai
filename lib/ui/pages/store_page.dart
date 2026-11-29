@@ -159,6 +159,8 @@ class _FileRow extends ConsumerWidget {
     final c = context.colors;
     final downloaded = ref.watch(libraryProvider.select((l) => l.downloaded.contains(file.id)));
     final status = ref.watch(libraryProvider.select((l) => l.downloads[file.id]));
+    final removing = ref.watch(libraryProvider.select((l) => l.removing.contains(file.id)));
+    final removeFailed = ref.watch(libraryProvider.select((l) => l.removeFailed[file.id]));
     final folders = ref.watch(foldersProvider);
     final notifier = ref.read(libraryProvider.notifier);
     // Delete only removes what is in the models folder; a model read from another folder stays the user's.
@@ -176,7 +178,11 @@ class _FileRow extends ConsumerWidget {
     final tuning = downloaded && (tune.now || tune.waiting);
 
     final List<Widget> actions;
-    if (tuning) {
+    if (removing) {
+      actions = [
+        Text('Removing...', key: Key('removing-${file.id}'), style: TextStyle(fontSize: 13, color: c.textMuted)),
+      ];
+    } else if (tuning) {
       actions = const [];
     } else if (downloaded) {
       actions = [
@@ -271,7 +277,15 @@ class _FileRow extends ConsumerWidget {
               style: TextStyle(fontSize: 12, color: c.danger),
             ),
           ],
-          if (status != null && !downloaded) ...[
+          if (removeFailed != null && downloaded) ...[
+            const SizedBox(height: 4),
+            Text(
+              'Could not delete it: $removeFailed',
+              key: Key('remove-failed-${file.id}'),
+              style: TextStyle(fontSize: 12, color: c.danger),
+            ),
+          ],
+          if (status != null && !downloaded && !removing) ...[
             const SizedBox(height: 8),
             if (status.phase != DownloadPhase.failed && status.phase != DownloadPhase.queued)
               LinearProgressIndicator(

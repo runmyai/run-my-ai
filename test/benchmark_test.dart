@@ -201,6 +201,40 @@ class _BusyEraseBackend extends _Backend {
   }
 }
 
+/// An engine whose process, once it ran, takes its time to end after a stop (as a busy one does), until [release].
+class _SlowStopBackend extends _Backend {
+  final _ended = Completer<void>();
+  var _running = false;
+  void release() => _ended.complete();
+
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    _running = true;
+    await super.startEngine(file, run, restart: restart);
+  }
+
+  @override
+  Future<void> stopEngine() async {
+    calls.add('stop');
+    final wasRunning = _running;
+    _running = false;
+    if (wasRunning) await _ended.future;
+  }
+}
+
+/// An engine whose first stop (the one a run asks for before it loads) takes until [release].
+class _SlowFirstStopBackend extends _Backend {
+  final _first = Completer<void>();
+  var _stops = 0;
+  void release() => _first.complete();
+
+  @override
+  Future<void> stopEngine() async {
+    calls.add('stop');
+    if (++_stops == 1) await _first.future;
+  }
+}
+
 /// An engine whose [holdAt]-th reply never ends by itself; the ones before it do.
 class _HoldAtBackend extends _Backend {
   _HoldAtBackend(this.holdAt);
@@ -700,6 +734,49 @@ void main() {
       await run.timeout(const Duration(seconds: 2));
       expect(container.read(benchmarkProvider).running, isFalse);
       expect(busy.calls.sublist(busy.calls.length - 2), ['stop', 'erase'], reason: 'the engine stops first, then the files go');
+    });
+
+    test('Stop puts the page back at once while the engine still ends; a run started right after is left alone', () async {
+      final slow = _SlowStopBackend();
+      await open(slow);
+      final notifier = container.read(benchmarkProvider.notifier);
+      slow.hold = true;
+      final first = notifier.start(_file, 'M', 4096);
+      while (container.read(benchmarkProvider).phase != BenchmarkPhase.warmingUp) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      notifier.stop();
+      var state = container.read(benchmarkProvider);
+      expect((state.running, state.note), (false, 'Stopped. Nothing was saved.'), reason: 'at once, not after the engine ended');
+      final stopsAfterStop = slow.calls.where((c) => c == 'stop').length;
+
+      // A new run right away: the first run's tidy-up must neither stop its engine nor reset its page.
+      slow.hold = false;
+      final second = notifier.start(_file, 'M', 4096);
+      slow.release();
+      await first;
+      await second;
+      state = container.read(benchmarkProvider);
+      expect(state.result, isNotNull, reason: 'the second run finished and was kept');
+      expect(await store.benchmarks(), hasLength(1));
+      // The second run's own stops (before it loads, at its end): the first run's tidy-up added none.
+      expect(slow.calls.where((c) => c == 'stop').length, stopsAfterStop + 2);
+    });
+
+    test('Stop before the model loads: no model is loaded', () async {
+      final slow = _SlowFirstStopBackend();
+      await open(slow);
+      final notifier = container.read(benchmarkProvider.notifier);
+      final run = notifier.start(_file, 'M', 4096);
+      while (slow.calls.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      notifier.stop();
+      expect(container.read(benchmarkProvider).running, isFalse);
+      slow.release();
+      await run;
+      expect(slow.calls.where((c) => c.startsWith('start')), isEmpty);
+      expect(await store.benchmarks(), isEmpty);
     });
 
     test('every message is a turn with its own numbers: the warm-ups marked, the measured one last, kept with the result', () async {

@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/thinking.dart';
@@ -50,6 +52,9 @@ class _ThinkingBlockState extends ConsumerState<ThinkingBlock> with TickerProvid
   static const _followWithin = 24.0;
 
   final _scroll = ScrollController();
+
+  /// Copies the thought's groups of lines with the line break between them, as one text would.
+  final _lines = _LinesDelegate();
   late final _openness = AnimationController(vsync: this, duration: _motion, value: _isOpen ? 1 : 0);
   late final _shimmer = AnimationController(vsync: this, duration: const Duration(milliseconds: 1600));
   Timer? _tick;
@@ -103,6 +108,7 @@ class _ThinkingBlockState extends ConsumerState<ThinkingBlock> with TickerProvid
     _shimmer.dispose();
     _openness.dispose();
     _scroll.dispose();
+    _lines.dispose();
     super.dispose();
   }
 
@@ -292,9 +298,18 @@ class _ThinkingBlockState extends ConsumerState<ThinkingBlock> with TickerProvid
                         child: child,
                       );
                     },
+                    // In groups of lines: while the thought grows, only its last group is laid out again.
                     child: SingleChildScrollView(
                       controller: _scroll,
-                      child: SelectableText(widget.text, style: style),
+                      child: SelectionArea(
+                        child: SelectionContainer(
+                          delegate: _lines,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [for (final group in thoughtGroups(widget.text)) Text(group, style: style)],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -314,6 +329,32 @@ class _ThinkingBlockState extends ConsumerState<ThinkingBlock> with TickerProvid
         ],
       ),
     );
+  }
+}
+
+/// [text] in groups of [thoughtGroupLines] lines (the last group what is left), each without the line break after it:
+/// joined with line breaks they are [text].
+List<String> thoughtGroups(String text) {
+  final lines = text.split('\n');
+  return [
+    for (var g = 0; g < lines.length; g += thoughtGroupLines)
+      lines.sublist(g, min(g + thoughtGroupLines, lines.length)).join('\n'),
+  ];
+}
+
+/// How many lines of a thought are laid out together.
+const thoughtGroupLines = 8;
+
+/// Joins the selected parts of the thought's groups with the line break that separates them in the thought (Flutter
+/// joins separate texts with nothing).
+class _LinesDelegate extends StaticSelectionContainerDelegate {
+  @override
+  SelectedContent? getSelectedContent() {
+    final parts = [
+      for (final selectable in selectables)
+        if (selectable.getSelectedContent() case final SelectedContent part) part.plainText,
+    ];
+    return parts.isEmpty ? null : SelectedContent(plainText: parts.join('\n'));
   }
 }
 

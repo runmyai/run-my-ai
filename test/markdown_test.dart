@@ -7,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/live_reply.dart';
 import 'package:runmyai/ui/markdown/md_parse.dart';
+import 'package:runmyai/ui/markdown/md_style.dart';
 import 'package:runmyai/ui/markdown/md_view.dart';
+import 'package:runmyai/ui/markdown/reveal_text.dart';
 
 const _style = TextStyle(fontSize: 15, height: 1.6);
 
@@ -578,5 +580,43 @@ void main() {
       // The end of a long reply costs about what its start did: what is finished is not built again.
       expect(late, lessThan(early * 2 + 1));
     });
+
+    testWidgets('a list or a table being written keeps its finished items and rows: only the last one is built again', (
+      tester,
+    ) async {
+      // (the text, what comes next, how many pieces of text the last item or row has, what its last one ends with)
+      for (final (start, next, last, end) in [
+        ('- first item\n- second item\n  goes on\n- third', ' item grows', 1, 'grows'),
+        ('1. one\n2. two\n3. thr', 'ee and more', 1, 'more'),
+        ('| a | b |\n|---|---|\n| one | 1 |\n| two | 2 |\n| thr', 'ee | 3 |', 2, '3'),
+      ]) {
+        await tester.pumpWidget(reply(start, live: true));
+        await tester.pump(const Duration(seconds: 1));
+        final before = tester.widgetList<RevealText>(find.byType(RevealText)).toList();
+        await tester.pumpWidget(reply(start + next, live: true));
+        await tester.pump(const Duration(seconds: 1));
+        final after = tester.widgetList<RevealText>(find.byType(RevealText)).toList();
+        expect(after.length, before.length, reason: start);
+        for (var i = 0; i < before.length - last; i++) {
+          expect(identical(before[i], after[i]), isTrue, reason: '$start: piece $i is kept');
+        }
+        expect(identical(before.last, after.last), isFalse, reason: '$start: the last item is built again');
+        expect(after.last.text.toPlainText().trim(), endsWith(end), reason: start);
+      }
+    });
+  });
+
+  test('code highlighted once is not highlighted again: the same result, kept for the latest blocks', () {
+    const code = 'def f(x):\n    return x * 2  # double';
+    final first = highlightCode(code, 'python');
+    expect(first.any((p) => p.scope != null), isTrue);
+    expect(identical(highlightCode(code, 'python'), first), isTrue, reason: 'kept');
+    expect(identical(highlightCode(code, 'dart'), first), isFalse, reason: 'another language is another result');
+    for (var i = 0; i < 40; i++) {
+      highlightCode('x = $i', 'python');
+    }
+    final again = highlightCode(code, 'python');
+    expect(identical(again, first), isFalse, reason: 'only the latest are kept');
+    expect([for (final p in again) (p.at, p.length, p.scope)], [for (final p in first) (p.at, p.length, p.scope)]);
   });
 }

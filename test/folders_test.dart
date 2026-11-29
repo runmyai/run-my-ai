@@ -1,5 +1,6 @@
 // The app's folders: the drive the main folder goes on, the saved folders, and moving a folder.
 // Run: flutter test test/folders_test.dart
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -171,7 +172,9 @@ void main() {
     test('chosen once and saved; models and states of an earlier version stay in use', () {
       Directory('${data.path}/models').createSync();
       Directory('${data.path}/states').createSync();
+      expect(FolderSet.savedIn(data), isFalse, reason: 'the first start');
       final first = FolderSet.load(data, chooseMain: () => '/drive/Run My AI');
+      expect(FolderSet.savedIn(data), isTrue);
       expect(first.main, '/drive/Run My AI');
       expect(first.models, '/drive/Run My AI/models');
       expect(first.chats, '/drive/Run My AI/chats');
@@ -235,6 +238,26 @@ void main() {
       expect(Link('${root.path}/new/link').targetSync(), 'a.gguf');
       expect(Directory('${root.path}/old').existsSync(), isFalse);
       expect(seen.last, 1001);
+    });
+
+    test('a folder of many files moves without holding the app: other work gets its turns meanwhile', () async {
+      for (var i = 0; i < 300; i++) {
+        File('${root.path}/old/chat-$i.json')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{}');
+      }
+      var turns = 0, moving = true;
+      void turn() {
+        if (!moving) return;
+        turns++;
+        Timer.run(turn);
+      }
+
+      Timer.run(turn);
+      await moveFolder('${root.path}/old', '${root.path}/new');
+      moving = false;
+      expect(Directory('${root.path}/new').listSync(), hasLength(300));
+      expect(turns, greaterThan(10), reason: 'the move gave the app its turns as it went');
     });
 
     test('a name already in the new folder stops the move before anything moves', () async {

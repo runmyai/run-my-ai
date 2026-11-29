@@ -6,7 +6,7 @@ import 'clicky.dart';
 
 /// A sent message's text: longer than [lines] lines, it shows only its first [lines] (the last one fading out),
 /// with an arrow under it that opens it to its full length (growing downwards) and folds it again.
-class FoldedText extends StatelessWidget {
+class FoldedText extends StatefulWidget {
   const FoldedText({
     super.key,
     required this.text,
@@ -33,18 +33,39 @@ class FoldedText extends StatelessWidget {
   static const _cursorRoom = 3.0;
 
   @override
+  State<FoldedText> createState() => _FoldedTextState();
+}
+
+class _FoldedTextState extends State<FoldedText> {
+  /// What the text was last measured for, and what it measured: whether it is longer than [FoldedText.lines] lines, the
+  /// height of those lines and of one line. (The page is built again with every piece of a reply; a long message is
+  /// measured again only when its text, width, style, size or direction changes.)
+  Object? _measuredFor;
+  ({bool long, double folded, double line})? _measured;
+
+  ({bool long, double folded, double line}) _measure(BuildContext context, double width) {
+    final style = DefaultTextStyle.of(context).style.merge(widget.style);
+    final direction = Directionality.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final key = (widget.plain, style, width, direction, scaler);
+    if (key == _measuredFor) return _measured!;
+    final painter = TextPainter(
+      text: TextSpan(text: widget.plain, style: style),
+      maxLines: FoldedText.lines,
+      textDirection: direction,
+      textScaler: scaler,
+    )..layout(maxWidth: width - FoldedText._cursorRoom);
+    final measured = (long: painter.didExceedMaxLines, folded: painter.height, line: painter.preferredLineHeight);
+    painter.dispose();
+    _measuredFor = key;
+    return _measured = measured;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final text = widget.text, open = widget.open;
     return LayoutBuilder(builder: (context, box) {
-      final painter = TextPainter(
-        text: TextSpan(text: plain, style: DefaultTextStyle.of(context).style.merge(style)),
-        maxLines: lines,
-        textDirection: Directionality.of(context),
-        textScaler: MediaQuery.textScalerOf(context),
-      )..layout(maxWidth: box.maxWidth - _cursorRoom);
-      final long = painter.didExceedMaxLines;
-      final folded = painter.height;
-      final line = painter.preferredLineHeight;
-      painter.dispose();
+      final (:long, :folded, :line) = _measure(context, box.maxWidth);
       if (!long) return text;
       final c = context.colors;
       return Column(
@@ -82,10 +103,10 @@ class FoldedText extends StatelessWidget {
             waitDuration: const Duration(milliseconds: 400),
             excludeFromSemantics: true,
             child: Clicky(
-              key: arrowKey,
+              key: widget.arrowKey,
               radius: 13,
               label: open ? 'Show less' : 'Show more',
-              onTap: onToggle,
+              onTap: widget.onToggle,
               child: SizedBox(
                 width: 26,
                 height: 26,
