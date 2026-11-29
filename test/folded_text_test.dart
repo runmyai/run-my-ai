@@ -77,10 +77,10 @@ void main() {
     expect(find.byKey(const Key('arrow')), findsNothing);
 
     // A text that fits 8 lines at one width but not at a narrower one.
-    final medium = List.filled(7, 'Seven lines at 400 pixels wide, more when narrower.').join(' ');
+    final medium = List.filled(10, 'ten chars.').join(' ');
     await show(tester, medium, open: false);
     expect(find.byKey(const Key('arrow')), findsNothing);
-    await show(tester, medium, open: false, width: 160);
+    await show(tester, medium, open: false, width: 120);
     expect(find.byKey(const Key('arrow')), findsOneWidget, reason: 'measured again for the new width');
   });
 }
