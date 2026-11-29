@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -384,9 +385,11 @@ Future<void> moveFolder(
   Future<int?> Function(String path) free = freeBytes,
 }) async {
   final a = Directory(from).absolute.path, b = Directory(to).absolute.path;
-  if (a == b) return;
+  // (On Windows `D:\AI` and `d:/ai` name the same folder: compared case-blind, with one kind of separator)
+  final ka = _pathKey(a), kb = _pathKey(b);
+  if (ka == kb) return;
   final sep = Platform.pathSeparator;
-  if (b.startsWith('$a$sep') || a.startsWith('$b$sep')) {
+  if (kb.startsWith('$ka$sep') || ka.startsWith('$kb$sep')) {
     throw const FolderMoveFailure('The new folder cannot be inside the old one, or the old one inside it.');
   }
   // (The file work is done off the screen's thread, so the app stays usable and the progress moves, also for a folder
@@ -421,9 +424,12 @@ Future<void> moveFolder(
           done += bytes;
           progress?.call(done, total);
           continue;
-        } on FileSystemException {
+        } on FileSystemException catch (failure) {
           // Another drive (or the first file could not be renamed): copied instead, after a space check.
           if (renamed.isNotEmpty) rethrow;
+          // On Windows only "another drive" (ERROR_NOT_SAME_DEVICE) means that: a file held open elsewhere (Explorer's
+          // preview, a virus scanner) turned a move on one drive into a full copy, the originals left behind
+          if (Platform.isWindows && failure.osError?.errorCode != _errorNotSameDevice) rethrow;
           copying = true;
           final room = await free(b);
           if (room != null && room < total + spareBytes) {
@@ -491,6 +497,18 @@ Future<void> _copy(FileSystemEntity e, String dest, void Function(int copiedByte
     return;
   }
   final tmp = File('$dest.moving');
+  if (Platform.isWindows) {
+    // Windows' file copy sets the new file to its full length first, so its length says nothing about the progress
+    // (the bar went to the end at once and stood there for minutes on a large model): copied here, counting bytes
+    try {
+      await _copyCounting(e as File, tmp, copiedBytes);
+      tmp.renameSync(dest);
+    } on Exception {
+      _delete(tmp.path);
+      rethrow;
+    }
+    return;
+  }
   // File.copy keeps the file's permissions (the engine's programs stay runnable); its progress is read on the side.
   final watch = Timer.periodic(const Duration(milliseconds: 300), (_) {
     try {
@@ -509,6 +527,39 @@ Future<void> _copy(FileSystemEntity e, String dest, void Function(int copiedByte
     watch.cancel();
   }
 }
+
+/// Copies [src] to [dst] in chunks, telling [copiedBytes] how far it got at most every 300 ms, and keeps the file's
+/// time (the saved hashes of the model files go by it: a new time would make the app read a whole model again).
+Future<void> _copyCounting(File src, File dst, void Function(int copiedBytes) copiedBytes) async {
+  // 8 MB at a time: a file stream's 64 KB chunks copied at 0.5 GB/s between two NVMe drives
+  final buf = Uint8List(8 << 20);
+  final told = Stopwatch()..start();
+  final input = await src.open();
+  try {
+    final output = await dst.open(mode: FileMode.write);
+    try {
+      var n = 0;
+      for (var got = await input.readInto(buf); got > 0; got = await input.readInto(buf)) {
+        await output.writeFrom(buf, 0, got);
+        n += got;
+        if (told.elapsedMilliseconds >= 300) {
+          told.reset();
+          copiedBytes(n);
+        }
+      }
+    } finally {
+      await output.close();
+    }
+  } finally {
+    await input.close();
+  }
+  await dst.setLastModified(await src.lastModified());
+}
+
+const _errorNotSameDevice = 17;
+
+/// A path as compared: on Windows case-blind and with backslashes only (one folder, however it is written).
+String _pathKey(String path) => Platform.isWindows ? path.replaceAll('/', r'\').toLowerCase() : path;
 
 /// Removes [dir] and the folders in it once they are empty; a folder with anything left in it stays.
 void _removeEmpty(Directory dir) {
