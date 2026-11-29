@@ -204,8 +204,9 @@ String? discoverMmprojPath(String modelPath, {List<String>? directoryFiles}) {
 }
 
 /// Appends `--mmproj <mmprojPath>` (if found and not already in [args]) and ensures `-ub` / `--ubatch-size` is at
-/// least `min(4096, contextLength)` when multimodal vision is active so Qwen-VL / non-causal vision encoders are not
-/// silently clamped down to the 512-token default ubatch.
+/// least `min(2048, contextLength)` when multimodal vision is active so non-causal vision encoders are not silently
+/// clamped down to the 512-token default ubatch (causal Qwen-VL models still get their full 4096 vision tokens without
+/// paying the extra 4096-ubatch compute buffer cost on low-VRAM GPUs).
 List<String> withVisionArgs(
   List<String> args,
   String modelPath, {
@@ -225,7 +226,7 @@ List<String> withVisionArgs(
     }
   }
   if (hasMmproj && !hasFlag(const ['-ub', '--ubatch-size'])) {
-    final ub = min(4096, max(512, contextLength));
+    final ub = min(2048, max(512, contextLength));
     out.addAll(['-ub', '$ub']);
   }
   return out;

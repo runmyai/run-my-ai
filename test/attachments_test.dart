@@ -273,7 +273,7 @@ void main() {
         mmprojPath: '/models/mmproj-BF16.gguf',
       );
       expect(args, containsAllInOrder(['--mmproj', '/models/mmproj-BF16.gguf']));
-      expect(args, containsAllInOrder(['-ub', '4096']));
+      expect(args, containsAllInOrder(['-ub', '2048']));
     });
 
     test('ChatDb persists and reloads attachments cleanly across SQLite and JSON chat files', () {
