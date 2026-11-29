@@ -80,6 +80,9 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
   /// The line shown; 0: none yet.
   int _at = 0;
 
+  /// No line has been picked since the strip came on screen.
+  var _starting = true;
+
   /// The last time the model was used (a reply, a benchmark, hosting), or this line strip came on screen.
   DateTime _used = DateTime.now();
   bool _busy = false;
@@ -87,6 +90,7 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
   @override
   void initState() {
     super.initState();
+    // (The line shown last, so the first one now is the next of the round, not that one again.)
     _at = ref.read(chatLinesProvider).at;
     final backend = ref.read(backendProvider);
     _control = backend is EngineControl ? backend as EngineControl : null;
@@ -199,7 +203,8 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
       if (_allowed().contains(n)) setState(() => _at = n);
     });
     final allowed = _allowed();
-    if (!allowed.contains(_at)) _at = _next(allowed);
+    if (_starting || !allowed.contains(_at)) _at = _next(allowed);
+    _starting = false;
     if (_at != 0) {
       final n = _at, round = _round;
       WidgetsBinding.instance.addPostFrameCallback((_) {
