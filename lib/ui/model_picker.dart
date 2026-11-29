@@ -82,7 +82,7 @@ class ModelPicker extends ConsumerWidget {
 }
 
 /// Unloads the model while one is loaded, giving back its memory; the next message loads it again. Not there while nothing
-/// is loaded; greyed while a reply is being written, a model is hosted or a benchmark runs (they use the engine).
+/// is loaded, a model is hosted or a benchmark runs (their own Stop unloads it); greyed while a reply is being written.
 class UnloadButton extends ConsumerWidget {
   const UnloadButton({super.key});
 
@@ -91,9 +91,10 @@ class UnloadButton extends ConsumerWidget {
     final backend = ref.watch(backendProvider);
     if (backend is! EngineControl) return const SizedBox.shrink();
     final control = backend as EngineControl;
-    final busy = ref.watch(chatsProvider.select((s) => s.replyingId != null)) ||
-        ref.watch(serveProvider.select((s) => s.busy)) ||
-        ref.watch(benchmarkProvider.select((s) => s.running));
+    if (ref.watch(serveProvider.select((s) => s.busy)) || ref.watch(benchmarkProvider.select((s) => s.running))) {
+      return const SizedBox.shrink();
+    }
+    final replying = ref.watch(chatsProvider.select((s) => s.replyingId != null));
     return ValueListenableBuilder<EngineState>(
       valueListenable: control.engineState,
       builder: (context, engine, _) => engine.phase != EnginePhase.ready
@@ -103,10 +104,10 @@ class UnloadButton extends ConsumerWidget {
               child: AppIconButton(
                 key: const Key('unload-model'),
                 icon: Icons.eject_outlined,
-                tooltip: 'Unload the model',
+                tooltip: replying ? 'The model is replying. Stop the reply first.' : 'Unload the model',
                 size: 30,
                 iconSize: 17,
-                onTap: busy ? null : control.stopEngine,
+                onTap: replying ? null : control.stopEngine,
               ),
             ),
     );

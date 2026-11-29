@@ -1,20 +1,24 @@
 // The Unload button beside the model at the top of the chat (lib/ui/model_picker.dart): there only while a model is
-// loaded, greyed while a reply is being written, and a click stops the engine (the next message loads the model again).
-// No engine runs.
+// loaded and neither hosted nor benchmarked, greyed while a reply is being written, with the hand whenever it can be
+// clicked, and a click stops the engine (the next message loads the model again). No engine runs.
 // Run: flutter test test/unload_test.dart
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/state/serve.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/model_picker.dart';
@@ -89,7 +93,7 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
-  testWidgets('there only while a model is loaded; greyed while a reply is written; a click unloads it', (tester) async {
+  testWidgets('there only while a model is loaded and not hosted or benchmarked; greyed while a reply is written; a click unloads it', (tester) async {
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
@@ -108,15 +112,46 @@ void main() {
     expect(button, findsOneWidget);
     expect(tester.widget<AppIconButton>(button).tooltip, 'Unload the model');
 
+    // The pointer rests on it: the hand whenever it can be clicked, also again once it can be after a reply.
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: tester.getCenter(button));
+    await tester.pump();
+    MouseCursor cursor() => RendererBinding.instance.mouseTracker.debugDeviceActiveCursor(1)!;
+    expect(cursor(), SystemMouseCursors.click);
+
     final chats = container.read(chatsProvider.notifier);
     // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
     chats.state = chats.state.copyWith(replyingId: () => 'c1');
     await tester.pump();
     expect(tester.widget<AppIconButton>(button).onTap, isNull, reason: 'a reply is being written');
+    expect(tester.widget<AppIconButton>(button).tooltip, 'The model is replying. Stop the reply first.');
+    expect(cursor(), SystemMouseCursors.basic);
 
     // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
     chats.state = chats.state.copyWith(replyingId: () => null);
     await tester.pump();
+    expect(cursor(), SystemMouseCursors.click);
+
+    // Hosted, or benchmarked: not there (their own Stop unloads the model).
+    final serve = container.read(serveProvider.notifier);
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    serve.state = serve.state.copyWith(phase: ServePhase.hosting);
+    await tester.pump();
+    expect(button, findsNothing, reason: 'hosted');
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    serve.state = serve.state.copyWith(phase: ServePhase.idle);
+    final bench = container.read(benchmarkProvider.notifier);
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    bench.state = bench.state.copyWith(phase: BenchmarkPhase.measuring);
+    await tester.pump();
+    expect(button, findsNothing, reason: 'a benchmark runs');
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    bench.state = bench.state.copyWith(phase: BenchmarkPhase.idle);
+    await tester.pump();
+    expect(button, findsOneWidget);
+    expect(cursor(), SystemMouseCursors.click, reason: 'back under the pointer');
+
     await tester.tap(button);
     await tester.pump();
     expect(backend.stops, 1);
