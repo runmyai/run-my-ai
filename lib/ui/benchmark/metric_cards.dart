@@ -13,15 +13,13 @@ const nearLimit = 0.9;
 bool warnsNearLimit(String id) =>
     id.endsWith('.temp') || id.endsWith('.vram') || id == 'ram.used' || id == 'ram.swap';
 
-/// A value of the Speed card that is not a series: a finished test's speed, the tokens written so far, the time, how
-/// far the prompt is read ([share] draws its bar).
+/// A value of the Speed card that is not a series: a finished test's speed.
 class SpeedField {
-  const SpeedField(this.id, this.label, this.text, {this.share, this.note});
+  const SpeedField(this.id, this.label, this.text, {this.note});
 
   final String id;
   final String label;
   final String text;
-  final double? share;
 
   /// A smaller line under the value (a finished test's time).
   final String? note;
@@ -118,7 +116,7 @@ class _MetricCard extends StatelessWidget {
               runSpacing: 12,
               children: [
                 for (final line in lines) _Field(line: line, series: series, index: index, peak: peaks?.at(line.id, index)),
-                for (final f in extra) Meter(id: f.id, label: f.label, text: f.text, share: f.share, note: f.note),
+                for (final f in extra) Meter(id: f.id, label: f.label, text: f.text, note: f.note),
               ],
             ),
           ],

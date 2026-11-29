@@ -999,7 +999,7 @@ void _tab() {
     await tester.pump();
     expect(title(), 'Warm-up 2 of 2');
 
-    // A test reading its prompt, from an engine that does not say how far: no speed, its time so far.
+    // A test reading its prompt, from an engine that does not say how far in layers: no speed, no time, no bar.
     final reading = _series(60)..add(60.5, {'speed.prompt': 420});
     fake.put(
       BenchmarkState(
@@ -1018,21 +1018,21 @@ void _tab() {
     expect(find.text('Reading the prompt: 1000 of ${formatNumber(25000, 0)} tokens…'), findsOneWidget);
     expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing, reason: 'no live prompt speed');
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
-    expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing, reason: 'no bar without the engine\'s layer count');
-    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('12.5 s'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.time'))), findsNothing);
     expect(inSpeed(find.text('warming up')), findsNothing);
 
-    // Writing its reply: the reply's speed, the tokens written so far and the time.
+    // Writing its reply: the reply's speed only (the tokens written are in the heading).
     fake.put(
       BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12, turnStartSeconds: 10.0),
     );
     await tester.pump();
     expect(find.text('Writing the reply: 12 tokens…'), findsOneWidget);
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsOneWidget);
-    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.written')), matching: find.text('12'))), findsOneWidget);
-    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('50.0 s'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.written'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.time'))), findsNothing);
 
-    // The next test reads its prompt layer by layer: a bar of the layers done, and the finished test's speed stays.
+    // The next test reads its prompt layer by layer: how far, beside the heading's words; the finished test's speed stays.
     fake.put(
       BenchmarkState(
         phase: BenchmarkPhase.measuring,
@@ -1049,15 +1049,14 @@ void _tab() {
     );
     await tester.pump();
     expect(title(), 'Prompt 25k (2 of 2)');
-    expect(find.text('Reading the prompt…'), findsOneWidget, reason: 'the token count only moves at the end of such a pass');
-    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.pass')), matching: find.text('38 %'))), findsOneWidget);
-    expect(inSpeed(find.byKey(const Key('bar-speed.pass'))), findsOneWidget);
-    expect(find.byKey(const Key('near-speed.pass')), findsNothing, reason: 'progress is not a limit');
+    expect(find.text('Reading the prompt… 38 %'), findsOneWidget, reason: 'in layers: the token count only moves at the end of such a pass');
+    expect(find.byKey(const Key('meter-speed.pass')), findsNothing);
+    expect(find.byKey(const Key('bar-speed.pass')), findsNothing);
     final done = find.byKey(const Key('meter-done-reply'));
     expect(find.descendant(of: done, matching: find.text('REPLY SPEED')), findsOneWidget);
     expect(find.descendant(of: done, matching: find.text('40.0 tokens/s')), findsOneWidget);
     expect(find.descendant(of: done, matching: find.text('10.0 s')), findsOneWidget, reason: 'the finished test\'s time');
-    expect(inSpeed(find.descendant(of: find.byKey(const Key('meter-speed.time')), matching: find.text('1 min 00 s'))), findsOneWidget);
+    expect(find.byKey(const Key('meter-speed.time')), findsNothing);
     expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
     expect(tester.takeException(), isNull);
   });

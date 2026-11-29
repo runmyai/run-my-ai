@@ -520,13 +520,10 @@ class _LivePanel extends StatelessWidget {
     };
   }
 
-  /// The Speed card's fields besides the reply speed: each finished test's speed and time, then the test going on's
-  /// tokens written (or, while it reads its prompt layer by layer, how far it is) and its time so far.
+  /// The Speed card's fields besides the reply speed: each finished test's speed and time.
   static List<SpeedField> _speedFields(BenchmarkState state) {
     if (state.phase != BenchmarkPhase.measuring) return const [];
     final measured = [for (final t in state.turns) if (!t.warmup) t];
-    final start = state.turnStartSeconds;
-    final pass = state.promptPass;
     return [
       for (var i = 0; i < state.testIndex && i < measured.length && i < state.tests.length; i++)
         SpeedField(
@@ -537,12 +534,6 @@ class _LivePanel extends StatelessWidget {
               : '${formatNumber(measured[i].promptTokensPerSecond, 0)} tokens/s',
           note: _duration(measured[i].totalMillis / 1000),
         ),
-      if (state.replyTokens > 0)
-        SpeedField('speed.written', 'Tokens written', '${state.replyTokens}')
-      else if (pass != null)
-        SpeedField('speed.pass', 'Reading the prompt', '${100 * pass.$1 ~/ pass.$2} %', share: pass.$1 / pass.$2),
-      if (start != null && state.live != null)
-        SpeedField('speed.time', 'Time', _duration((state.live!.end - start).clamp(0, double.infinity).toDouble())),
     ];
   }
 
@@ -554,8 +545,10 @@ class _LivePanel extends StatelessWidget {
   static String? _liveLine(BenchmarkState state) {
     if (state.phase != BenchmarkPhase.measuring) return null;
     if (state.replyTokens > 0) return 'Writing the reply: ${state.replyTokens} tokens…';
-    // (A prompt read layer by layer has its progress in the Speed card; the token count only moves at its end.)
-    final p = state.promptPass != null ? null : state.promptProgress;
+    // (A prompt read layer by layer says how far it is in layers; its token count only moves at its end.)
+    final pass = state.promptPass;
+    if (pass != null) return 'Reading the prompt… ${100 * pass.$1 ~/ pass.$2} %';
+    final p = state.promptProgress;
     return p == null
         ? 'Reading the prompt…'
         : 'Reading the prompt: ${formatNumber(p.$1.toDouble(), 0)} of ${formatNumber(p.$2.toDouble(), 0)} tokens…';
