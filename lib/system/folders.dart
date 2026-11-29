@@ -84,6 +84,9 @@ class FolderSet {
     );
   }
 
+  /// Whether folders were saved in [dataDir] already (not the first start).
+  static bool savedIn(Directory dataDir) => File(_join(dataDir.path, 'folders.json')).existsSync();
+
   /// The folders saved in [dataDir] (folders.json), or, the first time, new ones in the main folder chosen for this
   /// computer ([chooseMain], by default [defaultMainFolder]), saved at once so the choice never changes by itself.
   /// Models and saved chat states of an earlier version stay where they are: that models folder is read from, and

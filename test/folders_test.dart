@@ -172,7 +172,9 @@ void main() {
     test('chosen once and saved; models and states of an earlier version stay in use', () {
       Directory('${data.path}/models').createSync();
       Directory('${data.path}/states').createSync();
+      expect(FolderSet.savedIn(data), isFalse, reason: 'the first start');
       final first = FolderSet.load(data, chooseMain: () => '/drive/Run My AI');
+      expect(FolderSet.savedIn(data), isTrue);
       expect(first.main, '/drive/Run My AI');
       expect(first.models, '/drive/Run My AI/models');
       expect(first.chats, '/drive/Run My AI/chats');
