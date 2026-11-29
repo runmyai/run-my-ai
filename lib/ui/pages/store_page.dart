@@ -268,7 +268,7 @@ class _FileRow extends ConsumerWidget {
             Text(
               'Tuned while the PC was busy. Tune again when it\'s free for the best speed.',
               key: Key('tune-status-${file.id}'),
-              style: TextStyle(fontSize: 12, color: c.textSecondary),
+              style: TextStyle(fontSize: 12, color: c.danger),
             ),
           ],
           if (status != null && !downloaded) ...[

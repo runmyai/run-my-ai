@@ -321,6 +321,7 @@ void main() {
     await tester.pump();
     expect(find.text('Downloaded'), findsOneWidget);
     expect(find.text('Tuned while the PC was busy. Tune again when it\'s free for the best speed.'), findsOneWidget);
+    expect(tester.widget<Text>(find.byKey(const Key('tune-status-m/f'))).style!.color, buildTheme(Brightness.light).extension<AppColors>()!.danger);
     expect(find.byKey(const Key('tune-again-m/f')), findsOneWidget);
     expect(find.text('Tune'), findsOneWidget);
 
