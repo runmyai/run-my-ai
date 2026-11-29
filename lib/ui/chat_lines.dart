@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
@@ -52,8 +54,10 @@ final Map<int, LineWords> lineWords = {
   ),
 };
 
-/// One small, quiet line under the message box at a time; the next allowed one rolls in every [lineEvery], and the
-/// line about slower replies at once when they get slower. A line with a link can be clicked anywhere on it.
+/// One small, quiet line under the message box at a time. A line comes in at once when its moment comes (slower
+/// replies, the model unused for [unloadAfter], a few replies with a model never benchmarked, [searchAfterChats]
+/// chats); otherwise the next one of a shuffled round of the lines that fit now rolls in every [lineEvery]. A line with
+/// a link can be clicked anywhere on it.
 class ChatLineStrip extends ConsumerStatefulWidget {
   const ChatLineStrip({super.key});
 
@@ -66,7 +70,12 @@ class ChatLineStrip extends ConsumerStatefulWidget {
 
 class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
   late final Timer _timer;
+  late final Timer _idleCheck;
   EngineControl? _control;
+  final _random = Random();
+
+  /// The model's unused-for-a-while moment came for this stretch of not using it.
+  var _idleMoment = false;
 
   /// The line shown; 0: none yet.
   int _at = 0;
@@ -82,12 +91,41 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
     final backend = ref.read(backendProvider);
     _control = backend is EngineControl ? backend as EngineControl : null;
     _control?.engineState.addListener(_changed);
-    _timer = Timer.periodic(lineEvery, (_) => setState(() => _at = nextLine(_at, _allowed()) ?? 0));
+    _timer = Timer.periodic(lineEvery, (_) => setState(() => _at = _next(_allowed())));
+    ref.listenManual(chatsProvider.select((s) => s.chats.length >= searchAfterChats), (_, many) {
+      if (!many) return;
+      void search() {
+        if (mounted) ref.read(chatLinesProvider.notifier).moment(15, once: 'search');
+      }
+
+      // (At the start this is called while the page is being built: then at the end of that frame.)
+      SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle
+          ? search()
+          : WidgetsBinding.instance.addPostFrameCallback((_) => search());
+    }, fireImmediately: true);
+    // (The unload line's moment comes by time passing alone: looked for every half minute.)
+    _idleCheck = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!_idleMoment && _allowed().contains(14)) {
+        _idleMoment = true;
+        ref.read(chatLinesProvider.notifier).moment(14);
+      }
+    });
   }
+
+  /// The next line of the round among [allowed] (kept with the round once it is on screen); 0 when none fits.
+  int _next(Set<int> allowed) {
+    final next = nextInRound(_round ?? ref.read(chatLinesProvider).round, allowed, _at, _random);
+    _round = next.round;
+    return next.line ?? 0;
+  }
+
+  /// What is left of the round since the line shown came from it (null: as saved).
+  List<int>? _round;
 
   @override
   void dispose() {
     _timer.cancel();
+    _idleCheck.cancel();
     _control?.engineState.removeListener(_changed);
     super.dispose();
   }
@@ -102,7 +140,10 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
     final busy = ref.read(chatsProvider).replyingId != null || ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
     final now = DateTime.now();
     // (Also as it ends: a reply's end is its last use.)
-    if (busy || _busy) _used = now;
+    if (busy || _busy) {
+      _used = now;
+      _idleMoment = false;
+    }
     _busy = busy;
     return allowedLines(
       ref.read(chatLinesProvider),
@@ -137,6 +178,7 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
       case 15:
         unawaited(openSearch(ref));
       case 17:
+        ref.read(chatLinesProvider.notifier).used('shortcuts');
         showDialog<void>(context: context, builder: (_) => const ShortcutsSheet());
     }
   }
@@ -152,13 +194,16 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
     ref.watch(shownModelProvider);
     ref.watch(libraryProvider.select((s) => s.downloaded));
     ref.watch(catalogFilesProvider);
-    ref.listen(chatLinesProvider.select((s) => s.slow), (_, _) => setState(() => _at = 1));
+    ref.listen(chatLinesProvider.select((s) => s.momentSeq), (_, _) {
+      final n = ref.read(chatLinesProvider).momentLine;
+      if (_allowed().contains(n)) setState(() => _at = n);
+    });
     final allowed = _allowed();
-    if (!allowed.contains(_at)) _at = nextLine(_at, allowed) ?? 0;
+    if (!allowed.contains(_at)) _at = _next(allowed);
     if (_at != 0) {
-      final n = _at;
+      final n = _at, round = _round;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) ref.read(chatLinesProvider.notifier).shown(n);
+        if (mounted) ref.read(chatLinesProvider.notifier).shown(n, round: round);
       });
     }
 

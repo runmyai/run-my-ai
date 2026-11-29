@@ -476,6 +476,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       cancelEdit();
     }
     final edit = Editing(chatId: chat.id, node: node, branch: _newBranch(chat.id));
+    ref.read(chatLinesProvider.notifier).used('branch');
     editText = message.text;
     state = state.copyWith(editing: () => edit);
     final backend = ref.read(backendProvider);
@@ -693,7 +694,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     List<ChatMessage> marked(List<ChatMessage> messages) =>
         [for (var i = 0; i < messages.length; i++) messages[i].node == node ? messages[i].withBookmark(bookmark) : messages[i]];
     ref.read(chatStoreProvider).setBookmark(chat.id, node, bookmark);
-    if (bookmark) ref.read(chatLinesProvider.notifier).bookmarked();
+    if (bookmark) ref.read(chatLinesProvider.notifier).used('bookmark');
     // The chat being replied to keeps its own copy of the messages: marked there too.
     if (_replying?.id == chat.id) _replying = _replying!.copyWith(messages: marked(_replying!.messages));
     state = state.copyWith(open: () => chat.copyWith(messages: marked(chat.messages)));
@@ -705,6 +706,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (info == null || info.archived) return;
     final now = DateTime.now();
     ref.read(chatStoreProvider).setArchived(id, now, now);
+    ref.read(chatLinesProvider.notifier).used('archive');
     _eraseState(id);
     state = state.copyWith(
       chats: [for (final c in state.chats) c.id == id ? c.withArchived(now, now: now) : c],
@@ -725,6 +727,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Pins the chat at the bottom of the pinned ones.
   void pin(String id) {
     if (state.pinned.contains(id)) return;
+    ref.read(chatLinesProvider.notifier).used('pin');
     _setPins([...state.pinned, id]);
   }
 

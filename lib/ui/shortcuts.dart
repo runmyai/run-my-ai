@@ -5,6 +5,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/chat_lines.dart';
 import '../state/chats.dart';
 import '../state/prefs.dart';
 import '../state/search.dart';
@@ -181,6 +182,7 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
   Future<void> _sheet() async {
     if (_sheetOpen || _inMenu()) return;
     _sheetOpen = true;
+    ref.read(chatLinesProvider.notifier).used('shortcuts');
     await showDialog<void>(context: context, builder: (_) => const ShortcutsSheet());
     _sheetOpen = false;
   }
