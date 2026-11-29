@@ -253,27 +253,21 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('one line under the message box: the next of the round every 10 minutes; a line with a link opens it from anywhere on it; a click hides it', (
+  testWidgets('one line under the message box: at the start and every 10 minutes the next of the round; a line with a link opens it from anywhere on it; a click hides it', (
     tester,
   ) async {
-    // (A user of some days, so the asks may show; the round's next lines known.)
+    // (A user of some days, so the asks may show; line 1 shown last; the round's next lines known.)
     Storage(dir).writeChatLines({
       'firstUse': DateTime.now().subtract(const Duration(days: 3)).toIso8601String(),
       'at': 1,
-      'round': [2, 3],
+      'round': [2, 3, 6],
     });
     final container = await open(tester, seen: sent);
     final strip = find.byType(ChatLineStrip);
     expect(tester.getSize(strip).height, ChatLineStrip.height);
-    expect(find.descendant(of: strip, matching: find.byKey(const Key('chat-line-1'))), findsOneWidget);
+    expect(find.descendant(of: strip, matching: find.byKey(const Key('chat-line-2'))), findsOneWidget,
+        reason: 'the next of the round, not the line shown last');
     expect(tester.getRect(strip).top, greaterThanOrEqualTo(tester.getRect(find.byKey(const Key('send'))).bottom));
-
-    // Ten minutes on, the next line rolls in.
-    await tester.pump(lineEvery);
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('chat-line-1')), findsNothing);
-    expect(find.byKey(const Key('chat-line-2')), findsOneWidget);
-    expect(tester.getSize(strip).height, ChatLineStrip.height, reason: 'no jump');
 
     // Its plain words open the Discord too, and the line goes for 3 days: the next one takes its place.
     await tester.tapOnText(find.textRange.ofSubstring('Join us on'));
@@ -289,6 +283,13 @@ void main() {
     expect(find.byKey(const Key('feedback-title')), findsOneWidget);
     await tester.tap(find.byKey(const Key('feedback-close')));
     await tester.pumpAndSettle();
+
+    // Ten minutes on, the next line rolls in.
+    await tester.pump(lineEvery);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat-line-3')), findsNothing);
+    expect(find.byKey(const Key('chat-line-6')), findsOneWidget);
+    expect(tester.getSize(strip).height, ChatLineStrip.height, reason: 'no jump');
 
     // Replies slower than usual bring the line about tuning at once.
     final lines = container.read(chatLinesProvider.notifier);
