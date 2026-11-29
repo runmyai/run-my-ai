@@ -98,6 +98,12 @@ class _Fake extends BenchmarkNotifier {
 
   /// Moves the state on, as a run does while the tab is on screen.
   void put(BenchmarkState next) => state = next;
+
+  /// How many times Stop was pressed.
+  var stops = 0;
+
+  @override
+  void stop() => stops++;
 }
 
 /// A run of [seconds] with every series the live view draws.
@@ -1002,6 +1008,23 @@ void _tab() {
     expect(tester.takeException(), isNull);
   });
 
+
+  testWidgets('while a run goes on, Stop is in the live heading; a finished result has none', (tester) async {
+    await pump(tester, replying(_series(60)));
+    final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
+    final stop = find.byKey(const Key('benchmark-live-stop'));
+    expect(stop, findsOneWidget);
+    final heading = tester.getRect(find.byKey(const Key('live-title')));
+    expect(tester.getRect(stop).center.dy, closeTo(heading.center.dy, 4), reason: 'on the heading\'s line');
+    expect(tester.getRect(stop).top, lessThan(tester.getRect(find.byKey(const Key('card-speed'))).top), reason: 'above the cards');
+    await tester.tap(stop);
+    expect(fake.stops, 1);
+    final shown = _multi();
+    fake.put(BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    await tester.pump();
+    expect(stop, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('a run that is loading shows the cards; a stopped one keeps none', (tester) async {
     await pump(tester, BenchmarkState(live: _series(20), revision: 3));

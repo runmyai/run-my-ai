@@ -69,7 +69,7 @@ class _BenchmarkTabState extends ConsumerState<_BenchmarkTab> {
         switch (view) {
           _View.live => _Panel(
             title: 'Live',
-            child: _LivePanel(state: state),
+            child: _LivePanel(state: state, onStop: notifier.stop),
           ),
           _View.history => _Panel(
             title: 'History',
@@ -445,12 +445,13 @@ class _BenchmarkSettings extends ConsumerWidget {
   }
 }
 
-/// The run as it goes on and after it: while it goes on, what it is doing and the live cards; once it has ended, its
-/// result (the same page the history opens).
+/// The run as it goes on and after it: while it goes on, what it is doing (with Stop) and the live cards; once it has
+/// ended, its result (the same page the history opens).
 class _LivePanel extends StatelessWidget {
-  const _LivePanel({required this.state});
+  const _LivePanel({required this.state, required this.onStop});
 
   final BenchmarkState state;
+  final VoidCallback onStop;
 
   @override
   Widget build(BuildContext context) {
@@ -474,10 +475,13 @@ class _LivePanel extends StatelessWidget {
               Container(width: 8, height: 8, decoration: const BoxDecoration(color: Colors.greenAccent, shape: BoxShape.circle)),
               const SizedBox(width: 8),
               Text(_liveTitle(state), key: const Key('live-title'), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.text)),
-              if (_liveLine(state) case final line?) ...[
-                const SizedBox(width: 12),
-                Flexible(child: Text(line, style: TextStyle(fontSize: 12.5, color: c.textMuted))),
-              ],
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 12, right: 12),
+                  child: Text(_liveLine(state) ?? '', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                ),
+              ),
+              AppButton(key: const Key('benchmark-live-stop'), label: 'Stop', dense: true, onTap: onStop),
             ],
           ),
           const SizedBox(height: 12),
