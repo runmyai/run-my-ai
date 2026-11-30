@@ -47,8 +47,8 @@ class AttachmentImagePart {
   final int height;
   final int estimatedTokens;
 
-  /// Where the image is kept once the message is sent: a path relative to the attachments folder; null while it is only
-  /// in memory ([data]).
+  /// Where the image is kept once the message is sent: `<chat id>/<file>` in the attachments folder (in the chats
+  /// folder, so it moves with the chats); null while it is only in memory ([data]).
   final String? storagePath;
 
   /// The encoded image while it is not saved yet (a draft).
@@ -69,13 +69,10 @@ class AttachmentImagePart {
     return null;
   }
 
-  /// [storagePath] in [dir]; null when there is none.
+  /// [storagePath] in [dir]; null when there is none, or it could lead outside [dir].
   File? resolveFile(Directory? dir) {
     final p = storagePath;
-    if (p == null || p.isEmpty) return null;
-    if (File(p).isAbsolute) return File(p);
-    if (dir == null) return null;
-    return File('${dir.path}${Platform.pathSeparator}${p.replaceAll('/', Platform.pathSeparator)}');
+    return p == null || dir == null ? null : attachmentFile(dir, p);
   }
 
   /// Returns a `data:<mime>;base64,...` URI for OpenAI `/v1/chat/completions`; null if image data is missing.
@@ -330,12 +327,35 @@ Object buildOpenAiMessageContent(
   return parts;
 }
 
-/// The folder attached images are kept in, inside [folder].
-Directory attachmentsDirIn(String folder) => Directory('$folder${Platform.pathSeparator}attachments');
+/// The folder attached images are kept in, inside the chats folder [chats].
+Directory attachmentsDirIn(String chats) => Directory('$chats${Platform.pathSeparator}attachments');
 
-/// Writes the images of [attachments] that are only in memory into [dir] (one file each, named after the attachment)
-/// and returns the attachments referring to their files.
-Future<List<ChatAttachment>> saveAttachmentImages(List<ChatAttachment> attachments, Directory dir) async {
+/// The file a stored image [path] (`/`-separated, as chats save it) names inside [dir]; null for a path that could lead
+/// outside it (absolute, `..`, a drive, a backslash), so a chat file can never make the app read any other file.
+File? attachmentFile(Directory dir, String path) {
+  final parts = path.split('/');
+  if (path.contains('\\') || path.contains(':') || parts.any((p) => p.isEmpty || p == '.' || p == '..')) return null;
+  return File([dir.path, ...parts].join(Platform.pathSeparator));
+}
+
+/// The stored image paths that attachments saved as JSON (decoded) refer to.
+Iterable<String> storagePathsIn(Object? json) sync* {
+  if (json is Map) {
+    if (json['storagePath'] case final String path) yield path;
+    for (final value in json.values) {
+      yield* storagePathsIn(value);
+    }
+  } else if (json is List) {
+    for (final value in json) {
+      yield* storagePathsIn(value);
+    }
+  }
+}
+
+/// Writes the images of [attachments] that are only in memory into chat [chatId]'s folder in [dir] (one file each, named
+/// after the attachment) and returns the attachments referring to their files.
+Future<List<ChatAttachment>> saveAttachmentImages(List<ChatAttachment> attachments, Directory dir, String chatId) async {
+  final folder = Directory('${dir.path}${Platform.pathSeparator}$chatId');
   final out = <ChatAttachment>[];
   for (final a in attachments) {
     final parts = <AttachmentImagePart>[];
@@ -347,9 +367,9 @@ Future<List<ChatAttachment>> saveAttachmentImages(List<ChatAttachment> attachmen
         continue;
       }
       final name = '${a.id}_$i.${part.mimeType == 'image/jpeg' ? 'jpg' : 'png'}';
-      await dir.create(recursive: true);
-      await File('${dir.path}${Platform.pathSeparator}$name').writeAsBytes(data, flush: true);
-      parts.add(part.saved(name));
+      await folder.create(recursive: true);
+      await File('${folder.path}${Platform.pathSeparator}$name').writeAsBytes(data, flush: true);
+      parts.add(part.saved('$chatId/$name'));
     }
     out.add(a.imageParts.isEmpty ? a : a.copyWith(imageParts: parts));
   }

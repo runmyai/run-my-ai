@@ -127,6 +127,15 @@ class ChatStore {
 Future<void> _worker((SendPort, String, String) start) async {
   final (replies, data, chats) = start;
   final db = ChatDb.open(Directory(data), Directory(chats));
+  // Attached images no chat refers to any more (a chat file deleted while the app was closed) go; not while a chat
+  // file could not be read, whose images would look unused.
+  if (db.unreadable.isEmpty) {
+    try {
+      db.dropImageFiles();
+    } catch (e) {
+      stderr.writeln('Run My AI: could not tidy the attached images: $e');
+    }
+  }
   final requests = ReceivePort();
   replies.send([requests.sendPort, db.chats(), db.pins(), db.branches(), [...db.unreadable]]);
   var latestSearch = -1;

@@ -968,7 +968,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// A chat request's body: [messages] in the OpenAI form, then [fields]. Attached images are read and encoded on a
   /// background isolate, so the screen never waits for them.
   Future<String> _body(List<ChatMessage> messages, Map<String, Object?> fields) =>
-      _encode(messages, fields, attachmentsDirIn(_storage.dir.path).path, images: _visionCaps.value.visionReady);
+      _encode(messages, fields, attachmentsDirIn(_folders.chats).path, images: _visionCaps.value.visionReady);
 
   static Future<String> _encode(List<ChatMessage> messages, Map<String, Object?> fields, String dir,
       {required bool images}) async {

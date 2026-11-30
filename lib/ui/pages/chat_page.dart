@@ -30,6 +30,7 @@ import '../../state/queue.dart';
 import '../../state/search.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
+import '../../system/folders.dart';
 import '../../theme.dart';
 import '../attachment_widgets.dart';
 import '../buttons.dart';
@@ -451,7 +452,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 message,
                 chatId: chat!.id,
                 index: index,
-                dataDir: attachmentsDirIn(ref.read(storageProvider).dir.path),
+                dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
                 marks: find != null && matches.contains(index) ? highlightsIn(message, find.query) : const [],
                 markStyle: find?.messageIndex == index ? markHere : mark,
                 lastReply: last && message.role == Role.assistant,
@@ -1925,7 +1926,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           ),
         DraftAttachmentsStrip(
           attachments: attachments,
-          dataDir: attachmentsDirIn(ref.read(storageProvider).dir.path),
+          dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
           imagesReady: images == ImageSupport.ready,
           imagesNote: imageNote(images, model),
           busy: _attaching,

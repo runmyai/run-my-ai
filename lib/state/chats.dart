@@ -10,6 +10,7 @@ import '../data/models.dart';
 import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
 import '../system/chime.dart';
+import '../system/folders.dart';
 import 'benchmark.dart';
 import 'chat_lines.dart';
 import 'prefs.dart';
@@ -373,13 +374,14 @@ class ChatsNotifier extends Notifier<ChatsState> {
         // (An opened chat whose messages have not arrived yet (a moment) cannot take a message.)
         (state.openId == null || state.open != null);
     if (!canSend()) return false;
+    final now = DateTime.now();
+    final openId = state.openId;
     if (attachments.any((a) => a.imageParts.any((p) => p.data != null))) {
-      final openId = state.openId;
-      attachments = await saveAttachmentImages(attachments, attachmentsDirIn(ref.read(storageProvider).dir.path));
+      final dir = attachmentsDirIn(ref.read(foldersProvider).chats);
+      attachments = await saveAttachmentImages(attachments, dir, openId ?? '${now.microsecondsSinceEpoch}');
       // (Another chat opened, or a reply started, while the images were saved: the message stays where it was.)
       if (!ref.mounted || state.openId != openId || !canSend()) return false;
     }
-    final now = DateTime.now();
     final base = state.open ??
         Chat(
           id: '${now.microsecondsSinceEpoch}',

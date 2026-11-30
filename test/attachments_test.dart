@@ -16,6 +16,7 @@ import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_db.dart';
+import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/commands.dart';
@@ -607,11 +608,12 @@ void main() {
         sizeBytes: 3,
         imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 1, data: Uint8List.fromList([1, 2, 3]))],
       );
-      final dir = Directory('${tmp.path}/attachments');
-      final [saved] = await saveAttachmentImages([att], dir);
+      final dir = attachmentsDirIn('${tmp.path}/chats');
+      final [saved] = await saveAttachmentImages([att], dir, 'c1');
       final part = saved.imageParts.single;
       expect(part.data, isNull);
-      expect(part.storagePath, 'att_1_0.png');
+      expect(part.storagePath, 'c1/att_1_0.png');
+      expect(File('${tmp.path}/chats/attachments/c1/att_1_0.png').existsSync(), isTrue);
       expect(part.loadBytes(dir), [1, 2, 3]);
     });
 
@@ -636,6 +638,66 @@ void main() {
         expect(asText.imageParts.single.data, isNotEmpty);
         expect(asText.originalWidth, w);
       });
+    });
+  });
+
+  group('Attached images live with their chat', () {
+    late Directory tmp;
+    setUp(() => tmp = Directory.systemTemp.createTempSync('runmyai-att-chat-'));
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('a stored path is used only inside the attachments folder', () {
+      final dir = Directory('${tmp.path}/chats/attachments')..createSync(recursive: true);
+      File('${tmp.path}/secret.txt').writeAsStringSync('secret');
+      for (final bad in ['../../secret.txt', '/etc/passwd', 'c1/../../../secret.txt', 'C:/Windows/win.ini', r'c1\..\x', '', 'c1//a.png']) {
+        expect(attachmentFile(dir, bad), isNull, reason: bad);
+        final part = AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 1, storagePath: bad);
+        expect(part.loadBytes(dir), isNull, reason: bad);
+        expect(part.toDataUri(dir), isNull, reason: bad);
+      }
+      expect(attachmentFile(dir, 'c1/a_0.png')!.path, '${dir.path}${Platform.pathSeparator}c1${Platform.pathSeparator}a_0.png');
+    });
+
+    test('a removed message takes its images along, a deleted chat all of them, and at start unused files go', () async {
+      final data = Directory('${tmp.path}/data')..createSync();
+      final chats = Directory('${tmp.path}/chats')..createSync();
+      final images = attachmentsDirIn(chats.path);
+      File file(String path) => File('${images.path}/$path')..parent.createSync(recursive: true);
+      for (final path in ['c1/a_0.png', 'c1/b_0.png', 'gone/old_0.png']) {
+        file(path).writeAsBytesSync([1]);
+      }
+      ChatAttachment image(String id) => ChatAttachment(
+        id: id,
+        name: '$id.png',
+        kind: AttachmentKind.image,
+        mimeType: 'image/png',
+        sizeBytes: 1,
+        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 1, storagePath: 'c1/${id}_0.png')],
+      );
+      final db = ChatDb.open(data, chats);
+      final now = DateTime.utc(2026, 11, 30);
+      db.createChat(ChatInfo(id: 'c1', title: 'Pictures', createdAt: now, updatedAt: now));
+      db.addMessage('c1', 0, ChatMessage(Role.user, 'one', attachments: [image('a')]), parent: ChatDb.noParent);
+      // A second version of the first message, showing the same picture and one more.
+      db.addMessage('c1', 2, ChatMessage(Role.user, 'one again', attachments: [image('a'), image('b')]), parent: ChatDb.noParent);
+
+      db.removeMessage('c1', 2);
+      expect(file('c1/b_0.png').existsSync(), isFalse);
+      expect(file('c1/a_0.png').existsSync(), isTrue, reason: 'the first version still shows it');
+
+      db.dropImageFiles();
+      expect(Directory('${images.path}/gone').existsSync(), isFalse);
+      expect(file('c1/a_0.png').existsSync(), isTrue);
+
+      db.delete('c1');
+      expect(Directory('${images.path}/c1').existsSync(), isFalse);
+      db.close();
+
+      // At start, in the chats database's worker.
+      file('orphan/x_0.png').writeAsBytesSync([1]);
+      final store = await ChatStore.open(data, folder: chats);
+      await store.close();
+      expect(Directory('${images.path}/orphan').existsSync(), isFalse);
     });
   });
 }

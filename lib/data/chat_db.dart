@@ -529,24 +529,31 @@ class ChatDb {
   }
 
   /// Removes message [node] of the chat and any message after it, with their words in the index.
-  void removeMessage(String chatId, int node) => _inTransaction(() {
-        final num = _num[chatId];
-        if (num == null) return;
-        _changed(chatId);
-        final followers = <int, List<int>>{};
-        for (final r in _db.select(
-            'SELECT id, parent FROM messages WHERE id BETWEEN ? AND ? AND parent IS NOT NULL', [_first(num), _last(num)])) {
-          (followers[r['parent'] as int] ??= []).add(r['id'] as int);
-        }
-        final gone = [_first(num) | node];
-        for (var i = 0; i < gone.length; i++) {
-          gone.addAll(followers[gone[i]] ?? const []);
-        }
-        for (final id in gone) {
-          _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
-          _db.execute('DELETE FROM messages WHERE id = ?', [id]);
-        }
-      });
+  void removeMessage(String chatId, int node) {
+    final images = <String>{};
+    _inTransaction(() {
+      final num = _num[chatId];
+      if (num == null) return;
+      _changed(chatId);
+      final followers = <int, List<int>>{};
+      for (final r in _db.select(
+          'SELECT id, parent FROM messages WHERE id BETWEEN ? AND ? AND parent IS NOT NULL', [_first(num), _last(num)])) {
+        (followers[r['parent'] as int] ??= []).add(r['id'] as int);
+      }
+      final gone = [_first(num) | node];
+      for (var i = 0; i < gone.length; i++) {
+        gone.addAll(followers[gone[i]] ?? const []);
+      }
+      for (final id in gone) {
+        final attached = _db.select('SELECT attachments FROM messages WHERE id = ?', [id]).firstOrNull?['attachments'];
+        if (attached is String) images.addAll(_pathsIn(attached));
+        _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
+        _db.execute('DELETE FROM messages WHERE id = ?', [id]);
+      }
+    });
+    // Their images, unless another message (another version of it) still shows them.
+    dropImageFiles(images);
+  }
 
   /// A new message: the chat's time changes and it leaves any place it was dragged to (the top of Today).
   void setUpdated(String chatId, DateTime updatedAt) {
@@ -585,11 +592,73 @@ class ChatDb {
     _changed(chatId);
   }
 
-  /// Deletes the chat: its file, its messages and their words in the index.
+  /// Deletes the chat: its file, its messages and their words in the index, and its attached images.
   void delete(String chatId) {
     final path = _db.select('SELECT path FROM files WHERE chat = ?', [chatId]).firstOrNull?['path'] as String?;
+    final images = {..._imageFiles(chatId), ..._imageFilesIn(chatId)};
     _forget(chatId);
     if (path != null && File(_onDisk(path)).existsSync()) File(_onDisk(path)).deleteSync();
+    dropImageFiles(images);
+  }
+
+  /// The folder attached images are kept in (`<chat id>/<file>` in it); null without a chats folder (tests).
+  Directory? get _images => _folder == null ? null : attachmentsDirIn(_folder.path);
+
+  /// The image files the messages refer to: of chat [chatId], or (null) of every chat.
+  Set<String> _imageFiles([String? chatId]) {
+    final num = chatId == null ? null : _num[chatId];
+    if (chatId != null && num == null) return {};
+    final rows = num == null
+        ? _db.select('SELECT attachments FROM messages WHERE attachments IS NOT NULL')
+        : _db.select('SELECT attachments FROM messages WHERE attachments IS NOT NULL AND id BETWEEN ? AND ?',
+            [_first(num), _last(num)]);
+    return {for (final r in rows) ..._pathsIn(r['attachments'] as String)};
+  }
+
+  /// The image files a message's attachments (as saved) refer to; none for a damaged list.
+  static Iterable<String> _pathsIn(String attachments) {
+    try {
+      return storagePathsIn(jsonDecode(attachments)).toList();
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  /// The image files on the disk, as their stored paths: in chat [chatId]'s folder, or (null) all of them.
+  Set<String> _imageFilesIn([String? chatId]) {
+    final dir = _images;
+    if (dir == null) return {};
+    final folder = chatId == null ? dir : Directory('${dir.path}${Platform.pathSeparator}$chatId');
+    if (!folder.existsSync()) return {};
+    return {
+      for (final f in folder.listSync(recursive: true, followLinks: false).whereType<File>())
+        f.path.substring(dir.path.length + 1).replaceAll(Platform.pathSeparator, '/'),
+    };
+  }
+
+  /// Deletes the image files among [paths] that no message refers to any more (null: every file in the attachments
+  /// folder), and the chat folders that leaves empty. [keep]: files still used elsewhere (messages waiting to be sent).
+  void dropImageFiles([Iterable<String>? paths, Set<String> keep = const {}]) {
+    final dir = _images;
+    if (dir == null || !dir.existsSync()) return;
+    final candidates = paths ?? _imageFilesIn();
+    if (candidates.isEmpty) return;
+    final used = {..._imageFiles(), ...keep};
+    for (final path in candidates) {
+      final file = used.contains(path) ? null : attachmentFile(dir, path);
+      try {
+        if (file != null && file.existsSync()) file.deleteSync();
+      } on FileSystemException catch (e) {
+        stderr.writeln('Run My AI: could not delete the attached image $path: ${e.message}');
+      }
+    }
+    for (final folder in dir.listSync().whereType<Directory>()) {
+      try {
+        if (folder.listSync().isEmpty) folder.deleteSync();
+      } on FileSystemException {
+        // Left for the next time.
+      }
+    }
   }
 
   /// Takes the chat out of the index (its file is left as it is).
