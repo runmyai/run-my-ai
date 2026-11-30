@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/attachments.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import 'chats.dart';
@@ -52,3 +53,52 @@ class DraftsNotifier extends Notifier<Map<String, String>> {
 }
 
 final draftsProvider = NotifierProvider<DraftsNotifier, Map<String, String>>(DraftsNotifier.new);
+
+/// Pending image/file attachments per draft key (`chatId` or `new:chat` / `new:code`).
+class DraftAttachmentsNotifier extends Notifier<Map<String, List<ChatAttachment>>> {
+  @override
+  Map<String, List<ChatAttachment>> build() {
+    ref.listen(chatsProvider.select((s) => s.chats), (_, chats) {
+      final ids = {for (final c in chats) c.id};
+      final gone = [for (final k in state.keys) if (!k.startsWith('new:') && !ids.contains(k)) k];
+      if (gone.isEmpty) return;
+      state = {...state}..removeWhere((k, _) => gone.contains(k));
+    });
+    return const {};
+  }
+
+  List<ChatAttachment> of(String key) => state[key] ?? const [];
+
+  void addAll(String key, List<ChatAttachment> items) {
+    if (items.isEmpty) return;
+    state = {...state, key: [...?state[key], ...items]};
+  }
+
+  void replace(String key, String attachmentId, ChatAttachment updated) {
+    final list = state[key];
+    if (list == null) return;
+    state = {
+      ...state,
+      key: [for (final a in list) a.id == attachmentId ? updated : a],
+    };
+  }
+
+  void remove(String key, String attachmentId) {
+    final list = state[key];
+    if (list == null) return;
+    final next = [for (final a in list) if (a.id != attachmentId) a];
+    if (next.isEmpty) {
+      state = {...state}..remove(key);
+    } else {
+      state = {...state, key: next};
+    }
+  }
+
+  void clear(String key) {
+    if (!state.containsKey(key)) return;
+    state = {...state}..remove(key);
+  }
+}
+
+final draftAttachmentsProvider =
+    NotifierProvider<DraftAttachmentsNotifier, Map<String, List<ChatAttachment>>>(DraftAttachmentsNotifier.new);

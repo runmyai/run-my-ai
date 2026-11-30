@@ -1,8 +1,13 @@
 #include "flutter_window.h"
 
+#include <shellapi.h>
+
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +30,10 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  drop_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "runmyai/file_drop",
+      &flutter::StandardMethodCodec::GetInstance());
+  DragAcceptFiles(GetHandle(), TRUE);
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -44,6 +53,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  drop_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -66,6 +76,29 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_DROPFILES: {
+      HDROP hdrop = reinterpret_cast<HDROP>(wparam);
+      const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+      flutter::EncodableList paths;
+      for (UINT i = 0; i < count; i++) {
+        const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring wide(len + 1, L'\0');
+        DragQueryFileW(hdrop, i, wide.data(), len + 1);
+        wide.resize(len);
+        std::string utf8 = Utf8FromUtf16(wide.c_str());
+        if (!utf8.empty()) {
+          paths.push_back(flutter::EncodableValue(std::move(utf8)));
+        }
+      }
+      DragFinish(hdrop);
+      if (drop_channel_ && !paths.empty()) {
+        drop_channel_->InvokeMethod(
+            "onFilesDropped",
+            std::make_unique<flutter::EncodableValue>(std::move(paths)));
+      }
+      return 0;
+    }
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

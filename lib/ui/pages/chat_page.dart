@@ -1,12 +1,20 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../attachments/clipboard_and_drop.dart';
+import '../../attachments/file_extractor.dart';
+import '../../attachments/image_processor.dart';
+import '../../attachments/supported_formats.dart';
+import '../../backend/backend.dart';
+import '../../data/attachments.dart';
 import '../../data/models.dart';
 import '../../data/reply_stats.dart';
 import '../../search/chat_search.dart';
@@ -23,6 +31,7 @@ import '../../state/search.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
 import '../../theme.dart';
+import '../attachment_widgets.dart';
 import '../buttons.dart';
 import '../chat_lines.dart';
 import '../folded_text.dart';
@@ -442,6 +451,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 message,
                 chatId: chat!.id,
                 index: index,
+                dataDir: ref.read(storageProvider).dir,
                 marks: find != null && matches.contains(index) ? highlightsIn(message, find.query) : const [],
                 markStyle: find?.messageIndex == index ? markHere : mark,
                 lastReply: last && message.role == Role.assistant,
@@ -913,6 +923,7 @@ class _Message extends StatelessWidget {
     this.message, {
     required this.chatId,
     required this.index,
+    this.dataDir,
     this.marks = const [],
     this.markStyle,
     this.lastReply = false,
@@ -927,6 +938,7 @@ class _Message extends StatelessWidget {
   });
 
   final ChatMessage message;
+  final Directory? dataDir;
 
   /// The chat the message is in and its place there (what its thinking block is remembered by).
   final String chatId;
@@ -1021,13 +1033,25 @@ class _Message extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           child: child!,
         ),
-        child: FoldedText(
-          text: text,
-          plain: message.text,
-          style: style,
-          open: open,
-          onToggle: onToggle ?? () {},
-          arrowKey: arrowKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (message.attachments.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.only(bottom: message.text.isNotEmpty ? 8 : 0),
+                child: MessageAttachmentsView(attachments: message.attachments, dataDir: dataDir),
+              ),
+            if (message.text.isNotEmpty || message.attachments.isEmpty)
+              FoldedText(
+                text: text,
+                plain: message.text,
+                style: style,
+                open: open,
+                onToggle: onToggle ?? () {},
+                arrowKey: arrowKey,
+              ),
+          ],
         ),
       ),
     );
@@ -1534,6 +1558,10 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// The box holds the text of the message being edited, not a draft: what is typed is not kept as the draft, which
   /// is still there when the editing ends.
   var _editing = false;
+  var _attaching = false;
+  String? _attachError;
+
+  static const _largePasteThreshold = 20000;
 
   @override
   void initState() {
@@ -1543,15 +1571,192 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     _load(draftKey(chats.openId, chats.kind));
     if (chats.editing != null && chats.editing!.chatId == chats.openId) _loadEdit();
     _text.addListener(_typed);
+    DesktopClipboardAndDrop.setFileDropHandler((paths) => unawaited(_attachPaths(paths)));
   }
 
   @override
   void dispose() {
     if (_shown == this) _shown = null;
+    DesktopClipboardAndDrop.setFileDropHandler(null);
     _text.removeListener(_typed);
     _text.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  ({bool supportsVision, bool hasProjector, int patchAlign, int maxTokens}) _visionInfo(CatalogEntry? model) {
+    final supports = model?.model.supportsVision ?? false;
+    final backend = ref.read(backendProvider);
+    if (backend is VisionControl) {
+      final live = (backend as VisionControl).visionCapabilities.value;
+      final onDisk = model != null && (backend as VisionControl).hasMmprojOnDisk(model.file);
+      return (
+        supportsVision: supports || live.visionReady,
+        hasProjector: live.visionReady || onDisk,
+        patchAlign: live.patchAlign,
+        maxTokens: live.imageMaxTokens,
+      );
+    }
+    return (
+      supportsVision: supports,
+      hasProjector: supports,
+      patchAlign: SmartImageProcessor.defaultPatchAlign,
+      maxTokens: SmartImageProcessor.defaultModelMaxTokens,
+    );
+  }
+
+  Future<void> _pickFiles() async {
+    final files = await openFiles(acceptedTypeGroups: SupportedFormats.pickerTypeGroups);
+    if (files.isEmpty || !mounted) return;
+    await _attachPaths([for (final f in files) f.path]);
+  }
+
+  Future<void> _attachPaths(List<String> paths) async {
+    if (paths.isEmpty || !mounted) return;
+    final model = ref.read(shownModelProvider);
+    final vision = _visionInfo(model);
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    final added = <ChatAttachment>[];
+    final errors = <String>[];
+    for (final p in paths) {
+      try {
+        final f = File(p);
+        if (!f.existsSync()) continue;
+        final att = await FileAttachmentExtractor.fromFile(
+          f,
+          modelSupportsVision: vision.supportsVision && vision.hasProjector,
+          patchAlign: vision.patchAlign,
+          modelMaxTokens: vision.maxTokens,
+        );
+        added.add(att);
+      } catch (e) {
+        errors.add(e is FormatException ? e.message : 'Could not attach "${SupportedFormats.baseNameOf(p)}": $e');
+      }
+    }
+    if (!mounted) return;
+    if (added.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
+    setState(() {
+      _attaching = false;
+      _attachError = errors.isEmpty ? null : errors.join('\n');
+    });
+    _focus.requestFocus();
+  }
+
+  Future<void> _handlePaste() async {
+    // 1. Check native OS clipboard for screenshots / copied images / copied files first.
+    final media = await DesktopClipboardAndDrop.readClipboardMedia();
+    if (!mounted) return;
+    if (media != null && media.hasAttachment) {
+      if (media.filePaths.isNotEmpty) {
+        await _attachPaths(media.filePaths);
+        return;
+      }
+      if (media.imageBytes != null) {
+        final vision = _visionInfo(ref.read(shownModelProvider));
+        final key = _draft;
+        setState(() {
+          _attaching = true;
+          _attachError = null;
+        });
+        try {
+          final att = await FileAttachmentExtractor.fromBytes(
+            name: media.imageName,
+            bytes: media.imageBytes!,
+            modelSupportsVision: vision.supportsVision && vision.hasProjector,
+            patchAlign: vision.patchAlign,
+            modelMaxTokens: vision.maxTokens,
+          );
+          if (mounted) ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
+        } catch (e) {
+          if (mounted) {
+            setState(() => _attachError = e is FormatException ? e.message : 'Could not paste image: $e');
+          }
+        } finally {
+          if (mounted) setState(() => _attaching = false);
+        }
+        _focus.requestFocus();
+        return;
+      }
+    }
+
+    // 2. Fallback to plain text paste; collapse huge pastes (>= 20k chars) into an attached text chip.
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final pasted = data?.text;
+    if (pasted == null || pasted.isEmpty) return;
+    if (!_editing && pasted.length >= _largePasteThreshold) {
+      final key = _draft;
+      final att = ChatAttachment(
+        id: 'att_${DateTime.now().microsecondsSinceEpoch}',
+        name: 'pasted-text.txt',
+        kind: AttachmentKind.text,
+        mimeType: 'text/plain',
+        sizeBytes: pasted.length,
+        formatLabel: 'TXT',
+        estimatedTokens: FileAttachmentExtractor.estimateTextTokens(pasted),
+        extractedText: pasted,
+      );
+      ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
+      return;
+    }
+    final value = _text.value;
+    final sel = value.selection.isValid ? value.selection : TextSelection.collapsed(offset: value.text.length);
+    _text.value = TextEditingValue(
+      text: value.text.replaceRange(sel.start, sel.end, pasted),
+      selection: TextSelection.collapsed(offset: sel.start + pasted.length),
+    );
+  }
+
+  Future<void> _cycleImageMode(ChatAttachment attachment) async {
+    final vision = _visionInfo(ref.read(shownModelProvider));
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    try {
+      final updated = await FileAttachmentExtractor.changeImageQuality(
+        attachment,
+        mode: attachment.qualityMode.next,
+        patchAlign: vision.patchAlign,
+        modelMaxTokens: vision.maxTokens,
+        dataDir: ref.read(storageProvider).dir,
+      );
+      if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
+    } catch (e) {
+      if (mounted) setState(() => _attachError = 'Could not resize "${attachment.name}": $e');
+    } finally {
+      if (mounted) setState(() => _attaching = false);
+    }
+  }
+
+  Future<void> _togglePdfMode(ChatAttachment attachment) async {
+    final vision = _visionInfo(ref.read(shownModelProvider));
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    try {
+      final updated = await FileAttachmentExtractor.togglePdfMode(
+        attachment,
+        asImages: !attachment.pdfAsImages,
+        modelSupportsVision: vision.supportsVision && vision.hasProjector,
+        patchAlign: vision.patchAlign,
+        modelMaxTokens: vision.maxTokens,
+      );
+      if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _attachError = e is FormatException ? e.message : 'Could not re-process PDF: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _attaching = false);
+    }
   }
 
   /// Every change of the text (or the cursor) is kept as the draft (while a message is edited, as the text of the
@@ -1594,6 +1799,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final model = ref.read(shownModelProvider);
     final chats = ref.read(chatsProvider);
     final text = _text.text;
+    final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(_draft);
     if (model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
@@ -1602,7 +1808,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       _focus.requestFocus();
       return;
     }
-    if (text.trim().isEmpty) {
+    if (text.trim().isEmpty && attachments.isEmpty) {
       // An empty box and a queue on hold: Enter starts the queue again.
       if (ref.read(queueProvider)[chats.openId]?.hold != null) ref.read(chatsProvider.notifier).sendQueued(model.file);
       return;
@@ -1611,7 +1817,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (chats.openId != null && chats.open == null) return;
     // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too.
     _text.clear();
-    ref.read(chatsProvider.notifier).send(text, model.file);
+    if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(_draft);
+    setState(() => _attachError = null);
+    ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focus.requestFocus();
   }
@@ -1677,6 +1885,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final failure = chats.replyingId == null && chats.failure?.chatId == chats.openId ? chats.failure : null;
     final canThink = model != null && model.model.thinking != ModelThinking.none;
     final queue = ref.watch(queueProvider)[chats.openId];
+    final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
+    final vision = _visionInfo(model);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1695,6 +1905,18 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             alignment: Alignment.centerLeft,
             child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
           ),
+        DraftAttachmentsStrip(
+          attachments: attachments,
+          dataDir: ref.read(storageProvider).dir,
+          modelSupportsVision: vision.supportsVision,
+          hasVisionProjector: vision.hasProjector,
+          busy: _attaching,
+          error: _attachError,
+          onRemove: (a) => ref.read(draftAttachmentsProvider.notifier).remove(_draft, a.id),
+          onCycleImageMode: (a) => unawaited(_cycleImageMode(a)),
+          onTogglePdfMode: (a) => unawaited(_togglePdfMode(a)),
+          onDismissError: () => setState(() => _attachError = null),
+        ),
         if (hint != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
@@ -1738,7 +1960,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             ),
           ),
         LookBox(
-          padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+          padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
           fill: c.inputFill,
           edge: c.inputBorder,
           radius: 16,
@@ -1758,27 +1980,52 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
+              if (!_editing) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: AppIconButton(
+                    key: const Key('attach'),
+                    tooltip: 'Attach images or files (or paste / drop)',
+                    icon: Icons.attach_file_rounded,
+                    muted: true,
+                    round: true,
+                    onTap: _attaching ? null : () => unawaited(_pickFiles()),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ] else
+                const SizedBox(width: 8),
               Expanded(
-                // Enter sends; Shift+Enter starts a new line.
-                child: CallbackShortcuts(
-                  bindings: {
-                    const SingleActivator(LogicalKeyboardKey.enter): _send,
-                    const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if present.
+                child: Actions(
+                  actions: <Type, Action<Intent>>{
+                    PasteTextIntent: CallbackAction<PasteTextIntent>(
+                      onInvoke: (_) {
+                        unawaited(_handlePaste());
+                        return null;
+                      },
+                    ),
                   },
-                  child: TextField(
-                    controller: _text,
-                    focusNode: _focus,
-                    autofocus: true,
-                    minLines: 1,
-                    maxLines: 8,
-                    style: TextStyle(fontSize: 15, color: c.text),
-                    cursorColor: c.text,
-                    decoration: InputDecoration(
-                      hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
-                      hintStyle: TextStyle(color: c.textMuted),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                  child: CallbackShortcuts(
+                    bindings: {
+                      const SingleActivator(LogicalKeyboardKey.enter): _send,
+                      const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                    },
+                    child: TextField(
+                      controller: _text,
+                      focusNode: _focus,
+                      autofocus: true,
+                      minLines: 1,
+                      maxLines: 8,
+                      style: TextStyle(fontSize: 15, color: c.text),
+                      cursorColor: c.text,
+                      decoration: InputDecoration(
+                        hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
+                        hintStyle: TextStyle(color: c.textMuted),
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
                     ),
                   ),
                 ),

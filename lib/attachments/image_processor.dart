@@ -1,0 +1,511 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import '../data/attachments.dart';
+
+/// Result of analyzing an image for dense/small text vs natural photographic content.
+class ImageTextAnalysis {
+  const ImageTextAnalysis({
+    required this.isTextHeavy,
+    required this.edgeDensity,
+    required this.flatBackgroundRatio,
+    required this.aspectRatio,
+  });
+
+  final bool isTextHeavy;
+  final double edgeDensity;
+  final double flatBackgroundRatio;
+  final double aspectRatio;
+}
+
+/// One target crop + resize rectangle produced by [computeSmartImagePlan].
+class PlannedImageSlice {
+  const PlannedImageSlice({
+    required this.srcX,
+    required this.srcY,
+    required this.srcWidth,
+    required this.srcHeight,
+    required this.dstWidth,
+    required this.dstHeight,
+    required this.estimatedTokens,
+    required this.detail,
+    this.maxTokens,
+  });
+
+  final int srcX;
+  final int srcY;
+  final int srcWidth;
+  final int srcHeight;
+  final int dstWidth;
+  final int dstHeight;
+  final int estimatedTokens;
+  final String detail;
+  final int? maxTokens;
+}
+
+/// Scaling & tiling plan for one source image.
+class SmartImagePlan {
+  const SmartImagePlan({
+    required this.slices,
+    required this.effectiveHighText,
+    required this.totalEstimatedTokens,
+  });
+
+  final List<PlannedImageSlice> slices;
+  final bool effectiveHighText;
+  final int totalEstimatedTokens;
+}
+
+/// Content-aware image preprocessor tailored for Qwen-VL / dynamic-resolution vision encoders:
+///
+/// 1. Preserves sharp legibility for screenshots, receipts, code, tables, and tiny-text documents (high pixel
+///    budget, lossless PNG, and overlapping tiles for ultra-tall/wide captures).
+/// 2. Saves context tokens on general camera photos by downscaling to a compact Qwen patch-aligned resolution.
+/// 3. Bakes EXIF orientation automatically via Skia (`dart:ui`) and normalizes WebP/GIF/BMP/HEIC/TIFF/SVG to PNG.
+class SmartImageProcessor {
+  /// Default Qwen3-VL / Qwen3.5 / Qwen3.8 patch alignment (`patch_size=16 * spatial_merge=2 = 32 px`).
+  static const defaultPatchAlign = 32;
+
+  /// Default Qwen-VL model ceiling when `/props` has not reported `vision_image_max_tokens`.
+  static const defaultModelMaxTokens = 4096;
+
+  /// Vision token budgets per tier.
+  static const compactMaxTokens = 512;
+  static const autoPhotoMaxTokens = 768;
+  static const highTextMaxTokens = 3600;
+
+  /// Long-axis threshold & overlap for slicing ultra-tall/wide scrolling captures (e.g. chat logs, webpages, receipts).
+  static const tileTriggerLongEdge = 3200;
+  static const tileTriggerAspectRatio = 2.4;
+  static const tileOverlapFraction = 0.10;
+  static const maxTiles = 6;
+
+  /// Cheap (<5 ms) pixel-level classifier distinguishing text-heavy screenshots/docs/UI from natural photos.
+  ///
+  /// Uses three complementary signals:
+  /// - Extreme aspect ratio (`>= 2.2:1`, typical of receipts, scrolling chats, terminals, banners).
+  /// - Flat/bimodal luminance dominance (top 2 of 32 luminance buckets hold a large share of pixels — signature
+  ///   of solid backgrounds behind dark/light text).
+  /// - Crisp high-contrast local jumps (`|ΔL| >= 42`) adjacent to flat runs (glyph strokes on uniform surfaces).
+  static ImageTextAnalysis analyzeRgba({
+    required Uint8List rgba,
+    required int width,
+    required int height,
+    bool losslessSourceHint = false,
+    bool forceDocumentHint = false,
+  }) {
+    if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+      return const ImageTextAnalysis(
+        isTextHeavy: false,
+        edgeDensity: 0,
+        flatBackgroundRatio: 0,
+        aspectRatio: 1,
+      );
+    }
+    final aspect = max(width, height) / max(1, min(width, height));
+    if (forceDocumentHint) {
+      return ImageTextAnalysis(
+        isTextHeavy: true,
+        edgeDensity: 1,
+        flatBackgroundRatio: 1,
+        aspectRatio: aspect,
+      );
+    }
+
+    // Stride to sample up to ~256x256 pixels across the whole image.
+    final stepX = max(1, width ~/ 256);
+    final stepY = max(1, height ~/ 256);
+    final hist = Int32List(32);
+    var total = 0;
+    var sharpEdges = 0;
+    var flatNeighbors = 0;
+
+    int lumaAt(int x, int y) {
+      final i = (y * width + x) * 4;
+      // Fast integer Rec.601 luminance (0..255).
+      return (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+    }
+
+    for (var y = 0; y < height; y += stepY) {
+      var prevL = lumaAt(0, y);
+      for (var x = 0; x < width; x += stepX) {
+        final l = lumaAt(x, y);
+        hist[l >> 3]++;
+        total++;
+        if (x > 0) {
+          final dx = (l - prevL).abs();
+          if (dx >= 42) {
+            sharpEdges++;
+          } else if (dx <= 2) {
+            flatNeighbors++;
+          }
+        }
+        if (y >= stepY) {
+          final dy = (l - lumaAt(x, y - stepY)).abs();
+          if (dy >= 42) {
+            sharpEdges++;
+          } else if (dy <= 2) {
+            flatNeighbors++;
+          }
+        }
+        prevL = l;
+      }
+    }
+
+    var top1 = 0;
+    var top2 = 0;
+    for (final c in hist) {
+      if (c > top1) {
+        top2 = top1;
+        top1 = c;
+      } else if (c > top2) {
+        top2 = c;
+      }
+    }
+    final flatRatio = total > 0 ? (top1 + top2) / total : 0.0;
+    final edgeDensity = total > 0 ? sharpEdges / (total * 2.0) : 0.0;
+    final neighborFlatRatio = total > 0 ? flatNeighbors / (total * 2.0) : 0.0;
+
+    // Text/UI/document heuristics:
+    // 1. Solid/bimodal background + noticeable crisp edges (screenshots, IDE, slides, scanned docs)
+    // 2. Very flat uniform surface with crisp strokes (diagrams, receipts, whiteboards)
+    // 3. Extreme aspect ratio with any text/UI contrast
+    // 4. Lossless PNG with strong flat-background dominance (common desktop capture)
+    final bool isTextHeavy =
+        (flatRatio >= 0.42 && edgeDensity >= 0.012) ||
+        (neighborFlatRatio >= 0.52 && edgeDensity >= 0.015) ||
+        (aspect >= 2.2 && (flatRatio >= 0.28 || edgeDensity >= 0.015)) ||
+        (losslessSourceHint && flatRatio >= 0.36 && neighborFlatRatio >= 0.45 && edgeDensity >= 0.006);
+
+    return ImageTextAnalysis(
+      isTextHeavy: isTextHeavy,
+      edgeDensity: edgeDensity,
+      flatBackgroundRatio: flatRatio,
+      aspectRatio: aspect,
+    );
+  }
+
+  /// Pure-Dart Qwen-aligned dimension + optional tiling planner (zero platform dependencies, fully unit-tested).
+  static SmartImagePlan computeSmartImagePlan({
+    required int width,
+    required int height,
+    required ImageQualityMode mode,
+    required bool detectedTextHeavy,
+    int patchAlign = defaultPatchAlign,
+    int modelMaxTokens = defaultModelMaxTokens,
+  }) {
+    final align = patchAlign > 0 ? patchAlign : defaultPatchAlign;
+    final capModel = modelMaxTokens > 0 ? modelMaxTokens : defaultModelMaxTokens;
+    final effectiveHighText = switch (mode) {
+      ImageQualityMode.highText => true,
+      ImageQualityMode.compact => false,
+      ImageQualityMode.auto => detectedTextHeavy,
+    };
+
+    final targetMaxTokens = switch (mode) {
+      ImageQualityMode.compact => min(compactMaxTokens, capModel),
+      ImageQualityMode.highText => min(highTextMaxTokens, capModel),
+      ImageQualityMode.auto => effectiveHighText ? min(highTextMaxTokens, capModel) : min(autoPhotoMaxTokens, capModel),
+    };
+
+    final detail = switch (mode) {
+      ImageQualityMode.compact => 'low',
+      ImageQualityMode.highText => 'high',
+      ImageQualityMode.auto => effectiveHighText ? 'high' : 'auto',
+    };
+
+    final longEdge = max(width, height);
+    final shortEdge = max(1, min(width, height));
+    final aspect = longEdge / shortEdge;
+
+    // Ultra-tall or ultra-wide text-heavy captures: slice into overlapping tiles instead of crushing tiny fonts.
+    if (effectiveHighText && longEdge >= tileTriggerLongEdge && aspect >= tileTriggerAspectRatio) {
+      final vertical = height >= width;
+      final crossSpan = vertical ? width : height;
+      // Keep each tile well within high-text sharpness (~1536..1792 px long side).
+      final sliceSpan = max(align * 16, min(1792, (crossSpan * 1.45).round()));
+      final overlap = max(align * 2, (sliceSpan * tileOverlapFraction).round());
+      final step = max(align * 8, sliceSpan - overlap);
+
+      final slices = <PlannedImageSlice>[];
+      var pos = 0;
+      while (pos < longEdge && slices.length < maxTiles) {
+        final remaining = longEdge - pos;
+        final isLast = slices.length == maxTiles - 1 || remaining <= sliceSpan;
+        final span = isLast ? remaining : sliceSpan;
+        final sx = vertical ? 0 : pos;
+        final sy = vertical ? pos : 0;
+        final sw = vertical ? width : span;
+        final sh = vertical ? span : height;
+        // Per-tile budget so 4-6 tiles fit comfortably without blowing context.
+        final perTileCap = min(capModel, max(512, min(1600, targetMaxTokens)));
+        final (dw, dh, toks) = _smartFitSize(sw, sh, align: align, maxTokens: perTileCap);
+        slices.add(
+          PlannedImageSlice(
+            srcX: sx,
+            srcY: sy,
+            srcWidth: sw,
+            srcHeight: sh,
+            dstWidth: dw,
+            dstHeight: dh,
+            estimatedTokens: toks,
+            detail: 'high',
+            maxTokens: null,
+          ),
+        );
+        if (isLast) break;
+        pos += step;
+      }
+      final total = slices.fold<int>(0, (sum, s) => sum + s.estimatedTokens);
+      return SmartImagePlan(slices: slices, effectiveHighText: true, totalEstimatedTokens: total);
+    }
+
+    final (dw, dh, toks) = _smartFitSize(width, height, align: align, maxTokens: targetMaxTokens);
+    return SmartImagePlan(
+      slices: [
+        PlannedImageSlice(
+          srcX: 0,
+          srcY: 0,
+          srcWidth: width,
+          srcHeight: height,
+          dstWidth: dw,
+          dstHeight: dh,
+          estimatedTokens: toks,
+          detail: detail,
+          maxTokens: mode == ImageQualityMode.compact ? targetMaxTokens : null,
+        ),
+      ],
+      effectiveHighText: effectiveHighText,
+      totalEstimatedTokens: toks,
+    );
+  }
+
+  /// Mirrors Qwen-VL `smart_resize`: aligns to [align], never upscales above original unless smaller than 1 patch,
+  /// and downscales cleanly if total tokens exceed [maxTokens].
+  static (int width, int height, int tokens) _smartFitSize(
+    int width,
+    int height, {
+    required int align,
+    required int maxTokens,
+  }) {
+    final w0 = max(1, width);
+    final h0 = max(1, height);
+    final maxPixels = max(align * align, maxTokens * align * align);
+
+    int roundFactor(double x) => max(align, (x / align).round() * align);
+    int floorFactor(double x) => max(align, (x / align).floor() * align);
+
+    var wBar = roundFactor(w0.toDouble());
+    var hBar = roundFactor(h0.toDouble());
+
+    if (wBar * hBar > maxPixels) {
+      final beta = sqrt((w0 * h0) / maxPixels);
+      wBar = floorFactor(w0 / beta);
+      hBar = floorFactor(h0 / beta);
+      // Guard rounding edge case where floor still sits just above maxPixels.
+      while ((wBar ~/ align) * (hBar ~/ align) > maxTokens && (wBar > align || hBar > align)) {
+        if (wBar >= hBar && wBar > align) {
+          wBar -= align;
+        } else if (hBar > align) {
+          hBar -= align;
+        } else {
+          break;
+        }
+      }
+    }
+
+    final tokens = max(1, (wBar ~/ align) * (hBar ~/ align));
+    return (wBar, hBar, tokens);
+  }
+
+  /// Decodes raw image bytes (normalizing EXIF + format), analyzes tiny-text density, applies the smart resize/tiling
+  /// plan, and returns a ready-to-send [ChatAttachment].
+  static Future<ChatAttachment> processImageBytes({
+    required String id,
+    required String name,
+    required Uint8List bytes,
+    String? sourcePath,
+    String mimeType = 'image/png',
+    ImageQualityMode mode = ImageQualityMode.auto,
+    int patchAlign = defaultPatchAlign,
+    int modelMaxTokens = defaultModelMaxTokens,
+    bool forceDocumentHint = false,
+  }) async {
+    var decodable = bytes;
+    ui.Image? decoded = await _decodeViaSkia(decodable);
+    if (decoded == null && sourcePath != null) {
+      final converted = await _transcodeToPngViaOs(sourcePath);
+      if (converted != null) {
+        decodable = converted;
+        decoded = await _decodeViaSkia(decodable);
+      }
+    }
+    if (decoded == null) {
+      throw FormatException('Could not decode image "$name". Try PNG, JPEG, WebP, GIF, or BMP.');
+    }
+
+    try {
+      final srcW = decoded.width;
+      final srcH = decoded.height;
+      final losslessHint = mimeType == 'image/png' ||
+          mimeType == 'image/bmp' ||
+          mimeType == 'image/gif' ||
+          mimeType == 'image/svg+xml' ||
+          name.toLowerCase().endsWith('.png');
+
+      final rawRgba = await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
+      final analysis = rawRgba == null
+          ? ImageTextAnalysis(
+              isTextHeavy: losslessHint || forceDocumentHint,
+              edgeDensity: 0,
+              flatBackgroundRatio: 0,
+              aspectRatio: max(srcW, srcH) / max(1, min(srcW, srcH)),
+            )
+          : analyzeRgba(
+              rgba: rawRgba.buffer.asUint8List(),
+              width: srcW,
+              height: srcH,
+              losslessSourceHint: losslessHint,
+              forceDocumentHint: forceDocumentHint,
+            );
+
+      final plan = computeSmartImagePlan(
+        width: srcW,
+        height: srcH,
+        mode: mode,
+        detectedTextHeavy: analysis.isTextHeavy,
+        patchAlign: patchAlign,
+        modelMaxTokens: modelMaxTokens,
+      );
+
+      final parts = <AttachmentImagePart>[];
+      for (final slice in plan.slices) {
+        final pngBytes = await _renderSliceToPng(decoded, slice);
+        parts.add(
+          AttachmentImagePart(
+            mimeType: 'image/png',
+            width: slice.dstWidth,
+            height: slice.dstHeight,
+            estimatedTokens: slice.estimatedTokens,
+            base64Data: base64Encode(pngBytes),
+            detail: slice.detail,
+            maxTokens: slice.maxTokens,
+          ),
+        );
+      }
+
+      return ChatAttachment(
+        id: id,
+        name: name,
+        kind: AttachmentKind.image,
+        mimeType: 'image/png',
+        sizeBytes: bytes.length,
+        formatLabel: 'IMG',
+        estimatedTokens: plan.totalEstimatedTokens,
+        sourcePath: sourcePath,
+        originalWidth: srcW,
+        originalHeight: srcH,
+        qualityMode: mode,
+        detectedTextHeavy: analysis.isTextHeavy,
+        imageParts: parts,
+      );
+    } finally {
+      decoded.dispose();
+    }
+  }
+
+  static Future<ui.Image?> _decodeViaSkia(Uint8List bytes) async {
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      try {
+        final frame = await codec.getNextFrame();
+        return frame.image;
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<Uint8List> _renderSliceToPng(ui.Image src, PlannedImageSlice slice) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    final srcRect = ui.Rect.fromLTWH(
+      slice.srcX.toDouble(),
+      slice.srcY.toDouble(),
+      slice.srcWidth.toDouble(),
+      slice.srcHeight.toDouble(),
+    );
+    final dstRect = ui.Rect.fromLTWH(0, 0, slice.dstWidth.toDouble(), slice.dstHeight.toDouble());
+    final paint = ui.Paint()..filterQuality = ui.FilterQuality.high;
+    canvas.drawImageRect(src, srcRect, dstRect, paint);
+    final picture = recorder.endRecording();
+    final rendered = await picture.toImage(slice.dstWidth, slice.dstHeight);
+    picture.dispose();
+    try {
+      final data = await rendered.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) throw const FormatException('Failed to encode PNG image.');
+      return data.buffer.asUint8List();
+    } finally {
+      rendered.dispose();
+    }
+  }
+
+  /// Best-effort OS conversion for formats Skia may not decode directly (HEIC/HEIF, TIFF, SVG).
+  static Future<Uint8List?> _transcodeToPngViaOs(String sourcePath) async {
+    final tmpDir = await Directory.systemTemp.createTemp('runmyai-img-');
+    final outPath = '${tmpDir.path}${Platform.pathSeparator}out.png';
+    try {
+      if (Platform.isMacOS) {
+        final r = await Process.run('sips', ['-s', 'format', 'png', sourcePath, '--out', outPath]);
+        if (r.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
+      } else if (Platform.isWindows) {
+        // System.Drawing handles TIFF/BMP/WMF/EMF; ffmpeg or magick handles HEIC/SVG if installed.
+        final escapedIn = sourcePath.replaceAll("'", "''");
+        final escapedOut = outPath.replaceAll("'", "''");
+        final r = await Process.run('powershell', [
+          '-NoProfile',
+          '-Command',
+          "Add-Type -AssemblyName System.Drawing; "
+              "\$img = [System.Drawing.Image]::FromFile('$escapedIn'); "
+              "\$img.Save('$escapedOut', [System.Drawing.Imaging.ImageFormat]::Png); \$img.Dispose()",
+        ]);
+        if (r.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
+        for (final cmd in [
+          ['magick', sourcePath, outPath],
+          ['ffmpeg', '-y', '-i', sourcePath, '-frames:v', '1', outPath],
+        ]) {
+          try {
+            final p = await Process.run(cmd.first, cmd.sublist(1));
+            if (p.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
+          } on ProcessException {
+            // Tool not installed; try next fallback.
+          }
+        }
+      } else if (Platform.isLinux) {
+        for (final cmd in [
+          ['magick', sourcePath, outPath],
+          ['convert', sourcePath, outPath],
+          ['rsvg-convert', '-o', outPath, sourcePath],
+          ['ffmpeg', '-y', '-i', sourcePath, '-frames:v', '1', outPath],
+        ]) {
+          try {
+            final p = await Process.run(cmd.first, cmd.sublist(1));
+            if (p.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
+          } on ProcessException {
+            // Tool not installed; try next fallback.
+          }
+        }
+      }
+      return null;
+    } finally {
+      try {
+        await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+}

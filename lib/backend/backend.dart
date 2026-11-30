@@ -179,6 +179,32 @@ abstract class EngineControl {
   Future<String?> reportedVersion();
 }
 
+/// Live vision capabilities reported by the running engine (`GET /props`) or discovered on disk.
+class VisionCapabilities {
+  const VisionCapabilities({
+    this.visionReady = false,
+    this.imageMaxTokens = 4096,
+    this.patchAlign = 32,
+  });
+
+  /// True when the loaded engine currently has a vision projector (`mmproj`) active.
+  final bool visionReady;
+
+  /// Per-image vision token ceiling reported by the engine (default 4096 for Qwen-VL).
+  final int imageMaxTokens;
+
+  /// Spatial pixel alignment reported by the engine (`patch_size * spatial_merge_size`, e.g. 32 for Qwen3-VL).
+  final int patchAlign;
+}
+
+/// A backend that exposes vision projector presence on disk and live vision properties of the running engine.
+abstract class VisionControl {
+  ValueListenable<VisionCapabilities> get visionCapabilities;
+
+  /// Whether a compatible `mmproj*.gguf` file is present next to [file] on disk.
+  bool hasMmprojOnDisk(ModelFile file);
+}
+
 /// A backend that can tell more about its engine than the chat needs: what its program accepts and what it counts while
 /// it runs. The Benchmark tab uses it; each part is optional, so a missing one only leaves its numbers out.
 abstract class EngineInsight {

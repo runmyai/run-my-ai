@@ -1,3 +1,4 @@
+import 'attachments.dart';
 import 'reply_stats.dart';
 
 /// A model in the Store, with the files (quantizations) it can be downloaded as.
@@ -36,6 +37,9 @@ class CatalogModel {
   final String maxContext;
   final List<ModelFile> files;
   final ModelThinking thinking;
+
+  /// Whether the model accepts image inputs (e.g. Qwen3.8 Flash Next).
+  bool get supportsVision => input.toLowerCase().contains('image');
 }
 
 /// Whether a model thinks before it answers: never, always, or as the user chooses.
@@ -79,10 +83,14 @@ class ChatMessage {
     this.versions = 1,
     this.conv,
     this.stats,
+    this.attachments = const [],
   });
 
   final Role role;
   final String text;
+
+  /// Images or files sent with this message (empty for plain text messages).
+  final List<ChatAttachment> attachments;
 
   /// The user marked it as a bookmark of the chat (a place to jump back to).
   final bool bookmark;
@@ -115,21 +123,28 @@ class ChatMessage {
   /// engine's numbers.
   final ReplyStats? stats;
 
-  ChatMessage copyWith(
-          {String? text, bool? bookmark, String? thinking, int? thinkingMillis, bool? stopped, ReplyStats? stats}) =>
-      ChatMessage(
-        role,
-        text ?? this.text,
-        bookmark: bookmark ?? this.bookmark,
-        thinking: thinking ?? this.thinking,
-        thinkingMillis: thinkingMillis ?? this.thinkingMillis,
-        stopped: stopped ?? this.stopped,
-        node: node,
-        version: version,
-        versions: versions,
-        conv: conv,
-        stats: stats ?? this.stats,
-      );
+  ChatMessage copyWith({
+    String? text,
+    bool? bookmark,
+    String? thinking,
+    int? thinkingMillis,
+    bool? stopped,
+    ReplyStats? stats,
+    List<ChatAttachment>? attachments,
+  }) => ChatMessage(
+    role,
+    text ?? this.text,
+    bookmark: bookmark ?? this.bookmark,
+    thinking: thinking ?? this.thinking,
+    thinkingMillis: thinkingMillis ?? this.thinkingMillis,
+    stopped: stopped ?? this.stopped,
+    node: node,
+    version: version,
+    versions: versions,
+    conv: conv,
+    stats: stats ?? this.stats,
+    attachments: attachments ?? this.attachments,
+  );
 
   ChatMessage withBookmark(bool bookmark) => copyWith(bookmark: bookmark);
 
@@ -137,10 +152,20 @@ class ChatMessage {
   ChatMessage asStopped({int? thinkingMillis}) =>
       copyWith(stopped: true, thinkingMillis: this.thinkingMillis ?? (thinking.isEmpty ? null : thinkingMillis));
 
-  Map<String, Object?> toJson() => {'role': role.name, 'text': text};
+  Map<String, Object?> toJson() => {
+    'role': role.name,
+    'text': text,
+    if (attachments.isNotEmpty) 'attachments': [for (final a in attachments) a.toJson()],
+  };
 
-  factory ChatMessage.fromJson(Map<String, Object?> json) =>
-      ChatMessage(Role.values.byName(json['role']! as String), json['text']! as String);
+  factory ChatMessage.fromJson(Map<String, Object?> json) => ChatMessage(
+    Role.values.byName(json['role']! as String),
+    json['text']! as String,
+    attachments: [
+      for (final raw in json['attachments'] as List? ?? const [])
+        if (raw is Map) ChatAttachment.fromJson(raw.cast<String, Object?>()),
+    ],
+  );
 }
 
 /// The part of the app a chat belongs to: each has its own chats.
