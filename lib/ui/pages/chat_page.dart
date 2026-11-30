@@ -416,6 +416,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
       _updateBookmark();
     });
 
+    // The model is sent the images of a message (only then does a reply first read them).
+    final imagesSent = model != null && ref.watch(imageSupportProvider(model.file.id)).value == ImageSupport.ready;
     final mark = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.12));
     final markHere = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.28));
 
@@ -459,6 +461,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 lastReply: last && message.role == Role.assistant,
                 live: live,
                 loading: live ? loadingModel : null,
+                readingImage: live && imagesSent && index > 0 && messages[index - 1].attachments.any((a) => a.sendsImages),
                 motion: motion,
                 open: _open.contains(index),
                 onToggle: () => _toggle(index),
@@ -933,6 +936,7 @@ class _Message extends StatelessWidget {
     this.lastReply = false,
     this.live = false,
     this.loading,
+    this.readingImage = false,
     this.motion = smoothMotion,
     this.open = false,
     this.onToggle,
@@ -968,6 +972,9 @@ class _Message extends StatelessWidget {
   /// The model being loaded for it, if one is.
   final String? loading;
 
+  /// The reply answers a message with images, which the engine reads first.
+  final bool readingImage;
+
   /// How it moves while written.
   final Motion motion;
 
@@ -993,7 +1000,10 @@ class _Message extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (loading != null)
-              Text('Loading $loading…', key: const Key('model-loading'), style: TextStyle(fontSize: 13, color: c.textMuted)),
+              Text('Loading $loading…', key: const Key('model-loading'), style: TextStyle(fontSize: 13, color: c.textMuted))
+            // Until the first token: the image is read (and the vision file loaded with the first image).
+            else if (readingImage && message.text.isEmpty && message.thinking.isEmpty)
+              Text('Reading the image…', key: const Key('reading-image'), style: TextStyle(fontSize: 13, color: c.textMuted)),
             if (message.thinking.isNotEmpty)
               ThinkingBlock(
                 chatId: chatId,
@@ -1615,8 +1625,12 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     await _attachPaths([for (final f in files) f.path]);
   }
 
+  /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
+  static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
+
   Future<void> _attachPaths(List<String> paths) async {
     if (paths.isEmpty || !mounted) return;
+    if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
     final model = ref.read(shownModelProvider);
     final key = _draft;
     setState(() {
@@ -1650,7 +1664,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     if (leftOut.isNotEmpty) errors.insert(0, '${imageNote(vision.support, model)} Not attached: ${leftOut.join(', ')}.');
     if (!mounted) return;
-    if (added.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
+    if (_editing && added.isNotEmpty) {
+      errors.insert(0, _noFilesWhileEditing);
+    } else if (added.isNotEmpty) {
+      ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
+    }
     setState(() {
       _attaching = false;
       _attachError = errors.isEmpty ? null : errors.join('\n');
@@ -1677,6 +1695,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         return;
       }
       if (media?.imageBytes case final image? when image.isNotEmpty) {
+        if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
         final model = ref.read(shownModelProvider);
         final key = _draft;
         setState(() {
@@ -1693,6 +1712,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             patchAlign: vision.patchAlign,
             modelMaxTokens: vision.maxTokens,
           );
+          if (_editing) throw const FormatException(_noFilesWhileEditing);
           if (mounted) ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
         } catch (e) {
           if (mounted) {
@@ -1838,39 +1858,70 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     // (An opened chat whose messages are still on their way cannot take a message yet: the text stays.)
     if (chats.openId != null && chats.open == null) return;
-    // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too.
+    // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too; it comes back if
+    // the message is not taken. The attachments stay until it is.
     _text.clear();
     setState(() => _attachError = null);
     _sending = true;
+    var taken = false;
     try {
-      final taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
-      if (!mounted) return;
-      if (taken && attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
+      taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
     } on FileSystemException catch (e) {
       if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
-      return;
     } finally {
       _sending = false;
     }
+    if (!mounted) return;
+    if (!taken) return _restoreDraft(key, text);
+    if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focus.requestFocus();
   }
 
+  /// A message that was not taken: its text is the draft of [key] again (and in the box, if the box still shows it).
+  void _restoreDraft(String key, String text) {
+    ref.read(draftsProvider.notifier).set(key, text);
+    if (_draft == key && !_editing && _text.text.isEmpty) {
+      _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+    }
+  }
+
   /// Ctrl+Enter: during this chat's reply, the message waits for its turn; otherwise it is sent as with Enter.
-  void _sendOrQueue() {
+  Future<void> _sendOrQueue() async {
     final chats = ref.read(chatsProvider);
     final id = chats.openId;
-    if (id == null || chats.replyingId != id || chats.editing != null) return unawaited(_send());
+    if (id == null || chats.replyingId != id || chats.editing != null) return _send();
     final text = _text.text.trim();
-    if (text.isEmpty) return;
+    final key = _draft;
+    final attachments = ref.read(draftAttachmentsProvider.notifier).of(key);
+    if ((text.isEmpty && attachments.isEmpty) || _sending) return;
     _text.clear();
-    ref.read(queueProvider.notifier).add(id, text);
+    // Its images are saved now (the chat's folder), so it keeps them while it waits, also over a restart.
+    var saved = attachments;
+    if (attachments.isNotEmpty) {
+      _sending = true;
+      try {
+        saved = await saveAttachmentImages(attachments, attachmentsDirIn(ref.read(foldersProvider).chats), id);
+      } on FileSystemException catch (e) {
+        if (mounted) {
+          setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+          _restoreDraft(key, text);
+        }
+        return;
+      } finally {
+        _sending = false;
+      }
+      if (!mounted) return;
+      ref.read(draftAttachmentsProvider.notifier).clear(key);
+    }
+    ref.read(queueProvider.notifier).add(id, text, attachments: saved);
     _focus.requestFocus();
   }
 
   /// A waiting message clicked: it comes back to the box to be changed (after anything already typed there).
   void _editQueued(String chatId, QueuedMessage message) {
     ref.read(queueProvider.notifier).remove(chatId, message.id);
+    ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
     final typed = _text.text;
     _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
     _text.selection = TextSelection.collapsed(offset: _text.text.length);
@@ -2185,7 +2236,11 @@ class _QueueRow extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  message.text.replaceAll('\n', ' '),
+                  [
+                    if (message.text.isNotEmpty) message.text.replaceAll('\n', ' '),
+                    if (message.attachments.isNotEmpty)
+                      message.attachments.length == 1 ? message.attachments.single.name : '${message.attachments.length} files',
+                  ].join(' · '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13.5, color: c.textSecondary),

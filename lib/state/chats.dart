@@ -677,8 +677,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final open = state.open;
     if (open == null || state.replyingId != null || _benchmarking) return;
     final queue = ref.read(queueProvider.notifier)..release(open.id);
-    final text = queue.take(open.id);
-    if (text != null) _post(open, text, model, isNew: false);
+    final next = queue.take(open.id);
+    if (next != null) _post(open, next.text, model, attachments: next.attachments, isNew: false);
   }
 
   /// After a reply in [chat] ended by itself: the next waiting message, unless the queue is on hold.
@@ -687,8 +687,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (ref.read(queueProvider)[chat.id]?.hold != null) return;
     final model = ref.read(catalogFilesProvider)[state.byId(chat.id)?.modelId]?.file ?? ref.read(pickedModelProvider)?.file;
     if (model == null) return queue.hold(chat.id, QueueHold.stopped);
-    final text = queue.take(chat.id);
-    if (text != null) _post(chat, text, model, isNew: false);
+    final next = queue.take(chat.id);
+    if (next != null) _post(chat, next.text, model, attachments: next.attachments, isNew: false);
   }
 
   /// Gives the chat a new title; an empty one keeps the old title. Its place in the list does not change.

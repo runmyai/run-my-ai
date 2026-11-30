@@ -276,15 +276,16 @@ class Storage {
   void writeServeSetup(Map<String, Object?> setup) => _writeJson(File(_path('serve.json')), setup);
 
   /// The messages waiting to be sent, by chat.
-  Map<String, List<String>> readQueues() {
+  /// The messages waiting in each chat, as saved: each a text, or a map with its text and attachments.
+  Map<String, List<Object>> readQueues() {
     final json = _readJson(File(_path('queues.json'))) ?? const {};
     return {
       for (final e in json.entries)
-        if (e.value is List) e.key: (e.value! as List).whereType<String>().toList(),
+        if (e.value is List) e.key: [for (final m in e.value! as List) if (m is String || m is Map) m as Object],
     };
   }
 
-  void writeQueues(Map<String, List<String>> queues) => _writeJson(File(_path('queues.json')), queues);
+  void writeQueues(Map<String, List<Object>> queues) => _writeJson(File(_path('queues.json')), queues);
 
   Map<String, Object?>? _readJson(File f) {
     if (!f.existsSync()) return null;

@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/attachments.dart';
 import 'providers.dart';
 
 /// Why a chat's waiting messages are not going out: the user stopped a reply, or the engine failed. The second ends
@@ -7,11 +8,27 @@ import 'providers.dart';
 enum QueueHold { stopped, failed }
 
 class QueuedMessage {
-  const QueuedMessage(this.id, this.text);
+  const QueuedMessage(this.id, this.text, {this.attachments = const []});
 
   /// Tells it from the others while the list is reordered.
   final int id;
   final String text;
+
+  /// What goes with it (its images already saved in the chat's folder).
+  final List<ChatAttachment> attachments;
+
+  /// As queues.json keeps it: the text alone, or the text and its attachments.
+  Object toJson() =>
+      attachments.isEmpty ? text : {'text': text, 'attachments': [for (final a in attachments) a.toJson()]};
+
+  static QueuedMessage? fromJson(int id, Object? json) => switch (json) {
+    String text => QueuedMessage(id, text),
+    {'text': String text} => QueuedMessage(id, text, attachments: [
+        for (final a in json['attachments'] as List? ?? const [])
+          if (a is Map) ChatAttachment.fromJson(a.cast<String, Object?>()),
+      ]),
+    _ => null,
+  };
 }
 
 class ChatQueue {
@@ -30,14 +47,16 @@ class QueueNotifier extends Notifier<Map<String, ChatQueue>> {
   @override
   Map<String, ChatQueue> build() {
     return {
-      for (final MapEntry(key: chatId, value: texts) in ref.read(storageProvider).readQueues().entries)
-        chatId: ChatQueue([for (final text in texts) QueuedMessage(_nextId++, text)], hold: QueueHold.stopped),
+      for (final MapEntry(key: chatId, value: saved) in ref.read(storageProvider).readQueues().entries)
+        chatId: ChatQueue([
+          for (final json in saved) ?QueuedMessage.fromJson(_nextId++, json),
+        ], hold: QueueHold.stopped),
     };
   }
 
-  void add(String chatId, String text) {
+  void add(String chatId, String text, {List<ChatAttachment> attachments = const []}) {
     final queue = state[chatId];
-    _set(chatId, ChatQueue([...?queue?.messages, QueuedMessage(_nextId++, text)], hold: queue?.hold));
+    _set(chatId, ChatQueue([...?queue?.messages, QueuedMessage(_nextId++, text, attachments: attachments)], hold: queue?.hold));
   }
 
   void remove(String chatId, int id) {
@@ -61,11 +80,11 @@ class QueueNotifier extends Notifier<Map<String, ChatQueue>> {
   }
 
   /// Takes the first waiting message off the queue; null when none is waiting.
-  String? take(String chatId) {
+  QueuedMessage? take(String chatId) {
     final queue = state[chatId];
     if (queue == null || queue.messages.isEmpty) return null;
     _set(chatId, ChatQueue(queue.messages.sublist(1), hold: queue.hold));
-    return queue.messages.first.text;
+    return queue.messages.first;
   }
 
   /// Puts the chat's waiting messages on hold, unless they already are.
@@ -89,7 +108,7 @@ class QueueNotifier extends Notifier<Map<String, ChatQueue>> {
     state = queues;
     ref.read(storageProvider).writeQueues({
       for (final MapEntry(key: chatId, value: queue) in queues.entries)
-        chatId: [for (final m in queue.messages) m.text],
+        chatId: [for (final m in queue.messages) m.toJson()],
     });
   }
 }

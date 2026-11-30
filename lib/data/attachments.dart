@@ -255,7 +255,8 @@ class ChatAttachment {
   factory ChatAttachment.fromJson(Map<String, Object?> json) => ChatAttachment(
     id: json['id'] as String? ?? '',
     name: json['name'] as String? ?? 'attachment',
-    kind: AttachmentKind.values.byName(json['kind'] as String? ?? 'text'),
+    // (A value this version does not know, from a newer or a hand-edited chat file, reads as the default.)
+    kind: AttachmentKind.values.asNameMap()[json['kind']] ?? AttachmentKind.text,
     mimeType: json['mimeType'] as String? ?? 'application/octet-stream',
     sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
     formatLabel: json['formatLabel'] as String? ?? '',
@@ -264,9 +265,7 @@ class ChatAttachment {
     truncated: json['truncated'] as bool? ?? false,
     originalWidth: (json['originalWidth'] as num?)?.toInt(),
     originalHeight: (json['originalHeight'] as num?)?.toInt(),
-    qualityMode: json['qualityMode'] is String
-        ? ImageQualityMode.values.byName(json['qualityMode']! as String)
-        : ImageQualityMode.auto,
+    qualityMode: ImageQualityMode.values.asNameMap()[json['qualityMode']] ?? ImageQualityMode.auto,
     detectedTextHeavy: json['detectedTextHeavy'] as bool? ?? false,
     pdfAsImages: json['pdfAsImages'] as bool? ?? false,
     pdfPageCount: (json['pdfPageCount'] as num?)?.toInt(),

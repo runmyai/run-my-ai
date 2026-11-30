@@ -763,4 +763,27 @@ void main() {
       });
     });
   });
+
+  group('Fixes', () {
+    test('a saved attachment with a value this version does not know reads as the default, not an error', () {
+      final a = ChatAttachment.fromJson({'id': 'x', 'name': 'v.mp4', 'kind': 'video', 'qualityMode': 'ultra'});
+      expect(a.kind, AttachmentKind.text);
+      expect(a.qualityMode, ImageQualityMode.auto);
+      expect(ChatAttachment.fromJson({'id': 'y', 'kind': 3}).kind, AttachmentKind.text);
+    });
+
+    test('xlsx: an empty self-closing cell or row does not take in the next one', () {
+      final xlsx = _zipOf({
+        'xl/sharedStrings.xml': '<sst><si><t>Name</t></si><si><t>Score</t></si></sst>',
+        'xl/worksheets/sheet1.xml': '<worksheet><sheetData>'
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" s="2"/><c r="C1" t="s"><v>1</v></c></row>'
+            '<row r="2"/>'
+            '<row r="3"><c r="A3"><v>7</v></c><c r="B3"/><c r="C3"><v>9</v></c></row>'
+            '</sheetData></worksheet>',
+      });
+      final text = FileAttachmentExtractor.extractXlsxText(xlsx);
+      expect(text, contains('| Name |  | Score |'));
+      expect(text, contains('| 7 |  | 9 |'));
+    });
+  });
 }

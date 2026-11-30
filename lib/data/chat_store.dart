@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import '../search/chat_search.dart';
+import 'attachments.dart';
 import 'chat_db.dart';
 import 'models.dart';
 import 'storage.dart';
@@ -127,11 +129,13 @@ class ChatStore {
 Future<void> _worker((SendPort, String, String) start) async {
   final (replies, data, chats) = start;
   final db = ChatDb.open(Directory(data), Directory(chats));
-  // Attached images no chat refers to any more (a chat file deleted while the app was closed) go; not while a chat
-  // file could not be read, whose images would look unused.
+  // Attached images no chat (and no message waiting to be sent) refers to any more go: a chat file deleted while the
+  // app was closed. Not while a chat file could not be read, whose images would look unused.
   if (db.unreadable.isEmpty) {
     try {
-      db.dropImageFiles();
+      final queues = File('$data${Platform.pathSeparator}queues.json');
+      final waiting = queues.existsSync() ? storagePathsIn(jsonDecode(queues.readAsStringSync())).toSet() : <String>{};
+      db.dropImageFiles(null, waiting);
     } catch (e) {
       stderr.writeln('Run My AI: could not tidy the attached images: $e');
     }

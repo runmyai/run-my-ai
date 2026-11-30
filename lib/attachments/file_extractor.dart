@@ -658,15 +658,16 @@ class FileAttachmentExtractor {
       out.writeln('## Sheet ${s + 1}');
       var rowCount = 0;
       var skippedRows = 0;
-      for (final rowMatch in RegExp(r'<row\b[^>]*>([\s\S]*?)</row>').allMatches(xml)) {
+      // (A self-closing <row .../> or <c .../> is empty: it must not take in what follows it.)
+      for (final rowMatch in RegExp(r'<row\b[^>]*?(?:/>|>([\s\S]*?)</row>)').allMatches(xml)) {
         if (rowCount >= maxRowsPerSheet) {
           skippedRows++;
           continue;
         }
         final cells = <String>[];
-        for (final cMatch in RegExp(r'<c\b([^>]*)>([\s\S]*?)</c>').allMatches(rowMatch.group(1)!)) {
+        for (final cMatch in RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)').allMatches(rowMatch.group(1) ?? '')) {
           final attrs = cMatch.group(1)!;
-          final body = cMatch.group(2)!;
+          final body = cMatch.group(2) ?? '';
           final isShared = RegExp(r't="s"').hasMatch(attrs);
           final isInline = RegExp(r't="inlineStr"').hasMatch(attrs);
           String val = '';
