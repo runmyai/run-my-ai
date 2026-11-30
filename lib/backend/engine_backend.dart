@@ -62,11 +62,25 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   ValueListenable<VisionCapabilities> get visionCapabilities => _visionCaps;
 
   @override
-  bool hasMmprojOnDisk(ModelFile file) {
+  Future<ImageSupport> imageSupport(ModelFile file) async {
     final local = _models.where((m) => m.model.files.contains(file)).firstOrNull;
-    if (local == null) return false;
-    return discoverMmprojPath(_modelPath(local)) != null;
+    if (local?.model.visionFile == null) return ImageSupport.none;
+    if (_visionPath(local!) == null) return ImageSupport.missingFile;
+    return await acceptsFlag(_onDemand) ? ImageSupport.ready : ImageSupport.oldEngine;
   }
+
+  /// The engine option that loads the vision file only for a message that has an image. Without it the vision file is
+  /// never passed: loaded at start it would hold memory the model streams with, for every chat.
+  static const _onDemand = '--mmproj-on-demand';
+
+  /// [local]'s vision file: next to the model file, else in a folder models are read from; null when it has none.
+  String? _visionPath(_LocalModel local) {
+    final name = local.model.visionFile;
+    return name == null ? null : findVisionFile(name, {_modelFolder(local), ..._folders.modelFolders});
+  }
+
+  /// The engines started with their model's vision file.
+  final _withVision = Expando<bool>();
 
   /// The app's folders as last set in Settings.
   FolderSet get _folders => FolderSet.load(_storage.dir);
@@ -138,6 +152,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     repo: 'runmyai/Flint-40B-TokenWing',
     parts: ['flint-UD-Q4_K_XL.tokenwing.gguf'],
   );
+  // Qwen's vision projector: images are sent to Qwen only, and only when this file is next to its model
+  static const _qwenVisionFile = 'Qwen3.8-Flash-Next-mmproj-BF16.gguf';
+
   // the model, its n-gram table (...-00002-of-00002.gguf) and its data files
   static const _qwenFile = ModelFile(
     id: 'qwen3.8-flash-next/WV-v5-3.5bpw',
@@ -207,6 +224,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         maxContext: '262k tokens',
         thinking: ModelThinking.optional,
         files: [_qwenFile],
+        visionFile: _qwenVisionFile,
       ),
       dataFlags: ['--moe-stream-correction {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction'],
       cardDataFlags: ['--moe-stream-vram-experts-file {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json'],
@@ -805,27 +823,27 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     return _ending = Future.wait([before, ?engine?.stop(), ?loading?.stop()]);
   }
 
-  /// Queries `GET /props` on the running engine for active vision modality and Qwen patch/token bounds.
+  /// The vision limits of an engine started with its model's vision file, from `GET /props` (the defaults when it does
+  /// not say: the vision file loads with the first image, so the engine may not report it before).
   static Future<VisionCapabilities> _readVisionCapabilities(EngineProcess engine) async {
+    const known = VisionCapabilities(visionReady: true);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
       final request = await client.getUrl(engine.uri('/props'));
       final response = await request.close().timeout(const Duration(seconds: 3));
       final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode != 200) return const VisionCapabilities();
+      if (response.statusCode != 200) return known;
       final json = jsonDecode(body);
-      if (json is! Map<String, Object?>) return const VisionCapabilities();
-      final modalities = json['modalities'];
-      final vision = modalities is Map && modalities['vision'] == true;
+      if (json is! Map<String, Object?>) return known;
       final maxTok = (json['vision_image_max_tokens'] as num?)?.toInt() ?? 4096;
       final align = (json['vision_patch_align'] as num?)?.toInt() ?? 32;
       return VisionCapabilities(
-        visionReady: vision,
+        visionReady: true,
         imageMaxTokens: maxTok > 0 ? maxTok : 4096,
         patchAlign: align > 0 ? align : 32,
       );
     } on Exception {
-      return const VisionCapabilities();
+      return known;
     } finally {
       client.close(force: true);
     }
@@ -1013,13 +1031,14 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final key = '$chatId@${engine.contextLength}';
     final before = (_leftOut[key] ?? 0).clamp(0, messages.length - 1);
     final kept = messages.sublist(before);
-    if (ContextFit.surelyFits(kept, engine.contextLength)) return kept;
+    final images = _visionCaps.value.visionReady;
+    if (ContextFit.surelyFits(kept, engine.contextLength, images: images)) return kept;
     final known = _tokens.putIfAbsent(local.model.id, Expando<int>.new);
     final client = HttpClient();
     try {
       final tokens = [
         for (final m in kept)
-          known[m] ??= await _countMessageTokens(client, engine, m),
+          known[m] ??= await _countMessageTokens(client, engine, m, images: images),
       ];
       final more = ContextFit.toDrop(kept, tokens, engine.contextLength);
       _leftOut[key] = before + more;
@@ -1029,12 +1048,14 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     }
   }
 
-  static Future<int> _countMessageTokens(HttpClient client, EngineProcess engine, ChatMessage m) async {
+  /// [m]'s length in tokens; [images]: its images are sent (otherwise they cost nothing).
+  static Future<int> _countMessageTokens(HttpClient client, EngineProcess engine, ChatMessage m,
+      {required bool images}) async {
     var total = m.text.isEmpty ? 0 : await _countTokens(client, engine, m.text);
     for (final a in m.attachments) {
-      if (a.sendsImages) {
+      if (images && a.sendsImages) {
         total += a.estimatedTokens + 8;
-      } else if (a.formattedTextBlock() case final String block) {
+      } else if (a.formattedTextBlock(images: images) case final String block) {
         total += await _countTokens(client, engine, block);
       }
     }
@@ -1081,7 +1102,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         }
         _engine = engine;
         await _sendPinned(engine);
-        _visionCaps.value = await _readVisionCapabilities(engine);
+        _visionCaps.value = _withVision[engine] == true ? await _readVisionCapabilities(engine) : const VisionCapabilities();
         _engineState.value = EngineState(EnginePhase.ready, modelId: id, run: run);
         unawaited(engine.exited.then((_) {
           if (identical(_engine, engine)) {
@@ -1120,6 +1141,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final flags = EngineFlags.parse(
       '${withVramFree(row == null ? run.flags : withUserChoices(row, run.flags), _vramFree(run.vramHeadroom))} ${run.addedFlags}',
     );
+    final visionFile = _visionPath(local);
+    final vision = visionFile != null && await acceptsFlag(_onDemand) ? visionFile : null;
+    if (stops != _stops) throw const EngineStopped();
     final port = serve?.port ?? await EngineProcess.freePort();
     final hosting = serve == null ? null : serveSetup(alias: serve.alias, apiKey: serve.apiKey, environment: flags.environment);
     final EngineProcess engine;
@@ -1137,7 +1161,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
               ], _modelPath(local)),
               tuned,
             ),
-            _modelPath(local),
+            vision,
             contextLength: run.contextLength,
           ),
           '--cache-disk',
@@ -1165,6 +1189,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         onOutput: _logChanged.changed,
       );
       _lastEngine = engine;
+      if (vision != null) _withVision[engine] = true;
       _logChanged.changed();
     } on ProcessException catch (e) {
       throw EngineFailure('The engine could not start: ${e.message}');

@@ -1584,29 +1584,25 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     super.dispose();
   }
 
-  ({bool supportsVision, bool hasProjector, int patchAlign, int maxTokens}) _visionInfo(CatalogEntry? model) {
-    final supports = model?.model.supportsVision ?? false;
+  /// Whether images can be sent with [model] now (worked out ahead by imageSupportProvider), and the engine's limits for
+  /// them.
+  Future<({ImageSupport support, int patchAlign, int maxTokens})> _vision(CatalogEntry? model) async {
+    final support = model == null ? ImageSupport.none : await ref.read(imageSupportProvider(model.file.id).future);
     final backend = ref.read(backendProvider);
-    if (backend is VisionControl) {
-      final live = (backend as VisionControl).visionCapabilities.value;
-      final onDisk = model != null && (backend as VisionControl).hasMmprojOnDisk(model.file);
-      return (
-        supportsVision: supports || live.visionReady,
-        hasProjector: live.visionReady || onDisk,
-        patchAlign: live.patchAlign,
-        maxTokens: live.imageMaxTokens,
-      );
-    }
+    final live = backend is VisionControl ? (backend as VisionControl).visionCapabilities.value : null;
     return (
-      supportsVision: supports,
-      hasProjector: supports,
-      patchAlign: SmartImageProcessor.defaultPatchAlign,
-      maxTokens: SmartImageProcessor.defaultModelMaxTokens,
+      support: support,
+      patchAlign: live?.patchAlign ?? SmartImageProcessor.defaultPatchAlign,
+      maxTokens: live?.imageMaxTokens ?? SmartImageProcessor.defaultModelMaxTokens,
     );
   }
 
   Future<void> _pickFiles() async {
-    final files = await openFiles(acceptedTypeGroups: SupportedFormats.pickerTypeGroups);
+    final model = ref.read(shownModelProvider);
+    final vision = await _vision(model);
+    final files = await openFiles(
+      acceptedTypeGroups: SupportedFormats.pickerTypeGroups(images: vision.support == ImageSupport.ready),
+    );
     if (files.isEmpty || !mounted) return;
     await _attachPaths([for (final f in files) f.path]);
   }
@@ -1614,29 +1610,37 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   Future<void> _attachPaths(List<String> paths) async {
     if (paths.isEmpty || !mounted) return;
     final model = ref.read(shownModelProvider);
-    final vision = _visionInfo(model);
     final key = _draft;
     setState(() {
       _attaching = true;
       _attachError = null;
     });
+    final vision = await _vision(model);
+    final images = vision.support == ImageSupport.ready;
     final added = <ChatAttachment>[];
     final errors = <String>[];
+    final leftOut = <String>[];
     for (final p in paths) {
+      final name = SupportedFormats.baseNameOf(p);
+      if (!images && SupportedFormats.classify(name) == SupportedFileCategory.image) {
+        leftOut.add(name);
+        continue;
+      }
       try {
         final f = File(p);
         if (!f.existsSync()) continue;
         final att = await FileAttachmentExtractor.fromFile(
           f,
-          modelSupportsVision: vision.supportsVision && vision.hasProjector,
+          modelSupportsVision: images,
           patchAlign: vision.patchAlign,
           modelMaxTokens: vision.maxTokens,
         );
         added.add(att);
       } catch (e) {
-        errors.add(e is FormatException ? e.message : 'Could not attach "${SupportedFormats.baseNameOf(p)}": $e');
+        errors.add(e is FormatException ? e.message : 'Could not attach "$name": $e');
       }
     }
+    if (leftOut.isNotEmpty) errors.insert(0, '${imageNote(vision.support, model)} Not attached: ${leftOut.join(', ')}.');
     if (!mounted) return;
     if (added.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
     setState(() {
@@ -1656,17 +1660,19 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         return;
       }
       if (media.imageBytes != null) {
-        final vision = _visionInfo(ref.read(shownModelProvider));
+        final model = ref.read(shownModelProvider);
         final key = _draft;
         setState(() {
           _attaching = true;
           _attachError = null;
         });
         try {
+          final vision = await _vision(model);
+          if (vision.support != ImageSupport.ready) throw FormatException('${imageNote(vision.support, model)} The image was not attached.');
           final att = await FileAttachmentExtractor.fromBytes(
             name: media.imageName,
             bytes: media.imageBytes!,
-            modelSupportsVision: vision.supportsVision && vision.hasProjector,
+            modelSupportsVision: true,
             patchAlign: vision.patchAlign,
             modelMaxTokens: vision.maxTokens,
           );
@@ -1712,13 +1718,13 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 
   Future<void> _cycleImageMode(ChatAttachment attachment) async {
-    final vision = _visionInfo(ref.read(shownModelProvider));
     final key = _draft;
     setState(() {
       _attaching = true;
       _attachError = null;
     });
     try {
+      final vision = await _vision(ref.read(shownModelProvider));
       final updated = await FileAttachmentExtractor.changeImageQuality(
         attachment,
         mode: attachment.qualityMode.next,
@@ -1735,17 +1741,17 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 
   Future<void> _togglePdfMode(ChatAttachment attachment) async {
-    final vision = _visionInfo(ref.read(shownModelProvider));
     final key = _draft;
     setState(() {
       _attaching = true;
       _attachError = null;
     });
     try {
+      final vision = await _vision(ref.read(shownModelProvider));
       final updated = await FileAttachmentExtractor.togglePdfMode(
         attachment,
         asImages: !attachment.pdfAsImages,
-        modelSupportsVision: vision.supportsVision && vision.hasProjector,
+        modelSupportsVision: vision.support == ImageSupport.ready,
         patchAlign: vision.patchAlign,
         modelMaxTokens: vision.maxTokens,
       );
@@ -1886,7 +1892,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final canThink = model != null && model.model.thinking != ModelThinking.none;
     final queue = ref.watch(queueProvider)[chats.openId];
     final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
-    final vision = _visionInfo(model);
+    final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1908,8 +1914,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         DraftAttachmentsStrip(
           attachments: attachments,
           dataDir: ref.read(storageProvider).dir,
-          modelSupportsVision: vision.supportsVision,
-          hasVisionProjector: vision.hasProjector,
+          imagesReady: images == ImageSupport.ready,
+          imagesNote: imageNote(images, model),
           busy: _attaching,
           error: _attachError,
           onRemove: (a) => ref.read(draftAttachmentsProvider.notifier).remove(_draft, a.id),

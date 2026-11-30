@@ -3,9 +3,19 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../backend/backend.dart';
 import '../data/attachments.dart';
+import '../state/providers.dart';
 import '../theme.dart';
 import 'buttons.dart';
+
+/// Why images cannot be sent with [model] now, in a short sentence; null when they can.
+String? imageNote(ImageSupport support, CatalogEntry? model) => switch (support) {
+  ImageSupport.ready => null,
+  ImageSupport.none => '${model?.model.name ?? 'This model'} reads text only: images cannot be sent to it.',
+  ImageSupport.missingFile => 'Images need ${model?.model.visionFile ?? 'the model\'s vision file'} next to the model.',
+  ImageSupport.oldEngine => 'Update the engine to send images.',
+};
 
 String formatTokenEstimate(int tokens) {
   if (tokens >= 1000) return '~${(tokens / 1000).toStringAsFixed(1)}k tok';
@@ -21,8 +31,8 @@ class DraftAttachmentsStrip extends StatelessWidget {
     super.key,
     required this.attachments,
     required this.dataDir,
-    required this.modelSupportsVision,
-    required this.hasVisionProjector,
+    required this.imagesReady,
+    this.imagesNote,
     required this.busy,
     this.error,
     required this.onRemove,
@@ -33,8 +43,10 @@ class DraftAttachmentsStrip extends StatelessWidget {
 
   final List<ChatAttachment> attachments;
   final Directory? dataDir;
-  final bool modelSupportsVision;
-  final bool hasVisionProjector;
+
+  /// Images are sent with the model; when not, [imagesNote] says why (shown while images are attached).
+  final bool imagesReady;
+  final String? imagesNote;
   final bool busy;
   final String? error;
   final void Function(ChatAttachment) onRemove;
@@ -45,17 +57,9 @@ class DraftAttachmentsStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final hasImageAttachments = attachments.any((a) => a.sendsImages);
-    final totalTokens = attachments.fold<int>(0, (sum, a) => sum + a.estimatedTokens);
-
-    String? visionNote;
-    if (hasImageAttachments) {
-      if (!modelSupportsVision) {
-        visionNote = 'The selected model is text-only: attached images will be skipped until you switch to a vision model (such as Qwen3.8 Flash Next).';
-      } else if (!hasVisionProjector) {
-        visionNote = 'Vision projector (mmproj*.gguf) not found in the model folder yet: place mmproj-BF16.gguf next to the model to send images.';
-      }
-    }
+    // (Images that will not be sent cost nothing.)
+    final totalTokens = attachments.fold<int>(0, (sum, a) => sum + (a.sendsImages && !imagesReady ? 0 : a.estimatedTokens));
+    final visionNote = !imagesReady && attachments.any((a) => a.sendsImages) ? imagesNote : null;
 
     if (attachments.isEmpty && !busy && error == null) return const SizedBox.shrink();
 
@@ -125,7 +129,7 @@ class DraftAttachmentsStrip extends StatelessWidget {
                   _DraftAttachmentChip(
                     attachment: a,
                     dataDir: dataDir,
-                    modelSupportsVision: modelSupportsVision,
+                    modelSupportsVision: imagesReady,
                     onRemove: () => onRemove(a),
                     onCycleImageMode: () => onCycleImageMode(a),
                     onTogglePdfMode: () => onTogglePdfMode(a),
@@ -260,7 +264,7 @@ class _DraftAttachmentChip extends StatelessWidget {
               tooltip: 'Click to switch image resolution: Auto / High Text / Compact',
               onTap: onCycleImageMode,
             )
-          else if (attachment.kind == AttachmentKind.pdf && modelSupportsVision)
+          else if (attachment.kind == AttachmentKind.pdf && (modelSupportsVision || attachment.pdfAsImages))
             _ModePill(
               key: Key('attachment-pdf-mode-${attachment.id}'),
               label: attachment.pdfAsImages ? 'Images' : 'Text',

@@ -18,6 +18,7 @@ class CatalogModel {
     required this.maxContext,
     required this.files,
     this.thinking = ModelThinking.none,
+    this.visionFile,
   });
 
   final String id;
@@ -38,8 +39,11 @@ class CatalogModel {
   final List<ModelFile> files;
   final ModelThinking thinking;
 
-  /// Whether the model accepts image inputs (e.g. Qwen3.8 Flash Next).
-  bool get supportsVision => input.toLowerCase().contains('image');
+  /// The file that lets the model see images (its vision projector), looked for by this name next to the model's files;
+  /// null for a model that reads text only.
+  final String? visionFile;
+
+  bool get supportsVision => visionFile != null;
 }
 
 /// Whether a model thinks before it answers: never, always, or as the user chooses.

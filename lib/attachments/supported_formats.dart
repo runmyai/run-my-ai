@@ -64,12 +64,13 @@ class SupportedFormats {
     'doc', 'xls', 'ppt', 'pages', 'numbers', 'key',
   };
 
-  /// Native file-picker filter groups for `file_selector`.
-  static List<XTypeGroup> get pickerTypeGroups => [
+  /// Native file-picker filter groups for `file_selector`; [images]: the model can be sent images (else they are not
+  /// offered).
+  static List<XTypeGroup> pickerTypeGroups({bool images = true}) => [
     XTypeGroup(
       label: 'All supported files',
       extensions: [
-        ...imageExtensions,
+        if (images) ...imageExtensions,
         ...pdfExtensions,
         ...officeDocxExtensions,
         ...officeXlsxExtensions,
@@ -80,8 +81,8 @@ class SupportedFormats {
         ...textAndCodeExtensions,
       ],
     ),
-    XTypeGroup(label: 'Images', extensions: [...imageExtensions]),
-    const XTypeGroup(label: 'Documents (PDF, Office)', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'rtf', 'epub']),
+    if (images) XTypeGroup(label: 'Images', extensions: [...imageExtensions]),
+    const XTypeGroup(label: 'Documents (PDF, Office)', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'epub']),
     XTypeGroup(label: 'Text & Code', extensions: [...textAndCodeExtensions]),
   ];
 

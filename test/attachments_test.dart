@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -10,11 +11,15 @@ import 'package:runmyai/attachments/clipboard_and_drop.dart';
 import 'package:runmyai/attachments/file_extractor.dart';
 import 'package:runmyai/attachments/image_processor.dart';
 import 'package:runmyai/attachments/supported_formats.dart';
+import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_db.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/commands.dart';
 import 'package:runmyai/engine/context_fit.dart';
+import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
 
@@ -259,21 +264,100 @@ void main() {
       expect(parts[1], {'type': 'text', 'text': 'Read the total'});
     });
 
-    test('discovers mmproj sidecars and injects --mmproj and -ub', () {
-      final found = discoverMmprojPath(
-        '/models/Qwen3.8-Flash-Next.gguf',
-        directoryFiles: const ['Qwen3.8-Flash-Next.gguf', 'mmproj-F16.gguf', 'mmproj-BF16.gguf'],
-      );
-      expect(found, endsWith('mmproj-BF16.gguf'));
+    test('the vision file goes in with --mmproj-on-demand and the -ub rule, only when there is one', () {
+      const args = ['-c', '65536', '--moe-stream', 'model'];
+      expect(withVisionArgs(args, null, contextLength: 65536), args);
+      final withFile = withVisionArgs(args, '/models/v.gguf', contextLength: 65536);
+      expect(withFile, containsAllInOrder(['--mmproj', '/models/v.gguf', '--mmproj-on-demand']));
+      expect(withFile, containsAllInOrder(['-ub', '2048']));
+      expect(withVisionArgs([...args, '-ub', '512'], '/models/v.gguf', contextLength: 65536).where((a) => a == '-ub').length, 1);
+    });
 
-      final args = withVisionArgs(
-        const ['-c', '65536', '--moe-stream', 'model'],
-        '/models/Qwen3.8-Flash-Next.gguf',
-        contextLength: 65536,
-        mmprojPath: '/models/mmproj-BF16.gguf',
+    test('a vision file is found by its exact name, the model\'s folder first', () {
+      final tmp = Directory.systemTemp.createTempSync('runmyai-vision-find-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final own = Directory('${tmp.path}/own')..createSync();
+      final other = Directory('${tmp.path}/other')..createSync();
+      File('${own.path}/mmproj-BF16.gguf').writeAsStringSync('x');
+      expect(findVisionFile('Qwen-mmproj-BF16.gguf', [own.path, other.path]), isNull, reason: 'no guessing by "mmproj"');
+      File('${other.path}/Qwen-mmproj-BF16.gguf').writeAsStringSync('x');
+      expect(findVisionFile('Qwen-mmproj-BF16.gguf', [own.path, other.path]), '${other.path}${Platform.pathSeparator}Qwen-mmproj-BF16.gguf');
+      File('${own.path}/Qwen-mmproj-BF16.gguf').writeAsStringSync('x');
+      expect(findVisionFile('Qwen-mmproj-BF16.gguf', [own.path, other.path]), '${own.path}${Platform.pathSeparator}Qwen-mmproj-BF16.gguf');
+    });
+
+    test('images are sent only to the model that names a vision file, with the file there and an engine that loads it on demand',
+        () async {
+      if (Platform.isWindows) return markTestSkipped('the stand-in engine is a shell script');
+      final dir = Directory.systemTemp.createTempSync('runmyai-vision-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final models = Directory('${dir.path}/models')..createSync();
+      FolderSet(main: dir.path, models: models.path, chats: '${dir.path}/chats', cache: '${dir.path}/cache').save(dir);
+      // Projector files of other names in the shared models folder: never given to any model.
+      File('${models.path}/mmproj-BF16.gguf').writeAsStringSync('x');
+      File('${models.path}/Ling-mmproj-F16.gguf').writeAsStringSync('x');
+      Future<Directory> engine(String name, {required bool onDemand}) async {
+        final folder = Directory('${dir.path}/$name')..createSync();
+        final program = File('${folder.path}/llama-server')
+          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand' : ''}"; exit 0; fi\n'
+              'echo "\$@" > "${dir.path}/args"\nexec sleep 300\n');
+        await Process.run('chmod', ['+x', program.path]);
+        return folder;
+      }
+
+      final storage = Storage(dir)..writePrefs(PrefsData(engineFolder: (await engine('old', onDemand: false)).path));
+      final backend = EngineBackend(storage);
+      final catalog = await backend.loadCatalog();
+      ModelFile file(String id) => catalog.firstWhere((m) => m.id == id).files.first;
+      final qwen = catalog.firstWhere((m) => m.id == 'qwen3.8-flash-next');
+      expect([for (final m in catalog) if (m.supportsVision) m.id], [qwen.id]);
+      expect(await backend.imageSupport(file('ling-3.0-flash')), ImageSupport.none);
+      expect(await backend.imageSupport(file('flint-40b')), ImageSupport.none);
+      expect(await backend.imageSupport(file(qwen.id)), ImageSupport.missingFile);
+      File('${models.path}/${qwen.visionFile}').writeAsStringSync('x');
+      expect(await backend.imageSupport(file(qwen.id)), ImageSupport.oldEngine);
+      storage.writePrefs(PrefsData(engineFolder: (await engine('new', onDemand: true)).path));
+      expect(await backend.imageSupport(file(qwen.id)), ImageSupport.ready);
+      expect(await backend.imageSupport(file('ling-3.0-flash')), ImageSupport.none);
+
+      // What each engine is started with: Ling never gets a vision file, Qwen gets its own, loaded on demand.
+      Future<String> startedWith(String id) async {
+        final args = File('${dir.path}/args');
+        if (args.existsSync()) args.deleteSync();
+        File('${models.path}/${file(id).parts.first}').writeAsStringSync('');
+        unawaited(backend.startEngine(file(id), const EngineRun(flags: '-c 4096', contextLength: 4096)));
+        while (!args.existsSync() || args.readAsStringSync().isEmpty) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await backend.stopEngine();
+        return args.readAsStringSync();
+      }
+
+      expect(await startedWith('ling-3.0-flash'), isNot(contains('mmproj')));
+      expect(await startedWith(qwen.id), contains('--mmproj ${models.path}/${qwen.visionFile} --mmproj-on-demand'));
+    }, timeout: const Timeout(Duration(minutes: 1)));
+
+    test('images a model does not see are neither sent nor counted; a PDF sent as pages falls back to its text', () {
+      const pdf = ChatAttachment(
+        id: 'p1',
+        name: 'scan.pdf',
+        kind: AttachmentKind.pdf,
+        mimeType: 'application/pdf',
+        sizeBytes: 10,
+        formatLabel: 'PDF',
+        estimatedTokens: 50000,
+        extractedText: 'Invoice total 42',
+        pdfAsImages: true,
+        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 32, height: 32, estimatedTokens: 50000, base64Data: 'AAAA')],
       );
-      expect(args, containsAllInOrder(['--mmproj', '/models/mmproj-BF16.gguf']));
-      expect(args, containsAllInOrder(['-ub', '2048']));
+      const big = ChatAttachment(
+        id: 'i1', name: 'big.png', kind: AttachmentKind.image, mimeType: 'image/png', sizeBytes: 1, estimatedTokens: 50000);
+      const messages = [ChatMessage(Role.user, 'hi', attachments: [pdf, big])];
+      expect(ContextFit.surelyFits(messages, 8192), isFalse);
+      expect(ContextFit.surelyFits(messages, 8192, images: false), isTrue);
+      final content = buildOpenAiMessageContent('hi', const [pdf, big], includeImages: false) as List;
+      expect(content.where((p) => (p as Map)['type'] == 'image_url'), isEmpty);
+      expect(content.first, {'type': 'text', 'text': '<file name="scan.pdf" format="pdf">\nInvoice total 42\n</file>'});
     });
 
     test('ChatDb persists and reloads attachments cleanly across SQLite and JSON chat files', () {
@@ -379,27 +463,33 @@ void main() {
       ChatAttachment? toggled;
       ChatAttachment? removed;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildTheme(Brightness.light),
-          home: Scaffold(
-            body: DraftAttachmentsStrip(
-              attachments: const [imgAtt, pdfAtt],
-              dataDir: null,
-              modelSupportsVision: true,
-              hasVisionProjector: false,
-              busy: false,
-              onRemove: (a) => removed = a,
-              onCycleImageMode: (a) => cycled = a,
-              onTogglePdfMode: (a) => toggled = a,
-            ),
+      Widget strip({required bool ready}) => MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: Scaffold(
+          body: DraftAttachmentsStrip(
+            attachments: const [imgAtt, pdfAtt],
+            dataDir: null,
+            imagesReady: ready,
+            imagesNote: ready ? null : 'Images need Qwen3.8-Flash-Next-mmproj-BF16.gguf next to the model.',
+            busy: false,
+            onRemove: (a) => removed = a,
+            onCycleImageMode: (a) => cycled = a,
+            onTogglePdfMode: (a) => toggled = a,
           ),
         ),
       );
 
+      // Images that cannot be sent: the note says why, the total leaves them out, a PDF has no "Images" choice.
+      await tester.pumpWidget(strip(ready: false));
       expect(find.byKey(const Key('draft-attachment-img1')), findsOneWidget);
       expect(find.byKey(const Key('draft-attachment-pdf1')), findsOneWidget);
       expect(find.textContaining('mmproj-BF16.gguf'), findsOneWidget);
+      expect(find.text('Total ~640 tok'), findsOneWidget);
+      expect(find.byKey(const Key('attachment-pdf-mode-pdf1')), findsNothing);
+
+      await tester.pumpWidget(strip(ready: true));
+      expect(find.textContaining('mmproj-BF16.gguf'), findsNothing);
+      expect(find.text('Total ~1.8k tok'), findsOneWidget);
       expect(find.text('Auto · Text'), findsOneWidget);
       expect(find.text('Text'), findsOneWidget);
 

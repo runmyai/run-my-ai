@@ -187,9 +187,10 @@ class ChatAttachment {
     return qualityMode.label;
   }
 
-  /// Formatted text block injected for text/office/PDF-text attachments.
-  String? formattedTextBlock() {
-    if (sendsImages) return null;
+  /// Formatted text block injected for text/office/PDF-text attachments. [images]: images are sent; otherwise a PDF
+  /// sent as page images falls back to its text.
+  String? formattedTextBlock({bool images = true}) {
+    if (kind == AttachmentKind.image || (images && sendsImages)) return null;
     final body = extractedText;
     if (body == null || body.isEmpty) return null;
     final fmt = formatLabel.isEmpty ? '' : ' format="${formatLabel.toLowerCase()}"';
@@ -286,8 +287,7 @@ Object buildOpenAiMessageContent(
   if (attachments.isEmpty) return text;
   final parts = <Map<String, Object?>>[];
   for (final a in attachments) {
-    if (a.sendsImages) {
-      if (!includeImages) continue;
+    if (includeImages && a.sendsImages) {
       if (a.kind == AttachmentKind.pdf && a.imageParts.isNotEmpty) {
         parts.add({
           'type': 'text',
@@ -312,7 +312,7 @@ Object buildOpenAiMessageContent(
         });
       }
     } else {
-      final block = a.formattedTextBlock();
+      final block = a.formattedTextBlock(images: includeImages);
       if (block != null) {
         parts.add({'type': 'text', 'text': block});
       }

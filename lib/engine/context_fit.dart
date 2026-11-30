@@ -14,15 +14,16 @@ class ContextFit {
   static int target(int contextLength) => contextLength * 3 ~/ 4;
 
   /// Whether [messages] are sure to fit, without counting their tokens: a token is at least a third of a character.
-  static bool surelyFits(List<ChatMessage> messages, int contextLength) {
+  /// [images]: attached images are sent (the model sees them); otherwise they cost nothing.
+  static bool surelyFits(List<ChatMessage> messages, int contextLength, {bool images = true}) {
     var most = 0;
     for (final m in messages) {
       most += m.text.length * 3 + messageOverhead;
       for (final a in m.attachments) {
-        if (a.sendsImages) {
+        if (images && a.sendsImages) {
           most += a.estimatedTokens + 16;
-        } else if (a.extractedText case final String body) {
-          most += body.length * 3 + 32;
+        } else if (a.formattedTextBlock(images: images) case final String block) {
+          most += block.length * 3;
         }
       }
     }
