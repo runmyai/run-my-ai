@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
@@ -18,6 +19,7 @@ import 'package:runmyai/state/queue.dart';
 /// Replies stay open until the test ends them.
 class _Backend implements Backend {
   final asked = <String>[];
+  final sent = <ChatMessage>[];
   final replies = <StreamController<ReplyEvent>>[];
 
   @override
@@ -30,6 +32,7 @@ class _Backend implements Backend {
     int? maxTokens,
   }) {
     asked.add(messages.last.text);
+    sent.add(messages.last);
     final reply = StreamController<ReplyEvent>();
     replies.add(reply);
     return reply.stream;
@@ -237,5 +240,56 @@ void main() {
     await settle();
     expect(container.read(queueProvider), isEmpty);
     expect(Storage(dir).readQueues(), isEmpty);
+  });
+
+  test('a waiting message keeps its attachments, also over a restart, and goes out with them', () async {
+    chats().send('first', file);
+    final id = state().openId!;
+    const doc = ChatAttachment(
+      id: 'att_1',
+      name: 'notes.txt',
+      kind: AttachmentKind.text,
+      mimeType: 'text/plain',
+      sizeBytes: 5,
+      extractedText: 'hello',
+    );
+    const image = ChatAttachment(
+      id: 'att_2',
+      name: 'a.png',
+      kind: AttachmentKind.image,
+      mimeType: 'image/png',
+      sizeBytes: 1,
+      imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 1, storagePath: 'c/att_2_0.png')],
+    );
+    queue().add(id, 'look', attachments: [doc, image]);
+    queue().add(id, 'plain');
+    final saved = Storage(dir).readQueues()[id]!;
+    expect(saved.last, 'plain', reason: 'a text alone is saved as before');
+
+    final again = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        chatStoreProvider.overrideWithValue(store),
+        backendProvider.overrideWithValue(backend),
+      ],
+    );
+    addTearDown(again.dispose);
+    final restored = again.read(queueProvider)[id]!.messages.first;
+    expect(restored.text, 'look');
+    expect([for (final a in restored.attachments) a.name], ['notes.txt', 'a.png']);
+    expect(restored.attachments.last.imageParts.single.storagePath, 'c/att_2_0.png');
+
+    await finish();
+    expect(backend.sent.last.text, 'look');
+    expect([for (final a in backend.sent.last.attachments) a.id], ['att_1', 'att_2']);
+    await finish();
+    await finish();
+  });
+
+  test('a message that cannot be taken says so (the message box then keeps its draft)', () async {
+    expect(await chats().send('first', file), isTrue);
+    expect(await chats().send('second', file), isFalse, reason: 'a reply is being written');
+    expect(await chats().send('   ', file), isFalse);
+    await finish();
   });
 }

@@ -155,6 +155,28 @@ List<String> withModelData(List<String> args, String modelPath, {bool Function(S
   return out;
 }
 
+/// The path of the vision file [name] in the first of [folders] that has it (the model's own folder first, then the folders
+/// models are read from), or null.
+String? findVisionFile(String name, Iterable<String> folders) {
+  for (final folder in folders) {
+    final path = folder.endsWith(Platform.pathSeparator) ? '$folder$name' : '$folder${Platform.pathSeparator}$name';
+    if (File(path).existsSync()) return path;
+  }
+  return null;
+}
+
+/// [args] with the model's vision file at [visionPath] (null: none), loaded only for a message that has an image
+/// (`--mmproj PATH --mmproj-on-demand`). The batch size stays the engine's own choice: it fits it to the context and
+/// the card, and the vision model's encoder needs no larger one.
+List<String> withVisionArgs(List<String> args, String? visionPath) {
+  if (visionPath == null) return args;
+  bool has(List<String> names) => args.any((a) => names.any((n) => a == n || a.startsWith('$n=')));
+  return [
+    ...args,
+    if (!has(const ['-mm', '--mmproj', '-mmu', '--mmproj-url'])) ...['--mmproj', visionPath, '--mmproj-on-demand'],
+  ];
+}
+
 /// The smallest context length a command may use.
 const minContextLength = 1024;
 

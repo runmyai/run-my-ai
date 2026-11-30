@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:sqlite3/sqlite3.dart';
 
 import '../search/chat_search.dart';
+import 'attachments.dart';
 import 'models.dart';
 import 'reply_stats.dart';
 
@@ -241,6 +242,11 @@ class ChatDb {
       _db.execute('ALTER TABLE messages ADD COLUMN stats TEXT');
       _db.userVersion = 13;
     }
+    // Version 14: images and files attached to a sent message (JSON array; image bytes live in attachments/).
+    if (_db.userVersion < 14) {
+      _db.execute('ALTER TABLE messages ADD COLUMN attachments TEXT');
+      _db.userVersion = 14;
+    }
     _db.execute(
         'CREATE TABLE IF NOT EXISTS files (chat TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER, dirty INTEGER)');
     // The benchmark runs are kept apart from the index, which can be made again from the chat files while they
@@ -322,7 +328,7 @@ class ChatDb {
       at = pick;
     }
     final read = _db.prepare(
-        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, conv, stats FROM messages WHERE id = ?');
+        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, conv, stats, attachments FROM messages WHERE id = ?');
     try {
       return ChatPath([
         for (final (id, version, versions) in shown)
@@ -339,6 +345,7 @@ class ChatDb {
               versions: versions,
               conv: r['conv'] as String?,
               stats: _readStats(r['stats'] as String?),
+              attachments: _readAttachments(r['attachments'] as String?),
             ),
       ], next);
     } finally {
@@ -439,17 +446,20 @@ class ChatDb {
     final thinking = message.thinking.isEmpty ? null : message.thinking;
     final stopped = message.stopped ? 1 : null;
     final stats = message.stats == null || message.stats!.isEmpty ? null : jsonEncode(message.stats!.toJson());
+    final attachments = message.attachments.isEmpty
+        ? null
+        : jsonEncode([for (final a in message.attachments) a.toJson()]);
     _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
     if (_db.select('SELECT 1 FROM messages WHERE id = ?', [id]).isNotEmpty) {
       // (The stats stay as they are when the message comes without them: a reply is saved again as it grows.)
       _db.execute(
-          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, stats = COALESCE(?, stats) WHERE id = ?',
-          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, stats, id]);
+          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, stats = COALESCE(?, stats), attachments = COALESCE(?, attachments) WHERE id = ?',
+          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, stats, attachments, id]);
     } else {
       final after = parent == noParent || (parent == null && pos == 0) ? null : _first(num) | (parent ?? pos - 1);
       _db.execute(
-          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, parent, conv, stats) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, after, message.conv, stats]);
+          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, parent, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, after, message.conv, stats, attachments]);
       // The new message is the version shown at its place.
       if (after == null) {
         _db.execute('UPDATE chats SET sel = ? WHERE id = ?', [id, chatId]);
@@ -457,7 +467,8 @@ class ChatDb {
         _db.execute('UPDATE messages SET sel = ? WHERE id = ?', [id, after]);
       }
     }
-    _db.execute('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)', [id, searchWords(message.text)]);
+    _db.execute('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)',
+        [id, searchWords(_indexText(message.text, message.attachments))]);
   }
 
   /// Saves a benchmark run's details, keeping only the newest [keep] runs; returns the new run's id.
@@ -488,6 +499,29 @@ class ChatDb {
     }
   }
 
+  static List<ChatAttachment> _readAttachments(String? json) {
+    if (json == null || json.isEmpty) return const [];
+    try {
+      final list = jsonDecode(json);
+      if (list is! List) return const [];
+      return [
+        for (final raw in list)
+          if (raw is Map) ChatAttachment.fromJson(raw.cast<String, Object?>()),
+      ];
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  static String _indexText(String text, List<ChatAttachment> attachments) {
+    if (attachments.isEmpty) return text;
+    final buf = StringBuffer(text);
+    for (final a in attachments) {
+      buf.write(' ${a.name}');
+    }
+    return buf.toString();
+  }
+
   /// The model file and context length the chat uses.
   void setChoices(String chatId, String? modelId, int? contextLength) {
     _db.execute('UPDATE chats SET model = ?, context = ? WHERE id = ?', [modelId, contextLength, chatId]);
@@ -495,24 +529,31 @@ class ChatDb {
   }
 
   /// Removes message [node] of the chat and any message after it, with their words in the index.
-  void removeMessage(String chatId, int node) => _inTransaction(() {
-        final num = _num[chatId];
-        if (num == null) return;
-        _changed(chatId);
-        final followers = <int, List<int>>{};
-        for (final r in _db.select(
-            'SELECT id, parent FROM messages WHERE id BETWEEN ? AND ? AND parent IS NOT NULL', [_first(num), _last(num)])) {
-          (followers[r['parent'] as int] ??= []).add(r['id'] as int);
-        }
-        final gone = [_first(num) | node];
-        for (var i = 0; i < gone.length; i++) {
-          gone.addAll(followers[gone[i]] ?? const []);
-        }
-        for (final id in gone) {
-          _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
-          _db.execute('DELETE FROM messages WHERE id = ?', [id]);
-        }
-      });
+  void removeMessage(String chatId, int node) {
+    final images = <String>{};
+    _inTransaction(() {
+      final num = _num[chatId];
+      if (num == null) return;
+      _changed(chatId);
+      final followers = <int, List<int>>{};
+      for (final r in _db.select(
+          'SELECT id, parent FROM messages WHERE id BETWEEN ? AND ? AND parent IS NOT NULL', [_first(num), _last(num)])) {
+        (followers[r['parent'] as int] ??= []).add(r['id'] as int);
+      }
+      final gone = [_first(num) | node];
+      for (var i = 0; i < gone.length; i++) {
+        gone.addAll(followers[gone[i]] ?? const []);
+      }
+      for (final id in gone) {
+        final attached = _db.select('SELECT attachments FROM messages WHERE id = ?', [id]).firstOrNull?['attachments'];
+        if (attached is String) images.addAll(_pathsIn(attached));
+        _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
+        _db.execute('DELETE FROM messages WHERE id = ?', [id]);
+      }
+    });
+    // Their images, unless another message (another version of it) still shows them.
+    dropImageFiles(images);
+  }
 
   /// A new message: the chat's time changes and it leaves any place it was dragged to (the top of Today).
   void setUpdated(String chatId, DateTime updatedAt) {
@@ -551,11 +592,73 @@ class ChatDb {
     _changed(chatId);
   }
 
-  /// Deletes the chat: its file, its messages and their words in the index.
+  /// Deletes the chat: its file, its messages and their words in the index, and its attached images.
   void delete(String chatId) {
     final path = _db.select('SELECT path FROM files WHERE chat = ?', [chatId]).firstOrNull?['path'] as String?;
+    final images = {..._imageFiles(chatId), ..._imageFilesIn(chatId)};
     _forget(chatId);
     if (path != null && File(_onDisk(path)).existsSync()) File(_onDisk(path)).deleteSync();
+    dropImageFiles(images);
+  }
+
+  /// The folder attached images are kept in (`<chat id>/<file>` in it); null without a chats folder (tests).
+  Directory? get _images => _folder == null ? null : attachmentsDirIn(_folder.path);
+
+  /// The image files the messages refer to: of chat [chatId], or (null) of every chat.
+  Set<String> _imageFiles([String? chatId]) {
+    final num = chatId == null ? null : _num[chatId];
+    if (chatId != null && num == null) return {};
+    final rows = num == null
+        ? _db.select('SELECT attachments FROM messages WHERE attachments IS NOT NULL')
+        : _db.select('SELECT attachments FROM messages WHERE attachments IS NOT NULL AND id BETWEEN ? AND ?',
+            [_first(num), _last(num)]);
+    return {for (final r in rows) ..._pathsIn(r['attachments'] as String)};
+  }
+
+  /// The image files a message's attachments (as saved) refer to; none for a damaged list.
+  static Iterable<String> _pathsIn(String attachments) {
+    try {
+      return storagePathsIn(jsonDecode(attachments)).toList();
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  /// The image files on the disk, as their stored paths: in chat [chatId]'s folder, or (null) all of them.
+  Set<String> _imageFilesIn([String? chatId]) {
+    final dir = _images;
+    if (dir == null) return {};
+    final folder = chatId == null ? dir : Directory('${dir.path}${Platform.pathSeparator}$chatId');
+    if (!folder.existsSync()) return {};
+    return {
+      for (final f in folder.listSync(recursive: true, followLinks: false).whereType<File>())
+        f.path.substring(dir.path.length + 1).replaceAll(Platform.pathSeparator, '/'),
+    };
+  }
+
+  /// Deletes the image files among [paths] that no message refers to any more (null: every file in the attachments
+  /// folder), and the chat folders that leaves empty. [keep]: files still used elsewhere (messages waiting to be sent).
+  void dropImageFiles([Iterable<String>? paths, Set<String> keep = const {}]) {
+    final dir = _images;
+    if (dir == null || !dir.existsSync()) return;
+    final candidates = paths ?? _imageFilesIn();
+    if (candidates.isEmpty) return;
+    final used = {..._imageFiles(), ...keep};
+    for (final path in candidates) {
+      final file = used.contains(path) ? null : attachmentFile(dir, path);
+      try {
+        if (file != null && file.existsSync()) file.deleteSync();
+      } on FileSystemException catch (e) {
+        stderr.writeln('Run My AI: could not delete the attached image $path: ${e.message}');
+      }
+    }
+    for (final folder in dir.listSync().whereType<Directory>()) {
+      try {
+        if (folder.listSync().isEmpty) folder.deleteSync();
+      } on FileSystemException {
+        // Left for the next time.
+      }
+    }
   }
 
   /// Takes the chat out of the index (its file is left as it is).
@@ -834,6 +937,7 @@ class ChatDb {
             if (m['stopped'] != null) 'stopped': true,
             if (m['conv'] != null) 'conv': m['conv'],
             if (m['stats'] case final String stats) 'stats': jsonDecode(stats),
+            if (m['attachments'] case final String att) 'attachments': jsonDecode(att),
           },
       ],
     };
@@ -980,14 +1084,14 @@ class ChatDb {
           [title, chat.created, chat.updated, kind.index, chat.pin, chat.sort, chat.archived, chat.model,
               chat.context, chat.shown == null ? null : first | chat.shown!, id]);
       final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
-          'sel, conv, stats) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
       try {
         for (final m in chat.messages) {
           insert.execute([first | m.node, m.role.index, m.text, m.bookmark ? 1 : null, m.thinking, m.thinkingMillis,
               m.stopped ? 1 : null, m.parent == null ? null : first | m.parent!, m.shown == null ? null : first | m.shown!,
-              conv(m.conv), m.stats]);
-          words.execute([first | m.node, searchWords(m.text)]);
+              conv(m.conv), m.stats, m.attachments]);
+          words.execute([first | m.node, searchWords(_indexText(m.text, _readAttachments(m.attachments)))]);
         }
       } finally {
         insert.close();
@@ -1135,7 +1239,8 @@ class _FileMessage {
         bookmark = m['bookmark'] as bool? ?? false,
         stopped = m['stopped'] as bool? ?? false,
         conv = m['conv'] as String?,
-        stats = m['stats'] is Map ? jsonEncode(m['stats']) : null;
+        stats = m['stats'] is Map ? jsonEncode(m['stats']) : null,
+        attachments = m['attachments'] is List ? jsonEncode(m['attachments']) : null;
 
   final int node;
   final int? parent;
@@ -1148,4 +1253,5 @@ class _FileMessage {
   final bool stopped;
   final String? conv;
   final String? stats;
+  final String? attachments;
 }

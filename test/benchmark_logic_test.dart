@@ -1006,6 +1006,7 @@ void main() {
       File('${dir.path}/chat-index.db').renameSync('${dir.path}/chats.db');
       File('${dir.path}/benchmarks.db').deleteSync();
       final raw = sqlite3.open('${dir.path}/chats.db');
+      raw.execute('ALTER TABLE messages DROP COLUMN attachments');
       raw.execute('ALTER TABLE messages DROP COLUMN stats');
       raw.execute('DROP TABLE files');
       raw.execute('CREATE TABLE benchmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)');

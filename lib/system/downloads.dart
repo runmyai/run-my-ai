@@ -147,7 +147,7 @@ String _join(String folder, String name) => '$folder${Platform.pathSeparator}$na
 /// others), or null when no download of it was started there.
 int? downloadedBytes(String folder, ModelFile file) {
   var started = false, bytes = 0;
-  for (final name in file.parts) {
+  for (final name in file.allParts) {
     final whole = File(_join(folder, name));
     final record = PartRecord.read(File(_join(folder, '$name.part.json')));
     if (record != null) {
@@ -163,7 +163,7 @@ int? downloadedBytes(String folder, ModelFile file) {
 /// Deletes [file]'s files in [folder]: the finished ones, an unfinished download's `.part` file and record, and what
 /// the engine learned about the model next to it (`<name>.usage.json`).
 Future<void> deleteModelFiles(String folder, ModelFile file) async {
-  for (final name in file.parts) {
+  for (final name in file.allParts) {
     for (final path in [name, '$name.part', '$name.part.json', '$name.part.json.tmp', '$name.usage.json']) {
       final f = File(_join(folder, path));
       _hashers.remove(f.path)?.close();
@@ -271,7 +271,7 @@ class ModelDownload {
       Directory(folder).createSync(recursive: true);
       final List<RemoteFile> files;
       try {
-        files = known ?? await remoteFiles(client, server, file.repo!, file.parts);
+        files = known ?? await remoteFiles(client, server, file.repo!, file.allParts);
       } on IOException {
         if (_stopped) return false;
         throw const DownloadFailure('Could not reach Hugging Face. Check the internet connection, then press Resume.');

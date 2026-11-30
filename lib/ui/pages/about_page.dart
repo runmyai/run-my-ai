@@ -14,11 +14,12 @@ import '../clicky.dart';
 import '../community_links.dart';
 
 /// The licence texts that ship with the app, as (name, asset) pairs: the app's own, the engine's (which carries the
-/// ggml authors' notice) and ik_llama.cpp's, whose code the engine uses.
+/// ggml authors' notice), ik_llama.cpp's, whose code the engine uses, and PDFium's, the library that reads attached PDFs.
 const bundledLicenses = [
   ('Run My AI', 'assets/licenses/LICENSE-run-my-ai'),
   ('TokenWing, the engine (with llama.cpp and ggml)', 'assets/licenses/LICENSE-tokenwing'),
   ('ik_llama.cpp', 'assets/licenses/LICENSE-ik_llama.cpp'),
+  ('PDFium', 'assets/licenses/LICENSE-pdfium'),
 ];
 
 /// The projects and papers the engine draws on, and the people behind its first designs of expert streaming. Kept the

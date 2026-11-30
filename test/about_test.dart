@@ -52,6 +52,7 @@ void main() {
         'assets/licenses/LICENSE-run-my-ai': 'LICENSE',
         'assets/licenses/LICENSE-tokenwing': '../llama.cpp/LICENSE',
         'assets/licenses/LICENSE-ik_llama.cpp': '../llama.cpp/licenses/LICENSE-ik_llama.cpp',
+        'assets/licenses/LICENSE-pdfium': '../pdfium/LICENSE',
       };
       expect([for (final (_, asset) in bundledLicenses) asset], sources.keys);
       for (final MapEntry(key: asset, value: source) in sources.entries) {

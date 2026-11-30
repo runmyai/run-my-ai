@@ -12,6 +12,7 @@ import '../system/downloads.dart';
 import '../system/folders.dart';
 import 'chats.dart';
 import 'download_events.dart';
+import 'prefs.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'tuning_runs.dart';
@@ -412,6 +413,19 @@ final pickedModelProvider = Provider<CatalogEntry?>((ref) {
 final shownModelProvider = Provider<CatalogEntry?>((ref) {
   final own = ref.watch(chatsProvider.select((s) => s.byId(s.openId)?.modelId));
   return ref.watch(catalogFilesProvider)[own] ?? ref.watch(pickedModelProvider);
+});
+
+/// Whether images can be sent with the model file [fileId]: worked out once, and again when the folders, the models on this
+/// computer, the engine folder or the engine (an update) change.
+final imageSupportProvider = FutureProvider.family<ImageSupport, String>((ref, fileId) async {
+  ref.watch(foldersProvider);
+  ref.watch(libraryProvider.select((s) => s.downloaded));
+  ref.watch(prefsProvider.select((p) => p.engineFolder));
+  ref.watch(updatesProvider.select((s) => s.updating));
+  final entry = ref.watch(catalogFilesProvider)[fileId];
+  if (entry == null || !entry.model.supportsVision) return ImageSupport.none;
+  final backend = ref.watch(backendProvider);
+  return backend is VisionControl ? (backend as VisionControl).imageSupport(entry.file) : ImageSupport.ready;
 });
 
 /// The context lengths the shown model offers, and the one the chat window shows.

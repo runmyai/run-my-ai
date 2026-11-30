@@ -179,6 +179,45 @@ abstract class EngineControl {
   Future<String?> reportedVersion();
 }
 
+/// Vision limits reported by the running engine (`GET /props`).
+class VisionCapabilities {
+  const VisionCapabilities({
+    this.visionReady = false,
+    this.imageMaxTokens = 4096,
+    this.patchAlign = 32,
+  });
+
+  /// True when the running engine was started with the model's vision file, so it is sent images.
+  final bool visionReady;
+
+  /// Per-image vision token ceiling reported by the engine (default 4096 for Qwen-VL).
+  final int imageMaxTokens;
+
+  /// Spatial pixel alignment reported by the engine (`patch_size * spatial_merge_size`, e.g. 32 for Qwen3-VL).
+  final int patchAlign;
+}
+
+/// Whether images can be sent with a model, and if not, why.
+enum ImageSupport {
+  /// The model reads text only.
+  none,
+
+  /// The model can see images, but its vision file is not on this computer.
+  missingFile,
+
+  /// The engine cannot load the vision file only when a message has an image (an older engine).
+  oldEngine,
+  ready,
+}
+
+/// A backend whose engine can be sent images, for the models that can see them.
+abstract class VisionControl {
+  ValueListenable<VisionCapabilities> get visionCapabilities;
+
+  /// Whether images can be sent with [file]'s model (looks at the disk and the engine's options: not for a build()).
+  Future<ImageSupport> imageSupport(ModelFile file);
+}
+
 /// A backend that can tell more about its engine than the chat needs: what its program accepts and what it counts while
 /// it runs. The Benchmark tab uses it; each part is optional, so a missing one only leaves its numbers out.
 abstract class EngineInsight {
