@@ -809,6 +809,56 @@ void main() {
       expect(find.byType(AttachmentPreview), findsNothing);
     });
 
+    testWidgets('the top bar: name and size on the left, the buttons at the right edge, a long name cut short', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final dir = Directory.systemTemp.createTempSync('runmyai-preview-bar-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final source = File('${dir.path}/notes.docx')..writeAsStringSync('hello');
+      for (final name in ['notes.docx', '${'a very long file name ' * 12}.docx']) {
+        final doc = ChatAttachment(
+          id: 'doc',
+          name: name,
+          kind: AttachmentKind.text,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          sizeBytes: 41000,
+          extractedText: 'hello',
+          sourcePath: source.path,
+        );
+        await tester.pumpWidget(app(MessageAttachmentsView(attachments: [doc], dataDir: dir)));
+        await tester.tap(find.byKey(const Key('attachment-open-doc')));
+        await tester.pumpAndSettle();
+        final dialog = tester.getRect(find.descendant(of: find.byType(Dialog), matching: find.byType(Material)).first);
+        final close = tester.getRect(find.byKey(const Key('preview-close')));
+        final open = tester.getRect(find.byKey(const Key('preview-open')));
+        final title = tester.getRect(find.byKey(const Key('preview-name')));
+        expect(dialog.right - close.right, lessThan(16), reason: 'close is at the right edge');
+        expect(close.left - open.right, lessThan(8), reason: 'open sits right next to close');
+        expect(title.left - dialog.left, lessThan(50), reason: 'the name starts at the left');
+        expect(title.right, lessThan(open.left), reason: 'a long name never runs under the buttons');
+        expect(find.text('41 KB'), findsOneWidget, reason: 'the size stays');
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+      }
+
+      // A script would run in its own program: it is shown in the preview only.
+      final script = File('${dir.path}/run.bat')..writeAsStringSync('echo hi');
+      final bat = ChatAttachment(
+        id: 'bat',
+        name: 'run.bat',
+        kind: AttachmentKind.text,
+        mimeType: 'text/plain',
+        sizeBytes: 7,
+        extractedText: 'echo hi',
+        sourcePath: script.path,
+      );
+      expect(attachmentFileOnDisk(bat, dir), isNull);
+      expect(attachmentFileOnDisk(bat.copyWith(name: 'photo.png'), dir), isNull, reason: 'the path decides, not the name');
+    });
+
     testWidgets('from a sent message: one file has no arrows; a stored image that is gone shows a note', (tester) async {
       final dir = Directory.systemTemp.createTempSync('runmyai-preview-');
       addTearDown(() => dir.deleteSync(recursive: true));

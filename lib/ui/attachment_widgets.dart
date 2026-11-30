@@ -483,12 +483,20 @@ void showAttachmentPreview(BuildContext context, List<ChatAttachment> attachment
 }
 
 /// The file on disk that [a] can be opened from in its own program: its stored image, else the file it was attached
-/// from; null when neither is there.
+/// from; null when neither is there. Only images, PDFs and documents: the system's default for a script or a program
+/// is to run it, so text and code files are shown in the preview only.
 File? attachmentFileOnDisk(ChatAttachment a, Directory? dataDir) {
+  bool opens(File? f) =>
+      f != null &&
+      switch (SupportedFormats.classify(f.path)) {
+        SupportedFileCategory.plainText || SupportedFileCategory.unsupportedBinary => false,
+        _ => true,
+      } &&
+      f.existsSync();
   final stored = a.imageParts.length == 1 ? a.imageParts.first.resolveFile(dataDir) : null;
-  if (stored != null && stored.existsSync()) return stored;
+  if (opens(stored)) return stored;
   final source = a.sourcePath == null ? null : File(a.sourcePath!);
-  return source != null && source.existsSync() ? source : null;
+  return opens(source) ? source : null;
 }
 
 class AttachmentPreview extends StatefulWidget {
@@ -539,20 +547,27 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
                     children: [
                       Icon(_kindIcon(a.kind), size: 17, color: c.textSecondary),
                       const SizedBox(width: 8),
-                      Flexible(
-                        child: Text(
-                          a.name,
-                          key: const Key('preview-name'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
+                      // The name and size take the room left of the buttons; a long name is cut, the size stays.
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                a.name,
+                                key: const Key('preview-name'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
+                              ),
+                            ),
+                            if (a.sizeBytes > 0) ...[
+                              const SizedBox(width: 8),
+                              Text(formatBytes(a.sizeBytes), style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                            ],
+                          ],
                         ),
                       ),
-                      if (a.sizeBytes > 0) ...[
-                        const SizedBox(width: 8),
-                        Text(formatBytes(a.sizeBytes), style: TextStyle(fontSize: 12.5, color: c.textMuted)),
-                      ],
-                      const Spacer(),
+                      const SizedBox(width: 8),
                       if (onDisk != null)
                         AppIconButton(
                           key: const Key('preview-open'),
@@ -577,7 +592,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
                   child: Stack(
                     children: [
                       Positioned.fill(
-                        child: _PreviewBody(key: ValueKey(a.id), attachment: a, dataDir: widget.dataDir),
+                        child: _PreviewBody(key: ValueKey(a.id), attachment: a, dataDir: widget.dataDir, side: several ? 56 : 20),
                       ),
                       if (several) ...[
                         Positioned(
@@ -706,22 +721,29 @@ class _PreviewChip extends StatelessWidget {
 
 /// What the preview shows of one attachment: its images, else a PDF's pages drawn from its file, else its text.
 class _PreviewBody extends StatelessWidget {
-  const _PreviewBody({super.key, required this.attachment, required this.dataDir});
+  const _PreviewBody({super.key, required this.attachment, required this.dataDir, required this.side});
 
   final ChatAttachment attachment;
   final Directory? dataDir;
 
+  /// Room on the left and right: wider when the arrows are there.
+  final double side;
+
   @override
   Widget build(BuildContext context) {
     final a = attachment;
-    if (a.imageParts.isNotEmpty) return _PreviewImages(attachment: a, dataDir: dataDir);
+    if (a.imageParts.isNotEmpty) return _PreviewImages(attachment: a, dataDir: dataDir, side: side);
     final source = a.sourcePath == null ? null : File(a.sourcePath!);
     if (a.kind == AttachmentKind.pdf && source != null && source.existsSync()) {
-      return _PreviewPdfPages(file: source, fallbackText: a.extractedText);
+      return _PreviewPdfPages(file: source, fallbackText: a.extractedText, side: side);
     }
     final text = a.extractedText;
     if (text == null || text.isEmpty) return const _PreviewNote('This file is no longer on the computer.');
-    return _PreviewText(text: text, code: SupportedFormats.classify(a.name) == SupportedFileCategory.plainText);
+    return _PreviewText(
+      text: text,
+      code: SupportedFormats.classify(a.name) == SupportedFileCategory.plainText,
+      side: side,
+    );
   }
 }
 
@@ -737,10 +759,11 @@ class _PreviewNote extends StatelessWidget {
 }
 
 class _PreviewImages extends StatelessWidget {
-  const _PreviewImages({required this.attachment, required this.dataDir});
+  const _PreviewImages({required this.attachment, required this.dataDir, required this.side});
 
   final ChatAttachment attachment;
   final Directory? dataDir;
+  final double side;
 
   @override
   Widget build(BuildContext context) {
@@ -756,11 +779,11 @@ class _PreviewImages extends StatelessWidget {
 
     // One image: as large as fits. Several (tiles of a tall image, a PDF's pages): one under the other.
     if (parts.length == 1) {
-      return Padding(padding: const EdgeInsets.fromLTRB(56, 16, 56, 16), child: Center(child: image(parts.first)));
+      return Padding(padding: EdgeInsets.fromLTRB(side, 16, side, 16), child: Center(child: image(parts.first)));
     }
     final label = attachment.kind == AttachmentKind.pdf ? 'Page' : 'Part';
     return ListView(
-      padding: const EdgeInsets.fromLTRB(56, 12, 56, 16),
+      padding: EdgeInsets.fromLTRB(side, 12, side, 16),
       children: [
         for (var i = 0; i < parts.length; i++) ...[
           Padding(
@@ -776,10 +799,11 @@ class _PreviewImages extends StatelessWidget {
 
 /// A PDF's pages drawn from its file (the first [_maxPages]); its text when they cannot be drawn.
 class _PreviewPdfPages extends StatefulWidget {
-  const _PreviewPdfPages({required this.file, required this.fallbackText});
+  const _PreviewPdfPages({required this.file, required this.fallbackText, required this.side});
 
   final File file;
   final String? fallbackText;
+  final double side;
 
   @override
   State<_PreviewPdfPages> createState() => _PreviewPdfPagesState();
@@ -832,7 +856,7 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
       final text = widget.fallbackText;
       return text == null || text.isEmpty
           ? const _PreviewNote('The pages of this PDF could not be drawn.')
-          : _PreviewText(text: text, code: false);
+          : _PreviewText(text: text, code: false, side: widget.side);
     }
     if (pages == null) {
       return Center(
@@ -840,7 +864,7 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
       );
     }
     return ListView(
-      padding: const EdgeInsets.fromLTRB(56, 12, 56, 16),
+      padding: EdgeInsets.fromLTRB(widget.side, 12, widget.side, 16),
       children: [
         for (var i = 0; i < pages.length; i++) ...[
           Padding(
@@ -866,18 +890,19 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
 }
 
 class _PreviewText extends StatelessWidget {
-  const _PreviewText({required this.text, required this.code});
+  const _PreviewText({required this.text, required this.code, required this.side});
 
   final String text;
 
   /// Code and plain text files show in a fixed-width font.
   final bool code;
+  final double side;
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(56, 16, 56, 16),
+      padding: EdgeInsets.fromLTRB(side, 16, side, 16),
       child: SelectableText(
         text,
         key: const Key('preview-text'),

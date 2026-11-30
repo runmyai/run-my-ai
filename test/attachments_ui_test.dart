@@ -21,6 +21,7 @@ import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/pages/chat_page.dart';
 import 'package:runmyai/ui/shell.dart';
+import 'package:runmyai/ui/look.dart';
 
 /// The stand-in backend with an instant reply (no timers).
 class _Backend extends DummyBackend {
@@ -96,8 +97,12 @@ void main() {
     final notes = File('${dir.path}/notes.txt')..writeAsStringSync('some notes');
     List<ChatAttachment> draft() => container.read(draftAttachmentsProvider)[chatId] ?? const [];
 
+    Rect box() => tester.getRect(find.ancestor(of: find.byType(TextField), matching: find.byType(LookBox)).first);
+    final before = box();
     container.read(chatsProvider.notifier).beginEdit(0, model);
     await tester.pump();
+    expect(find.byKey(const Key('attach')), findsNothing, reason: 'no attach button while editing');
+    expect(box(), before, reason: 'the box keeps its place and width');
     attachToMessageBox([notes.path]);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
     await tester.pump();

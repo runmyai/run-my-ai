@@ -1582,9 +1582,12 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   String? _attachError;
 
   static const _largePasteThreshold = 20000;
-  // The attach button sits level with Send (the box's bottom padding) and takes this much room left of the box.
+  // The attach button, left of the box: level with Send (the box's bottom padding). Its room stays while a message is
+  // edited (the button hides then), so the box does not change width.
+  static const _attachSize = 34.0;
+  static const _attachGap = 8.0;
   static const _attachLift = 6.0;
-  static const _attachRoom = 34.0 + 8;
+  static const _attachRoom = _attachSize + _attachGap;
 
   @override
   void initState() {
@@ -1989,14 +1992,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         if (canThink)
           Padding(
             // Above the box's left edge, not above the attach button.
-            padding: EdgeInsets.only(left: _editing ? 0 : _attachRoom),
+            padding: const EdgeInsets.only(left: _attachRoom),
             child: Align(
               alignment: Alignment.centerLeft,
               child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
             ),
           ),
         Padding(
-          padding: EdgeInsets.only(left: _editing ? 0 : _attachRoom),
+          padding: const EdgeInsets.only(left: _attachRoom),
           child: DraftAttachmentsStrip(
             attachments: attachments,
             dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
@@ -2056,7 +2059,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             // Attach sits outside the box, on its left; it stays level with the box's last line as the box grows.
-            if (!_editing) ...[
+            if (_editing)
+              const SizedBox(width: _attachRoom)
+            else ...[
               Padding(
                 padding: const EdgeInsets.only(bottom: _attachLift),
                 child: AppIconButton(
@@ -2065,10 +2070,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                   icon: Icons.attach_file_rounded,
                   look: IconButtonLook.outlined,
                   round: true,
+                  size: _attachSize,
                   onTap: _attaching ? null : () => unawaited(_pickFiles()),
                 ),
               ),
-              const SizedBox(width: _attachRoom - 34),
+              const SizedBox(width: _attachGap),
             ],
             Expanded(
               child: LookBox(
