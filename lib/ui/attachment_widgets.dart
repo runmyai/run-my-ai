@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -16,6 +15,15 @@ String? imageNote(ImageSupport support, CatalogEntry? model) => switch (support)
   ImageSupport.missingFile => 'Images need ${model?.model.visionFile ?? 'the model\'s vision file'} next to the model.',
   ImageSupport.oldEngine => 'Update the engine to send images.',
 };
+
+/// The image of [part]: in memory for a draft, from its file once sent (read and decoded off the screen's thread, and
+/// kept in the image cache, so a build makes no new copy). [width]: decoded at most this wide.
+ImageProvider? attachmentImage(AttachmentImagePart part, Directory? dir, {int? width}) {
+  final data = part.data;
+  final file = data == null ? part.resolveFile(dir) : null;
+  final ImageProvider? image = data != null ? MemoryImage(data) : file != null ? FileImage(file) : null;
+  return image == null ? null : ResizeImage.resizeIfNeeded(width, null, image);
+}
 
 String formatTokenEstimate(int tokens) {
   if (tokens >= 1000) return '~${(tokens / 1000).toStringAsFixed(1)}k tok';
@@ -187,7 +195,7 @@ class _DraftAttachmentChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final thumbBytes = attachment.imageParts.isNotEmpty ? attachment.imageParts.first.loadBytes(dataDir) : null;
+    final thumb = attachment.imageParts.isEmpty ? null : attachmentImage(attachment.imageParts.first, dataDir, width: 68);
     final subParts = <String>[
       if (attachment.kind == AttachmentKind.image && attachment.imageParts.length > 1)
         '${attachment.imageParts.length} tiles',
@@ -208,18 +216,12 @@ class _DraftAttachmentChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (thumbBytes != null)
+          if (thumb != null)
             GestureDetector(
               onTap: () => showAttachmentImageDialog(context, attachment, dataDir),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(6),
-                child: Image.memory(
-                  thumbBytes,
-                  width: 34,
-                  height: 34,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
-                ),
+                child: Image(image: thumb, width: 34, height: 34, fit: BoxFit.cover, gaplessPlayback: true),
               ),
             )
           else
@@ -401,29 +403,31 @@ class _SentImageTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final Uint8List? bytes = attachment.imageParts.first.loadBytes(dataDir);
+    final image = attachmentImage(attachment.imageParts.first, dataDir, width: 296);
+    final missing = Container(
+      width: 148,
+      height: 110,
+      color: c.inputFill,
+      alignment: Alignment.center,
+      child: Icon(Icons.broken_image_outlined, color: c.textMuted),
+    );
     return GestureDetector(
-      onTap: bytes == null ? null : () => showAttachmentImageDialog(context, attachment, dataDir),
+      onTap: image == null ? null : () => showAttachmentImageDialog(context, attachment, dataDir),
       child: MouseRegion(
-        cursor: bytes == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
+        cursor: image == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
         child: Stack(
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: bytes != null
-                  ? Image.memory(
-                      bytes,
+              child: image == null
+                  ? missing
+                  : Image(
+                      image: image,
                       width: 148,
                       height: 110,
                       fit: BoxFit.cover,
                       gaplessPlayback: true,
-                    )
-                  : Container(
-                      width: 148,
-                      height: 110,
-                      color: c.inputFill,
-                      alignment: Alignment.center,
-                      child: Icon(Icons.broken_image_outlined, color: c.textMuted),
+                      errorBuilder: (_, _, _) => missing,
                     ),
             ),
             Positioned(
@@ -454,7 +458,7 @@ class _SentImageTile extends StatelessWidget {
 void showAttachmentImageDialog(BuildContext context, ChatAttachment attachment, Directory? dataDir) {
   final parts = [
     for (final p in attachment.imageParts)
-      if (p.loadBytes(dataDir) case final Uint8List bytes) (p, bytes),
+      if (attachmentImage(p, dataDir) case final ImageProvider image) (p, image),
   ];
   if (parts.isEmpty) return;
 
@@ -512,7 +516,7 @@ void showAttachmentImageDialog(BuildContext context, ChatAttachment attachment, 
                             ),
                           ClipRRect(
                             borderRadius: BorderRadius.circular(8),
-                            child: Image.memory(parts[i].$2, fit: BoxFit.contain),
+                            child: Image(image: parts[i].$2, fit: BoxFit.contain),
                           ),
                         ],
                       ],

@@ -37,7 +37,7 @@ class AttachmentImagePart {
     required this.height,
     required this.estimatedTokens,
     this.storagePath,
-    this.base64Data,
+    this.data,
     this.detail = 'auto',
     this.maxTokens,
   });
@@ -47,11 +47,12 @@ class AttachmentImagePart {
   final int height;
   final int estimatedTokens;
 
-  /// Relative path under the app's data folder (`attachments/<file>`), or absolute path on disk; null for in-memory.
+  /// Where the image is kept once the message is sent: a path relative to the attachments folder; null while it is only
+  /// in memory ([data]).
   final String? storagePath;
 
-  /// Base64 payload when kept in memory (or fallback when [storagePath] is null).
-  final String? base64Data;
+  /// The encoded image while it is not saved yet (a draft).
+  final Uint8List? data;
 
   /// OpenAI `image_url.detail`: `"low"`, `"high"`, or `"auto"`.
   final String detail;
@@ -59,42 +60,47 @@ class AttachmentImagePart {
   /// Optional explicit per-image token cap for TokenWing's `image_url.max_tokens`.
   final int? maxTokens;
 
-  /// Loads the raw bytes from disk ([dataDir] + [storagePath]) or decodes [base64Data]; null if missing.
-  Uint8List? loadBytes(Directory? dataDir) {
-    if (base64Data != null && base64Data!.isNotEmpty) {
-      return base64Decode(base64Data!);
-    }
-    final file = resolveFile(dataDir);
+  /// The encoded image: [data], or read from [dir] + [storagePath]; null if missing. Reads the disk: not for the
+  /// screen's thread.
+  Uint8List? loadBytes(Directory? dir) {
+    if (data != null) return data;
+    final file = resolveFile(dir);
     if (file != null && file.existsSync()) return file.readAsBytesSync();
     return null;
   }
 
-  /// Resolves [storagePath] against [dataDir] (or returns absolute path directly).
-  File? resolveFile(Directory? dataDir) {
+  /// [storagePath] in [dir]; null when there is none.
+  File? resolveFile(Directory? dir) {
     final p = storagePath;
     if (p == null || p.isEmpty) return null;
     if (File(p).isAbsolute) return File(p);
-    if (dataDir == null) return null;
-    return File('${dataDir.path}${Platform.pathSeparator}${p.replaceAll('/', Platform.pathSeparator)}');
+    if (dir == null) return null;
+    return File('${dir.path}${Platform.pathSeparator}${p.replaceAll('/', Platform.pathSeparator)}');
   }
 
   /// Returns a `data:<mime>;base64,...` URI for OpenAI `/v1/chat/completions`; null if image data is missing.
-  String? toDataUri(Directory? dataDir) {
-    if (base64Data != null && base64Data!.isNotEmpty) {
-      return 'data:$mimeType;base64,$base64Data';
-    }
-    final bytes = loadBytes(dataDir);
+  String? toDataUri(Directory? dir) {
+    final bytes = loadBytes(dir);
     if (bytes == null || bytes.isEmpty) return null;
     return 'data:$mimeType;base64,${base64Encode(bytes)}';
   }
 
-  Map<String, Object?> toJson({bool includeBase64 = false}) => {
+  AttachmentImagePart saved(String path) => AttachmentImagePart(
+    mimeType: mimeType,
+    width: width,
+    height: height,
+    estimatedTokens: estimatedTokens,
+    storagePath: path,
+    detail: detail,
+    maxTokens: maxTokens,
+  );
+
+  Map<String, Object?> toJson() => {
     'mimeType': mimeType,
     'width': width,
     'height': height,
     'estimatedTokens': estimatedTokens,
     if (storagePath != null) 'storagePath': storagePath,
-    if (includeBase64 && base64Data != null) 'base64Data': base64Data,
     'detail': detail,
     if (maxTokens != null) 'maxTokens': maxTokens,
   };
@@ -105,7 +111,6 @@ class AttachmentImagePart {
     height: (json['height'] as num?)?.toInt() ?? 0,
     estimatedTokens: (json['estimatedTokens'] as num?)?.toInt() ?? 0,
     storagePath: json['storagePath'] as String?,
-    base64Data: json['base64Data'] as String?,
     detail: json['detail'] as String? ?? 'auto',
     maxTokens: (json['maxTokens'] as num?)?.toInt(),
   );
@@ -229,7 +234,7 @@ class ChatAttachment {
     imageParts: imageParts ?? this.imageParts,
   );
 
-  Map<String, Object?> toJson({bool includeBase64 = false}) => {
+  Map<String, Object?> toJson() => {
     'id': id,
     'name': name,
     'kind': kind.name,
@@ -247,7 +252,7 @@ class ChatAttachment {
     if (pdfPageCount != null) 'pdfPageCount': pdfPageCount,
     if (pdfScannedHint) 'pdfScannedHint': true,
     if (imageParts.isNotEmpty)
-      'imageParts': [for (final p in imageParts) p.toJson(includeBase64: includeBase64)],
+      'imageParts': [for (final p in imageParts) p.toJson()],
   };
 
   factory ChatAttachment.fromJson(Map<String, Object?> json) => ChatAttachment(
@@ -325,43 +330,28 @@ Object buildOpenAiMessageContent(
   return parts;
 }
 
-/// Persists in-memory [AttachmentImagePart.base64Data] payloads to `<dataDir>/attachments/` and returns updated
-/// attachments referencing their relative `storagePath` (leaving SQLite and chat JSON files compact).
-List<ChatAttachment> persistAttachmentImages(List<ChatAttachment> attachments, Directory dataDir) {
-  if (attachments.isEmpty) return attachments;
-  final dir = Directory('${dataDir.path}${Platform.pathSeparator}attachments');
-  var created = false;
-  return [
-    for (final a in attachments)
-      if (a.imageParts.isEmpty)
-        a
-      else
-        a.copyWith(
-          imageParts: [
-            for (var i = 0; i < a.imageParts.length; i++)
-              () {
-                final part = a.imageParts[i];
-                if (part.storagePath != null && part.storagePath!.isNotEmpty) return part;
-                final b64 = part.base64Data;
-                if (b64 == null || b64.isEmpty) return part;
-                if (!created) {
-                  dir.createSync(recursive: true);
-                  created = true;
-                }
-                final ext = part.mimeType == 'image/jpeg' ? 'jpg' : 'png';
-                final fileName = '${a.id}_$i.$ext';
-                File('${dir.path}${Platform.pathSeparator}$fileName').writeAsBytesSync(base64Decode(b64), flush: true);
-                return AttachmentImagePart(
-                  mimeType: part.mimeType,
-                  width: part.width,
-                  height: part.height,
-                  estimatedTokens: part.estimatedTokens,
-                  storagePath: 'attachments/$fileName',
-                  detail: part.detail,
-                  maxTokens: part.maxTokens,
-                );
-              }(),
-          ],
-        ),
-  ];
+/// The folder attached images are kept in, inside [folder].
+Directory attachmentsDirIn(String folder) => Directory('$folder${Platform.pathSeparator}attachments');
+
+/// Writes the images of [attachments] that are only in memory into [dir] (one file each, named after the attachment)
+/// and returns the attachments referring to their files.
+Future<List<ChatAttachment>> saveAttachmentImages(List<ChatAttachment> attachments, Directory dir) async {
+  final out = <ChatAttachment>[];
+  for (final a in attachments) {
+    final parts = <AttachmentImagePart>[];
+    for (var i = 0; i < a.imageParts.length; i++) {
+      final part = a.imageParts[i];
+      final data = part.data;
+      if (data == null) {
+        parts.add(part);
+        continue;
+      }
+      final name = '${a.id}_$i.${part.mimeType == 'image/jpeg' ? 'jpg' : 'png'}';
+      await dir.create(recursive: true);
+      await File('${dir.path}${Platform.pathSeparator}$name').writeAsBytes(data, flush: true);
+      parts.add(part.saved(name));
+    }
+    out.add(a.imageParts.isEmpty ? a : a.copyWith(imageParts: parts));
+  }
+  return out;
 }

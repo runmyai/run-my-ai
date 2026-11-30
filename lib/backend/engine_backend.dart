@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -748,26 +749,12 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         request.headers
           ..contentType = ContentType.json
           ..set('X-Conversation-Id', to);
-        request.write(
-          jsonEncode({
-            'messages': [
-              for (final m in fitted)
-                {
-                  'role': m.role.name,
-                  'content': buildOpenAiMessageContent(
-                    m.text,
-                    m.attachments,
-                    dataDir: _storage.dir,
-                    includeImages: _visionCaps.value.visionReady,
-                  ),
-                },
-            ],
-            'n_predict': 0,
-            'cache_prompt': true,
-            'cache_disk_save': false,
-            if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
-          }),
-        );
+        request.write(await _body(fitted, {
+          'n_predict': 0,
+          'cache_prompt': true,
+          'cache_disk_save': false,
+          if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
+        }));
         await (await request.close()).drain<void>();
       } finally {
         if (!turn.cancelled) client.close(force: true);
@@ -941,29 +928,15 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       request.headers
         ..contentType = ContentType.json
         ..set('X-Conversation-Id', turn.chatId);
-      request.write(
-        jsonEncode({
-          'messages': [
-            for (final m in messages)
-              {
-                'role': m.role.name,
-                'content': buildOpenAiMessageContent(
-                  m.text,
-                  m.attachments,
-                  dataDir: _storage.dir,
-                  includeImages: _visionCaps.value.visionReady,
-                ),
-              },
-          ],
-          'stream': true,
-          'timings_per_token': true,
-          if (run.reportProgress) 'return_progress': true,
-          // (A benchmark's conversation is not kept: it would only use up the saved states' room.)
-          if (!run.keepState) 'cache_disk_save': false,
-          'max_tokens': ?maxTokens,
-          if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
-        }),
-      );
+      request.write(await _body(messages, {
+        'stream': true,
+        'timings_per_token': true,
+        if (run.reportProgress) 'return_progress': true,
+        // (A benchmark's conversation is not kept: it would only use up the saved states' room.)
+        if (!run.keepState) 'cache_disk_save': false,
+        'max_tokens': ?maxTokens,
+        if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
+      }));
       final response = await request.close();
       final lines = response.transform(const Utf8Decoder(allowMalformed: true)).transform(const LineSplitter());
       if (response.statusCode != 200) {
@@ -990,6 +963,26 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       ticks.cancel();
       if (!turn.cancelled) client.close(force: true);
     }
+  }
+
+  /// A chat request's body: [messages] in the OpenAI form, then [fields]. Attached images are read and encoded on a
+  /// background isolate, so the screen never waits for them.
+  Future<String> _body(List<ChatMessage> messages, Map<String, Object?> fields) =>
+      _encode(messages, fields, attachmentsDirIn(_storage.dir.path).path, images: _visionCaps.value.visionReady);
+
+  static Future<String> _encode(List<ChatMessage> messages, Map<String, Object?> fields, String dir,
+      {required bool images}) async {
+    String encode() => jsonEncode({
+      'messages': [
+        for (final m in messages)
+          {
+            'role': m.role.name,
+            'content': buildOpenAiMessageContent(m.text, m.attachments, dataDir: Directory(dir), includeImages: images),
+          },
+      ],
+      ...fields,
+    });
+    return images && messages.any((m) => m.attachments.any((a) => a.sendsImages)) ? Isolate.run(encode) : encode();
   }
 
   static String _message(String body) {

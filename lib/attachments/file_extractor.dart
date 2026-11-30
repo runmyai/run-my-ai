@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -38,9 +39,21 @@ class FileAttachmentExtractor {
   /// Default max rows exported per spreadsheet sheet.
   static const defaultMaxSpreadsheetRows = 400;
 
+  /// The largest file that can be attached.
+  static const maxFileBytes = 50 * 1024 * 1024;
+
+  /// The most a document may unpack to while it is read (a zip-based document's parts together, a PDF's streams
+  /// together), so a small file that unpacks without end fails instead of filling the memory.
+  static const maxUnpackedBytes = 200 * 1024 * 1024;
+
   static int estimateTextTokens(String text) => text.isEmpty ? 0 : max(1, (text.length / 4).ceil());
 
-  /// Processes one local file on disk into a [ChatAttachment].
+  static void _checkSize(String name, int bytes) {
+    if (bytes > maxFileBytes) throw FormatException('"$name" is larger than 50 MB, too large to attach.');
+  }
+
+  /// Processes one local file on disk into a [ChatAttachment]. Text and documents are read and extracted on a
+  /// background isolate; images are decoded on the engine's threads.
   static Future<ChatAttachment> fromFile(
     File file, {
     required bool modelSupportsVision,
@@ -52,22 +65,44 @@ class FileAttachmentExtractor {
     int maxPdfImagePages = defaultMaxPdfImagePages,
   }) async {
     final name = SupportedFormats.baseNameOf(file.path);
-    final bytes = await file.readAsBytes();
-    return fromBytes(
-      name: name,
-      bytes: bytes,
-      sourcePath: file.path,
-      modelSupportsVision: modelSupportsVision,
-      preferPdfAsImages: preferPdfAsImages,
-      imageMode: imageMode,
-      patchAlign: patchAlign,
-      modelMaxTokens: modelMaxTokens,
-      maxTextChars: maxTextChars,
-      maxPdfImagePages: maxPdfImagePages,
-    );
+    _checkSize(name, await file.length());
+    final head = BytesBuilder(copy: false);
+    await file.openRead(0, 10240).forEach(head.add);
+    final category = SupportedFormats.classify(name, headerBytes: head.takeBytes());
+    final id = _newId();
+    final path = file.path;
+    switch (category) {
+      case SupportedFileCategory.image:
+        return SmartImageProcessor.processImageBytes(
+          id: id,
+          name: name,
+          bytes: await file.readAsBytes(),
+          sourcePath: path,
+          mimeType: SupportedFormats.mimeTypeFor(name, category),
+          mode: imageMode,
+          patchAlign: patchAlign,
+          modelMaxTokens: modelMaxTokens,
+        );
+      case SupportedFileCategory.pdf:
+        return _processPdf(
+          id: id,
+          name: name,
+          read: () => File(path).readAsBytesSync(),
+          sourcePath: path,
+          modelSupportsVision: modelSupportsVision,
+          preferImages: preferPdfAsImages,
+          imageMode: imageMode,
+          patchAlign: patchAlign,
+          modelMaxTokens: modelMaxTokens,
+          maxTextChars: maxTextChars,
+          maxPdfImagePages: maxPdfImagePages,
+        );
+      default:
+        return Isolate.run(() => textAttachment(id, name, category, File(path).readAsBytesSync(), maxTextChars, path));
+    }
   }
 
-  /// Processes raw file bytes into a [ChatAttachment].
+  /// Processes raw file bytes (a pasted image) into a [ChatAttachment].
   static Future<ChatAttachment> fromBytes({
     required String name,
     required Uint8List bytes,
@@ -80,33 +115,26 @@ class FileAttachmentExtractor {
     int maxTextChars = defaultMaxTextChars,
     int maxPdfImagePages = defaultMaxPdfImagePages,
   }) async {
+    _checkSize(name, bytes.length);
     final id = _newId();
-    final header = bytes.length > 10240 ? bytes.sublist(0, 10240) : bytes;
-    final category = SupportedFormats.classify(name, headerBytes: header);
-    final mime = SupportedFormats.mimeTypeFor(name, category);
-    final label = SupportedFormats.formatLabelFor(name, category);
-
+    final category = SupportedFormats.classify(name, headerBytes: bytes.length > 10240 ? bytes.sublist(0, 10240) : bytes);
     switch (category) {
-      case SupportedFileCategory.unsupportedBinary:
-        throw FormatException('"$name" is an unsupported binary file format.');
-
       case SupportedFileCategory.image:
         return SmartImageProcessor.processImageBytes(
           id: id,
           name: name,
           bytes: bytes,
           sourcePath: sourcePath,
-          mimeType: mime,
+          mimeType: SupportedFormats.mimeTypeFor(name, category),
           mode: imageMode,
           patchAlign: patchAlign,
           modelMaxTokens: modelMaxTokens,
         );
-
       case SupportedFileCategory.pdf:
         return _processPdf(
           id: id,
           name: name,
-          bytes: bytes,
+          read: () => bytes,
           sourcePath: sourcePath,
           modelSupportsVision: modelSupportsVision,
           preferImages: preferPdfAsImages,
@@ -116,40 +144,51 @@ class FileAttachmentExtractor {
           maxTextChars: maxTextChars,
           maxPdfImagePages: maxPdfImagePages,
         );
-
-      case SupportedFileCategory.officeDocx:
-        final (text, truncated) = _truncate(extractDocxText(bytes), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, 'DOCX', text, truncated, sourcePath);
-
-      case SupportedFileCategory.officeXlsx:
-        final (text, truncated) = _truncate(extractXlsxText(bytes), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, 'XLSX', text, truncated, sourcePath);
-
-      case SupportedFileCategory.officePptx:
-        final (text, truncated) = _truncate(extractPptxText(bytes), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, 'PPTX', text, truncated, sourcePath);
-
-      case SupportedFileCategory.officeOdf:
-        final (text, truncated) = _truncate(extractOdfText(bytes), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, label, text, truncated, sourcePath);
-
-      case SupportedFileCategory.ebookEpub:
-        final (text, truncated) = _truncate(extractEpubText(bytes), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, 'EPUB', text, truncated, sourcePath);
-
-      case SupportedFileCategory.richTextRtf:
-        final raw = const Utf8Decoder(allowMalformed: true).convert(bytes);
-        final (text, truncated) = _truncate(extractRtfText(raw), maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, 'RTF', text, truncated, sourcePath);
-
-      case SupportedFileCategory.plainText:
-        if (!SupportedFormats.isLikelyTextBytes(bytes)) {
-          throw FormatException('"$name" appears to contain binary data rather than readable text.');
-        }
-        final raw = const Utf8Decoder(allowMalformed: true).convert(bytes);
-        final (text, truncated) = _truncate(raw, maxTextChars);
-        return _textAttachment(id, name, mime, bytes.length, label, text, truncated, sourcePath);
+      default:
+        return Isolate.run(() => textAttachment(id, name, category, bytes, maxTextChars, sourcePath));
     }
+  }
+
+  /// A text, code or document file's text as an attachment (no images): plain data in and out, so it runs on a
+  /// background isolate.
+  static ChatAttachment textAttachment(
+    String id,
+    String name,
+    SupportedFileCategory category,
+    Uint8List bytes,
+    int maxTextChars,
+    String? sourcePath,
+  ) {
+    final mime = SupportedFormats.mimeTypeFor(name, category);
+    final label = SupportedFormats.formatLabelFor(name, category);
+    final (String raw, String format) = switch (category) {
+      SupportedFileCategory.unsupportedBinary => throw FormatException('"$name" is an unsupported binary file format.'),
+      SupportedFileCategory.officeDocx => (extractDocxText(bytes), 'DOCX'),
+      SupportedFileCategory.officeXlsx => (extractXlsxText(bytes), 'XLSX'),
+      SupportedFileCategory.officePptx => (extractPptxText(bytes), 'PPTX'),
+      SupportedFileCategory.officeOdf => (extractOdfText(bytes), label),
+      SupportedFileCategory.ebookEpub => (extractEpubText(bytes), 'EPUB'),
+      SupportedFileCategory.richTextRtf => (extractRtfText(const Utf8Decoder(allowMalformed: true).convert(bytes)), 'RTF'),
+      SupportedFileCategory.plainText when !SupportedFormats.isLikelyTextBytes(bytes) =>
+        throw FormatException('"$name" appears to contain binary data rather than readable text.'),
+      _ => (const Utf8Decoder(allowMalformed: true).convert(bytes), label),
+    };
+    final (text, truncated) = _truncate(raw, maxTextChars);
+    if (text.trim().isEmpty) {
+      throw FormatException('"$name" contains no readable text.');
+    }
+    return ChatAttachment(
+      id: id,
+      name: name,
+      kind: AttachmentKind.text,
+      mimeType: mime,
+      sizeBytes: bytes.length,
+      formatLabel: format,
+      estimatedTokens: estimateTextTokens(text),
+      extractedText: text,
+      truncated: truncated,
+      sourcePath: sourcePath,
+    );
   }
 
   /// Re-processes a PDF attachment when the user clicks the `Text <-> Images` mode toggle on its chip.
@@ -161,14 +200,13 @@ class FileAttachmentExtractor {
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
   }) async {
     final path = pdf.sourcePath;
-    if (path == null || !File(path).existsSync()) {
+    if (path == null || !await File(path).exists()) {
       throw const FormatException('Original PDF file is no longer available to re-process.');
     }
-    final bytes = await File(path).readAsBytes();
-    final updated = await _processPdf(
+    return _processPdf(
       id: pdf.id,
       name: pdf.name,
-      bytes: bytes,
+      read: () => File(path).readAsBytesSync(),
       sourcePath: path,
       modelSupportsVision: modelSupportsVision,
       preferImages: asImages,
@@ -179,7 +217,6 @@ class FileAttachmentExtractor {
       maxTextChars: defaultMaxTextChars,
       maxPdfImagePages: defaultMaxPdfImagePages,
     );
-    return updated;
   }
 
   /// Re-processes an image attachment when the user cycles `Auto / High Text / Compact` on its chip.
@@ -188,14 +225,13 @@ class FileAttachmentExtractor {
     required ImageQualityMode mode,
     int patchAlign = SmartImageProcessor.defaultPatchAlign,
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
-    Directory? dataDir,
   }) async {
-    Uint8List? rawBytes;
-    if (image.sourcePath != null && File(image.sourcePath!).existsSync()) {
-      rawBytes = await File(image.sourcePath!).readAsBytes();
-    } else if (image.imageParts.length == 1) {
-      rawBytes = image.imageParts.first.loadBytes(dataDir);
-    }
+    final source = image.sourcePath;
+    final rawBytes = source != null && await File(source).exists()
+        ? await File(source).readAsBytes()
+        : image.imageParts.length == 1
+        ? image.imageParts.first.data
+        : null;
     if (rawBytes == null) return image.copyWith(qualityMode: mode);
     return SmartImageProcessor.processImageBytes(
       id: image.id,
@@ -209,33 +245,6 @@ class FileAttachmentExtractor {
     );
   }
 
-  static ChatAttachment _textAttachment(
-    String id,
-    String name,
-    String mime,
-    int sizeBytes,
-    String label,
-    String text,
-    bool truncated,
-    String? sourcePath,
-  ) {
-    if (text.trim().isEmpty) {
-      throw FormatException('"$name" contains no readable text.');
-    }
-    return ChatAttachment(
-      id: id,
-      name: name,
-      kind: AttachmentKind.text,
-      mimeType: mime,
-      sizeBytes: sizeBytes,
-      formatLabel: label,
-      estimatedTokens: estimateTextTokens(text),
-      extractedText: text,
-      truncated: truncated,
-      sourcePath: sourcePath,
-    );
-  }
-
   static (String, bool) _truncate(String input, int maxChars) {
     if (input.length <= maxChars) return (input, false);
     final cut = input.substring(0, maxChars);
@@ -244,10 +253,11 @@ class FileAttachmentExtractor {
 
   // ---- Dual-mode PDF -------------------------------------------------------------------------------------------
 
+  /// [read]: the PDF's bytes (called on a background isolate, and again when its pages are drawn).
   static Future<ChatAttachment> _processPdf({
     required String id,
     required String name,
-    required Uint8List bytes,
+    required Uint8List Function() read,
     required String? sourcePath,
     required bool modelSupportsVision,
     required bool preferImages,
@@ -258,12 +268,15 @@ class FileAttachmentExtractor {
     required int maxTextChars,
     required int maxPdfImagePages,
   }) async {
-    final textResult = extractPdfText(bytes, maxChars: maxTextChars);
+    final (textResult, size) = await Isolate.run(() {
+      final bytes = read();
+      return (extractPdfText(bytes, maxChars: maxTextChars), bytes.length);
+    });
     final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
 
     if (wantImages) {
       final rendered = await renderPdfPagesToPng(
-        bytes: bytes,
+        bytes: sourcePath == null ? read() : Uint8List(0),
         sourcePath: sourcePath,
         maxPages: maxPdfImagePages,
       );
@@ -290,7 +303,7 @@ class FileAttachmentExtractor {
           name: name,
           kind: AttachmentKind.pdf,
           mimeType: 'application/pdf',
-          sizeBytes: bytes.length,
+          sizeBytes: size,
           formatLabel: 'PDF',
           estimatedTokens: totalTokens,
           extractedText: textResult.text.isEmpty ? null : textResult.text,
@@ -318,7 +331,7 @@ class FileAttachmentExtractor {
       name: name,
       kind: AttachmentKind.pdf,
       mimeType: 'application/pdf',
-      sizeBytes: bytes.length,
+      sizeBytes: size,
       formatLabel: 'PDF',
       estimatedTokens: estimateTextTokens(fallbackText),
       extractedText: fallbackText,
@@ -337,6 +350,7 @@ class FileAttachmentExtractor {
     final pageCount = max(1, RegExp(r'/Type\s*/Page\b(?!s)').allMatches(latin).length);
 
     final out = StringBuffer();
+    var unpacked = 0;
     final streamRe = RegExp(r'stream\r?\n');
     final endStreamToken = 'endstream';
 
@@ -360,12 +374,16 @@ class FileAttachmentExtractor {
 
       String? decoded;
       if (dict.contains('/FlateDecode')) {
+        final Uint8List inflated;
         try {
-          final inflated = const ZLibDecoder().decodeBytes(streamBytes);
-          decoded = latin1.decode(inflated, allowInvalid: true);
+          inflated = const ZLibDecoder().decodeBytes(streamBytes, maxOutputSize: maxUnpackedBytes - unpacked);
+        } on ArchiveLimitException {
+          throw const FormatException('The PDF unpacks to more than 200 MB, too large to read.');
         } catch (_) {
           continue;
         }
+        unpacked += inflated.length;
+        decoded = latin1.decode(inflated, allowInvalid: true);
       } else if (!dict.contains('/Filter')) {
         decoded = latin1.decode(streamBytes, allowInvalid: true);
       } else {
@@ -681,11 +699,23 @@ for ($i = 0; $i -lt $n; $i++) {
 
   // ---- Pure-Dart Office & Document Extractors (using `archive`) ------------------------------------------------
 
+  /// Reads a zip's files as text, failing once their unpacked sizes together pass [maxUnpackedBytes]. (The zip reader
+  /// stops a file at the size the zip states for it, so the stated sizes are what is counted.)
+  static String Function(ArchiveFile) _zipReader() {
+    var unpacked = 0;
+    return (file) {
+      unpacked += file.size;
+      if (unpacked > maxUnpackedBytes) throw const FormatException('The document unpacks to more than 200 MB, too large to read.');
+      return utf8.decode(file.content, allowMalformed: true);
+    };
+  }
+
   static String extractDocxText(Uint8List bytes) {
     final zip = ZipDecoder().decodeBytes(bytes);
+    final read = _zipReader();
     final doc = zip.findFile('word/document.xml');
     if (doc == null) throw const FormatException('Invalid .docx file (missing word/document.xml).');
-    final xml = utf8.decode(doc.content as List<int>, allowMalformed: true);
+    final xml = read(doc);
     // Preserve paragraph breaks, tabs, line breaks, and table cells.
     final withBreaks = xml
         .replaceAll(RegExp(r'<w:tab\b[^>]*/?>'), '\t')
@@ -698,10 +728,11 @@ for ($i = 0; $i -lt $n; $i++) {
 
   static String extractXlsxText(Uint8List bytes, {int maxRowsPerSheet = defaultMaxSpreadsheetRows}) {
     final zip = ZipDecoder().decodeBytes(bytes);
+    final read = _zipReader();
     final sharedStrings = <String>[];
     final ssFile = zip.findFile('xl/sharedStrings.xml');
     if (ssFile != null) {
-      final ssXml = utf8.decode(ssFile.content as List<int>, allowMalformed: true);
+      final ssXml = read(ssFile);
       for (final si in RegExp(r'<si\b[^>]*>([\s\S]*?)</si>').allMatches(ssXml)) {
         sharedStrings.add(_stripXmlToText(si.group(1)!).replaceAll('\n', ' ').trim());
       }
@@ -716,7 +747,7 @@ for ($i = 0; $i -lt $n; $i++) {
 
     final out = StringBuffer();
     for (var s = 0; s < sheetFiles.length; s++) {
-      final xml = utf8.decode(sheetFiles[s].content as List<int>, allowMalformed: true);
+      final xml = read(sheetFiles[s]);
       if (out.isNotEmpty) out.writeln();
       out.writeln('## Sheet ${s + 1}');
       var rowCount = 0;
@@ -763,6 +794,7 @@ for ($i = 0; $i -lt $n; $i++) {
 
   static String extractPptxText(Uint8List bytes) {
     final zip = ZipDecoder().decodeBytes(bytes);
+    final read = _zipReader();
     final slides = zip.files
         .where((f) => f.isFile && RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(f.name))
         .toList()
@@ -779,7 +811,7 @@ for ($i = 0; $i -lt $n; $i++) {
       out.write(text);
       final notes = zip.findFile('ppt/notesSlides/notesSlide$slideNum.xml');
       if (notes != null) {
-        final notesXml = utf8.decode(notes.content as List<int>, allowMalformed: true);
+        final notesXml = read(notes);
         final notesText = _stripXmlToText(notesXml.replaceAll(RegExp(r'</a:p>'), '\n'));
         if (notesText.isNotEmpty) {
           out.writeln('\n[Speaker notes]\n$notesText');
@@ -791,9 +823,10 @@ for ($i = 0; $i -lt $n; $i++) {
 
   static String extractOdfText(Uint8List bytes) {
     final zip = ZipDecoder().decodeBytes(bytes);
+    final read = _zipReader();
     final content = zip.findFile('content.xml');
     if (content == null) throw const FormatException('Invalid OpenDocument file (missing content.xml).');
-    final xml = utf8.decode(content.content as List<int>, allowMalformed: true);
+    final xml = read(content);
     return _stripXmlToText(
       xml
           .replaceAll(RegExp(r'<text:tab\b[^>]*/?>'), '\t')
@@ -806,6 +839,7 @@ for ($i = 0; $i -lt $n; $i++) {
 
   static String extractEpubText(Uint8List bytes) {
     final zip = ZipDecoder().decodeBytes(bytes);
+    final read = _zipReader();
     final htmls = zip.files
         .where((f) => f.isFile && RegExp(r'\.(xhtml|html|htm)$', caseSensitive: false).hasMatch(f.name))
         .toList()
@@ -813,7 +847,7 @@ for ($i = 0; $i -lt $n; $i++) {
     if (htmls.isEmpty) throw const FormatException('Invalid .epub file (no HTML chapters found).');
     final out = StringBuffer();
     for (final h in htmls) {
-      final raw = utf8.decode(h.content as List<int>, allowMalformed: true);
+      final raw = read(h);
       final cleaned = raw
           .replaceAll(RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), '')
           .replaceAll(RegExp(r'</(p|div|h[1-6]|li|tr|br)\b[^>]*>', caseSensitive: false), '\n');

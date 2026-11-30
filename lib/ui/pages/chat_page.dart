@@ -451,7 +451,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 message,
                 chatId: chat!.id,
                 index: index,
-                dataDir: ref.read(storageProvider).dir,
+                dataDir: attachmentsDirIn(ref.read(storageProvider).dir.path),
                 marks: find != null && matches.contains(index) ? highlightsIn(message, find.query) : const [],
                 markStyle: find?.messageIndex == index ? markHere : mark,
                 lastReply: last && message.role == Role.assistant,
@@ -1730,7 +1730,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         mode: attachment.qualityMode.next,
         patchAlign: vision.patchAlign,
         modelMaxTokens: vision.maxTokens,
-        dataDir: ref.read(storageProvider).dir,
       );
       if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
     } catch (e) {
@@ -1801,12 +1800,16 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     );
   }
 
-  void _send() {
+  /// The message is being taken (its images saved): Send does nothing meanwhile.
+  var _sending = false;
+
+  Future<void> _send() async {
     final model = ref.read(shownModelProvider);
     final chats = ref.read(chatsProvider);
     final text = _text.text;
-    final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(_draft);
-    if (model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
+    final key = _draft;
+    final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
+    if (_sending || model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
@@ -1823,9 +1826,18 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (chats.openId != null && chats.open == null) return;
     // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too.
     _text.clear();
-    if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(_draft);
     setState(() => _attachError = null);
-    ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
+    _sending = true;
+    try {
+      final taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
+      if (!mounted) return;
+      if (taken && attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
+    } on FileSystemException catch (e) {
+      if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+      return;
+    } finally {
+      _sending = false;
+    }
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focus.requestFocus();
   }
@@ -1834,7 +1846,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   void _sendOrQueue() {
     final chats = ref.read(chatsProvider);
     final id = chats.openId;
-    if (id == null || chats.replyingId != id || chats.editing != null) return _send();
+    if (id == null || chats.replyingId != id || chats.editing != null) return unawaited(_send());
     final text = _text.text.trim();
     if (text.isEmpty) return;
     _text.clear();
@@ -1913,7 +1925,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           ),
         DraftAttachmentsStrip(
           attachments: attachments,
-          dataDir: ref.read(storageProvider).dir,
+          dataDir: attachmentsDirIn(ref.read(storageProvider).dir.path),
           imagesReady: images == ImageSupport.ready,
           imagesNote: imageNote(images, model),
           busy: _attaching,

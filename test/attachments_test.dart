@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
@@ -235,7 +236,7 @@ void main() {
     test('builds plain string for text-only and OpenAI multipart array with detail for attachments', () {
       expect(buildOpenAiMessageContent('hi', const []), 'hi');
 
-      const att = ChatAttachment(
+      final att = ChatAttachment(
         id: 'a1',
         name: 'receipt.png',
         kind: AttachmentKind.image,
@@ -250,12 +251,12 @@ void main() {
             width: 1024,
             height: 1024,
             estimatedTokens: 1024,
-            base64Data: 'AAAA',
+            data: Uint8List.fromList([0, 0, 0]),
             detail: 'high',
           ),
         ],
       );
-      final parts = buildOpenAiMessageContent('Read the total', const [att]) as List<Map<String, Object?>>;
+      final parts = buildOpenAiMessageContent('Read the total', [att]) as List<Map<String, Object?>>;
       expect(parts.length, 2);
       expect(parts[0]['type'], 'image_url');
       final imgUrl = parts[0]['image_url']! as Map<String, Object?>;
@@ -348,7 +349,7 @@ void main() {
         estimatedTokens: 50000,
         extractedText: 'Invoice total 42',
         pdfAsImages: true,
-        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 32, height: 32, estimatedTokens: 50000, base64Data: 'AAAA')],
+        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 32, height: 32, estimatedTokens: 50000)],
       );
       const big = ChatAttachment(
         id: 'i1', name: 'big.png', kind: AttachmentKind.image, mimeType: 'image/png', sizeBytes: 1, estimatedTokens: 50000);
@@ -426,7 +427,7 @@ void main() {
       // Valid 1x1 transparent PNG so Image.memory decodes cleanly in widget test.
       const tinyPngB64 =
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-      const imgAtt = ChatAttachment(
+      final imgAtt = ChatAttachment(
         id: 'img1',
         name: 'receipt.png',
         kind: AttachmentKind.image,
@@ -443,7 +444,7 @@ void main() {
             height: 840,
             estimatedTokens: 1200,
             detail: 'high',
-            base64Data: tinyPngB64,
+            data: base64Decode(tinyPngB64),
           ),
         ],
       );
@@ -467,7 +468,7 @@ void main() {
         theme: buildTheme(Brightness.light),
         home: Scaffold(
           body: DraftAttachmentsStrip(
-            attachments: const [imgAtt, pdfAtt],
+            attachments: [imgAtt, pdfAtt],
             dataDir: null,
             imagesReady: ready,
             imagesNote: ready ? null : 'Images need Qwen3.8-Flash-Next-mmproj-BF16.gguf next to the model.',
@@ -506,7 +507,7 @@ void main() {
     testWidgets('MessageAttachmentsView renders sent images and document chips', (tester) async {
       const tinyPngB64 =
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-      const imgAtt = ChatAttachment(
+      final imgAtt = ChatAttachment(
         id: 'img2',
         name: 'chart.png',
         kind: AttachmentKind.image,
@@ -521,7 +522,7 @@ void main() {
             height: 600,
             estimatedTokens: 512,
             detail: 'low',
-            base64Data: tinyPngB64,
+            data: base64Decode(tinyPngB64),
           ),
         ],
       );
@@ -539,7 +540,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildTheme(Brightness.light),
-          home: const Scaffold(
+          home: Scaffold(
             body: MessageAttachmentsView(
               attachments: [imgAtt, docAtt],
               dataDir: null,
@@ -551,6 +552,90 @@ void main() {
       expect(find.byType(Image), findsOneWidget);
       expect(find.text('notes.docx'), findsOneWidget);
       expect(find.text('~320 tok'), findsOneWidget);
+    });
+  });
+
+  group('Reading files without stalling, within limits', () {
+    late Directory tmp;
+    setUp(() => tmp = Directory.systemTemp.createTempSync('runmyai-att-read-'));
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('documents are read on a background isolate', () async {
+      final file = File('${tmp.path}/notes.docx')
+        ..writeAsBytesSync(_zipOf({'word/document.xml': '<w:p><w:r><w:t>Hello from a file</w:t></w:r></w:p>'}));
+      final att = await FileAttachmentExtractor.fromFile(file, modelSupportsVision: false);
+      expect(att.extractedText, 'Hello from a file');
+      expect(att.formatLabel, 'DOCX');
+    });
+
+    test('a file over 50 MB is refused with a clear message', () async {
+      final file = File('${tmp.path}/big.txt');
+      (file.openSync(mode: FileMode.write)..truncateSync(FileAttachmentExtractor.maxFileBytes + 1)).closeSync();
+      expect(
+        () => FileAttachmentExtractor.fromFile(file, modelSupportsVision: false),
+        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('larger than 50 MB'))),
+      );
+    });
+
+    test('a document that unpacks past 200 MB fails instead of filling the memory', () {
+      // A zip whose one part says it is 250 MB (the zip reader never unpacks past what a part says).
+      final zip = _zipOf({'word/document.xml': '<w:t>x</w:t>'});
+      final view = ByteData.sublistView(zip);
+      for (var i = 0; i + 4 <= zip.length; i++) {
+        final sig = view.getUint32(i, Endian.little);
+        if (sig == 0x04034b50) view.setUint32(i + 22, 250 * 1024 * 1024, Endian.little);
+        if (sig == 0x02014b50) view.setUint32(i + 24, 250 * 1024 * 1024, Endian.little);
+      }
+      expect(() => FileAttachmentExtractor.extractDocxText(zip),
+          throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('200 MB'))));
+
+      final bomb = zlib.encode(Uint8List(FileAttachmentExtractor.maxUnpackedBytes + 1));
+      final pdf = BytesBuilder()
+        ..add(latin1.encode('%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Filter /FlateDecode >>\nstream\n'))
+        ..add(bomb)
+        ..add(latin1.encode('\nendstream\n'));
+      expect(() => FileAttachmentExtractor.extractPdfText(pdf.takeBytes()),
+          throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('200 MB'))));
+    });
+
+    test('images are saved to their folder on send, off the screen\'s thread, and then refer to their files', () async {
+      final att = ChatAttachment(
+        id: 'att_1',
+        name: 'a.png',
+        kind: AttachmentKind.image,
+        mimeType: 'image/png',
+        sizeBytes: 3,
+        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 1, data: Uint8List.fromList([1, 2, 3]))],
+      );
+      final dir = Directory('${tmp.path}/attachments');
+      final [saved] = await saveAttachmentImages([att], dir);
+      final part = saved.imageParts.single;
+      expect(part.data, isNull);
+      expect(part.storagePath, 'att_1_0.png');
+      expect(part.loadBytes(dir), [1, 2, 3]);
+    });
+
+    testWidgets('an image is classified from a small sample, the same as from its full pixels', (tester) async {
+      Future<Uint8List> png(Uint8List rgba, int w, int h) async {
+        final done = Completer<ui.Image>();
+        ui.decodeImageFromPixels(rgba, w, h, ui.PixelFormat.rgba8888, done.complete);
+        final image = await done.future;
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        return data!.buffer.asUint8List();
+      }
+
+      await tester.runAsync(() async {
+        const w = 1200, h = 900;
+        final text = _makeSyntheticTextImage(w, h), photo = _makeSyntheticNaturalPhoto(w, h);
+        final asText = await SmartImageProcessor.processImageBytes(id: 't', name: 't.png', bytes: await png(text, w, h));
+        final asPhoto = await SmartImageProcessor.processImageBytes(id: 'p', name: 'p.jpg', mimeType: 'image/jpeg', bytes: await png(photo, w, h));
+        expect(asText.detectedTextHeavy, SmartImageProcessor.analyzeRgba(rgba: text, width: w, height: h, losslessSourceHint: true).isTextHeavy);
+        expect(asText.detectedTextHeavy, isTrue);
+        expect(asPhoto.detectedTextHeavy, isFalse);
+        expect(asText.imageParts.single.data, isNotEmpty);
+        expect(asText.originalWidth, w);
+      });
     });
   });
 }

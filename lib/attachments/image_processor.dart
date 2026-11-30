@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -321,8 +320,12 @@ class SmartImageProcessor {
     return (wBar, hBar, tokens);
   }
 
+  /// The most pixels an image is decoded at; a larger one is decoded smaller (no slice is sent larger anyway).
+  static const maxDecodePixels = 40000000;
+
   /// Decodes raw image bytes (normalizing EXIF + format), analyzes tiny-text density, applies the smart resize/tiling
-  /// plan, and returns a ready-to-send [ChatAttachment].
+  /// plan, and returns a ready-to-send [ChatAttachment]. Decoding, drawing and encoding run on the engine's threads;
+  /// only a small sample of pixels is looked at here.
   static Future<ChatAttachment> processImageBytes({
     required String id,
     required String name,
@@ -334,118 +337,178 @@ class SmartImageProcessor {
     int modelMaxTokens = defaultModelMaxTokens,
     bool forceDocumentHint = false,
   }) async {
-    var decodable = bytes;
-    ui.Image? decoded = await _decodeViaSkia(decodable);
+    var decoded = await _decode(bytes);
     if (decoded == null && sourcePath != null) {
       final converted = await _transcodeToPngViaOs(sourcePath);
-      if (converted != null) {
-        decodable = converted;
-        decoded = await _decodeViaSkia(decodable);
-      }
+      if (converted != null) decoded = await _decode(converted);
     }
     if (decoded == null) {
       throw FormatException('Could not decode image "$name". Try PNG, JPEG, WebP, GIF, or BMP.');
     }
-
+    final (image, originalWidth, originalHeight) = decoded;
     try {
-      final srcW = decoded.width;
-      final srcH = decoded.height;
       final losslessHint = mimeType == 'image/png' ||
           mimeType == 'image/bmp' ||
           mimeType == 'image/gif' ||
           mimeType == 'image/svg+xml' ||
           name.toLowerCase().endsWith('.png');
-
-      final rawRgba = await decoded.toByteData(format: ui.ImageByteFormat.rawRgba);
-      final analysis = rawRgba == null
-          ? ImageTextAnalysis(
-              isTextHeavy: losslessHint || forceDocumentHint,
-              edgeDensity: 0,
-              flatBackgroundRatio: 0,
-              aspectRatio: max(srcW, srcH) / max(1, min(srcW, srcH)),
-            )
-          : analyzeRgba(
-              rgba: rawRgba.buffer.asUint8List(),
-              width: srcW,
-              height: srcH,
-              losslessSourceHint: losslessHint,
-              forceDocumentHint: forceDocumentHint,
-            );
-
-      final plan = computeSmartImagePlan(
-        width: srcW,
-        height: srcH,
-        mode: mode,
-        detectedTextHeavy: analysis.isTextHeavy,
-        patchAlign: patchAlign,
-        modelMaxTokens: modelMaxTokens,
-      );
-
-      final parts = <AttachmentImagePart>[];
-      for (final slice in plan.slices) {
-        final pngBytes = await _renderSliceToPng(decoded, slice);
-        parts.add(
-          AttachmentImagePart(
-            mimeType: 'image/png',
-            width: slice.dstWidth,
-            height: slice.dstHeight,
-            estimatedTokens: slice.estimatedTokens,
-            base64Data: base64Encode(pngBytes),
-            detail: slice.detail,
-            maxTokens: slice.maxTokens,
-          ),
-        );
-      }
-
-      return ChatAttachment(
+      return await processImage(
+        image,
         id: id,
         name: name,
-        kind: AttachmentKind.image,
-        mimeType: 'image/png',
         sizeBytes: bytes.length,
-        formatLabel: 'IMG',
-        estimatedTokens: plan.totalEstimatedTokens,
         sourcePath: sourcePath,
-        originalWidth: srcW,
-        originalHeight: srcH,
-        qualityMode: mode,
-        detectedTextHeavy: analysis.isTextHeavy,
-        imageParts: parts,
+        originalWidth: originalWidth,
+        originalHeight: originalHeight,
+        mode: mode,
+        patchAlign: patchAlign,
+        modelMaxTokens: modelMaxTokens,
+        losslessHint: losslessHint,
+        forceDocumentHint: forceDocumentHint,
       );
     } finally {
-      decoded.dispose();
+      image.dispose();
     }
   }
 
-  static Future<ui.Image?> _decodeViaSkia(Uint8List bytes) async {
+  /// [processImageBytes] for an image already decoded (the caller disposes it).
+  static Future<ChatAttachment> processImage(
+    ui.Image image, {
+    required String id,
+    required String name,
+    required int sizeBytes,
+    String? sourcePath,
+    int? originalWidth,
+    int? originalHeight,
+    ImageQualityMode mode = ImageQualityMode.auto,
+    int patchAlign = defaultPatchAlign,
+    int modelMaxTokens = defaultModelMaxTokens,
+    bool losslessHint = true,
+    bool forceDocumentHint = false,
+  }) async {
+    final srcW = image.width;
+    final srcH = image.height;
+    final analysis = await _analyze(image, losslessHint: losslessHint, forceDocumentHint: forceDocumentHint);
+    final plan = computeSmartImagePlan(
+      width: srcW,
+      height: srcH,
+      mode: mode,
+      detectedTextHeavy: analysis.isTextHeavy,
+      patchAlign: patchAlign,
+      modelMaxTokens: modelMaxTokens,
+    );
+
+    final parts = <AttachmentImagePart>[];
+    for (final slice in plan.slices) {
+      parts.add(
+        AttachmentImagePart(
+          mimeType: 'image/png',
+          width: slice.dstWidth,
+          height: slice.dstHeight,
+          estimatedTokens: slice.estimatedTokens,
+          data: await _renderSliceToPng(image, slice),
+          detail: slice.detail,
+          maxTokens: slice.maxTokens,
+        ),
+      );
+    }
+
+    return ChatAttachment(
+      id: id,
+      name: name,
+      kind: AttachmentKind.image,
+      mimeType: 'image/png',
+      sizeBytes: sizeBytes,
+      formatLabel: 'IMG',
+      estimatedTokens: plan.totalEstimatedTokens,
+      sourcePath: sourcePath,
+      originalWidth: originalWidth ?? srcW,
+      originalHeight: originalHeight ?? srcH,
+      qualityMode: mode,
+      detectedTextHeavy: analysis.isTextHeavy,
+      imageParts: parts,
+    );
+  }
+
+  /// [analyzeRgba] on a nearest-pixel copy of at most about 256 x 256 pixels: the same pixels its stride reads from the
+  /// full image, without copying the full image's pixels.
+  static Future<ImageTextAnalysis> _analyze(ui.Image image, {required bool losslessHint, required bool forceDocumentHint}) async {
+    final w = image.width, h = image.height;
+    if (forceDocumentHint) {
+      return ImageTextAnalysis(
+        isTextHeavy: true,
+        edgeDensity: 1,
+        flatBackgroundRatio: 1,
+        aspectRatio: max(w, h) / max(1, min(w, h)),
+      );
+    }
+    final sw = (w / max(1, w ~/ 256)).ceil(), sh = (h / max(1, h ~/ 256)).ceil();
+    final small = await _draw(image, ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), sw, sh, ui.FilterQuality.none);
     try {
-      final codec = await ui.instantiateImageCodec(bytes);
+      final rgba = await small.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (rgba == null) {
+        return ImageTextAnalysis(
+          isTextHeavy: losslessHint,
+          edgeDensity: 0,
+          flatBackgroundRatio: 0,
+          aspectRatio: max(w, h) / max(1, min(w, h)),
+        );
+      }
+      return analyzeRgba(rgba: rgba.buffer.asUint8List(), width: sw, height: sh, losslessSourceHint: losslessHint);
+    } finally {
+      small.dispose();
+    }
+  }
+
+  /// The image in [bytes], at most [maxDecodePixels] large, and its own size; null when it cannot be decoded.
+  static Future<(ui.Image, int, int)?> _decode(Uint8List bytes) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final w = descriptor.width, h = descriptor.height;
+      final scale = w * h > maxDecodePixels ? sqrt(maxDecodePixels / (w * h)) : 1.0;
+      // (Only the width is given: the codec keeps the shape, whichever way the photo's orientation turns it.)
+      final codec = await descriptor.instantiateCodec(targetWidth: scale < 1 ? (w * scale).floor() : null);
       try {
-        final frame = await codec.getNextFrame();
-        return frame.image;
+        final image = (await codec.getNextFrame()).image;
+        return scale < 1 ? (image, w, h) : (image, image.width, image.height);
       } finally {
         codec.dispose();
       }
     } catch (_) {
       return null;
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  static Future<ui.Image> _draw(ui.Image src, ui.Rect from, int width, int height, ui.FilterQuality quality) async {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder).drawImageRect(
+      src,
+      from,
+      ui.Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      ui.Paint()..filterQuality = quality,
+    );
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(width, height);
+    } finally {
+      picture.dispose();
     }
   }
 
   static Future<Uint8List> _renderSliceToPng(ui.Image src, PlannedImageSlice slice) async {
-    final recorder = ui.PictureRecorder();
-    final canvas = ui.Canvas(recorder);
-    final srcRect = ui.Rect.fromLTWH(
+    final from = ui.Rect.fromLTWH(
       slice.srcX.toDouble(),
       slice.srcY.toDouble(),
       slice.srcWidth.toDouble(),
       slice.srcHeight.toDouble(),
     );
-    final dstRect = ui.Rect.fromLTWH(0, 0, slice.dstWidth.toDouble(), slice.dstHeight.toDouble());
-    final paint = ui.Paint()..filterQuality = ui.FilterQuality.high;
-    canvas.drawImageRect(src, srcRect, dstRect, paint);
-    final picture = recorder.endRecording();
-    final rendered = await picture.toImage(slice.dstWidth, slice.dstHeight);
-    picture.dispose();
+    final rendered = await _draw(src, from, slice.dstWidth, slice.dstHeight, ui.FilterQuality.high);
     try {
       final data = await rendered.toByteData(format: ui.ImageByteFormat.png);
       if (data == null) throw const FormatException('Failed to encode PNG image.');

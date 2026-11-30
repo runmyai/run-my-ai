@@ -362,27 +362,35 @@ class ChatsNotifier extends Notifier<ChatsState> {
   bool get _benchmarking => ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
 
   /// Sends [text] (and optional [attachments]) in the open chat (a new chat if none is open). Switching chats does not
-  /// stop the reply.
-  void send(String text, ModelFile model, {List<ChatAttachment> attachments = const []}) {
+  /// stop the reply. Attached images are saved to the disk first; true once the message is taken (false: it was not,
+  /// and nothing changed).
+  Future<bool> send(String text, ModelFile model, {List<ChatAttachment> attachments = const []}) async {
     text = text.trim();
-    if ((text.isEmpty && attachments.isEmpty) || state.replyingId != null || _benchmarking) return;
-    // An opened chat whose messages have not arrived yet (a moment) cannot take a message.
-    if (state.openId != null && state.open == null) return;
-    final persisted = attachments.isEmpty
-        ? const <ChatAttachment>[]
-        : persistAttachmentImages(attachments, ref.read(storageProvider).dir);
+    bool canSend() =>
+        (text.isNotEmpty || attachments.isNotEmpty) &&
+        state.replyingId == null &&
+        !_benchmarking &&
+        // (An opened chat whose messages have not arrived yet (a moment) cannot take a message.)
+        (state.openId == null || state.open != null);
+    if (!canSend()) return false;
+    if (attachments.any((a) => a.imageParts.any((p) => p.data != null))) {
+      final openId = state.openId;
+      attachments = await saveAttachmentImages(attachments, attachmentsDirIn(ref.read(storageProvider).dir.path));
+      // (Another chat opened, or a reply started, while the images were saved: the message stays where it was.)
+      if (!ref.mounted || state.openId != openId || !canSend()) return false;
+    }
     final now = DateTime.now();
-    final titleSource = text.isNotEmpty ? text : persisted.first.name;
     final base = state.open ??
         Chat(
           id: '${now.microsecondsSinceEpoch}',
-          title: _titleFrom(titleSource),
+          title: _titleFrom(text.isNotEmpty ? text : attachments.first.name),
           createdAt: now,
           updatedAt: now,
           messages: const [],
           kind: state.kind,
         );
-    _post(base, text, model, attachments: persisted, isNew: state.open == null, now: now);
+    _post(base, text, model, attachments: attachments, isNew: state.open == null, now: now);
+    return true;
   }
 
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
