@@ -267,13 +267,12 @@ void main() {
       expect(parts[1], {'type': 'text', 'text': 'Read the total'});
     });
 
-    test('the vision file goes in with --mmproj-on-demand and the -ub rule, only when there is one', () {
+    test('the vision file goes in with --mmproj-on-demand, only when there is one; the batch size is left alone', () {
       const args = ['-c', '65536', '--moe-stream', 'model'];
-      expect(withVisionArgs(args, null, contextLength: 65536), args);
-      final withFile = withVisionArgs(args, '/models/v.gguf', contextLength: 65536);
-      expect(withFile, containsAllInOrder(['--mmproj', '/models/v.gguf', '--mmproj-on-demand']));
-      expect(withFile, containsAllInOrder(['-ub', '2048']));
-      expect(withVisionArgs([...args, '-ub', '512'], '/models/v.gguf', contextLength: 65536).where((a) => a == '-ub').length, 1);
+      expect(withVisionArgs(args, null), args);
+      final withFile = withVisionArgs(args, '/models/v.gguf');
+      expect(withFile, [...args, '--mmproj', '/models/v.gguf', '--mmproj-on-demand']);
+      expect(withFile.contains('-ub'), isFalse);
     });
 
     test('a vision file is found by its exact name, the model\'s folder first', () {

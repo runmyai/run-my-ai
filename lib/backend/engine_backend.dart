@@ -1155,7 +1155,6 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
               tuned,
             ),
             vision,
-            contextLength: run.contextLength,
           ),
           '--cache-disk',
           states,

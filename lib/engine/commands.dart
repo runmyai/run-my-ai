@@ -165,16 +165,15 @@ String? findVisionFile(String name, Iterable<String> folders) {
   return null;
 }
 
-/// [args] with the model's vision file at [visionPath] (null: none) loaded only for a message that has an image
-/// (`--mmproj PATH --mmproj-on-demand`), and then `-ub` at least `min(2048, contextLength)` unless set, so a
-/// non-causal vision encoder is not clamped to the 512-token default ubatch.
-List<String> withVisionArgs(List<String> args, String? visionPath, {required int contextLength}) {
+/// [args] with the model's vision file at [visionPath] (null: none), loaded only for a message that has an image
+/// (`--mmproj PATH --mmproj-on-demand`). The batch size stays the engine's own choice: it fits it to the context and
+/// the card, and the vision model's encoder needs no larger one.
+List<String> withVisionArgs(List<String> args, String? visionPath) {
   if (visionPath == null) return args;
   bool has(List<String> names) => args.any((a) => names.any((n) => a == n || a.startsWith('$n=')));
   return [
     ...args,
     if (!has(const ['-mm', '--mmproj', '-mmu', '--mmproj-url'])) ...['--mmproj', visionPath, '--mmproj-on-demand'],
-    if (!has(const ['-ub', '--ubatch-size'])) ...['-ub', '${min(2048, max(512, contextLength))}'],
   ];
 }
 
