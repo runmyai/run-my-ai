@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
+import 'package:pdfrx_engine/pdfrx_engine.dart';
 
 import '../data/attachments.dart';
 import 'image_processor.dart';
@@ -275,28 +278,35 @@ class FileAttachmentExtractor {
     final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
 
     if (wantImages) {
-      final rendered = await renderPdfPagesToPng(
-        bytes: sourcePath == null ? read() : Uint8List(0),
-        sourcePath: sourcePath,
-        maxPages: maxPdfImagePages,
-      );
+      var rendered = const <ui.Image>[];
+      try {
+        rendered = await renderPdfPages(path: sourcePath, read: read, maxPages: maxPdfImagePages);
+      } on Exception catch (e) {
+        if (forceMode) throw FormatException('Could not draw the pages of "$name": $e');
+      }
       if (rendered.isNotEmpty) {
         final parts = <AttachmentImagePart>[];
         var totalTokens = 0;
-        for (var i = 0; i < rendered.length; i++) {
-          final processed = await SmartImageProcessor.processImageBytes(
-            id: '${id}_p$i',
-            name: '$name (page ${i + 1})',
-            bytes: rendered[i],
-            mimeType: 'image/png',
-            // PDF pages always contain document text: route through high-text unless user chose compact.
-            mode: imageMode == ImageQualityMode.compact ? ImageQualityMode.compact : ImageQualityMode.highText,
-            patchAlign: patchAlign,
-            modelMaxTokens: min(modelMaxTokens, 2048),
-            forceDocumentHint: true,
-          );
-          parts.addAll(processed.imageParts);
-          totalTokens += processed.estimatedTokens;
+        try {
+          for (var i = 0; i < rendered.length; i++) {
+            final processed = await SmartImageProcessor.processImage(
+              rendered[i],
+              id: '${id}_p$i',
+              name: '$name (page ${i + 1})',
+              sizeBytes: 0,
+              // PDF pages always contain document text: route through high-text unless user chose compact.
+              mode: imageMode == ImageQualityMode.compact ? ImageQualityMode.compact : ImageQualityMode.highText,
+              patchAlign: patchAlign,
+              modelMaxTokens: min(modelMaxTokens, 2048),
+              forceDocumentHint: true,
+            );
+            parts.addAll(processed.imageParts);
+            totalTokens += processed.estimatedTokens;
+          }
+        } finally {
+          for (final image in rendered) {
+            image.dispose();
+          }
         }
         return ChatAttachment(
           id: id,
@@ -556,145 +566,41 @@ class FileAttachmentExtractor {
     return false;
   }
 
-  /// Renders up to [maxPages] of a PDF into PNG byte buffers using available system renderers:
-  /// `pdftoppm` (Poppler), `mutool` (MuPDF), Windows built-in WinRT `Windows.Data.Pdf.PdfDocument`, or macOS Swift PDFKit.
-  static Future<List<Uint8List>> renderPdfPagesToPng({
-    required Uint8List bytes,
-    String? sourcePath,
+  /// Draws up to [maxPages] pages of the PDF at [path] (else from [read]) with PDFium, which comes with the app, at
+  /// [dpi] and at most [maxSide] pixels on a page's long side. The caller disposes the images.
+  static Future<List<ui.Image>> renderPdfPages({
+    String? path,
+    required Uint8List Function() read,
     int maxPages = defaultMaxPdfImagePages,
     int dpi = 150,
+    int maxSide = 2048,
   }) async {
-    final tmpDir = await Directory.systemTemp.createTemp('runmyai-pdf-');
+    await pdfrxInitialize(tmpPath: Directory.systemTemp.path);
+    final doc = path != null ? await PdfDocument.openFile(path) : await PdfDocument.openData(read());
+    final images = <ui.Image>[];
     try {
-      final pdfPath = sourcePath ?? '${tmpDir.path}${Platform.pathSeparator}input.pdf';
-      if (sourcePath == null) {
-        await File(pdfPath).writeAsBytes(bytes, flush: true);
-      }
-
-      // 1. Cross-platform fast path: pdftoppm (Poppler)
-      try {
-        final prefix = '${tmpDir.path}${Platform.pathSeparator}page';
-        final r = await Process.run('pdftoppm', ['-png', '-r', '$dpi', '-f', '1', '-l', '$maxPages', pdfPath, prefix]);
-        if (r.exitCode == 0) {
-          final imgs = await _collectRenderedPngs(tmpDir);
-          if (imgs.isNotEmpty) return imgs;
-        }
-      } on ProcessException {
-        // Not installed.
-      }
-
-      // 2. Cross-platform fast path: mutool (MuPDF)
-      try {
-        final pattern = '${tmpDir.path}${Platform.pathSeparator}page-%03d.png';
-        final r = await Process.run('mutool', ['draw', '-q', '-r', '$dpi', '-o', pattern, pdfPath, '1-$maxPages']);
-        if (r.exitCode == 0) {
-          final imgs = await _collectRenderedPngs(tmpDir);
-          if (imgs.isNotEmpty) return imgs;
-        }
-      } on ProcessException {
-        // Not installed.
-      }
-
-      // 3. Windows 10/11 built-in WinRT Windows.Data.Pdf renderer (zero third-party install required!)
-      if (Platform.isWindows) {
-        final escPdf = pdfPath.replaceAll("'", "''");
-        final escOut = tmpDir.path.replaceAll("'", "''");
-        final ps = r'''
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function Await($WinRtTask, $ResultType) {
-  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-  $netTask = $asTask.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-  $netTask.Result
-}
-$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
-function AwaitAction($WinRtTask) {
-  $netTask = $asTaskAction.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-}
-[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
-[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null
-[Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime] | Out-Null
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('__PDF__')) ([Windows.Storage.StorageFile])
-$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-$n = [Math]::Min([int]$doc.PageCount, __MAX__)
-for ($i = 0; $i -lt $n; $i++) {
-  $page = $doc.GetPage([uint32]$i)
-  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-  $opts.DestinationWidth = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Width * (__DPI__ / 72.0))))
-  $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-  AwaitAction ($page.RenderToStreamAsync($stream, $opts))
-  $stream.Seek(0)
-  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
-  $sz = [uint32]$stream.Size
-  Await ($reader.LoadAsync($sz)) ([uint32]) | Out-Null
-  $buf = New-Object byte[] $sz
-  $reader.ReadBytes($buf)
-  $outFile = Join-Path '__OUT__' ('page-{0:D3}.png' -f ($i + 1))
-  [System.IO.File]::WriteAllBytes($outFile, $buf)
-  $reader.Dispose(); $stream.Dispose(); $page.Dispose()
-}
-'''
-            .replaceAll('__PDF__', escPdf)
-            .replaceAll('__OUT__', escOut)
-            .replaceAll('__MAX__', '$maxPages')
-            .replaceAll('__DPI__', '$dpi');
+      for (final page in doc.pages.take(maxPages)) {
+        final scale = min(dpi / 72, maxSide / max(1, max(page.width, page.height)));
+        final w = max(1, (page.width * scale).round()), h = max(1, (page.height * scale).round());
+        final drawn = await page.render(fullWidth: w.toDouble(), fullHeight: h.toDouble(), backgroundColor: 0xffffffff);
+        if (drawn == null) continue;
         try {
-          final r = await Process.run('powershell', ['-NoProfile', '-Command', ps]);
-          if (r.exitCode == 0) {
-            final imgs = await _collectRenderedPngs(tmpDir);
-            if (imgs.isNotEmpty) return imgs;
-          }
-        } on ProcessException {
-          // PowerShell unavailable.
+          final done = Completer<ui.Image>();
+          ui.decodeImageFromPixels(drawn.pixels, drawn.width, drawn.height, ui.PixelFormat.bgra8888, done.complete);
+          images.add(await done.future);
+        } finally {
+          drawn.dispose();
         }
       }
-
-      // 4. Python PyMuPDF (`fitz`) or `pypdfium2` fallback if available in environment
-      for (final py in ['python3', 'python']) {
-        try {
-          final r = await Process.run(py, [
-            '-c',
-            'import sys, os; pdf, out, n, dpi = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])\n'
-                'try:\n'
-                ' import fitz\n'
-                ' d = fitz.open(pdf)\n'
-                ' for i in range(min(len(d), n)): d[i].get_pixmap(dpi=dpi).save(os.path.join(out, f"page-{i+1:03d}.png"))\n'
-                'except ImportError:\n'
-                ' import pypdfium2 as p\n'
-                ' d = p.PdfDocument(pdf)\n'
-                ' for i in range(min(len(d), n)): d[i].render(scale=dpi/72).to_pil().save(os.path.join(out, f"page-{i+1:03d}.png"))\n',
-            pdfPath,
-            tmpDir.path,
-            '$maxPages',
-            '$dpi',
-          ]);
-          if (r.exitCode == 0) {
-            final imgs = await _collectRenderedPngs(tmpDir);
-            if (imgs.isNotEmpty) return imgs;
-          }
-        } on ProcessException {
-          // Python unavailable.
-        }
+    } catch (_) {
+      for (final image in images) {
+        image.dispose();
       }
-
-      return const [];
+      rethrow;
     } finally {
-      try {
-        await tmpDir.delete(recursive: true);
-      } catch (_) {}
+      await doc.dispose();
     }
-  }
-
-  static Future<List<Uint8List>> _collectRenderedPngs(Directory dir) async {
-    final files = dir
-        .listSync()
-        .whereType<File>()
-        .where((f) => f.path.toLowerCase().endsWith('.png'))
-        .toList()
-      ..sort((a, b) => a.path.compareTo(b.path));
-    return [for (final f in files) await f.readAsBytes()];
+    return images;
   }
 
   // ---- Pure-Dart Office & Document Extractors (using `archive`) ------------------------------------------------

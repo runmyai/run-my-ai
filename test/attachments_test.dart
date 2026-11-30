@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/attachments/clipboard_and_drop.dart';
 import 'package:runmyai/attachments/file_extractor.dart';
 import 'package:runmyai/attachments/image_processor.dart';
+import 'package:runmyai/attachments/run_tool.dart';
 import 'package:runmyai/attachments/supported_formats.dart';
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
@@ -698,6 +699,68 @@ void main() {
       final store = await ChatStore.open(data, folder: chats);
       await store.close();
       expect(Directory('${images.path}/orphan').existsSync(), isFalse);
+    });
+  });
+
+  group('Linux and Windows input', () {
+    test('copied files are read from a uri-list; only text that names files makes a paste look for them', () {
+      expect(DesktopClipboardAndDrop.parseUriList('# copied\r\nfile:///home/me/a%20b.png\r\nhttps://x.org/c\nfile:///tmp/d.pdf\n'),
+          ['/home/me/a b.png', '/tmp/d.pdf']);
+      expect(DesktopClipboardAndDrop.namesFiles('file:///home/me/a.png'), isTrue);
+      expect(DesktopClipboardAndDrop.namesFiles('/home/me/a.png\n/home/me/b.pdf'), isTrue);
+      expect(DesktopClipboardAndDrop.namesFiles(r'C:\Users\me\a.png'), isTrue);
+      expect(DesktopClipboardAndDrop.namesFiles('hello world'), isFalse);
+      expect(DesktopClipboardAndDrop.namesFiles('see /home/me/a.png'), isFalse);
+      expect(DesktopClipboardAndDrop.namesFiles('  \n'), isFalse);
+    });
+
+    test('a helper program runs with a time limit and a clear message; a missing one is skipped', () async {
+      if (Platform.isWindows) return markTestSkipped('uses sleep');
+      expect(await runTool('runmyai-no-such-program', const []), isNull);
+      final ok = await runTool('sh', ['-c', 'printf "\$X"'], environment: {'X': 'it’s "fine"; rm -rf /'});
+      expect(toolText(ok), 'it’s "fine"; rm -rf /', reason: 'values pass as they are, never through a shell line');
+      expect(() => runTool('sleep', ['30'], limit: const Duration(milliseconds: 300)),
+          throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('did not finish within'))));
+    });
+
+    testWidgets('PDF pages are drawn by the PDFium that comes with the app', (tester) async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai-pdf-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      const content = 'BT /F1 24 Tf 72 700 Td (Hello PDF) Tj ET';
+      final objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+        '<< /Length ${content.length} >>\nstream\n$content\nendstream',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      ];
+      final pdf = StringBuffer('%PDF-1.4\n');
+      final offsets = <int>[];
+      for (var i = 0; i < objects.length; i++) {
+        offsets.add(pdf.length);
+        pdf.write('${i + 1} 0 obj\n${objects[i]}\nendobj\n');
+      }
+      final xref = pdf.length;
+      pdf.write('xref\n0 ${objects.length + 1}\n0000000000 65535 f \n');
+      for (final o in offsets) {
+        pdf.write('${o.toString().padLeft(10, '0')} 00000 n \n');
+      }
+      pdf.write('trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n');
+      final file = File('${tmp.path}/page.pdf')..writeAsStringSync(pdf.toString());
+
+      await tester.runAsync(() async {
+        final pages = await FileAttachmentExtractor.renderPdfPages(path: file.path, read: file.readAsBytesSync);
+        expect(pages, hasLength(1));
+        expect((pages.single.width, pages.single.height), (1275, 1650));
+        pages.single.dispose();
+
+        final att = await FileAttachmentExtractor.fromFile(file, modelSupportsVision: true, preferPdfAsImages: true);
+        expect(att.pdfAsImages, isTrue);
+        expect(att.imageParts, hasLength(1));
+        expect(att.extractedText, contains('Hello PDF'));
+        final asText = await FileAttachmentExtractor.fromFile(file, modelSupportsVision: false, preferPdfAsImages: true);
+        expect(asText.pdfAsImages, isFalse, reason: 'a model that reads text only gets the text');
+      });
     });
   });
 }

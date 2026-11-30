@@ -21,6 +21,8 @@ dependencies:
   flutter_math_fork: ^0.7.4
   re_highlight: ^0.0.3
   ed25519_edwards: ^0.3.2
+  desktop_drop: ^0.8.4
+  pdfrx_engine: ^0.9.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

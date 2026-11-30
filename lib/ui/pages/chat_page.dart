@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -473,7 +474,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
 
     // A wheel, touchpad or click on the conversation stops a slide: the user takes over.
     void handsOn() => _slider?.stop();
-    return Column(
+    final page = Column(
       children: [
         Expanded(
           child: Stack(
@@ -659,6 +660,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
         ),
       ],
     );
+    // Files dropped anywhere on the page are attached to the message (Windows, Linux and macOS alike).
+    return DropTarget(onDragDone: (drop) => attachToMessageBox([for (final f in drop.files) f.path]), child: page);
   }
 
   /// Opens a long sent message, or folds it. Folding a message whose top is above the view keeps its arrow where it
@@ -1530,6 +1533,12 @@ class _MessageBox extends ConsumerStatefulWidget {
 /// Puts the cursor in the message box (if it is on screen).
 void focusMessageBox() => _MessageBoxState._shown?._focus.requestFocus();
 
+/// Attaches the files at [paths] (dropped on the window) to the message in the box (if it is on screen).
+void attachToMessageBox(List<String> paths) {
+  final box = _MessageBoxState._shown;
+  if (box != null && box.mounted && paths.isNotEmpty) unawaited(box._attachPaths(paths));
+}
+
 /// Types [text] into the message box where its cursor is (replacing any chosen text) and puts the cursor there;
 /// false when the box is not on screen.
 bool typeIntoMessageBox(String text) {
@@ -1572,13 +1581,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     _load(draftKey(chats.openId, chats.kind));
     if (chats.editing != null && chats.editing!.chatId == chats.openId) _loadEdit();
     _text.addListener(_typed);
-    DesktopClipboardAndDrop.setFileDropHandler((paths) => unawaited(_attachPaths(paths)));
   }
 
   @override
   void dispose() {
     if (_shown == this) _shown = null;
-    DesktopClipboardAndDrop.setFileDropHandler(null);
     _text.removeListener(_typed);
     _text.dispose();
     _focus.dispose();
@@ -1652,15 +1659,24 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 
   Future<void> _handlePaste() async {
-    // 1. Check native OS clipboard for screenshots / copied images / copied files first.
-    final media = await DesktopClipboardAndDrop.readClipboardMedia();
+    // Plain text goes in at once. Only a paste without text, or with text that names files, looks for copied images
+    // and files on the clipboard (on Linux that starts a program).
+    final pasted = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
     if (!mounted) return;
-    if (media != null && media.hasAttachment) {
-      if (media.filePaths.isNotEmpty) {
+    if (pasted == null || pasted.isEmpty || DesktopClipboardAndDrop.namesFiles(pasted)) {
+      final ClipboardAttachmentPayload? media;
+      try {
+        media = await DesktopClipboardAndDrop.readClipboardMedia();
+      } on FormatException catch (e) {
+        if (mounted) setState(() => _attachError = 'Could not read the clipboard: ${e.message}');
+        return;
+      }
+      if (!mounted) return;
+      if (media != null && media.filePaths.isNotEmpty) {
         await _attachPaths(media.filePaths);
         return;
       }
-      if (media.imageBytes != null) {
+      if (media?.imageBytes case final image? when image.isNotEmpty) {
         final model = ref.read(shownModelProvider);
         final key = _draft;
         setState(() {
@@ -1671,8 +1687,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           final vision = await _vision(model);
           if (vision.support != ImageSupport.ready) throw FormatException('${imageNote(vision.support, model)} The image was not attached.');
           final att = await FileAttachmentExtractor.fromBytes(
-            name: media.imageName,
-            bytes: media.imageBytes!,
+            name: media!.imageName,
+            bytes: image,
             modelSupportsVision: true,
             patchAlign: vision.patchAlign,
             modelMaxTokens: vision.maxTokens,
@@ -1690,10 +1706,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       }
     }
 
-    // 2. Fallback to plain text paste; collapse huge pastes (>= 20k chars) into an attached text chip.
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (!mounted) return;
-    final pasted = data?.text;
+    // Text: a huge paste (>= 20k chars) becomes an attached text chip.
     if (pasted == null || pasted.isEmpty) return;
     if (!_editing && pasted.length >= _largePasteThreshold) {
       final key = _draft;

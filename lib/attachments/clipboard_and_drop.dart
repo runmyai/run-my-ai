@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
-import 'package:flutter/services.dart';
+
+import 'run_tool.dart';
 
 /// Data found on the system clipboard when the user presses Ctrl+V / Cmd+V in the message box.
 class ClipboardAttachmentPayload {
@@ -20,29 +22,26 @@ class ClipboardAttachmentPayload {
   bool get hasAttachment => (imageBytes != null && imageBytes!.isNotEmpty) || filePaths.isNotEmpty;
 }
 
-/// Native desktop clipboard reader (images + copied files) and window file-drop bridge.
+/// Native desktop clipboard reader: copied images and copied files. (Files dropped on the window come through the
+/// desktop_drop package.)
 class DesktopClipboardAndDrop {
-  static const _dropChannel = MethodChannel('runmyai/file_drop');
-
-  /// Subscribes to native OS file drops onto the application window.
-  static void setFileDropHandler(void Function(List<String> paths)? onDrop) {
-    if (onDrop == null) {
-      _dropChannel.setMethodCallHandler(null);
-      return;
-    }
-    _dropChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onFilesDropped' && call.arguments is List) {
-        final paths = [
-          for (final item in call.arguments as List)
-            if (item is String && item.isNotEmpty) item,
-        ];
-        if (paths.isNotEmpty) onDrop(paths);
-      }
-    });
+  /// Whether pasted [text] may stand for copied files (every line a file URI or an absolute path, as file managers put
+  /// on the clipboard next to the files): only then, or with no text at all, is the clipboard asked for images and
+  /// files, which on Linux starts a program.
+  static bool namesFiles(String text) {
+    final lines = [for (final l in const LineSplitter().convert(text)) if (l.trim().isNotEmpty) l.trim()];
+    return lines.isNotEmpty &&
+        lines.every((l) => l.startsWith('file://') || l.startsWith('/') || RegExp(r'^[A-Za-z]:\\').hasMatch(l));
   }
 
-  /// Checks whether the OS clipboard holds an image (screenshot/copied bitmap/PNG) or copied files.
-  /// Returns null when the clipboard only holds plain text (so normal text paste runs untouched).
+  /// The local files in a `text/uri-list` (one URI per line, `#` lines are comments).
+  static List<String> parseUriList(String text) => [
+    for (final line in const LineSplitter().convert(text))
+      if (line.startsWith('#') ? null : Uri.tryParse(line.trim()) case final uri? when uri.isScheme('file')) uri.toFilePath(),
+  ];
+
+  /// Checks whether the OS clipboard holds an image (screenshot/copied bitmap/PNG) or copied files; null when it holds
+  /// neither. A [FormatException] when a clipboard program did not finish in time.
   static Future<ClipboardAttachmentPayload?> readClipboardMedia() async {
     if (Platform.isWindows) {
       return _readWindowsClipboard();
@@ -202,29 +201,22 @@ class DesktopClipboardAndDrop {
     final tmpDir = await Directory.systemTemp.createTemp('runmyai-clip-');
     final pngPath = '${tmpDir.path}/clip.png';
     try {
-      // Check for PNG / TIFF image on pasteboard via AppleScript.
-      final r = await Process.run('osascript', [
-        '-e',
-        'try',
-        '-e',
-        'set imgData to the clipboard as «class PNGf»',
-        '-e',
-        'set f to open for access POSIX file "$pngPath" with write permission',
-        '-e',
-        'write imgData to f',
-        '-e',
-        'close access f',
-        '-e',
-        'return "ok"',
-        '-e',
-        'end try',
+      // The PNG on the pasteboard, written to the file named by the script's argument.
+      final r = await runTool('osascript', [
+        '-e', 'on run argv',
+        '-e', 'try',
+        '-e', 'set imgData to the clipboard as «class PNGf»',
+        '-e', 'set f to open for access POSIX file (item 1 of argv) with write permission',
+        '-e', 'write imgData to f',
+        '-e', 'close access f',
+        '-e', 'end try',
+        '-e', 'end run',
+        pngPath,
       ]);
-      if (r.exitCode == 0 && File(pngPath).existsSync()) {
+      if (r != null && r.exitCode == 0 && await File(pngPath).exists()) {
         final bytes = await File(pngPath).readAsBytes();
         if (bytes.isNotEmpty) return ClipboardAttachmentPayload(imageBytes: bytes);
       }
-      return null;
-    } catch (_) {
       return null;
     } finally {
       try {
@@ -235,27 +227,34 @@ class DesktopClipboardAndDrop {
 
   // ---- Linux Clipboard (Wayland wl-paste / X11 xclip) ---------------------------------------------------------
 
+  /// Copied files (`text/uri-list`) first, then a copied image. Each program runs with a time limit.
   static Future<ClipboardAttachmentPayload?> _readLinuxClipboard() async {
-    final commands = [
-      (['wl-paste', '--list-types'], ['wl-paste', '--type', 'image/png']),
-      (['xclip', '-selection', 'clipboard', '-t', 'TARGETS', '-o'], ['xclip', '-selection', 'clipboard', '-t', 'image/png', '-o']),
+    final tools = [
+      if (Platform.environment['WAYLAND_DISPLAY'] != null)
+        (['wl-paste', '--list-types'], (String type) => ['wl-paste', '--no-newline', '--type', type]),
+      (['xclip', '-selection', 'clipboard', '-t', 'TARGETS', '-o'], (String type) => ['xclip', '-selection', 'clipboard', '-t', type, '-o']),
     ];
-    for (final (listCmd, readCmd) in commands) {
-      try {
-        final types = await Process.run(listCmd.first, listCmd.sublist(1));
-        if (types.exitCode != 0) continue;
-        final listed = '${types.stdout}';
-        if (listed.contains('image/png')) {
-          final img = await Process.run(readCmd.first, readCmd.sublist(1), stdoutEncoding: null);
-          if (img.exitCode == 0 && img.stdout is List<int>) {
-            final bytes = Uint8List.fromList(img.stdout as List<int>);
-            if (bytes.isNotEmpty) return ClipboardAttachmentPayload(imageBytes: bytes);
-          }
-        }
-        return null;
-      } on ProcessException {
-        continue;
+    for (final (list, read) in tools) {
+      final types = await runTool(list.first, list.sublist(1));
+      if (types == null) continue; // not installed: the next one
+      final listed = toolText(types)?.split('\n').map((t) => t.trim()).toSet() ?? const <String>{};
+      Future<ToolResult?> get(String type) {
+        final cmd = read(type);
+        return runTool(cmd.first, cmd.sublist(1));
       }
+
+      if (listed.contains('text/uri-list')) {
+        final paths = parseUriList(toolText(await get('text/uri-list')) ?? '');
+        if (paths.isNotEmpty) return ClipboardAttachmentPayload(filePaths: paths);
+      }
+      for (final type in const ['image/png', 'image/jpeg']) {
+        if (!listed.contains(type)) continue;
+        final image = await get(type);
+        if (image != null && image.exitCode == 0 && image.stdout.isNotEmpty) {
+          return ClipboardAttachmentPayload(imageBytes: image.stdout, imageName: type == 'image/png' ? 'pasted-image.png' : 'pasted-image.jpg');
+        }
+      }
+      return null;
     }
     return null;
   }

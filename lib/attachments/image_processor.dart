@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import '../data/attachments.dart';
+import 'run_tool.dart';
 
 /// Result of analyzing an image for dense/small text vs natural photographic content.
 class ImageTextAnalysis {
@@ -518,51 +519,44 @@ class SmartImageProcessor {
     }
   }
 
-  /// Best-effort OS conversion for formats Skia may not decode directly (HEIC/HEIF, TIFF, SVG).
+  /// Best-effort OS conversion for formats Skia may not decode directly (HEIC/HEIF, TIFF, SVG): null when no converter
+  /// is installed or none could convert it; a [FormatException] when a converter did not finish in time.
   static Future<Uint8List?> _transcodeToPngViaOs(String sourcePath) async {
     final tmpDir = await Directory.systemTemp.createTemp('runmyai-img-');
     final outPath = '${tmpDir.path}${Platform.pathSeparator}out.png';
+    Future<Uint8List?> converted(String command, List<String> args, {Map<String, String>? environment}) async {
+      final r = await runTool(command, args, environment: environment);
+      final out = File(outPath);
+      return r != null && r.exitCode == 0 && await out.exists() ? out.readAsBytes() : null;
+    }
+
     try {
-      if (Platform.isMacOS) {
-        final r = await Process.run('sips', ['-s', 'format', 'png', sourcePath, '--out', outPath]);
-        if (r.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
-      } else if (Platform.isWindows) {
-        // System.Drawing handles TIFF/BMP/WMF/EMF; ffmpeg or magick handles HEIC/SVG if installed.
-        final escapedIn = sourcePath.replaceAll("'", "''");
-        final escapedOut = outPath.replaceAll("'", "''");
-        final r = await Process.run('powershell', [
-          '-NoProfile',
-          '-Command',
-          "Add-Type -AssemblyName System.Drawing; "
-              "\$img = [System.Drawing.Image]::FromFile('$escapedIn'); "
-              "\$img.Save('$escapedOut', [System.Drawing.Imaging.ImageFormat]::Png); \$img.Dispose()",
-        ]);
-        if (r.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
-        for (final cmd in [
-          ['magick', sourcePath, outPath],
-          ['ffmpeg', '-y', '-i', sourcePath, '-frames:v', '1', outPath],
-        ]) {
-          try {
-            final p = await Process.run(cmd.first, cmd.sublist(1));
-            if (p.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
-          } on ProcessException {
-            // Tool not installed; try next fallback.
-          }
-        }
-      } else if (Platform.isLinux) {
-        for (final cmd in [
-          ['magick', sourcePath, outPath],
-          ['convert', sourcePath, outPath],
-          ['rsvg-convert', '-o', outPath, sourcePath],
-          ['ffmpeg', '-y', '-i', sourcePath, '-frames:v', '1', outPath],
-        ]) {
-          try {
-            final p = await Process.run(cmd.first, cmd.sublist(1));
-            if (p.exitCode == 0 && File(outPath).existsSync()) return await File(outPath).readAsBytes();
-          } on ProcessException {
-            // Tool not installed; try next fallback.
-          }
-        }
+      if (Platform.isMacOS) return await converted('sips', ['-s', 'format', 'png', sourcePath, '--out', outPath]);
+      if (Platform.isWindows) {
+        // System.Drawing handles TIFF/BMP/WMF/EMF; the paths come in through the environment, never inside the script,
+        // so no file name can break it.
+        final drawn = await converted(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            r'Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($env:RMAI_IN); '
+                r'$img.Save($env:RMAI_OUT, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()',
+          ],
+          environment: {'RMAI_IN': sourcePath, 'RMAI_OUT': outPath},
+        );
+        if (drawn != null) return drawn;
+      }
+      // ImageMagick or ffmpeg handle HEIC/SVG if installed; rsvg-convert handles SVG.
+      for (final cmd in [
+        ['magick', sourcePath, outPath],
+        if (Platform.isLinux) ['convert', sourcePath, outPath],
+        if (Platform.isLinux) ['rsvg-convert', '-o', outPath, sourcePath],
+        ['ffmpeg', '-y', '-i', sourcePath, '-frames:v', '1', outPath],
+      ]) {
+        final bytes = await converted(cmd.first, cmd.sublist(1));
+        if (bytes != null) return bytes;
       }
       return null;
     } finally {
