@@ -481,17 +481,17 @@ void main() {
         ),
       );
 
-      // Images that cannot be sent: the note says why, the total leaves them out, a PDF has no "Images" choice.
+      // Images that cannot be sent: the note says why and a PDF has no "Images" choice; no token estimates anywhere.
       await tester.pumpWidget(strip(ready: false));
       expect(find.byKey(const Key('draft-attachment-img1')), findsOneWidget);
       expect(find.byKey(const Key('draft-attachment-pdf1')), findsOneWidget);
       expect(find.textContaining('mmproj-BF16.gguf'), findsOneWidget);
-      expect(find.text('Total ~640 tok'), findsOneWidget);
+      expect(find.textContaining('tok'), findsNothing);
       expect(find.byKey(const Key('attachment-pdf-mode-pdf1')), findsNothing);
 
       await tester.pumpWidget(strip(ready: true));
       expect(find.textContaining('mmproj-BF16.gguf'), findsNothing);
-      expect(find.text('Total ~1.8k tok'), findsOneWidget);
+      expect(find.textContaining('tok'), findsNothing);
       expect(find.text('Auto · Text'), findsOneWidget);
       expect(find.text('Text'), findsOneWidget);
 
@@ -552,7 +552,7 @@ void main() {
 
       expect(find.byType(Image), findsOneWidget);
       expect(find.text('notes.docx'), findsOneWidget);
-      expect(find.text('~320 tok'), findsOneWidget);
+      expect(find.textContaining('tok'), findsNothing);
     });
   });
 

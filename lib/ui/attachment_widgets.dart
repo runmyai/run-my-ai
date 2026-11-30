@@ -25,15 +25,10 @@ ImageProvider? attachmentImage(AttachmentImagePart part, Directory? dir, {int? w
   return image == null ? null : ResizeImage.resizeIfNeeded(width, null, image);
 }
 
-String formatTokenEstimate(int tokens) {
-  if (tokens >= 1000) return '~${(tokens / 1000).toStringAsFixed(1)}k tok';
-  return '~$tokens tok';
-}
-
 /// Pending attachments displayed above the message box before sending:
-/// - Image thumbnails with live Qwen vision token count, tile indicator, and 1-click `Auto / High Text / Compact` toggle.
+/// - Image thumbnails with tile indicator and 1-click `Auto / High Text / Compact` toggle.
 /// - PDF chips with page count and 1-click `Text / Images` toggle.
-/// - Text/code/Office chips with format label and token estimate.
+/// - Text/code/Office chips with format label.
 class DraftAttachmentsStrip extends StatelessWidget {
   const DraftAttachmentsStrip({
     super.key,
@@ -65,8 +60,6 @@ class DraftAttachmentsStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    // (Images that will not be sent cost nothing.)
-    final totalTokens = attachments.fold<int>(0, (sum, a) => sum + (a.sendsImages && !imagesReady ? 0 : a.estimatedTokens));
     final visionNote = !imagesReady && attachments.any((a) => a.sendsImages) ? imagesNote : null;
 
     if (attachments.isEmpty && !busy && error == null) return const SizedBox.shrink();
@@ -158,15 +151,6 @@ class DraftAttachmentsStrip extends StatelessWidget {
                       ],
                     ),
                   ),
-                if (attachments.length > 1 && totalTokens > 0)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4),
-                    child: Text(
-                      'Total ${formatTokenEstimate(totalTokens)}',
-                      key: const Key('attachments-total-tokens'),
-                      style: TextStyle(fontSize: 11.5, color: c.textMuted),
-                    ),
-                  ),
               ],
             ),
         ],
@@ -201,7 +185,6 @@ class _DraftAttachmentChip extends StatelessWidget {
         '${attachment.imageParts.length} tiles',
       if (attachment.kind == AttachmentKind.pdf && attachment.pdfPageCount != null)
         '${attachment.pdfPageCount} pp',
-      if (attachment.estimatedTokens > 0) formatTokenEstimate(attachment.estimatedTokens),
       if (attachment.truncated) 'trimmed',
     ];
 
@@ -379,10 +362,6 @@ class MessageAttachmentsView extends StatelessWidget {
                             style: TextStyle(fontSize: 12, color: c.text),
                           ),
                         ),
-                        if (a.estimatedTokens > 0) ...[
-                          const SizedBox(width: 5),
-                          Text(formatTokenEstimate(a.estimatedTokens), style: TextStyle(fontSize: 11, color: c.textMuted)),
-                        ],
                       ],
                     ),
                   ),
@@ -441,8 +420,8 @@ class _SentImageTile extends StatelessWidget {
                 ),
                 child: Text(
                   attachment.imageParts.length > 1
-                      ? '${attachment.imageParts.length} ${attachment.kind == AttachmentKind.pdf ? 'pages' : 'tiles'} · ${formatTokenEstimate(attachment.estimatedTokens)}'
-                      : '${attachment.modeBadge} · ${formatTokenEstimate(attachment.estimatedTokens)}',
+                      ? '${attachment.imageParts.length} ${attachment.kind == AttachmentKind.pdf ? 'pages' : 'tiles'}'
+                      : attachment.modeBadge,
                   style: const TextStyle(fontSize: 10.5, color: Colors.white),
                 ),
               ),
@@ -484,7 +463,7 @@ void showAttachmentImageDialog(BuildContext context, ChatAttachment attachment, 
                   children: [
                     Expanded(
                       child: Text(
-                        '${attachment.name} · ${attachment.modeBadge} · ${formatTokenEstimate(attachment.estimatedTokens)}',
+                        '${attachment.name} · ${attachment.modeBadge}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
@@ -510,7 +489,7 @@ void showAttachmentImageDialog(BuildContext context, ChatAttachment attachment, 
                               padding: const EdgeInsets.only(top: 6, bottom: 4),
                               child: Text(
                                 '${attachment.kind == AttachmentKind.pdf ? 'Page' : 'Slice'} ${i + 1} of ${parts.length} '
-                                '(${parts[i].$1.width}×${parts[i].$1.height}, ${formatTokenEstimate(parts[i].$1.estimatedTokens)})',
+                                '(${parts[i].$1.width}×${parts[i].$1.height})',
                                 style: TextStyle(fontSize: 11.5, color: c.textMuted),
                               ),
                             ),
