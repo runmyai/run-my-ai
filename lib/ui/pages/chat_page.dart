@@ -1582,8 +1582,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   String? _attachError;
 
   static const _largePasteThreshold = 20000;
-  // Lifts the attach button so it is centred on a one-line message box.
-  static const _attachLift = 12.5;
+  // The attach button sits level with Send (the box's bottom padding) and takes this much room left of the box.
+  static const _attachLift = 6.0;
+  static const _attachRoom = 34.0 + 8;
 
   @override
   void initState() {
@@ -1986,21 +1987,28 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
         if (canThink)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
+          Padding(
+            // Above the box's left edge, not above the attach button.
+            padding: EdgeInsets.only(left: _editing ? 0 : _attachRoom),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
+            ),
           ),
-        DraftAttachmentsStrip(
-          attachments: attachments,
-          dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
-          imagesReady: images == ImageSupport.ready,
-          imagesNote: imageNote(images, model),
-          busy: _attaching,
-          error: _attachError,
-          onRemove: (a) => ref.read(draftAttachmentsProvider.notifier).remove(_draft, a.id),
-          onCycleImageMode: (a) => unawaited(_cycleImageMode(a)),
-          onTogglePdfMode: (a) => unawaited(_togglePdfMode(a)),
-          onDismissError: () => setState(() => _attachError = null),
+        Padding(
+          padding: EdgeInsets.only(left: _editing ? 0 : _attachRoom),
+          child: DraftAttachmentsStrip(
+            attachments: attachments,
+            dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
+            imagesReady: images == ImageSupport.ready,
+            imagesNote: imageNote(images, model),
+            busy: _attaching,
+            error: _attachError,
+            onRemove: (a) => ref.read(draftAttachmentsProvider.notifier).remove(_draft, a.id),
+            onCycleImageMode: (a) => unawaited(_cycleImageMode(a)),
+            onTogglePdfMode: (a) => unawaited(_togglePdfMode(a)),
+            onDismissError: () => setState(() => _attachError = null),
+          ),
         ),
         if (hint != null)
           Padding(
@@ -2060,7 +2068,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                   onTap: _attaching ? null : () => unawaited(_pickFiles()),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: _attachRoom - 34),
             ],
             Expanded(
               child: LookBox(

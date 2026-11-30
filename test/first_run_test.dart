@@ -32,6 +32,7 @@ import 'package:runmyai/ui/community_links.dart';
 import 'package:runmyai/ui/look.dart';
 import 'package:runmyai/ui/settings/privacy_section.dart';
 import 'package:runmyai/ui/shell.dart';
+import 'package:runmyai/ui/thinking_toggle.dart';
 import 'package:runmyai/ui/sidebar.dart';
 import 'package:runmyai/ui/welcome.dart';
 
@@ -91,13 +92,14 @@ void main() {
     bool downloaded = true,
     Brightness brightness = Brightness.light,
     bool starForced = false,
+    String model = 'dummy/test',
   }) async {
     tester.view.physicalSize = const Size(1600, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final storage = Storage(dir);
     storage.writeFirstRun(seen);
-    if (downloaded) storage.writeLibrary(const LibraryData(downloaded: {'dummy/test'}, picked: 'dummy/test'));
+    if (downloaded) storage.writeLibrary(LibraryData(downloaded: {model}, picked: model));
     final store = (await tester.runAsync(() => ChatStore.open(dir)))!;
     addTearDown(() => tester.runAsync(store.close));
     final container = ProviderContainer(
@@ -211,12 +213,14 @@ void main() {
     expect(tester.widget<AppIconButton>(find.byKey(const Key('send'))).onTap, isNull);
   });
 
-  testWidgets('the attach button sits outside the message box, on its left, centred on a one-line box', (tester) async {
-    await open(tester);
+  testWidgets('the attach button sits outside the message box, on its left, level with Send', (tester) async {
+    await open(tester, model: 'flint-40b/UD-Q4_K_XL');
     final attach = tester.getRect(find.byKey(const Key('attach')));
     final box = tester.getRect(find.ancestor(of: find.byType(TextField), matching: find.byType(LookBox)).first);
     expect(attach.right, lessThanOrEqualTo(box.left), reason: 'left of the box, not inside it');
-    expect((attach.center.dy - box.center.dy).abs(), lessThan(1.5));
+    expect(attach.center.dy, tester.getRect(find.byKey(const Key('send'))).center.dy);
+    expect(find.byType(ThinkingToggle), findsOneWidget);
+    expect(tester.getRect(find.byType(ThinkingToggle)).left, box.left, reason: 'the thinking switch stays above the box');
   });
 
   testWidgets('the bubble at the Store shows after the welcome screen and goes for good when closed', (tester) async {
