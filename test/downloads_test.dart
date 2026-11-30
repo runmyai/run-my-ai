@@ -166,7 +166,7 @@ void main() {
   setUp(() async {
     dir = Directory.systemTemp.createTempSync('runmyai-dl-');
     hub = _Hub({
-      'o/m': {'m.gguf': _weights, 'm.vram-experts.json': _data},
+      'o/m': {'m.gguf': _weights, 'm.vram-experts.json': _data, 'm.mmproj.gguf': _data},
     });
     await hub.start();
   });
@@ -340,6 +340,23 @@ void main() {
     final whole = File('${dir.path}/models/m.gguf');
     expect(sha256.convert(whole.readAsBytesSync()).toString(), _sha256(_weights));
     expect(downloadedBytes('${dir.path}/models', _model), isNull);
+  });
+
+  test('an extra file comes with the download and goes with the delete', () async {
+    const withExtra = ModelFile(
+      id: 'm/q',
+      quantization: 'q',
+      sizeBytes: 20044,
+      repo: 'o/m',
+      parts: ['m.gguf', 'm.vram-experts.json'],
+      extraParts: ['m.mmproj.gguf'],
+    );
+    final models = '${dir.path}/models';
+    final download = ModelDownload(withExtra, models, server: hub.uri, free: (_) async => 1 << 40, retryDelay: Duration.zero);
+    expect(await download.run(), isTrue);
+    expect(File('$models/m.mmproj.gguf').readAsBytesSync(), _data);
+    await deleteModelFiles(models, withExtra);
+    expect(Directory(models).listSync(), isEmpty);
   });
 
   test('a record ahead of its file continues from the end of the file', () async {

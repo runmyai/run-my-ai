@@ -57,6 +57,7 @@ class ModelFile {
     required this.sizeBytes,
     this.repo,
     this.parts = const [],
+    this.extraParts = const [],
   });
 
   final String id;
@@ -70,6 +71,13 @@ class ModelFile {
   /// The files it is made of in [repo], used together from one folder: the weights first (the file the engine loads),
   /// then its data files.
   final List<String> parts;
+
+  /// Files downloaded with [parts] into the same folder but not needed to run the model (Qwen's vision file: a model
+  /// downloaded before it existed still counts as downloaded).
+  final List<String> extraParts;
+
+  /// Every file a download fetches and a delete removes.
+  List<String> get allParts => [...parts, ...extraParts];
 }
 
 enum Role { user, assistant }

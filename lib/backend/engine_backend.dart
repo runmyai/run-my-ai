@@ -160,7 +160,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   static const _qwenFile = ModelFile(
     id: 'qwen3.8-flash-next/WV-v5-3.5bpw',
     quantization: 'WV-v5 3.5bpw',
-    sizeBytes: 55203205120 + 28800138432 + 482000000,
+    sizeBytes: 55203205120 + 28800138432 + 482000000 + 907542944,
     repo: 'runmyai/Qwen3.8-Flash-Next-TokenWing',
     parts: [
       'Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf',
@@ -169,6 +169,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       'Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json',
       'Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf.usage-seed.json',
     ],
+    extraParts: [_qwenVisionFile],
   );
 
   static const _models = [
