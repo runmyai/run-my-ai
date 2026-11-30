@@ -704,7 +704,7 @@ void main() {
   group('Linux and Windows input', () {
     test('copied files are read from a uri-list; only text that names files makes a paste look for them', () {
       expect(DesktopClipboardAndDrop.parseUriList('# copied\r\nfile:///home/me/a%20b.png\r\nhttps://x.org/c\nfile:///tmp/d.pdf\n'),
-          ['/home/me/a b.png', '/tmp/d.pdf']);
+          [for (final p in ['/home/me/a b.png', '/tmp/d.pdf']) Platform.isWindows ? p.replaceAll('/', r'\') : p]);
       expect(DesktopClipboardAndDrop.namesFiles('file:///home/me/a.png'), isTrue);
       expect(DesktopClipboardAndDrop.namesFiles('/home/me/a.png\n/home/me/b.pdf'), isTrue);
       expect(DesktopClipboardAndDrop.namesFiles(r'C:\Users\me\a.png'), isTrue);
