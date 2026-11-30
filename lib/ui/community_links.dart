@@ -27,7 +27,7 @@ const communityLinks = [
 /// Opens a link in the browser (replaced in tests, which must not start one).
 final linkOpenerProvider = Provider<Future<bool> Function(String)>((_) => openUrl);
 
-const starCardText = 'Enjoying Run My AI? A star on GitHub helps others find it.';
+const starCardText = 'Enjoying Run My AI? Star us on GitHub';
 
 /// RMAI_SHOW_STAR_CARD=1: the star card shows at every start, whatever was counted or saved, for looking at its design.
 final starCardForcedProvider = Provider<bool>((_) => Platform.environment['RMAI_SHOW_STAR_CARD'] == '1');
