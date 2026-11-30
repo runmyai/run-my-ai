@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/attachments/clipboard_and_drop.dart';
 import 'package:runmyai/attachments/file_extractor.dart';
@@ -725,27 +726,7 @@ void main() {
     testWidgets('PDF pages are drawn by the PDFium that comes with the app', (tester) async {
       final tmp = Directory.systemTemp.createTempSync('runmyai-pdf-');
       addTearDown(() => tmp.deleteSync(recursive: true));
-      const content = 'BT /F1 24 Tf 72 700 Td (Hello PDF) Tj ET';
-      final objects = [
-        '<< /Type /Catalog /Pages 2 0 R >>',
-        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-        '<< /Length ${content.length} >>\nstream\n$content\nendstream',
-        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-      ];
-      final pdf = StringBuffer('%PDF-1.4\n');
-      final offsets = <int>[];
-      for (var i = 0; i < objects.length; i++) {
-        offsets.add(pdf.length);
-        pdf.write('${i + 1} 0 obj\n${objects[i]}\nendobj\n');
-      }
-      final xref = pdf.length;
-      pdf.write('xref\n0 ${objects.length + 1}\n0000000000 65535 f \n');
-      for (final o in offsets) {
-        pdf.write('${o.toString().padLeft(10, '0')} 00000 n \n');
-      }
-      pdf.write('trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n');
-      final file = File('${tmp.path}/page.pdf')..writeAsStringSync(pdf.toString());
+      final file = _onePagePdf(tmp);
 
       await tester.runAsync(() async {
         final pages = await FileAttachmentExtractor.renderPdfPages(path: file.path, read: file.readAsBytesSync);
@@ -760,6 +741,129 @@ void main() {
         final asText = await FileAttachmentExtractor.fromFile(file, modelSupportsVision: false, preferPdfAsImages: true);
         expect(asText.pdfAsImages, isFalse, reason: 'a model that reads text only gets the text');
       });
+    });
+  });
+
+  group('Preview window', () {
+    const tinyPngB64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    final image = ChatAttachment(
+      id: 'img',
+      name: 'receipt.png',
+      kind: AttachmentKind.image,
+      mimeType: 'image/png',
+      sizeBytes: 1200000,
+      formatLabel: 'PNG',
+      imageParts: [
+        AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 0, data: base64Decode(tinyPngB64)),
+      ],
+    );
+    const code = ChatAttachment(
+      id: 'code',
+      name: 'main.py',
+      kind: AttachmentKind.text,
+      mimeType: 'text/x-python',
+      sizeBytes: 40,
+      formatLabel: 'PY',
+      extractedText: 'print("hello")',
+    );
+
+    Widget app(Widget body) => MaterialApp(theme: buildTheme(Brightness.dark), home: Scaffold(body: body));
+
+    testWidgets('a draft chip opens it; arrows and the left / right keys move between files; Esc closes it', (tester) async {
+      await tester.pumpWidget(
+        app(
+          DraftAttachmentsStrip(
+            attachments: [image, code],
+            dataDir: null,
+            imagesReady: true,
+            busy: false,
+            onRemove: (_) {},
+            onCycleImageMode: (_) {},
+            onTogglePdfMode: (_) {},
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('attachment-open-code')));
+      await tester.pumpAndSettle();
+      String name() => tester.widget<Text>(find.byKey(const Key('preview-name'))).data!;
+      expect(name(), 'main.py');
+      expect(find.text('2 of 2'), findsOneWidget);
+      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, 'monospace');
+
+      await tester.tap(find.byKey(const Key('preview-next')));
+      await tester.pump();
+      expect(name(), 'receipt.png', reason: 'past the last it goes round to the first');
+      expect(find.text('1.2 MB'), findsOneWidget);
+      expect(find.byKey(const Key('preview-open')), findsNothing, reason: 'a pasted image has no file to open');
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(name(), 'main.py');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(name(), 'receipt.png');
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(AttachmentPreview), findsNothing);
+    });
+
+    testWidgets('from a sent message: one file has no arrows; a stored image that is gone shows a note', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-preview-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      const gone = ChatAttachment(
+        id: 'gone',
+        name: 'old.png',
+        kind: AttachmentKind.image,
+        mimeType: 'image/png',
+        sizeBytes: 10,
+        imageParts: [AttachmentImagePart(mimeType: 'image/png', width: 1, height: 1, estimatedTokens: 0, storagePath: 'c/old.png')],
+      );
+      await tester.pumpWidget(app(MessageAttachmentsView(attachments: const [gone], dataDir: dir)));
+      await tester.tap(find.byKey(const Key('attachment-open-gone')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('preview-note')), findsOneWidget);
+      expect(find.byKey(const Key('preview-next')), findsNothing);
+      expect(find.byKey(const Key('preview-position')), findsNothing);
+      await tester.tap(find.byKey(const Key('preview-close')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AttachmentPreview), findsNothing);
+    });
+
+    testWidgets('a PDF shows its pages from its file, and its text once the file is gone', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-preview-pdf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = _onePagePdf(dir);
+      final pdf = ChatAttachment(
+        id: 'pdf',
+        name: 'page.pdf',
+        kind: AttachmentKind.pdf,
+        mimeType: 'application/pdf',
+        sizeBytes: file.lengthSync(),
+        extractedText: 'Hello PDF',
+        sourcePath: file.path,
+      );
+      expect(ChatAttachment.fromJson(pdf.toJson()).sourcePath, file.path, reason: 'kept with the sent message');
+
+      await tester.pumpWidget(app(MessageAttachmentsView(attachments: [pdf], dataDir: dir)));
+      await tester.tap(find.byKey(const Key('attachment-open-pdf')));
+      await tester.pump();
+      expect(find.byKey(const Key('preview-open')), findsOneWidget);
+      for (var i = 0; i < 50 && find.byType(RawImage).evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+      }
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(find.text('Page 1'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      file.deleteSync();
+      await tester.tap(find.byKey(const Key('attachment-open-pdf')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).data, 'Hello PDF');
+      expect(find.byKey(const Key('preview-open')), findsNothing);
     });
   });
 
@@ -785,4 +889,29 @@ void main() {
       expect(text, contains('| 7 |  | 9 |'));
     });
   });
+}
+
+/// A one-page PDF with "Hello PDF" on it, written into [dir].
+File _onePagePdf(Directory dir) {
+  const content = 'BT /F1 24 Tf 72 700 Td (Hello PDF) Tj ET';
+  final objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    '<< /Length ${content.length} >>\nstream\n$content\nendstream',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  final pdf = StringBuffer('%PDF-1.4\n');
+  final offsets = <int>[];
+  for (var i = 0; i < objects.length; i++) {
+    offsets.add(pdf.length);
+    pdf.write('${i + 1} 0 obj\n${objects[i]}\nendobj\n');
+  }
+  final xref = pdf.length;
+  pdf.write('xref\n0 ${objects.length + 1}\n0000000000 65535 f \n');
+  for (final o in offsets) {
+    pdf.write('${o.toString().padLeft(10, '0')} 00000 n \n');
+  }
+  pdf.write('trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n');
+  return File('${dir.path}/page.pdf')..writeAsStringSync(pdf.toString());
 }

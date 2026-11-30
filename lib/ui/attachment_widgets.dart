@@ -1,10 +1,17 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../attachments/file_extractor.dart';
+import '../attachments/supported_formats.dart';
 import '../backend/backend.dart';
+import '../benchmark/summary.dart' show formatBytes;
 import '../data/attachments.dart';
 import '../state/providers.dart';
+import '../system/open_url.dart';
 import '../theme.dart';
 import 'buttons.dart';
 
@@ -126,11 +133,12 @@ class DraftAttachmentsStrip extends StatelessWidget {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                for (final a in attachments)
+                for (final (i, a) in attachments.indexed)
                   _DraftAttachmentChip(
                     attachment: a,
                     dataDir: dataDir,
                     modelSupportsVision: imagesReady,
+                    onOpen: () => showAttachmentPreview(context, attachments, i, dataDir),
                     onRemove: () => onRemove(a),
                     onCycleImageMode: () => onCycleImageMode(a),
                     onTogglePdfMode: () => onTogglePdfMode(a),
@@ -164,6 +172,7 @@ class _DraftAttachmentChip extends StatelessWidget {
     required this.attachment,
     required this.dataDir,
     required this.modelSupportsVision,
+    required this.onOpen,
     required this.onRemove,
     required this.onCycleImageMode,
     required this.onTogglePdfMode,
@@ -172,6 +181,9 @@ class _DraftAttachmentChip extends StatelessWidget {
   final ChatAttachment attachment;
   final Directory? dataDir;
   final bool modelSupportsVision;
+
+  /// Opens the attachment in the preview window.
+  final VoidCallback onOpen;
   final VoidCallback onRemove;
   final VoidCallback onCycleImageMode;
   final VoidCallback onTogglePdfMode;
@@ -199,46 +211,59 @@ class _DraftAttachmentChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (thumb != null)
-            GestureDetector(
-              onTap: () => showAttachmentImageDialog(context, attachment, dataDir),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: Image(image: thumb, width: 34, height: 34, fit: BoxFit.cover, gaplessPlayback: true),
-              ),
-            )
-          else
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(color: c.selected, borderRadius: BorderRadius.circular(6)),
-              alignment: Alignment.center,
-              child: Text(
-                attachment.formatLabel.length > 4 ? attachment.formatLabel.substring(0, 4) : attachment.formatLabel,
-                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: c.textSecondary),
-              ),
-            ),
-          const SizedBox(width: 8),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 185),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  attachment.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.text),
-                ),
-                if (subParts.isNotEmpty)
-                  Text(
-                    subParts.join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: c.textMuted),
+          // The picture and the name open the preview.
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              key: Key('attachment-open-${attachment.id}'),
+              behavior: HitTestBehavior.opaque,
+              onTap: onOpen,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (thumb != null)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image(image: thumb, width: 34, height: 34, fit: BoxFit.cover, gaplessPlayback: true),
+                    )
+                  else
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(color: c.selected, borderRadius: BorderRadius.circular(6)),
+                      alignment: Alignment.center,
+                      child: Text(
+                        attachment.formatLabel.length > 4
+                            ? attachment.formatLabel.substring(0, 4)
+                            : attachment.formatLabel,
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: c.textSecondary),
+                      ),
+                    ),
+                  const SizedBox(width: 8),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 185),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          attachment.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.text),
+                        ),
+                        if (subParts.isNotEmpty)
+                          Text(
+                            subParts.join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: c.textMuted),
+                          ),
+                      ],
+                    ),
                   ),
-              ],
+                ],
+              ),
             ),
           ),
           const SizedBox(width: 6),
@@ -320,6 +345,7 @@ class MessageAttachmentsView extends StatelessWidget {
     final c = context.colors;
     final imageItems = [for (final a in attachments) if (a.imageParts.isNotEmpty) a];
     final fileItems = [for (final a in attachments) if (a.imageParts.isEmpty) a];
+    void open(ChatAttachment a) => showAttachmentPreview(context, attachments, attachments.indexOf(a), dataDir);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -330,7 +356,7 @@ class MessageAttachmentsView extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              for (final a in imageItems) _SentImageTile(attachment: a, dataDir: dataDir),
+              for (final a in imageItems) _SentImageTile(attachment: a, dataDir: dataDir, onOpen: () => open(a)),
             ],
           ),
         if (fileItems.isNotEmpty)
@@ -341,28 +367,35 @@ class MessageAttachmentsView extends StatelessWidget {
               runSpacing: 6,
               children: [
                 for (final a in fileItems)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: c.inputFill,
-                      border: Border.all(color: c.inputBorder),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.description_outlined, size: 13, color: c.textSecondary),
-                        const SizedBox(width: 5),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 220),
-                          child: Text(
-                            a.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12, color: c.text),
-                          ),
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      key: Key('attachment-open-${a.id}'),
+                      onTap: () => open(a),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: c.inputFill,
+                          border: Border.all(color: c.inputBorder),
+                          borderRadius: BorderRadius.circular(8),
                         ),
-                      ],
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.description_outlined, size: 13, color: c.textSecondary),
+                            const SizedBox(width: 5),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 220),
+                              child: Text(
+                                a.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12, color: c.text),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
               ],
@@ -374,10 +407,11 @@ class MessageAttachmentsView extends StatelessWidget {
 }
 
 class _SentImageTile extends StatelessWidget {
-  const _SentImageTile({required this.attachment, required this.dataDir});
+  const _SentImageTile({required this.attachment, required this.dataDir, required this.onOpen});
 
   final ChatAttachment attachment;
   final Directory? dataDir;
+  final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -391,9 +425,10 @@ class _SentImageTile extends StatelessWidget {
       child: Icon(Icons.broken_image_outlined, color: c.textMuted),
     );
     return GestureDetector(
-      onTap: image == null ? null : () => showAttachmentImageDialog(context, attachment, dataDir),
+      key: Key('attachment-open-${attachment.id}'),
+      onTap: onOpen,
       child: MouseRegion(
-        cursor: image == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
+        cursor: SystemMouseCursors.click,
         child: Stack(
           children: [
             ClipRRect(
@@ -433,80 +468,421 @@ class _SentImageTile extends StatelessWidget {
   }
 }
 
-/// Opens a full-resolution lightbox preview for an attached image (or multi-tile / PDF page set).
-void showAttachmentImageDialog(BuildContext context, ChatAttachment attachment, Directory? dataDir) {
-  final parts = [
-    for (final p in attachment.imageParts)
-      if (attachmentImage(p, dataDir) case final ImageProvider image) (p, image),
-  ];
-  if (parts.isEmpty) return;
-
+/// Opens [attachments] in a window over the chat, at [index]: images as large as they fit, a PDF's pages, a document's
+/// text. With several, arrows (and the left / right keys) move between them. It closes with X, Esc or a click outside.
+void showAttachmentPreview(BuildContext context, List<ChatAttachment> attachments, int index, Directory? dataDir) {
+  if (attachments.isEmpty) return;
   showDialog<void>(
     context: context,
-    builder: (ctx) {
-      final c = ctx.colors;
-      return Dialog(
-        backgroundColor: c.inputFill,
-        shape: RoundedRectangleBorder(
-          side: BorderSide(color: c.inputBorder),
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 880, maxHeight: 680),
-          child: Padding(
-            padding: const EdgeInsets.all(14),
+    builder: (_) => AttachmentPreview(
+      attachments: attachments,
+      index: index.clamp(0, attachments.length - 1),
+      dataDir: dataDir,
+    ),
+  );
+}
+
+/// The file on disk that [a] can be opened from in its own program: its stored image, else the file it was attached
+/// from; null when neither is there.
+File? attachmentFileOnDisk(ChatAttachment a, Directory? dataDir) {
+  final stored = a.imageParts.length == 1 ? a.imageParts.first.resolveFile(dataDir) : null;
+  if (stored != null && stored.existsSync()) return stored;
+  final source = a.sourcePath == null ? null : File(a.sourcePath!);
+  return source != null && source.existsSync() ? source : null;
+}
+
+class AttachmentPreview extends StatefulWidget {
+  const AttachmentPreview({super.key, required this.attachments, required this.index, required this.dataDir});
+
+  final List<ChatAttachment> attachments;
+  final int index;
+  final Directory? dataDir;
+
+  @override
+  State<AttachmentPreview> createState() => _AttachmentPreviewState();
+}
+
+class _AttachmentPreviewState extends State<AttachmentPreview> {
+  late int _index = widget.index;
+
+  void _go(int step) {
+    final n = widget.attachments.length;
+    if (n > 1) setState(() => _index = (_index + step + n) % n);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final all = widget.attachments;
+    final a = all[_index];
+    final onDisk = attachmentFileOnDisk(a, widget.dataDir);
+    final several = all.length > 1;
+    return Dialog(
+      backgroundColor: c.inputFill,
+      shape: RoundedRectangleBorder(side: BorderSide(color: c.inputBorder), borderRadius: BorderRadius.circular(14)),
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _go(-1),
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () => _go(1),
+        },
+        child: Focus(
+          autofocus: true,
+          child: SizedBox(
+            width: 880,
+            height: 680,
             child: Column(
-              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '${attachment.name} · ${attachment.modeBadge}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+                  child: Row(
+                    children: [
+                      Icon(_kindIcon(a.kind), size: 17, color: c.textSecondary),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          a.name,
+                          key: const Key('preview-name'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
+                        ),
                       ),
-                    ),
-                    AppIconButton(
-                      icon: Icons.close,
-                      tooltip: 'Close',
-                      round: true,
-                      onTap: () => Navigator.of(ctx).pop(),
-                    ),
-                  ],
+                      if (a.sizeBytes > 0) ...[
+                        const SizedBox(width: 8),
+                        Text(formatBytes(a.sizeBytes), style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                      ],
+                      const Spacer(),
+                      if (onDisk != null)
+                        AppIconButton(
+                          key: const Key('preview-open'),
+                          icon: Icons.open_in_new_rounded,
+                          tooltip: 'Open in its own app',
+                          muted: true,
+                          round: true,
+                          onTap: () => unawaited(openPath(onDisk.path)),
+                        ),
+                      AppIconButton(
+                        key: const Key('preview-close'),
+                        icon: Icons.close,
+                        tooltip: 'Close',
+                        round: true,
+                        onTap: () => Navigator.of(context).pop(),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: 10),
-                Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var i = 0; i < parts.length; i++) ...[
-                          if (parts.length > 1)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 6, bottom: 4),
-                              child: Text(
-                                '${attachment.kind == AttachmentKind.pdf ? 'Page' : 'Slice'} ${i + 1} of ${parts.length} '
-                                '(${parts[i].$1.width}×${parts[i].$1.height})',
-                                style: TextStyle(fontSize: 11.5, color: c.textMuted),
-                              ),
+                Divider(height: 1, color: c.inputBorder),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: _PreviewBody(key: ValueKey(a.id), attachment: a, dataDir: widget.dataDir),
+                      ),
+                      if (several) ...[
+                        Positioned(
+                          left: 8,
+                          top: 0,
+                          bottom: 0,
+                          child: Center(
+                            child: AppIconButton(
+                              key: const Key('preview-previous'),
+                              icon: Icons.chevron_left_rounded,
+                              tooltip: 'Previous',
+                              look: IconButtonLook.outlined,
+                              round: true,
+                              onTap: () => _go(-1),
                             ),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image(image: parts[i].$2, fit: BoxFit.contain),
                           ),
-                        ],
+                        ),
+                        Positioned(
+                          right: 8,
+                          top: 0,
+                          bottom: 0,
+                          child: Center(
+                            child: AppIconButton(
+                              key: const Key('preview-next'),
+                              icon: Icons.chevron_right_rounded,
+                              tooltip: 'Next',
+                              look: IconButtonLook.outlined,
+                              round: true,
+                              onTap: () => _go(1),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (several) ...[
+                  Divider(height: 1, color: c.inputBorder),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 14, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (var i = 0; i < all.length; i++)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: _PreviewChip(
+                                      attachment: all[i],
+                                      chosen: i == _index,
+                                      onTap: () => setState(() => _index = i),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          '${_index + 1} of ${all.length}',
+                          key: const Key('preview-position'),
+                          style: TextStyle(fontSize: 12, color: c.textMuted),
+                        ),
                       ],
                     ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
         ),
-      );
-    },
+      ),
+    );
+  }
+}
+
+IconData _kindIcon(AttachmentKind kind) => switch (kind) {
+  AttachmentKind.image => Icons.image_outlined,
+  AttachmentKind.pdf => Icons.picture_as_pdf_outlined,
+  AttachmentKind.text => Icons.description_outlined,
+};
+
+class _PreviewChip extends StatelessWidget {
+  const _PreviewChip({required this.attachment, required this.chosen, required this.onTap});
+
+  final ChatAttachment attachment;
+  final bool chosen;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        decoration: BoxDecoration(
+          color: chosen ? c.selected : null,
+          border: Border.all(color: c.inputBorder),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(_kindIcon(attachment.kind), size: 13, color: c.textSecondary),
+            const SizedBox(width: 5),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 160),
+              child: Text(
+                attachment.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: chosen ? c.text : c.textSecondary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// What the preview shows of one attachment: its images, else a PDF's pages drawn from its file, else its text.
+class _PreviewBody extends StatelessWidget {
+  const _PreviewBody({super.key, required this.attachment, required this.dataDir});
+
+  final ChatAttachment attachment;
+  final Directory? dataDir;
+
+  @override
+  Widget build(BuildContext context) {
+    final a = attachment;
+    if (a.imageParts.isNotEmpty) return _PreviewImages(attachment: a, dataDir: dataDir);
+    final source = a.sourcePath == null ? null : File(a.sourcePath!);
+    if (a.kind == AttachmentKind.pdf && source != null && source.existsSync()) {
+      return _PreviewPdfPages(file: source, fallbackText: a.extractedText);
+    }
+    final text = a.extractedText;
+    if (text == null || text.isEmpty) return const _PreviewNote('This file is no longer on the computer.');
+    return _PreviewText(text: text, code: SupportedFormats.classify(a.name) == SupportedFileCategory.plainText);
+  }
+}
+
+class _PreviewNote extends StatelessWidget {
+  const _PreviewNote(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Text(text, key: const Key('preview-note'), style: TextStyle(fontSize: 13, color: context.colors.textMuted)),
   );
+}
+
+class _PreviewImages extends StatelessWidget {
+  const _PreviewImages({required this.attachment, required this.dataDir});
+
+  final ChatAttachment attachment;
+  final Directory? dataDir;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final parts = attachment.imageParts;
+    const missing = _PreviewNote('This file is no longer on the computer.');
+    Widget image(AttachmentImagePart part) {
+      final stored = part.data == null ? part.resolveFile(dataDir) : null;
+      final provider = attachmentImage(part, dataDir);
+      if (provider == null || (stored != null && !stored.existsSync())) return missing;
+      return Image(image: provider, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) => missing);
+    }
+
+    // One image: as large as fits. Several (tiles of a tall image, a PDF's pages): one under the other.
+    if (parts.length == 1) {
+      return Padding(padding: const EdgeInsets.fromLTRB(56, 16, 56, 16), child: Center(child: image(parts.first)));
+    }
+    final label = attachment.kind == AttachmentKind.pdf ? 'Page' : 'Part';
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(56, 12, 56, 16),
+      children: [
+        for (var i = 0; i < parts.length; i++) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 4),
+            child: Text('$label ${i + 1} of ${parts.length}', style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+          ),
+          ClipRRect(borderRadius: BorderRadius.circular(8), child: image(parts[i])),
+        ],
+      ],
+    );
+  }
+}
+
+/// A PDF's pages drawn from its file (the first [_maxPages]); its text when they cannot be drawn.
+class _PreviewPdfPages extends StatefulWidget {
+  const _PreviewPdfPages({required this.file, required this.fallbackText});
+
+  final File file;
+  final String? fallbackText;
+
+  @override
+  State<_PreviewPdfPages> createState() => _PreviewPdfPagesState();
+}
+
+class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
+  static const _maxPages = 30;
+  List<ui.Image>? _pages;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_draw());
+  }
+
+  Future<void> _draw() async {
+    try {
+      final pages = await FileAttachmentExtractor.renderPdfPages(
+        path: widget.file.path,
+        read: widget.file.readAsBytesSync,
+        maxPages: _maxPages,
+        maxSide: 1400,
+      );
+      if (!mounted) {
+        for (final p in pages) {
+          p.dispose();
+        }
+        return;
+      }
+      setState(() => _pages = pages);
+    } on Object catch (_) {
+      if (mounted) setState(() => _failed = true);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final p in _pages ?? const <ui.Image>[]) {
+      p.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final pages = _pages;
+    if (_failed || (pages != null && pages.isEmpty)) {
+      final text = widget.fallbackText;
+      return text == null || text.isEmpty
+          ? const _PreviewNote('The pages of this PDF could not be drawn.')
+          : _PreviewText(text: text, code: false);
+    }
+    if (pages == null) {
+      return Center(
+        child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: c.textMuted)),
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(56, 12, 56, 16),
+      children: [
+        for (var i = 0; i < pages.length; i++) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 4),
+            child: Text('Page ${i + 1}', style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+          ),
+          AspectRatio(
+            aspectRatio: pages[i].width / pages[i].height,
+            child: RawImage(image: pages[i], fit: BoxFit.contain),
+          ),
+        ],
+        if (pages.length == _maxPages)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(
+              'The first $_maxPages pages. Open it in its own app to see the rest.',
+              style: TextStyle(fontSize: 12, color: c.textMuted),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _PreviewText extends StatelessWidget {
+  const _PreviewText({required this.text, required this.code});
+
+  final String text;
+
+  /// Code and plain text files show in a fixed-width font.
+  final bool code;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(56, 16, 56, 16),
+      child: SelectableText(
+        text,
+        key: const Key('preview-text'),
+        style: TextStyle(fontSize: 13, height: 1.5, color: c.text, fontFamily: code ? 'monospace' : null),
+      ),
+    );
+  }
 }
