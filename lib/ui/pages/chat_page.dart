@@ -1582,6 +1582,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   String? _attachError;
 
   static const _largePasteThreshold = 20000;
+  // Lifts the attach button so it is centred on a one-line message box.
+  static const _attachLift = 12.5;
 
   @override
   void initState() {
@@ -2042,97 +2044,106 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
               ],
             ),
           ),
-        LookBox(
-          padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-          fill: c.inputFill,
-          edge: c.inputBorder,
-          radius: 16,
-          // It floats a little above the page.
-          shadows: [
-            BoxShadow(
-              color: c.shadow.withValues(alpha: c.shadow.a * 0.6),
-              blurRadius: 18,
-              offset: const Offset(0, 6),
-            ),
-            BoxShadow(
-              color: c.shadow.withValues(alpha: c.shadow.a * 0.35),
-              blurRadius: 3,
-              offset: const Offset(0, 1),
-            ),
-          ],
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (!_editing) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  child: AppIconButton(
-                    key: const Key('attach'),
-                    tooltip: 'Attach images or files (or paste / drop)',
-                    icon: Icons.attach_file_rounded,
-                    muted: true,
-                    round: true,
-                    onTap: _attaching ? null : () => unawaited(_pickFiles()),
-                  ),
-                ),
-                const SizedBox(width: 4),
-              ] else
-                const SizedBox(width: 8),
-              Expanded(
-                // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if present.
-                child: Actions(
-                  actions: <Type, Action<Intent>>{
-                    PasteTextIntent: CallbackAction<PasteTextIntent>(
-                      onInvoke: (_) {
-                        unawaited(_handlePaste());
-                        return null;
-                      },
-                    ),
-                  },
-                  child: CallbackShortcuts(
-                    bindings: {
-                      const SingleActivator(LogicalKeyboardKey.enter): _send,
-                      const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
-                    },
-                    child: TextField(
-                      controller: _text,
-                      focusNode: _focus,
-                      autofocus: true,
-                      minLines: 1,
-                      maxLines: 8,
-                      style: TextStyle(fontSize: 15, color: c.text),
-                      cursorColor: c.text,
-                      decoration: InputDecoration(
-                        hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
-                        hintStyle: TextStyle(color: c.textMuted),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                      ),
-                    ),
-                  ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            // Attach sits outside the box, on its left; it stays level with the box's last line as the box grows.
+            if (!_editing) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: _attachLift),
+                child: AppIconButton(
+                  key: const Key('attach'),
+                  tooltip: 'Attach images or files (or paste / drop)',
+                  icon: Icons.attach_file_rounded,
+                  look: IconButtonLook.outlined,
+                  round: true,
+                  onTap: _attaching ? null : () => unawaited(_pickFiles()),
                 ),
               ),
               const SizedBox(width: 8),
-              replyingHere
-                  ? AppIconButton(
-                      key: const Key('stop'),
-                      tooltip: 'Stop',
-                      icon: Icons.stop_rounded,
-                      look: IconButtonLook.outlined,
-                      round: true,
-                      onTap: () => ref.read(chatsProvider.notifier).stop(),
-                    )
-                  : AppIconButton(
-                      key: const Key('send'),
-                      tooltip: busy ?? 'Send',
-                      icon: Icons.arrow_upward,
-                      look: IconButtonLook.main,
-                      round: true,
-                      onTap: busy == null && hint == null ? _send : null,
-                    ),
             ],
-          ),
+            Expanded(
+              child: LookBox(
+                padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+                fill: c.inputFill,
+                edge: c.inputBorder,
+                radius: 16,
+                // It floats a little above the page.
+                shadows: [
+                  BoxShadow(
+                    color: c.shadow.withValues(alpha: c.shadow.a * 0.6),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
+                  ),
+                  BoxShadow(
+                    color: c.shadow.withValues(alpha: c.shadow.a * 0.35),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    const SizedBox(width: 8),
+                    Expanded(
+                      // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if
+                      // present.
+                      child: Actions(
+                        actions: <Type, Action<Intent>>{
+                          PasteTextIntent: CallbackAction<PasteTextIntent>(
+                            onInvoke: (_) {
+                              unawaited(_handlePaste());
+                              return null;
+                            },
+                          ),
+                        },
+                        child: CallbackShortcuts(
+                          bindings: {
+                            const SingleActivator(LogicalKeyboardKey.enter): _send,
+                            const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                          },
+                          child: TextField(
+                            controller: _text,
+                            focusNode: _focus,
+                            autofocus: true,
+                            minLines: 1,
+                            maxLines: 8,
+                            style: TextStyle(fontSize: 15, color: c.text),
+                            cursorColor: c.text,
+                            decoration: InputDecoration(
+                              hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
+                              hintStyle: TextStyle(color: c.textMuted),
+                              border: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    replyingHere
+                        ? AppIconButton(
+                            key: const Key('stop'),
+                            tooltip: 'Stop',
+                            icon: Icons.stop_rounded,
+                            look: IconButtonLook.outlined,
+                            round: true,
+                            onTap: () => ref.read(chatsProvider.notifier).stop(),
+                          )
+                        : AppIconButton(
+                            key: const Key('send'),
+                            tooltip: busy ?? 'Send',
+                            icon: Icons.arrow_upward,
+                            look: IconButtonLook.main,
+                            round: true,
+                            onTap: busy == null && hint == null ? _send : null,
+                          ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ],
     );

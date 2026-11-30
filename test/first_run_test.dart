@@ -29,6 +29,7 @@ import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/chat_lines.dart';
 import 'package:runmyai/ui/community_links.dart';
+import 'package:runmyai/ui/look.dart';
 import 'package:runmyai/ui/settings/privacy_section.dart';
 import 'package:runmyai/ui/shell.dart';
 import 'package:runmyai/ui/sidebar.dart';
@@ -208,6 +209,14 @@ void main() {
     expect(find.text('Download a model from the Store to start'), findsNWidgets(2), reason: 'the page and the box');
     expect(find.text('Start a new chat'), findsNothing);
     expect(tester.widget<AppIconButton>(find.byKey(const Key('send'))).onTap, isNull);
+  });
+
+  testWidgets('the attach button sits outside the message box, on its left, centred on a one-line box', (tester) async {
+    await open(tester);
+    final attach = tester.getRect(find.byKey(const Key('attach')));
+    final box = tester.getRect(find.ancestor(of: find.byType(TextField), matching: find.byType(LookBox)).first);
+    expect(attach.right, lessThanOrEqualTo(box.left), reason: 'left of the box, not inside it');
+    expect((attach.center.dy - box.center.dy).abs(), lessThan(1.5));
   });
 
   testWidgets('the bubble at the Store shows after the welcome screen and goes for good when closed', (tester) async {
