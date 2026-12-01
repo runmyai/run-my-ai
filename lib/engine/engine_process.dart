@@ -33,7 +33,9 @@ String engineStopReason(int? exitCode, List<String> log, {String otherwise = 'Th
     return 'The system stopped the engine, most likely because the computer ran out of memory.';
   }
   final crashed = Platform.isWindows
-      ? exitCode == 3 || (status != null && status < 0)    // abort(); an NTSTATUS error code such as an access violation
+      // an NTSTATUS error code: an access violation, or abort() - which the MSVC runtime ends with 0xC0000409 (a fail-fast), not
+      // the exit code 3 of older runtimes, kept for those
+      ? exitCode == 3 || (status != null && status < 0)
       : exitCode == 128 + 6 || exitCode == 128 + 11 || exitCode == 128 + 7 || exitCode == 128 + 4;   // abort, segfault, bus, illegal
   return crashed ? 'The engine crashed and stopped.' : otherwise;
 }

@@ -315,6 +315,11 @@ void main() {
       if (Platform.isWindows) {
         expect(engineStopReason(0xC0000017, const []), contains('ran out of memory'));
         expect(engineStopReason(-1073741819, const []), 'The engine crashed and stopped.');   // an access violation
+        // abort() (a failed assert) as Dart reports it on Windows 10+: 0xC0000409, signed - measured with a real abort()
+        expect(engineStopReason(-1073740791, const []), 'The engine crashed and stopped.');
+        // the out-of-memory line wins over the abort that follows it
+        expect(engineStopReason(-1073740791, const ['moe-stream: out of memory: the computer\'s memory (RAM + page file) is used up']),
+            contains('ran out of memory'));
       } else {
         expect(engineStopReason(128 + 11, const []), 'The engine crashed and stopped.');
         expect(engineStopReason(128 + 15, const []), 'The engine stopped unexpectedly.', reason: 'a polite stop is no crash');
