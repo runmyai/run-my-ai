@@ -364,7 +364,7 @@ void main() {
     expect(state().error, isNull);
   });
 
-  test('an engine that fails to start shows its last line', () async {
+  test('an engine that fails to start shows its last error line', () async {
     backend.failWith = const EngineFailure(
       'The engine stopped while loading the model.',
       log: ['loading', 'error: out of memory', ''],
@@ -374,11 +374,15 @@ void main() {
     expect(state().error, contains('error: out of memory'));
   });
 
-  test('an engine that ends on its own turns hosting off and says why', () async {
+  test('an engine that ends on its own turns hosting off and says why, never an ordinary log line as the reason', () async {
     await serve().host(entry, 65536);
-    backend.ended!(const EngineFailure('The engine stopped.', log: ['killed']));
+    const elastic = 'llama_moe_stream: elastic RAM keep-free short by 531 MiB at 259.830 s: covered';
+    backend.ended!(const EngineFailure('The engine ran out of memory and stopped.', log: [elastic]));
     expect(state().phase, ServePhase.idle);
-    expect(state().error, contains('killed'));
+    expect(state().error, 'Hosting stopped. The engine ran out of memory and stopped.');
+    await serve().host(entry, 65536);
+    backend.ended!(const EngineFailure('The engine crashed and stopped.', log: ['GGML_ASSERT(n > 0) failed', 'abort']));
+    expect(state().error, 'Hosting stopped. The engine crashed and stopped. The engine said: abort');
     final chats = container.read(chatsProvider.notifier);
     chats.send('hello', file);
     await settle();
@@ -580,11 +584,11 @@ void main() {
       await tester.pump();
       expect(find.text('Ling 3.0 Flash is hosted'), findsOneWidget);
 
-      backend.ended!(const EngineFailure('The engine stopped.', log: ['killed']));
+      backend.ended!(const EngineFailure('The engine ran out of memory and stopped.', log: ['loading']));
       await tester.pump();
       expect(find.byType(ServePage), findsOneWidget, reason: 'the page stays and says why');
       expect(find.text('Serve a model'), findsOneWidget);
-      expect(find.textContaining('killed'), findsOneWidget);
+      expect(find.textContaining('ran out of memory'), findsOneWidget);
     });
   });
 }
