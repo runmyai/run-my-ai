@@ -100,8 +100,6 @@ void main() {
         ('TTFT', '0.08 s'),
         ('Tokens', 'in 120  ·  out 40'),
         ('Time', '1.1 s'),
-        ('SSD wait', '5.3 ms/token'),
-        ('Found in RAM', '96 %'),
       ]);
       expect(replyBasis(s), 'Ling  ·  Auto  ·  65k');
     });
@@ -215,6 +213,7 @@ void main() {
       File('${dir.path}/chat-index.db').renameSync('${dir.path}/chats.db');
       folder.deleteSync(recursive: true);
       final raw = sqlite3.open('${dir.path}/chats.db');
+      raw.execute('ALTER TABLE messages DROP COLUMN attachments');
       raw.execute('ALTER TABLE messages DROP COLUMN stats');
       raw.execute('DROP TABLE files');
       raw.execute('PRAGMA user_version = 12');

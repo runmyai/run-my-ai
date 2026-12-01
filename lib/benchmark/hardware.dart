@@ -222,6 +222,23 @@ bool runningOnBattery(List<({String? type, String? online})> supplies) {
   return hasBattery && !connected;
 }
 
+/// Puts into [values] each card's highest power limit ever given on this PC (`gpu.<n>.powerTop`): the highest of
+/// [highest] (by the card's name in [names]) and the limit read now (`gpu.<n>.powerLimit`: NVIDIA's enforced limit, AMD's
+/// cap in force). [highest] is raised in place; the answer says whether it rose, so it can be saved.
+bool addHighestPowerLimits(Map<String, double?> values, List<String> names, Map<String, double> highest) {
+  var rose = false;
+  for (var n = 0; n < names.length; n++) {
+    final now = values['gpu.$n.powerLimit'];
+    final before = highest[names[n]];
+    if (now != null && now > 0 && (before == null || now > before)) {
+      highest[names[n]] = now;
+      rose = true;
+    }
+    if (highest[names[n]] case final top?) values['gpu.$n.powerTop'] = top;
+  }
+  return rose;
+}
+
 // ---- Reading files ----------------------------------------------------------------------------------------------
 
 /// Where text comes from: the real files, or a test's.
@@ -280,6 +297,10 @@ class SystemReader {
   double? _ssdLimit;
   var _limitsLooked = false;
   final _coreMax = <int, double?>{};
+  // Windows: the readings before (the rates come from the difference)
+  ({int busy, int total})? _winSys;
+  ({int cpu, int ram})? _winEngine;
+  ({int bytesRead, int reads, int ioTime, int idleTime, int queryTime, int disks})? _winDisk;
 
   static const _proc = '/proc';
   static const _sys = '/sys';
@@ -314,7 +335,18 @@ class SystemReader {
     final text = files.read('$_proc/stat');
     if (text == null) {
       final w = _win32;
-      if (w != null) out['cpu.load'] = w.cpuLoad();
+      if (w != null) {
+        out['cpu.load'] = w.cpuLoad();
+        // as on Linux: everything busy that was not the engine, the share of the whole CPU other programs took
+        final sys = w.systemTimes(), engine = _tick % 4 == 0 || _winEngine == null ? w.engineUsage() : _winEngine;
+        final before = _winSys, engineBefore = _winEngine;
+        _winSys = sys;
+        _winEngine = engine;
+        if (sys != null && before != null && engine != null && engineBefore != null && sys.total > before.total) {
+          final other = (sys.busy - before.busy) - (engine.cpu - engineBefore.cpu);
+          out['cpu.other'] = (100 * other / (sys.total - before.total)).clamp(0, 100).toDouble();
+        }
+      }
       return;
     }
     final now = parseCpuTimes(text);
@@ -370,12 +402,19 @@ class SystemReader {
     if (mem == null) {
       final m = _win32?.memory();
       if (m != null) {
+        final used = (m.totalGiB - m.availGiB).clamp(0.0, m.totalGiB);
         out['ram.total'] = m.totalGiB;
-        out['ram.used'] = (m.totalGiB - m.availGiB).clamp(0.0, m.totalGiB);
+        out['ram.used'] = used;
         out['ram.available'] = m.availGiB;
-        if (m.swapTotalGiB > 0) {
-          out['ram.swap'] = m.swapUsedGiB;
-          out['ram.swapTotal'] = m.swapTotalGiB;
+        final engine = _winEngine;
+        if (engine != null) {
+          out['ram.engine'] = engine.ram / 1073741824.0;
+          out['ram.other'] = (used - engine.ram / 1073741824.0).clamp(0.0, m.totalGiB);
+        }
+        final page = _win32?.pageFiles();
+        if (page != null && page.totalGiB > 0) {
+          out['ram.swap'] = page.usedGiB;
+          out['ram.swapTotal'] = page.totalGiB;
         }
       }
       return;
@@ -407,7 +446,19 @@ class SystemReader {
 
   void _diskValues(Map<String, double?> out, double seconds) {
     final text = files.read('$_proc/diskstats');
-    if (text == null) return;
+    if (text == null) {
+      // Windows: the physical disks' own counters, the same four readings
+      final now = _win32?.diskTotals(), before = _winDisk;
+      _winDisk = now;
+      if (now != null && before != null && seconds > 0 && now.disks == before.disks && now.queryTime > before.queryTime) {
+        final span = (now.queryTime - before.queryTime).toDouble();   // 100 ns units
+        out['ssd.read'] = (now.bytesRead - before.bytesRead) / 1e9 / seconds;
+        out['ssd.iops'] = (now.reads - before.reads) / seconds;
+        out['ssd.queue'] = (now.ioTime - before.ioTime) / span;
+        out['ssd.busy'] = (100 * (1 - (now.idleTime - before.idleTime) / (span * now.disks))).clamp(0, 100).toDouble();
+      }
+      return;
+    }
     final now = parseDiskStats(text);
     final before = _disk;
     _disk = now;
@@ -459,7 +510,9 @@ class SystemReader {
     out['cpu.temp'] = milli(_packageTemperature, 'temp1_input');
     out['cpu.tempMax'] = milli(_packageTemperature, 'temp1_crit');
     out['ssd.temp'] = milli(_ssdTemperature, 'temp1_input');
-    out['ssd.tempMax'] = milli(_ssdTemperature, 'temp1_crit');
+    // The drive's warning point is its limit; the critical one is kept for the record.
+    out['ssd.tempMax'] = milli(_ssdTemperature, 'temp1_max');
+    out['ssd.tempCrit'] = milli(_ssdTemperature, 'temp1_crit');
     final energy = files.read('$_sys/class/powercap/intel-rapl:0/energy_uj');
     final joules = energy == null ? null : int.tryParse(energy.trim());
     if (joules != null) {
@@ -510,7 +563,7 @@ class SystemReader {
       os: pretty != null
           ? [pretty, if (kernel != null) 'kernel $kernel'].join(', ')
           : (w != null
-                ? '${Platform.operatingSystem} (${Platform.operatingSystemVersion})'
+                ? '${Platform.operatingSystem} (${osVersionName(Platform.operatingSystemVersion)})'
                 : [Platform.operatingSystem, if (kernel != null) 'kernel $kernel'].join(', ')),
     );
   }
@@ -579,4 +632,11 @@ void _run(SendPort out) {
       control.close();
     }
   });
+}
+
+/// The system's version as people know it. Windows 11 still calls itself "Windows 10" there (only its build, 22000 or
+/// later, tells them apart), so benchmark records and shared results said Windows 10 on every Windows 11 PC.
+String osVersionName(String version) {
+  final build = int.tryParse(RegExp(r'Build (\d+)').firstMatch(version)?[1] ?? '');
+  return build != null && build >= 22000 ? version.replaceFirst('Windows 10', 'Windows 11') : version;
 }

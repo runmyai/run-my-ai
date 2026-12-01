@@ -1,23 +1,23 @@
 // The Benchmark tab as widgets, with made-up numbers: every part draws without an error at a desktop width and at a
-// narrow one, rows and folds open, a token picked in a chart moves the graphs' cursor, each turn has its own stretch of
-// the graphs and its own details (and the whole run its own tab, with the numbers of all the turns together), a run that
-// ends stays on Live, a history row opens, no disturbance message is shown, and the setup (three drop-downs, a line on
-// what the test does, Start; a prompt test that does not fit the context is greyed; a saved setup of an older version
-// opens). No engine runs and no machine is read.
+// narrow one; the live cards (one per row, bars against the limits the PC reports, the speed of the phase); a run that
+// ends stays on Live with its result, the same result a history row opens (the chosen tests' numbers only); no
+// disturbance message is shown; and the setup (three drop-downs and a button per test, a line on what they do, Start; a
+// test that does not fit the context is greyed; a saved setup of an older version opens). No engine runs and no machine is read.
 // Run: flutter test test/benchmark_tab_test.dart
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
+import 'package:runmyai/ui/benchmark/metric_cards.dart' show warnsNearLimit;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/benchmark/benchmark.dart';
 import 'package:runmyai/benchmark/hardware.dart';
 import 'package:runmyai/benchmark/memory_layout.dart';
+import 'package:runmyai/benchmark/metrics.dart';
 import 'package:runmyai/benchmark/series.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
@@ -27,7 +27,7 @@ import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/benchmark/fold.dart';
-import 'package:runmyai/ui/benchmark/live_graphs.dart';
+import 'package:runmyai/ui/benchmark/result_view.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/context_settings.dart';
 import 'package:runmyai/ui/pages/engine_page.dart';
@@ -38,7 +38,13 @@ const _model = CatalogModel(
   id: 'm',
   name: 'Test Model',
   lab: 'L',
-  description: '',
+  madeBy: '',
+  country: '',
+  released: '',
+  type: '',
+  input: '',
+  output: '',
+  maxContext: '',
   parameters: '1B',
   activeParameters: '1B',
   files: [_file],
@@ -93,6 +99,12 @@ class _Fake extends BenchmarkNotifier {
 
   /// Moves the state on, as a run does while the tab is on screen.
   void put(BenchmarkState next) => state = next;
+
+  /// How many times Stop was pressed.
+  var stops = 0;
+
+  @override
+  void stop() => stops++;
 }
 
 /// A run of [seconds] with every series the live view draws.
@@ -108,6 +120,7 @@ RunSeries _series(double seconds) {
       'gpu.0.power': 30 + (t * 5) % 90,
       'gpu.0.powerLimit': 140,
       'gpu.0.powerMax': 140,
+      'gpu.0.powerTop': 140,
       'gpu.0.clock': 1700 + (t * 11) % 600,
       'gpu.0.clockMax': 3285,
       'gpu.0.temp': 50 + t / 4,
@@ -138,6 +151,7 @@ RunSeries _series(double seconds) {
       'ram.swapActivity': t % 5,
       'ssd.read': 3 + (t % 4),
       'ssd.readMax': 7.9,
+      'ssd.readTop': 5.6,
       'ssd.busy': 60,
       'ssd.iops': 5000 + t,
       'ssd.queue': 12,
@@ -246,44 +260,14 @@ List<TurnRecord> _turns() => const [
   ),
 ];
 
-/// [turns] placed on the run's time axis, turn by turn at the given (start, end) seconds.
-List<TurnRecord> _timed(List<TurnRecord> turns, List<(double, double)> places) => [
-  for (var i = 0; i < turns.length; i++)
-    TurnRecord(
-      warmup: turns[i].warmup,
-      firstTokenMillis: turns[i].firstTokenMillis,
-      promptTokens: turns[i].promptTokens,
-      promptMillis: turns[i].promptMillis,
-      replyTokens: turns[i].replyTokens,
-      replyMillis: turns[i].replyMillis,
-      totalMillis: turns[i].totalMillis,
-      stopReason: turns[i].stopReason,
-      tokenMillis: turns[i].tokenMillis,
-      engineStats: turns[i].engineStats,
-      startSeconds: places[i].$1,
-      endSeconds: places[i].$2,
-    ),
-];
-
-/// A run of [seconds], one tick a second, whose CPU load is the second it is at: a moment can be read off the row.
-RunSeries _ramp(int seconds) {
-  final s = RunSeries();
-  for (var t = 0; t <= seconds; t++) {
-    s.add(t.toDouble(), {'cpu.load': t.toDouble()});
-  }
-  s
-    ..beginPhase(PhaseBand.load, 0)
-    ..beginPhase(PhaseBand.prompt, seconds * 0.5)
-    ..endPhases(seconds.toDouble());
-  return s;
-}
-
 BenchmarkResult _result({
   int id = 1,
   double speed = 40,
   RunSeries? series,
   String flags = '-c 65536 --a 1 --temp 0',
   List<TurnRecord> turns = const [],
+  String label = 'Story chat',
+  List<TestResult> tests = const [],
 }) {
   final tokens = [for (var i = 0; i < 300; i++) 20 + (i % 17) + (i % 50 == 0 ? 60 : 0).toDouble()];
   return BenchmarkResult(
@@ -294,7 +278,7 @@ BenchmarkResult _result({
     profileName: 'Auto',
     flags: flags,
     memoryCapGiB: null,
-    promptLabel: 'Story chat',
+    promptLabel: label,
     replyLength: 1024,
     warmups: const ['warm 1', 'warm 2'],
     loadMillis: 12000,
@@ -322,6 +306,7 @@ BenchmarkResult _result({
     timeParts: const {'SSD wait': 6.0, 'CPU': 9.0, 'GPU': 6.0, 'CPU→GPU copies': 0.4, 'CPU-GPU sync': 0.6},
     layers: [for (var i = 0; i < 41; i++) {'misses': 10.0 + i, 'stall_ms': 100.0 + i * 3}],
     turns: turns,
+    tests: tests,
     series: series ?? _series(60),
     memory: const MemoryLayout(ramSlots: 191, streamedLayers: 41, vramExpertsPerLayer: 62, gpuLayers: 2, kvMiB: 1020, freeRamGiB: 22),
     environment: RunEnvironment(
@@ -335,177 +320,44 @@ BenchmarkResult _result({
   );
 }
 
+/// A run of several tests ([tests] by id, in the order they ran): the reply speed's turn is the third of [_turns] (40
+/// tokens/s, its time split [parts]); prompt 8k reads at 2000 tokens/s, prompt 25k at 1250.
+BenchmarkResult _multi({
+  int id = 1,
+  List<String> tests = const ['reply', 'prompt-8k', 'prompt-25k'],
+  Map<String, double> parts = const {'SSD wait': 5.4, 'CPU': 10.0, 'GPU': 9.0, 'CPU-GPU sync': 4.0, 'Other': 1.0},
+  Map<String, (double, double)> readings = const {},
+}) {
+  TurnRecord prompt(int tokens, double millis, int ttft) => TurnRecord(
+    warmup: false,
+    firstTokenMillis: ttft,
+    promptTokens: tokens,
+    promptMillis: millis,
+    replyTokens: 60,
+    replyMillis: 1500,
+    totalMillis: ttft + 1500,
+  );
+  final turn = TurnRecord(
+    warmup: false,
+    firstTokenMillis: 1700,
+    promptTokens: 40,
+    promptMillis: 100,
+    replyTokens: 300,
+    replyMillis: 7500,
+    totalMillis: 9300,
+    tokenMillis: const [20, 21, 22, 70],
+  );
+  final all = {
+    'reply': TestResult(testId: 'reply', label: 'Reply speed', turn: turn, timeParts: parts, readings: readings),
+    'prompt-8k': TestResult(testId: 'prompt-8k', label: 'Prompt 8k', turn: prompt(8000, 4000, 4100), readings: readings),
+    'prompt-25k': TestResult(testId: 'prompt-25k', label: 'Prompt 25k', turn: prompt(25000, 20000, 20200)),
+  };
+  final chosen = [for (final t in tests) all[t]!];
+  return _result(id: id, label: chosen.map((t) => t.label).join(' + '), tests: chosen, turns: [..._turns().take(2), for (final t in chosen) t.turn]);
+}
+
 void main() {
-  test('time on the axis is written in seconds, then minutes', () {
-    expect(formatSeconds(42), '42 s');
-    expect(formatSeconds(125), '2:05');
-    expect(niceStep(30), 5);
-    expect(niceStep(600), 120);
-  });
-
-  group('the span of the axis', _span);
-  group('graphs of a window', _window);
   group('the tab', _tab);
-}
-
-void _span() {
-  test('without a window it is the whole run, from 0 to its end, and at least a second long', () {
-    final whole = AxisSpan.of(60, null);
-    expect((whole.from, whole.to, whole.length, whole.windowed), (0, 60, 60, false));
-    expect(AxisSpan.of(0, null).to, 1, reason: 'a run with no tick yet still has an axis');
-    expect(AxisSpan.of(0.4, null).to, 1);
-  });
-
-  test('a window is exactly that stretch, at least a second wide', () {
-    final w = AxisSpan.of(100, (20, 40));
-    expect((w.from, w.to, w.length, w.windowed), (20, 40, 20, true));
-    expect(AxisSpan.of(100, (20, 20.2)).to, 21, reason: 'a turn that has only just begun');
-    expect(AxisSpan.of(100, (20, 20)).to, 21);
-    expect(AxisSpan.of(100, (30, 10)).to, 31, reason: 'an end before the start is not a negative stretch');
-    expect(AxisSpan.of(10, (20, 40)).to, 40, reason: 'the run\'s own end does not limit a window');
-  });
-
-  test('a moment and a place on the axis map both ways, from the window\'s start', () {
-    final w = AxisSpan.of(100, (20, 40));
-    expect((w.x(20, 200), w.x(30, 200), w.x(40, 200)), (0, 100, 200));
-    expect(w.x(10, 200), -100, reason: 'a moment before the window is left of the axis');
-    expect((w.timeAt(0, 200), w.timeAt(100, 200), w.timeAt(200, 200)), (20, 30, 40));
-    expect((w.timeAt(-5, 200), w.timeAt(250, 200)), (20, 40), reason: 'outside the axis counts as its edge');
-    // The whole run maps as it always did: seconds over the run's length, across the width.
-    final whole = AxisSpan.of(60, null);
-    expect((whole.x(30, 300), whole.timeAt(150, 300), whole.timeAt(400, 300)), (150, 30, 60));
-    expect((w.contains(20), w.contains(40), w.contains(19.9), w.contains(40.1)), (true, true, false, false));
-  });
-
-  test('a phase is cut to the window, one outside it is left out, and one still going on reaches its end', () {
-    final w = AxisSpan.of(100, (20, 40));
-    expect(w.band(0, 10), isNull);
-    expect(w.band(0, 20), isNull, reason: 'it ended where the window begins');
-    expect(w.band(40, 50), isNull, reason: 'it begins where the window ends');
-    expect(w.band(10, 30), (20, 30));
-    expect(w.band(25, 35), (25, 35));
-    expect(w.band(35, 60), (35, 40));
-    expect(w.band(0, 100), (20, 40));
-    expect(w.band(30, 30, open: true), (30, 40), reason: 'no end yet: it goes on to the window\'s end');
-    expect(w.band(5, 5, open: true), (20, 40));
-    expect(w.band(30, 30), (30, 30), reason: 'a closed phase of no length stays a mark');
-    // The whole run draws every phase as it is, even where it passes the last tick.
-    expect(AxisSpan.of(60, null).band(0, 70), (0, 70));
-    expect(AxisSpan.of(60, null).band(50, 50, open: true), (50, 50));
-  });
-
-  test('spans with the same stretch are equal, so the graphs paint again only when it moves', () {
-    expect(AxisSpan.of(100, (20, 40)), AxisSpan.of(50, (20, 40)));
-    expect(AxisSpan.of(100, (20, 40)), isNot(AxisSpan.of(100, (20, 41))));
-    expect(AxisSpan.of(40, null), isNot(AxisSpan.of(40, (0, 40))), reason: 'a window of the same stretch clips; the whole run does not');
-    expect(AxisSpan.of(100, (20, 40)).hashCode, AxisSpan.of(5, (20, 40)).hashCode);
-  });
-}
-
-void _window() {
-  /// The graphs alone on a page, with [window] and [cursor].
-  Future<void> pumpGraphs(WidgetTester tester, RunSeries series, {(double, double)? window, ValueNotifier<double?>? cursor, bool running = false}) async {
-    tester.view
-      ..physicalSize = const Size(1000, 3000)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildTheme(Brightness.dark),
-        home: Scaffold(
-          body: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: LiveGraphs(series: series, cursor: cursor ?? ValueNotifier<double?>(null), revision: 1, running: running, window: window),
-          ),
-        ),
-      ),
-    );
-    await tester.pump();
-  }
-
-  /// The pointer of the test, made the first time it is needed.
-  TestGesture? mouse;
-  setUp(() => mouse = null);
-
-  /// Puts the pointer on the CPU row's chart, [fraction] of the way across it.
-  Future<void> hoverAt(WidgetTester tester, double fraction) async {
-    final row = tester.getRect(find.byKey(const Key('graph-row-cpu')));
-    var pointer = mouse;
-    if (pointer == null) {
-      pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      await pointer.addPointer(location: Offset.zero);
-      addTearDown(pointer.removePointer);
-      mouse = pointer;
-    }
-    await pointer.moveTo(Offset(row.left + row.width * fraction, row.center.dy + 40));
-    await tester.pump();
-  }
-
-  testWidgets('without a window the rows say the latest moment, and hovering reads the moment across the whole run', (tester) async {
-    await pumpGraphs(tester, _ramp(100));
-    expect(tester.takeException(), isNull);
-    expect(find.textContaining('100 of 100 %'), findsOneWidget);
-    await hoverAt(tester, 0.5);
-    expect(find.textContaining('50 of 100 %'), findsOneWidget);
-    await hoverAt(tester, 0.25);
-    expect(find.textContaining('25 of 100 %'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('a window says the moment at its end, and hovering reads the moments inside it only', (tester) async {
-    await pumpGraphs(tester, _ramp(100), window: (60, 80));
-    expect(tester.takeException(), isNull);
-    expect(find.textContaining('80 of 100 %'), findsOneWidget, reason: 'the end of the window, not of the run');
-    await hoverAt(tester, 0.5);
-    expect(find.textContaining('70 of 100 %'), findsOneWidget);
-    await hoverAt(tester, 0.01);
-    expect(find.textContaining('60 of 100 %'), findsOneWidget);
-    await hoverAt(tester, 0.99);
-    expect(find.textContaining('80 of 100 %'), findsOneWidget);
-    expect(find.textContaining('50 of 100 %'), findsNothing);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('a moment pinned from outside is marked in a window only when it lies inside it', (tester) async {
-    final cursor = ValueNotifier<double?>(10);
-    addTearDown(cursor.dispose);
-    await pumpGraphs(tester, _ramp(100), window: (60, 80), cursor: cursor);
-    expect(find.textContaining('80 of 100 %'), findsOneWidget, reason: 'second 10 is not in this window');
-    expect(find.textContaining('10 of 100 %'), findsNothing);
-    cursor.value = 65;
-    await tester.pump();
-    expect(find.textContaining('65 of 100 %'), findsOneWidget, reason: 'second 65 is');
-    // Over the whole run every moment is on the axis.
-    cursor.value = 10;
-    await pumpGraphs(tester, _ramp(100), cursor: cursor);
-    expect(find.textContaining('10 of 100 %'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('the opened line says its lowest, average and highest over the window, and over the run without one', (tester) async {
-    await pumpGraphs(tester, _ramp(100), window: (60, 80));
-    await tester.tap(find.byKey(const Key('graph-row-cpu')));
-    await tester.pump(const Duration(milliseconds: 200));
-    await tester.tap(find.byKey(const Key('meter-cpu.load')));
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('Load: lowest 60, average 70, highest 80 %'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-
-    // The same graphs without the window (the row and the line stay open): the whole run.
-    await pumpGraphs(tester, _ramp(100));
-    expect(find.text('Load: lowest 0, average 50, highest 100 %'), findsOneWidget);
-  });
-
-  testWidgets('a window just begun, one past the last tick, and one of a run still going on draw without an error', (tester) async {
-    await pumpGraphs(tester, _ramp(100), window: (100, 100));
-    expect(tester.takeException(), isNull);
-    await pumpGraphs(tester, _ramp(100), window: (130, 140));
-    expect(tester.takeException(), isNull);
-    await pumpGraphs(tester, _ramp(100), window: (50, 100), running: true);
-    await hoverAt(tester, 0.5);
-    expect(find.textContaining('75 of 100 %'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
 }
 
 /// Scrolls the page until [finder] is inside the window (a widget the list has built is not always on screen).
@@ -604,19 +456,37 @@ void _tab() {
   /// Whether a drop-down's entry can be chosen.
   bool chosable(WidgetTester tester, String key) => tester.widget<MenuItemButton>(find.byKey(Key(key))).onPressed != null;
 
-  testWidgets('the setup is four choices and one Start: model, context length, KV cache, test', (tester) async {
+  /// A test's button in the setup.
+  OptionPill testButton(WidgetTester tester, String id) => tester.widget<OptionPill>(find.byKey(Key('benchmark-test-$id')));
+
+  /// The tests whose buttons are on, in order.
+  String chosenTests(WidgetTester tester) => [
+    for (final t in BenchmarkTest.all)
+      if (testButton(tester, t.id).chosen) t.label,
+  ].join(', ');
+
+  /// Clicks a test's button.
+  Future<void> toggleTest(WidgetTester tester, String id) async {
+    await tester.tap(find.byKey(Key('benchmark-test-$id')));
+    await tester.pump();
+  }
+
+  testWidgets('the setup is three choices, the tests as buttons, and one Start', (tester) async {
     await pump(tester, const BenchmarkState());
     final panel = find.byKey(const Key('benchmark-setup'));
-    for (final label in ['Model', 'Context length', 'KV cache', 'Test']) {
+    for (final label in ['Model', 'Context length', 'KV cache', 'Tests']) {
       expect(find.descendant(of: panel, matching: find.text(label)), findsOneWidget, reason: label);
     }
-    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], [
+    expect([for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) faceText(tester, k)], [
       'Test Model  q',
       '65k',
       'Balanced (Q8_0)',
-      'Reply speed',
     ]);
-    expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
+    expect(
+      find.text('Two warm-up messages, then a long story; a story of 8k tokens and a short review. Each test starts from right after the warm-ups.'),
+      findsOneWidget,
+    );
     // Everything else that was on the setup is gone.
     for (final key in [
       'benchmark-test-mode',
@@ -635,7 +505,7 @@ void _tab() {
       expect(find.byKey(Key(key)), findsNothing, reason: key);
     }
     expect(find.descendant(of: panel, matching: find.byType(TextField)), findsNothing);
-    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNothing);
+    expect(find.descendant(of: panel, matching: find.byType(OptionPill)), findsNWidgets(5), reason: 'one button per test');
     expect(find.descendant(of: panel, matching: find.byType(Fold)), findsNothing);
     final words = [for (final t in tester.widgetList<Text>(find.descendant(of: panel, matching: find.byType(Text)))) (t.data ?? '').toLowerCase()];
     expect(words.where((w) => w.contains('profile') || w.contains('flags') || w.trim() == 'test mode'), isEmpty);
@@ -647,15 +517,17 @@ void _tab() {
 
   testWidgets('the rows are tidy: labels at one edge, drop-downs of one width at another, the line below, the footer under a divider', (tester) async {
     await pump(tester, const BenchmarkState());
-    final labels = [for (final l in ['Model', 'Context length', 'KV cache', 'Test']) tester.getTopLeft(find.text(l))];
+    final labels = [for (final l in ['Model', 'Context length', 'KV cache', 'Tests']) tester.getTopLeft(find.text(l))];
     expect(labels.map((o) => o.dx).toSet(), hasLength(1), reason: 'all labels on one left edge');
-    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv', 'benchmark-test']) tester.getRect(find.byKey(Key(k)))];
+    final boxes = [for (final k in ['benchmark-model', 'benchmark-context', 'benchmark-kv']) tester.getRect(find.byKey(Key(k)))];
     expect(boxes.map((r) => r.left).toSet(), hasLength(1), reason: 'all drop-downs start at one edge');
     expect(boxes.map((r) => r.width).toSet(), hasLength(1), reason: 'all drop-downs are as wide as each other');
     expect(boxes.first.left, greaterThan(labels.first.dx + 100), reason: 'the labels have a column of their own');
     expect(boxes.map((r) => r.height).toSet(), {SelectBox.height});
+    final tests = tester.getRect(find.byKey(const Key('benchmark-test')));
+    expect(tests.left, boxes.first.left, reason: 'the tests\' buttons start where the drop-downs do');
     final line = tester.getRect(find.byKey(const Key('benchmark-test-line')));
-    expect(line.top, greaterThan(boxes.last.bottom), reason: 'the line is under the rows');
+    expect(line.top, greaterThan(tests.bottom), reason: 'the line is under the rows');
     final status = tester.getRect(find.byKey(const Key('benchmark-status')));
     final start = tester.getRect(find.byKey(const Key('benchmark-start')));
     expect(status.top, greaterThan(line.bottom + 10), reason: 'the footer is under the line, with the divider between');
@@ -668,10 +540,10 @@ void _tab() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [storageProvider.overrideWithValue(Storage(dir)), backendProvider.overrideWithValue(_Backend())],
-        child: MaterialApp(theme: buildTheme(Brightness.dark), home: const Scaffold(body: HeadroomInput(file: _file))),
+        child: MaterialApp(theme: buildTheme(Brightness.dark), home: const Scaffold(body: VramHeadroomInput(card: 'CUDA0'))),
       ),
     );
-    expect(tester.getSize(find.byKey(const Key('memory-cap'))).height, closeTo(SelectBox.height, 0.5));
+    expect(tester.getSize(find.byKey(const Key('vram-headroom-CUDA0'))).height, closeTo(SelectBox.height, 0.5));
   });
 
   testWidgets('the setup\'s rows, list and footer do not overflow in a narrow window', (tester) async {
@@ -682,28 +554,19 @@ void _tab() {
     addTearDown(() => FlutterError.onError = original);
     for (final width in [700.0, 500.0, 380.0]) {
       await pump(tester, const BenchmarkState(), width: width);
-      await open(tester, 'benchmark-test');
-      expect(find.byKey(const Key('benchmark-test-prompt-8k')), findsOneWidget, reason: '$width');
+      expect(find.byKey(const Key('benchmark-test-prompt-100k')), findsOneWidget, reason: '$width');
       await tester.pumpWidget(const SizedBox());
     }
     FlutterError.onError = original;
-    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox')), isEmpty, reason: problems.join('\n'));
+    expect(problems.where((p) => p.contains('_BenchmarkSettings') || p.contains('SelectBox') || p.contains('OptionPill')), isEmpty, reason: problems.join('\n'));
   });
 
-  testWidgets('the context length lists the preset\'s lengths, and 100k and 200k greyed in their place', (tester) async {
+  testWidgets('the context length lists the preset\'s lengths, each one to be chosen', (tester) async {
     await pump(tester, const BenchmarkState());
     await open(tester, 'benchmark-context');
-    final entries = ['4096', '65536', '100000', '200000'];
-    final tops = [for (final e in entries) tester.getTopLeft(find.byKey(Key('benchmark-context-$e'))).dy];
-    expect(tops, [...tops]..sort(), reason: 'in their numeric place');
-    expect([for (final e in entries) chosable(tester, 'benchmark-context-$e')], [true, true, false, false]);
-    expect(find.descendant(of: find.byType(MenuItemButton), matching: find.text('100k')), findsOneWidget);
-    expect(find.descendant(of: find.byType(MenuItemButton), matching: find.text('200k')), findsOneWidget);
-    // (Greyed: a click does nothing, and the list stays open.)
-    await tester.tap(find.byKey(const Key('benchmark-context-100000')));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-context'), '65k');
-    expect(find.byKey(const Key('benchmark-context-4096')), findsOneWidget);
+    final entries = ['4096', '65536'];
+    expect([for (final e in entries) chosable(tester, 'benchmark-context-$e')], [true, true]);
+    expect(find.byKey(const Key('benchmark-context-100000')), findsNothing, reason: 'not a length of this model');
     await tester.tap(find.byKey(const Key('benchmark-context-4096')));
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pump(const Duration(milliseconds: 250));
@@ -712,39 +575,43 @@ void _tab() {
     expect(Storage(dir).readBenchmarkSetup()!['contextLength'], 4096, reason: 'kept for next time');
   });
 
-  testWidgets('a prompt test that does not fit the context length is greyed, with the reason', (tester) async {
+  testWidgets('the tests are five buttons, each on or off; one that does not fit the context length is greyed, with the reason', (tester) async {
     await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 4096)));
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, false, false, false, false]);
-    expect(find.text('Needs a longer context'), findsNWidgets(4));
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-8k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-test'), 'Reply speed', reason: 'a greyed test cannot be chosen');
-    // A longer context, and the tests that fit are open.
-    await tester.tapAt(const Offset(5, 5));
-    await tester.pump(const Duration(milliseconds: 250));
+    // (The test font is wider than the app's: the row wraps here; on screen the five fit on one line.)
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, false, false, false, false]);
+    final reasons = [for (final t in tester.widgetList<Tooltip>(find.ancestor(of: find.byType(OptionPill), matching: find.byType(Tooltip)))) t.message];
+    expect(reasons.where((r) => r == 'Needs a longer context'), hasLength(4));
+    // A greyed test cannot be chosen, and the chosen one that does not fit is not on.
+    await toggleTest(tester, 'prompt-8k');
+    expect(chosenTests(tester), 'Reply speed');
+    expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
+    // A longer context, and the tests that fit are open; the 8k chosen by default is back.
     await choose(tester, 'benchmark-context', '65536');
-    await open(tester, 'benchmark-test');
-    expect([for (final t in BenchmarkTest.all) chosable(tester, 'benchmark-test-${t.id}')], [true, true, true, true, false]);
-    expect(find.text('Needs a longer context'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('benchmark-test-prompt-25k')));
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-test'), 'Prompt 25k');
-    expect(find.text('Two warm-up messages, then a story of 25k tokens and a short review.'), findsOneWidget);
-    expect(find.text('Two warm-up messages, then a long story.'), findsNothing);
-    expect(Storage(dir).readBenchmarkSetup()!['test'], 'prompt-25k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
+    // Each click turns one on or off; they run in the row's order.
+    await toggleTest(tester, 'prompt-25k');
+    await toggleTest(tester, 'reply');
+    expect(chosenTests(tester), 'Prompt 8k, Prompt 25k');
+    expect(
+      find.text(
+        'Two warm-up messages, then a story of 8k tokens and a short review; a story of 25k tokens and a short review. '
+        'Each test starts from right after the warm-ups.',
+      ),
+      findsOneWidget,
+    );
+    expect(Storage(dir).readBenchmarkSetup()!['tests'], ['prompt-8k', 'prompt-25k']);
   });
 
   testWidgets('a chosen test that no longer fits shows why nothing can start, in the danger colour, and Start waits', (tester) async {
-    await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 4096, test: BenchmarkTest.prompts[1])));
+    await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 4096, tests: [BenchmarkTest.prompts[1]])));
     final status = find.byKey(const Key('benchmark-status'));
-    expect(tester.widget<Text>(status).data, 'Prompt 25k needs a longer context length.');
+    expect(tester.widget<Text>(status).data, 'The chosen tests need a longer context length.');
     expect(tester.widget<Text>(status).style!.color, buildTheme(Brightness.dark).extension<AppColors>()!.danger);
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNull);
     expect(find.text('Close other apps for accurate results.'), findsNothing);
     // The test that fits brings Start back.
-    await choose(tester, 'benchmark-test', 'reply');
+    await toggleTest(tester, 'reply');
     expect(tester.widget<Text>(status).data, 'Close other apps for accurate results.');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
@@ -762,7 +629,7 @@ void _tab() {
     expect(faceText(tester, 'benchmark-kv'), 'Efficient (Q4_0)');
     expect(Storage(dir).readBenchmarkSetup()!['kvCache'], 'q4_0');
     // Nothing else moves: the test, the context length and Start stay as they were.
-    expect((faceText(tester, 'benchmark-context'), faceText(tester, 'benchmark-test')), ('65k', 'Reply speed'));
+    expect((faceText(tester, 'benchmark-context'), chosenTests(tester)), ('65k', 'Reply speed, Prompt 8k'));
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
@@ -820,107 +687,277 @@ void _tab() {
     // (The notifier of a real app reads the saved setup; the tab is given what it makes of it.)
     await pump(tester, BenchmarkState(setup: BenchmarkSetup.fromJson(Storage(dir).readBenchmarkSetup()!)));
     expect(tester.takeException(), isNull);
-    expect([for (final k in ['benchmark-context', 'benchmark-kv', 'benchmark-test']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)', 'Reply speed']);
+    expect([for (final k in ['benchmark-context', 'benchmark-kv']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)']);
+    expect(chosenTests(tester), 'Reply speed');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 
-  testWidgets('the live cards: modular hardware cards show meters and limits', (tester) async {
-    final series = _series(60);
-    await pump(tester, BenchmarkState(live: series, revision: 5, counters: EngineCounters.available, hardware: const HardwareInfo(gpus: ['Test GPU'])));
-    expect(tester.takeException(), isNull);
-    // The cards are on the live step.
-    await tester.tap(find.byKey(const Key('bench-step-2')));
-    await tester.pump();
-    expect(find.text('Press Start. The graphs fill in while the run goes on.'), findsOneWidget);
-    expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
-    expect(find.textContaining('of 140 W'), findsWidgets);
+  /// The texts on the page, for checking that a word is nowhere.
+  List<String> pageTexts(WidgetTester tester) => [for (final t in tester.widgetList<Text>(find.byType(Text))) t.data ?? t.textSpan?.toPlainText() ?? ''];
 
-    expect(find.byKey(const Key('meter-gpu.0.power')), findsOneWidget);
-    expect(find.byKey(const Key('meter-gpu.0.pcieRx')), findsOneWidget);
-    expect(find.byKey(const Key('card-cpu')), findsOneWidget);
-    expect(find.byKey(const Key('meter-cpu.load')), findsOneWidget);
-    expect(find.byKey(const Key('card-ram')), findsOneWidget);
-    expect(find.byKey(const Key('meter-ram.used')), findsOneWidget);
-    expect(find.byKey(const Key('card-ssd')), findsOneWidget);
-    expect(find.byKey(const Key('card-engine')), findsOneWidget);
-    expect(find.byKey(const Key('meter-eng.gInTime')), findsOneWidget);
+  /// The state of a run writing the reply of its first test.
+  BenchmarkState replying(RunSeries series, {int tokens = 12}) => BenchmarkState(
+    phase: BenchmarkPhase.measuring,
+    live: series,
+    revision: 5,
+    replyTokens: tokens,
+    tests: BenchmarkSetup.defaultTests,
+    hardware: const HardwareInfo(gpus: ['Test GPU']),
+  );
+
+  testWidgets('the live cards: one per row, Speed, GPU, CPU, RAM, SSD, each value with a bar against a limit the PC reports', (tester) async {
+    await pump(tester, replying(_series(60)));
+    expect(tester.takeException(), isNull);
+    final cards = [for (final id in ['speed', 'gpu.0', 'cpu', 'ram', 'ssd']) tester.getRect(find.byKey(Key('card-$id')))];
+    for (var i = 1; i < cards.length; i++) {
+      expect(cards[i].top, greaterThanOrEqualTo(cards[i - 1].bottom), reason: 'one card per row, in order');
+      expect((cards[i].left, cards[i].width), (cards[0].left, cards[0].width));
+    }
+    expect(find.byKey(const Key('card-engine')), findsNothing);
+    expect(find.descendant(of: find.byKey(const Key('card-gpu.0')), matching: find.text('Test GPU')), findsOneWidget);
+    // Writing the reply: only the reply's speed.
+    expect(find.byKey(const Key('meter-speed.tokens')), findsOneWidget);
+    expect(find.byKey(const Key('meter-speed.prompt')), findsNothing);
+    expect(find.byKey(const Key('meter-speed.ttft')), findsNothing);
+    // The fields as listed; no PCIe, no other programs, no "Package", no engine, no inner tiles, never a dash.
+    for (final id in ['gpu.0.load', 'gpu.0.power', 'gpu.0.clock', 'gpu.0.temp', 'gpu.0.vram', 'cpu.load', 'cpu.mhz', 'cpu.power', 'cpu.temp', 'ram.used', 'ram.swap', 'ssd.read', 'ssd.busy', 'ssd.iops', 'ssd.queue', 'ssd.temp']) {
+      expect(find.byKey(Key('meter-$id')), findsOneWidget, reason: id);
+    }
+    for (final id in ['gpu.0.pcieTx', 'gpu.0.pcieRx', 'cpu.other', 'ram.engine', 'ram.other', 'ram.cache', 'ram.swapActivity', 'eng.stall']) {
+      expect(find.byKey(Key('meter-$id')), findsNothing, reason: id);
+    }
+    final words = pageTexts(tester);
+    expect(words.where((w) => w.toLowerCase().contains('package') || w.contains('–') || w.trim() == '-'), isEmpty, reason: '$words');
+    // Bars where there is a limit: the highest power limit seen, the target temperature, the memory totals, 100 % of a
+    // load, the card's and the processor's highest clocks, the drive's top read speed as the autotuner measured it.
+    for (final id in [
+      'gpu.0.load',
+      'gpu.0.power',
+      'gpu.0.clock',
+      'gpu.0.temp',
+      'gpu.0.vram',
+      'cpu.load',
+      'cpu.mhz',
+      'ram.used',
+      'ram.swap',
+      'ssd.read',
+      'ssd.busy',
+      'ssd.temp',
+    ]) {
+      expect(find.byKey(Key('bar-$id')), findsOneWidget, reason: id);
+    }
+    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.clock')), matching: find.textContaining('of 3285 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-cpu.mhz')), matching: find.text('3200 of 5100 MHz')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('meter-ssd.read')), matching: find.textContaining('of 5.60 GB/s')), findsOneWidget);
+    for (final id in ['ssd.iops', 'ssd.queue']) {
+      expect(find.byKey(Key('bar-$id')), findsNothing, reason: id);
+    }
+    // This CPU reports no power or temperature limit: plain values.
+    expect(find.byKey(const Key('bar-cpu.temp')), findsNothing);
+    expect(find.byKey(const Key('bar-cpu.power')), findsNothing);
+    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.power')), matching: find.textContaining('of 140 W')), findsOneWidget);
+    // The RAM: in use and file cache in one bar, against the total.
+    expect(find.descendant(of: find.byKey(const Key('meter-ram.used')), matching: find.text('15.0 / 5.0 of 30.0 GB')), findsOneWidget);
   });
 
-  testWidgets('a row says so when the machine or the engine gives nothing', (tester) async {
+  testWidgets('a value near its limit is amber; what the PC does not give is not shown, nor a card with nothing', (tester) async {
     final bare = RunSeries();
     for (var t = 0.0; t < 5; t += 0.5) {
-      bare.add(t, {'cpu.load': 10, 'ram.total': 30, 'ram.used': 10});
+      bare.add(t, {'cpu.load': 10, 'cpu.temp': 95, 'cpu.tempMax': 100, 'ram.total': 30, 'ram.used': 10});
     }
-    await pump(tester, BenchmarkState(live: bare, revision: 1, counters: EngineCounters.missing));
-    await tester.tap(find.byKey(const Key('bench-step-2')));
-    await tester.pump();
+    await pump(tester, replying(bare));
     expect(tester.takeException(), isNull);
-    expect(find.textContaining('no graphics card could be read'), findsOneWidget);
-    expect(find.textContaining('does not report its counters'), findsOneWidget);
+    expect(find.byKey(const Key('near-cpu.temp')), findsOneWidget);
+    expect(find.byKey(const Key('near-cpu.load')), findsNothing);
+    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'no graphics card');
+    expect(find.byKey(const Key('card-ssd')), findsNothing, reason: 'no reading of the drive');
+    expect(find.byKey(const Key('meter-ram.swap')), findsNothing);
+    expect(find.byKey(const Key('meter-cpu.mhz')), findsNothing);
+    expect(find.byKey(const Key('meter-speed.tokens')), findsNothing, reason: 'no speed yet');
+    expect(find.byKey(const Key('card-speed')), findsOneWidget);
+    expect(pageTexts(tester).where((w) => w.contains('–') || w.trim() == '-'), isEmpty);
   });
 
-  testWidgets('a run that has ended is on Live, on the whole run, with the folds of the run under it', (tester) async {
-    final shown = _result(id: 2, turns: _turns());
-    final earlier = _result(id: 1, speed: 36, flags: '-c 65536 --a 2 --temp 0 --extra 1');
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown, earlier], disturbed: shown.disturbed),
-    );
-    expect(tester.takeException(), isNull);
-    expect(find.text('LIVE'), findsOneWidget);
-    expect(find.text('FULL RESULT'), findsNothing);
-    expect(find.byKey(const Key('bench-step-3')), findsNothing);
-    expect(find.byKey(const Key('scrubber-overall')), findsOneWidget);
-    expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
-
-    // The folds of the run, each closed until clicked.
-    for (final title in [
-      'The run',
-      'Memory layout',
-      'Hardware over the run',
-    ]) {
-      final fold = find.byKey(Key('fold-$title')).first;
-      await reveal(tester, fold);
-      await tester.tap(fold);
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(tester.takeException(), isNull, reason: title);
-    }
-    expect(find.textContaining('191 slots per layer'), findsOneWidget);
-
-    // Removed / hidden folds are not rendered.
-    for (final title in ['Phases', 'Sanity: the reply and why it ended', 'Setup record', 'Compare with another run', 'Engine output']) {
+  /// What the result page no longer shows (all of it stays in the saved run).
+  void nothingRemoved(WidgetTester tester) {
+    for (final title in ['The run', 'Memory layout', 'Hardware over the run', 'Streaming from the SSD', 'Each layer']) {
       expect(find.byKey(Key('fold-$title')), findsNothing, reason: title);
     }
-  });
+    expect(find.byType(Fold), findsNothing);
+    expect(find.byType(Table), findsNothing, reason: 'no rows per turn');
+    expect(find.textContaining('Turn 1'), findsNothing);
+    expect(find.byKey(const Key('scrubber-overall')), findsNothing, reason: 'no time graph');
+    expect(find.byKey(const Key('graph-row-gpu.0')), findsNothing, reason: 'no time graph');
+    for (final key in ['first-token', 'load', 'slowest-1', 'slowest-token', 'total', 'hits', 'guesses', 'ssd-reads']) {
+      expect(find.byKey(Key('result-$key')), findsNothing, reason: key);
+    }
+  }
 
-  testWidgets('the folds closed under the whole run keep clean titles', (tester) async {
-    final shown = _result(turns: _turns());
-    await pump(tester, BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, turns: shown.turns, history: [shown]));
-    expect(find.byKey(const Key('fold-The run')), findsOneWidget);
-    expect(find.byKey(const Key('fold-Memory layout')), findsOneWidget);
-    expect(find.byKey(const Key('fold-Hardware over the run')), findsOneWidget);
-  });
-
-  testWidgets('a run in the history is a row; a click opens its result with the graphs it was made with; delete asks twice', (tester) async {
-    final run = _result(id: 7);
-    await pump(tester, BenchmarkState(history: [run]));
+  testWidgets('a run that has ended is on Live with its result: the chosen tests\' numbers, then the time per token', (tester) async {
+    final shown = _multi(id: 2);
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]));
     expect(tester.takeException(), isNull);
+    expect(find.text('RESULT'), findsOneWidget);
+    expect(find.text('LIVE'), findsNothing, reason: 'a finished result is not live');
+    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'a run that kept no readings has no hardware summary');
+    expect(find.textContaining('Test Model  ·  65k  ·  Auto  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
+    // The time per token is under the tiles.
+    final time = tester.getRect(find.text('Where the time per token went'));
+    final tiles = tester.getRect(find.byKey(const Key('result-reply-speed')));
+    expect(time.top, greaterThan(tiles.bottom));
+    expect(find.textContaining('Server and streaming'), findsNothing);
+    expect(find.textContaining('CPU 10.0 ms'), findsOneWidget);
+    // The reply speed, and a line per prompt test with its speed and time to first token.
+    expect(find.descendant(of: find.byKey(const Key('result-reply-speed')), matching: find.text('Reply speed')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('result-reply-speed')), matching: find.textContaining('40.0')), findsOneWidget);
+    String line(String id) => (tester.widget<Text>(find.descendant(of: find.byKey(Key('result-$id')), matching: find.byType(Text))).textSpan!).toPlainText();
+    expect(line('prompt-8k'), '8k → ${formatNumber(2000, 0)} tokens/s  ·  TTFT 4.10 s');
+    expect(line('prompt-25k'), '25k → ${formatNumber(1250, 0)} tokens/s  ·  TTFT 20.20 s');
+    nothingRemoved(tester);
+  });
+
+  testWidgets('under the tiles, the hardware during each test: the live view\'s cards, each value\'s average with its peak under it', (tester) async {
+    final shown = _multi(
+      id: 9,
+      readings: const {
+        'gpu.0.load': (62, 97),
+        'gpu.0.power': (80, 94),
+        'gpu.0.powerTop': (95, 95),
+        'gpu.0.vram': (9.8, 10.2),
+        'gpu.0.vramTotal': (11.9, 11.9),
+        'cpu.load': (45, 88),
+        'cpu.mhz': (3200, 4900),
+        'cpu.mhzMax': (5100, 5100),
+        'ram.used': (15, 16.5),
+        'ram.cache': (5, 5),
+        'ram.total': (30, 30),
+        'ssd.read': (3.2, 5.4),
+        'ssd.readTop': (5.6, 5.6),
+      },
+    );
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    expect(tester.takeException(), isNull);
+    expect(find.text('The hardware during the test: averages, with the peak under each value'), findsOneWidget);
+    // The open tab's test only, under the tiles and the time per token.
+    final reply = find.byKey(const Key('readings-reply'));
+    final eight = find.byKey(const Key('readings-prompt-8k'));
+    expect(reply, findsOneWidget);
+    expect(eight, findsNothing);
+    expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
+    expect(tester.getRect(reply).top, greaterThan(tester.getRect(find.text('Where the time per token went')).bottom));
+    // The same cards as the live view, no Speed card; each value its average against its limit, the peak under it.
+    Finder inReply(Finder f) => find.descendant(of: reply, matching: f);
+    for (final id in ['gpu.0', 'cpu', 'ram', 'ssd']) {
+      expect(inReply(find.byKey(Key('card-$id'))), findsOneWidget, reason: id);
+    }
+    expect(inReply(find.byKey(const Key('card-speed'))), findsNothing);
+    Finder meter(String id, String text) => inReply(find.descendant(of: find.byKey(Key('meter-$id')), matching: find.text(text)));
+    expect(meter('gpu.0.power', '80 of 95 W'), findsOneWidget);
+    expect(meter('gpu.0.power', 'peak 94 W'), findsOneWidget);
+    expect(meter('gpu.0.load', 'peak 97 %'), findsOneWidget);
+    expect(meter('cpu.mhz', '3200 of 5100 MHz'), findsOneWidget);
+    expect(meter('ram.used', '15.0 / 5.0 of 30.0 GB'), findsOneWidget);
+    expect(meter('ram.used', 'peak 16.5 GB'), findsOneWidget);
+    expect(meter('ssd.read', '3.20 of 5.60 GB/s'), findsOneWidget);
+    expect(meter('ssd.read', 'peak 5.40 GB/s'), findsOneWidget);
+    expect(inReply(find.byKey(const Key('meter-ssd.temp'))), findsNothing, reason: 'not read: not shown');
+    expect(find.text('LIVE'), findsNothing);
+    // Another tab shows that test's cards; a test that kept no readings says so.
+    await tester.tap(find.byKey(const Key('result-tab-prompt-8k')));
+    await tester.pump();
+    expect(reply, findsNothing);
+    expect(eight, findsOneWidget);
+    await tester.tap(find.byKey(const Key('result-tab-prompt-25k')));
+    await tester.pump();
+    expect(find.byKey(const Key('readings-prompt-25k')), findsNothing);
+    expect(find.text('No hardware readings were kept for this test.'), findsOneWidget);
+  });
+
+  testWidgets('with several tests, a tab per test in run order under the same tiles; the time per token only on the reply tab', (tester) async {
+    final shown = _multi(id: 8, readings: const {'cpu.load': (45, 88)});
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
+    final tabs = [for (final id in ['reply', 'prompt-8k', 'prompt-25k']) find.byKey(Key('result-tab-$id'))];
+    expect([for (final t in tabs) tester.widget<OptionPill>(t).label], ['Reply speed', 'Prompt 8k', 'Prompt 25k']);
+    expect([for (final t in tabs) tester.widget<OptionPill>(t).chosen], [true, false, false]);
+    expect(tester.getRect(tabs.first).top, greaterThan(tester.getRect(find.byKey(const Key('result-prompt-speed'))).bottom));
+    List<String> tileTexts() => [
+      for (final k in ['result-reply-speed', 'result-prompt-speed'])
+        for (final t in tester.widgetList<Text>(find.descendant(of: find.byKey(Key(k)), matching: find.byType(Text)))) t.data ?? t.textSpan!.toPlainText(),
+    ];
+    final tiles = tileTexts();
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    for (final (i, id) in [(1, 'prompt-8k'), (2, 'prompt-25k')]) {
+      await tester.tap(tabs[i]);
+      await tester.pump();
+      expect(tester.widget<OptionPill>(tabs[i]).chosen, isTrue, reason: id);
+      expect(tileTexts(), tiles, reason: 'the tiles are the same on every tab');
+      expect(find.text('Where the time per token went'), findsNothing, reason: id);
+    }
+    await tester.tap(tabs.first);
+    await tester.pump();
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    expect(find.byKey(const Key('readings-reply')), findsOneWidget);
+
+    // One test: no tabs, its part right under the tiles.
+    final one = _multi(id: 9, tests: const ['reply'], readings: const {'cpu.load': (45, 88)});
+    await tester.pumpWidget(const SizedBox());
+    await pump(tester, BenchmarkState(result: one, live: one.series, history: [one]));
+    expect(find.byKey(const Key('result-tab-reply')), findsNothing);
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    expect(find.byKey(const Key('readings-reply')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('only the chosen tests\' numbers: no prompt speed without a prompt test, no reply speed or time split without the reply test', (tester) async {
+    final replyOnly = _multi(id: 3, tests: const ['reply']);
+    await pump(tester, BenchmarkState(result: replyOnly, live: replyOnly.series, history: [replyOnly]));
+    expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
+    expect(find.byKey(const Key('result-prompt-speed')), findsNothing);
+    expect(find.text('Where the time per token went'), findsOneWidget);
+
+    final promptOnly = _multi(id: 4, tests: const ['prompt-25k']);
+    await tester.pumpWidget(const SizedBox());
+    await pump(tester, BenchmarkState(result: promptOnly, live: promptOnly.series, history: [promptOnly]));
+    expect(find.byKey(const Key('result-reply-speed')), findsNothing);
+    expect(find.byKey(const Key('result-prompt-25k')), findsOneWidget);
+    expect(find.text('Where the time per token went'), findsNothing);
+    // A history row names its figure.
+    await tester.tap(find.byKey(const Key('bench-history')));
+    await tester.pump();
+    expect(find.text('25k → ${formatNumber(1250, 0)} tokens/s'), findsOneWidget);
+
+    // An engine that gave only the SSD wait: no bar, no heading.
+    final unsplit = _multi(id: 5, tests: const ['reply'], parts: const {'SSD wait': 5.4});
+    await tester.pumpWidget(const SizedBox());
+    await pump(tester, BenchmarkState(result: unsplit, live: unsplit.series, history: [unsplit]));
+    expect(find.text('Where the time per token went'), findsNothing);
+    expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a run in the history is a row with Delete only; a click opens the same result as right after the run; delete asks twice', (tester) async {
+    final run = _multi(id: 7);
+    await pump(tester, BenchmarkState(result: run, live: run.series, history: [run]));
+    // Right after the run: what the Live step shows.
+    List<String> shownTexts() => [
+      for (final t in tester.widgetList<Text>(find.descendant(of: find.byType(ResultView), matching: find.byType(Text))))
+        t.data ?? t.textSpan!.toPlainText(),
+    ];
+    final afterRun = shownTexts();
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     expect(find.text('FULL RESULT'), findsNothing);
-    expect(find.textContaining('Test Model  ·  Auto  ·  65k  ·  Story chat'), findsOneWidget);
+    expect(find.textContaining('Test Model  ·  Auto  ·  65k  ·  Reply speed + Prompt 8k + Prompt 25k'), findsOneWidget);
     expect(find.textContaining('Disturbed'), findsNothing, reason: 'the run was disturbed, and no row says so');
     expect(find.text('40.0 tokens/s'), findsOneWidget);
+    expect(find.byKey(const Key('history-copy-7')), findsNothing);
+    expect(find.byTooltip('Copy flags'), findsNothing, reason: 'no Copy flags button');
 
     await tester.tap(find.byKey(const Key('history-7')));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const Key('graph-row-gpu.0')), findsOneWidget, reason: 'the stored graphs');
-    expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
-    // The whole result of a saved run: the memory layout and hardware folds are present.
-    for (final title in ['Memory layout', 'Hardware over the run']) {
-      expect(find.byKey(Key('fold-$title')), findsOneWidget, reason: title);
-    }
+    expect(shownTexts(), afterRun, reason: 'one result page in both places');
+    nothingRemoved(tester);
     expect(find.textContaining('Disturbed'), findsNothing);
 
     await tester.tap(find.byKey(const Key('history-delete-7')));
@@ -933,14 +970,14 @@ void _tab() {
   testWidgets('History toggles back to the view that was on screen: the live step after a run, the setup', (tester) async {
     final shown = _result();
     await pump(tester, BenchmarkState(result: shown, live: shown.series, history: [shown]));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     expect(find.text('HISTORY'), findsOneWidget);
-    expect(find.text('LIVE'), findsNothing);
+    expect(find.text('RESULT'), findsNothing);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(find.text('HISTORY'), findsNothing);
 
     // From the setup step it goes back to the setup step.
@@ -960,12 +997,12 @@ void _tab() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-step-2')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -982,193 +1019,131 @@ void _tab() {
     expect(find.text('HISTORY'), findsNothing);
   });
 
-  testWidgets('after a run finishes: scrubber is at top with Overall selected, flat run facts show under cards', (tester) async {
-    final shown = _result(turns: _turns());
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]),
-    );
-    expect(tester.takeException(), isNull);
-    expect(find.byKey(const Key('scrubber-overall')), findsOneWidget);
-    expect(find.byKey(const Key('card-speed')), findsOneWidget);
-    expect(find.textContaining('not counted'), findsNothing);
 
-    // Speed card shows overall numbers and latency percentiles (Turn 3)
-    expect(find.text('40.0 tokens/s'), findsOneWidget);
-    expect(find.text('417 tokens/s'), findsOneWidget);
-    expect(find.text('1.70 s'), findsOneWidget);
-    expect(find.textContaining('p50:'), findsOneWidget);
-    expect(find.textContaining('p90:'), findsOneWidget);
-    expect(find.textContaining('p99:'), findsOneWidget);
-
-    // The run fold under cards
-    final runFold = find.byKey(const Key('fold-The run'));
-    expect(runFold, findsOneWidget);
-    await reveal(tester, runFold);
-    await tester.tap(runFold);
-    await tester.pump(const Duration(milliseconds: 200));
-
-    expect(find.text('Cache hits'), findsOneWidget);
-    expect(find.text('Misses'), findsOneWidget);
-    expect(find.text('SSD wait'), findsWidgets);
-    expect(find.text('Correct guesses'), findsOneWidget);
-    expect(find.text('Wrong guesses'), findsOneWidget);
-  });
-
-  testWidgets('during a run the live header transitions in-place: Warm-up 1 -> Warm-up 2 -> Benchmark Run', (tester) async {
+  testWidgets('during a run the heading follows it: the warm-ups, then each test; the speed of the phase only', (tester) async {
     final turns = _turns();
     const setup = BenchmarkSetup();
+    const tests = BenchmarkSetup.defaultTests;
     final live = _series(60);
-    await pump(tester, BenchmarkState(phase: BenchmarkPhase.warmingUp, setup: setup, live: live, revision: 5));
+    await pump(tester, BenchmarkState(phase: BenchmarkPhase.warmingUp, setup: setup, live: live, revision: 5, tests: tests));
     final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
+    String title() => tester.widget<Text>(find.byKey(const Key('live-title'))).data!;
+    Finder inSpeed(Finder f) => find.descendant(of: find.byKey(const Key('card-speed')), matching: f);
 
-    // The first turn is going on: header says Warm-up 1.
+    // The warm-ups: the heading says so, and the Speed card shows nothing but that.
     expect(tester.takeException(), isNull);
-    expect(find.text('Warm-up 1'), findsOneWidget);
+    expect(title(), 'Warm-up 1 of 2');
+    expect(inSpeed(find.text('warming up')), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing);
+    expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
 
-    // The first turn ends and the second goes on: header transitions in-place to Warm-up 2.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.warmingUp, warmup: 1, setup: setup, live: live, revision: 6, turns: turns.sublist(0, 1)));
+    fake.put(BenchmarkState(phase: BenchmarkPhase.warmingUp, warmup: 1, setup: setup, live: live, revision: 6, turns: turns.sublist(0, 1), tests: tests));
     await tester.pump();
-    expect(find.text('Warm-up 2'), findsOneWidget);
-    expect(find.text('Warm-up 1'), findsNothing);
+    expect(title(), 'Warm-up 2 of 2');
 
-    // The measured turn goes on: header transitions in-place to Benchmark Run.
-    fake.put(BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 7, turns: turns.sublist(0, 2), replyTokens: 12));
+    // A test reading its prompt, from an engine that does not say how far in layers: no speed, no time, no bar.
+    final reading = _series(60)..add(60.5, {'speed.prompt': 420});
+    fake.put(
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: reading,
+        revision: 7,
+        turns: turns.sublist(0, 2),
+        tests: tests,
+        promptProgress: (1000, 25000),
+        turnStartSeconds: 48.0,
+      ),
+    );
     await tester.pump();
-    expect(find.text('Benchmark Run'), findsOneWidget);
-    expect(find.text('Writing reply: 12 tokens…'), findsOneWidget);
+    expect(title(), 'Reply speed (1 of 2)');
+    expect(find.text('Reading the prompt… 4 %'), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.prompt'))), findsNothing, reason: 'no live prompt speed');
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.pass'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.time'))), findsNothing);
+    expect(inSpeed(find.text('warming up')), findsNothing);
+
+    // Writing its reply: the reply's speed only (the tokens written are in the heading).
+    fake.put(
+      BenchmarkState(phase: BenchmarkPhase.measuring, setup: setup, live: live, revision: 8, turns: turns.sublist(0, 2), tests: tests, replyTokens: 12, turnStartSeconds: 10.0),
+    );
+    await tester.pump();
+    expect(find.text('Writing the reply: 12 tokens…'), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsOneWidget);
+    expect(inSpeed(find.byKey(const Key('meter-speed.written'))), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.time'))), findsNothing);
+
+    // The next test reads its prompt layer by layer: how far, beside the heading's words; the finished test's speed stays.
+    fake.put(
+      BenchmarkState(
+        phase: BenchmarkPhase.measuring,
+        setup: setup,
+        live: live,
+        revision: 9,
+        turns: turns,
+        tests: tests,
+        testIndex: 1,
+        promptProgress: (0, 25000),
+        promptPass: (18, 47),
+        turnStartSeconds: 0.0,
+      ),
+    );
+    await tester.pump();
+    expect(title(), 'Prompt 8k (2 of 2)');
+    expect(find.text('Reading the prompt… 38 %'), findsOneWidget, reason: 'in layers: the token count only moves at the end of such a pass');
+    expect(find.byKey(const Key('meter-speed.pass')), findsNothing);
+    expect(find.byKey(const Key('bar-speed.pass')), findsNothing);
+    final done = find.byKey(const Key('meter-done-reply'));
+    expect(find.descendant(of: done, matching: find.text('REPLY SPEED')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('40.0 tokens/s')), findsOneWidget);
+    expect(find.descendant(of: done, matching: find.text('10.0 s')), findsOneWidget, reason: 'the finished test\'s time');
+    expect(find.byKey(const Key('meter-speed.time')), findsNothing);
+    expect(inSpeed(find.byKey(const Key('meter-speed.tokens'))), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('token scrubber allows stepping, input, picking tokens, and returning to Overall', (tester) async {
-    final turns = _turns();
-    final shown = _result(turns: turns);
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: turns, history: [shown]),
-    );
-    expect(tester.takeException(), isNull);
 
-    // Starts in Overall mode
-    expect(find.byKey(const Key('scrubber-overall')), findsOneWidget);
-    expect(find.byKey(const Key('scrubber-next')), findsOneWidget);
-
-    // Step to first token using [▶]
-    await tester.tap(find.byKey(const Key('scrubber-next')));
+  testWidgets('while a run goes on, Stop is in the live heading; a finished result has none', (tester) async {
+    await pump(tester, replying(_series(60)));
+    final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
+    final stop = find.byKey(const Key('benchmark-live-stop'));
+    expect(stop, findsOneWidget);
+    final heading = tester.getRect(find.byKey(const Key('live-title')));
+    expect(tester.getRect(stop).center.dy, closeTo(heading.center.dy, 4), reason: 'on the heading\'s line');
+    expect(tester.getRect(stop).top, lessThan(tester.getRect(find.byKey(const Key('card-speed'))).top), reason: 'above the cards');
+    await tester.tap(stop);
+    expect(fake.stops, 1);
+    final shown = _multi();
+    fake.put(BenchmarkState(result: shown, live: shown.series, history: [shown]));
     await tester.pump();
-    expect(find.textContaining('Token'), findsWidgets);
-    expect(find.byKey(const Key('scrubber-input')), findsOneWidget);
-
-    // Step further using [▶]
-    await tester.tap(find.byKey(const Key('scrubber-next')));
-    await tester.pump();
-
-    // Step back using [◀]
-    await tester.tap(find.byKey(const Key('scrubber-prev')));
-    await tester.pump();
-
-    // Click [ Overall ] to snap back
-    await tester.tap(find.byKey(const Key('scrubber-overall')));
-    await tester.pump();
+    expect(stop, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('picking a token in the scrubber updates speed card to show token duration', (tester) async {
-    final turns = _turns();
-    final shown = _result(turns: turns);
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: turns, history: [shown]),
-    );
-
-    // In Overall mode: Speed card shows Turn 3 40.0 tokens/s
-    expect(find.text('40.0 tokens/s'), findsOneWidget);
-
-    // Step to token 0
-    await tester.tap(find.byKey(const Key('scrubber-next')));
-    await tester.pump();
-
-    // Speed card reflects the specific token
-    expect(find.descendant(of: find.byKey(const Key('card-speed')), matching: find.text('50.0 tokens/s (20.0 ms)')), findsOneWidget);
-
-    // Snap back to Overall
-    await tester.tap(find.byKey(const Key('scrubber-overall')));
-    await tester.pump();
-    expect(find.text('40.0 tokens/s'), findsOneWidget);
-  });
-
-  testWidgets('a run without times or a run that is loading renders cards cleanly', (tester) async {
-    final shown = _result(turns: _turns());
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]),
-    );
-    expect(tester.takeException(), isNull);
-    expect(find.byKey(const Key('card-speed')), findsOneWidget);
-
-    // Stopped before any turn ended, and loading
+  testWidgets('a run that is loading shows the cards; a stopped one keeps none', (tester) async {
     await pump(tester, BenchmarkState(live: _series(20), revision: 3));
     await tester.tap(find.byKey(const Key('bench-step-2')));
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
+    expect(find.byKey(const Key('card-gpu.0')), findsNothing, reason: 'the cards are the live readings of a run going on');
 
     final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
-    fake.put(BenchmarkState(phase: BenchmarkPhase.loading, setup: const BenchmarkSetup(), live: _series(20), revision: 4));
+    fake.put(BenchmarkState(phase: BenchmarkPhase.loading, setup: const BenchmarkSetup(), live: _series(20), revision: 4, tests: BenchmarkSetup.defaultTests));
     await tester.pump();
     expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('during a run the live header shows progress and cards render live series', (tester) async {
-    final turns = _turns();
-    const setup = BenchmarkSetup();
-    await pump(tester, BenchmarkState(phase: BenchmarkPhase.warmingUp, setup: setup, live: _series(15), revision: 5));
-    final fake = ProviderScope.containerOf(tester.element(find.byType(EnginePage))).read(benchmarkProvider.notifier) as _Fake;
-
-    expect(find.text('Warm-up 1'), findsOneWidget);
+    expect(tester.widget<Text>(find.byKey(const Key('live-title'))).data, 'Loading the model');
     expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
-
-    // PCIe inbound during running shows clean live rate, never "of <limit>" or "avg ... of ..."
-    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.pcieRx')), matching: find.textContaining('of 7 880')), findsNothing);
-    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.pcieRx')), matching: find.textContaining('avg ')), findsNothing);
-
-    fake.put(BenchmarkState(phase: BenchmarkPhase.warmingUp, warmup: 1, setup: setup, live: _series(18.5), revision: 7, turns: turns.sublist(0, 1)));
-    await tester.pump();
-    expect(find.text('Warm-up 2'), findsOneWidget);
-    expect(tester.takeException(), isNull);
+    expect(find.descendant(of: find.byKey(const Key('card-speed')), matching: find.text('loading the model')), findsOneWidget);
   });
 
-  testWidgets('the whole run overall view shows speed card with latency percentiles and The run fold', (tester) async {
-    final shown = _result(turns: _turns());
-    await pump(tester, BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, revision: 5, turns: shown.turns, history: [shown]));
+  testWidgets('one card per row fits a narrow window while a run goes on', (tester) async {
+    await pump(tester, replying(_series(60)), width: 700);
     expect(tester.takeException(), isNull);
-
-    // Speed card: generation speed, prompt processing, TTFT (Turn 3 exclusive)
-    expect(find.text('40.0 tokens/s'), findsOneWidget);
-    expect(find.text('417 tokens/s'), findsOneWidget);
-    expect(find.text('1.70 s'), findsOneWidget);
-
-    // PCIe inbound in overall view shows average and peak, but never "of <limit>" in the card
-    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.pcieRx')), matching: find.textContaining('of 7 880')), findsNothing);
-    expect(find.descendant(of: find.byKey(const Key('meter-gpu.0.pcieRx')), matching: find.textContaining('avg ')), findsOneWidget);
-
-    // Where the time per token went (Turn 3 only)
-    expect(find.text('Where the time per token went'), findsOneWidget);
-
-    // The run fold
-    final runFold = find.byKey(const Key('fold-The run'));
-    expect(runFold, findsOneWidget);
-    await reveal(tester, runFold);
-    await tester.tap(runFold);
-    await tester.pump(const Duration(milliseconds: 200));
-
-    expect(find.text('12.0 s'), findsOneWidget);
-    expect(find.text('Cache hits'), findsOneWidget);
-    expect(find.text('Misses'), findsOneWidget);
-    expect(find.text('SSD wait'), findsWidgets);
-    expect(find.text('Correct guesses'), findsOneWidget);
+    expect(find.byKey(const Key('card-ram')), findsOneWidget);
   });
 
-  testWidgets('when a run ends the page stays on Live and selects Overall; a stopped run goes back to setup', (tester) async {
+  testWidgets('when a run ends the page stays on Live with its result; a stopped run goes back to setup', (tester) async {
     final turns = _turns();
     const setup = BenchmarkSetup();
     await pump(tester, BenchmarkState(phase: BenchmarkPhase.measuring, warmup: 1, setup: setup, live: _series(60), revision: 5, turns: turns.sublist(0, 2)));
@@ -1181,8 +1156,8 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: shown, live: shown.series, revision: 6, turns: turns, history: [shown]));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
-    expect(find.byKey(const Key('scrubber-overall')), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
+    expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
 
     // A run that was stopped has no result: the page goes to setup.
     fake.put(BenchmarkState(phase: BenchmarkPhase.warmingUp, setup: setup, live: _series(9), revision: 8, turns: turns.sublist(0, 1)));
@@ -1194,40 +1169,6 @@ void _tab() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a saved run opens in the history with a fold for each turn, for the streaming numbers and for each layer', (tester) async {
-    final run = _result(id: 4, turns: _turns());
-    await pump(tester, BenchmarkState(history: [run]));
-    await tester.tap(find.byKey(const Key('bench-history')));
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('history-4')));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(tester.takeException(), isNull);
-    expect(find.text('The turns: each with its own numbers, the warm-ups not counted'), findsOneWidget);
-    expect(find.byType(Table), findsOneWidget);
-    // One fold per turn, named by what the turn was, closed until clicked.
-    const titles = ['Turn 1: warm-up, not counted', 'Turn 2: warm-up, not counted', 'Turn 3: measured'];
-    for (final title in titles) {
-      expect(find.byKey(Key('fold-$title')), findsOneWidget, reason: title);
-    }
-    expect(find.text('4.20 s to the first token'), findsNothing);
-    for (final (title, ttft) in [(titles[0], '4.20 s to the first token'), (titles[2], '1.70 s to the first token')]) {
-      final fold = find.byKey(Key('fold-$title'));
-      await reveal(tester, fold);
-      await tester.tap(fold);
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text(ttft), findsOneWidget, reason: title);
-    }
-    expect(find.text('2.60 s to the first token'), findsNothing, reason: 'turn 2 stayed closed');
-    expect(find.text('8.00 ms/token'), findsNWidgets(2), reason: 'the table\'s and the fold\'s SSD wait of turn 1');
-    for (final title in ['Streaming from the SSD', 'Each layer']) {
-      final fold = find.byKey(Key('fold-$title'));
-      await reveal(tester, fold);
-      await tester.tap(fold);
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(tester.takeException(), isNull, reason: title);
-    }
-    expect(find.textContaining('Found in memory'), findsWidgets);
-  });
 
   testWidgets('no disturbance message is shown on the page: not while a run goes on, not after it, not in the history', (tester) async {
     final run = _result(id: 3, turns: _turns());
@@ -1248,13 +1189,7 @@ void _tab() {
     fake.put(BenchmarkState(setup: setup, result: run, live: run.series, revision: 6, turns: run.turns, history: [run], disturbed: run.disturbed));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('LIVE'), findsOneWidget);
-    none();
-    final mem = find.byKey(const Key('fold-Memory layout'));
-    await reveal(tester, mem);
-    await tester.tap(mem);
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('Video Memory (VRAM)'), findsOneWidget);
+    expect(find.text('RESULT'), findsOneWidget);
     none();
 
     await tester.tap(find.byKey(const Key('bench-history')));
@@ -1265,50 +1200,42 @@ void _tab() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
     none();
-    final saved = find.byKey(const Key('fold-Memory layout'));
-    await reveal(tester, saved);
-    await tester.tap(saved);
-    await tester.pump(const Duration(milliseconds: 200));
-    none();
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a run saved before the turns existed opens in the history with no turns table and no turn folds', (tester) async {
+  testWidgets('a run of one test saved before several tests opens in the history as that test\'s result', (tester) async {
     final run = _result(id: 5);
-    await pump(tester, BenchmarkState(history: [run]));
+    final prompt = _result(id: 6, label: 'Prompt 25k');
+    await pump(tester, BenchmarkState(history: [run, prompt]));
     await tester.tap(find.byKey(const Key('bench-history')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('history-5')));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
     expect(find.byKey(const Key('result-reply-speed')), findsOneWidget);
-    expect(find.byType(Table), findsNothing);
-    expect(find.textContaining('The turns:'), findsNothing);
-    expect(find.textContaining('Turn 1:'), findsNothing);
-    expect(find.byKey(const Key('fold-Memory layout')), findsOneWidget, reason: 'the rest of the result is there');
+    expect(find.text('Where the time per token went'), findsOneWidget);
+    nothingRemoved(tester);
+    await tester.tap(find.byKey(const Key('history-5')));
+    await tester.tap(find.byKey(const Key('history-6')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const Key('result-reply-speed')), findsNothing);
+    expect(find.byKey(const Key('result-prompt-25k')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
-  testWidgets('the cards, scrubber, facts and folds fit a narrow window without overflow', (tester) async {
-    final turns = _timed(_turns(), const [(12, 18), (18, 24), (24, 60)]);
-    final shown = _result(turns: turns);
-    await pump(
-      tester,
-      BenchmarkState(setup: const BenchmarkSetup(), result: shown, live: shown.series, turns: turns, history: [shown]),
-      width: 700,
-    );
+  testWidgets('the result fits a narrow window without overflow', (tester) async {
+    final shown = _multi();
+    await pump(tester, BenchmarkState(result: shown, live: shown.series, turns: shown.turns, history: [shown]), width: 700);
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const Key('scrubber-overall')), findsOneWidget);
-    expect(find.byKey(const Key('card-speed')), findsOneWidget);
-    expect(find.byKey(const Key('card-gpu.0')), findsOneWidget);
+    expect(find.byKey(const Key('result-prompt-speed')), findsOneWidget);
+  });
 
-    for (final title in ['The run', 'Memory layout', 'Hardware over the run']) {
-      final fold = find.byKey(Key('fold-$title'));
-      await reveal(tester, fold);
-      await tester.tap(fold);
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(tester.takeException(), isNull, reason: title);
+  test('only temperatures, memory and swap warn near their limit', () {
+    for (final id in ['gpu.0.temp', 'cpu.temp', 'ssd.temp', 'gpu.0.vram', 'ram.used', 'ram.swap']) {
+      expect(warnsNearLimit(id), isTrue, reason: id);
     }
-    expect(tester.takeException(), isNull);
+    for (final id in ['gpu.0.load', 'gpu.0.clock', 'gpu.0.power', 'cpu.load', 'cpu.mhz', 'cpu.power', 'ssd.read', 'ssd.busy']) {
+      expect(warnsNearLimit(id), isFalse, reason: id);
+    }
   });
 }
-

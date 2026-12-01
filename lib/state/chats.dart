@@ -4,12 +4,15 @@ import 'dart:math';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
+import '../data/attachments.dart';
 import '../data/chat_store.dart';
 import '../data/models.dart';
 import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
 import '../system/chime.dart';
+import '../system/folders.dart';
 import 'benchmark.dart';
+import 'chat_lines.dart';
 import 'prefs.dart';
 import 'profiles.dart';
 import 'library.dart';
@@ -359,35 +362,54 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// reply may start or swap it.
   bool get _benchmarking => ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
 
-  /// Sends [text] in the open chat (a new chat if none is open). Switching chats does not stop the reply.
-  void send(String text, ModelFile model) {
+  /// Sends [text] (and optional [attachments]) in the open chat (a new chat if none is open). Switching chats does not
+  /// stop the reply. Attached images are saved to the disk first; true once the message is taken (false: it was not,
+  /// and nothing changed).
+  Future<bool> send(String text, ModelFile model, {List<ChatAttachment> attachments = const []}) async {
     text = text.trim();
-    if (text.isEmpty || state.replyingId != null || _benchmarking) return;
-    // An opened chat whose messages have not arrived yet (a moment) cannot take a message.
-    if (state.openId != null && state.open == null) return;
+    bool canSend() =>
+        (text.isNotEmpty || attachments.isNotEmpty) &&
+        state.replyingId == null &&
+        !_benchmarking &&
+        // (An opened chat whose messages have not arrived yet (a moment) cannot take a message.)
+        (state.openId == null || state.open != null);
+    if (!canSend()) return false;
     final now = DateTime.now();
+    final openId = state.openId;
+    if (attachments.any((a) => a.imageParts.any((p) => p.data != null))) {
+      final dir = attachmentsDirIn(ref.read(foldersProvider).chats);
+      attachments = await saveAttachmentImages(attachments, dir, openId ?? '${now.microsecondsSinceEpoch}');
+      // (Another chat opened, or a reply started, while the images were saved: the message stays where it was.)
+      if (!ref.mounted || state.openId != openId || !canSend()) return false;
+    }
     final base = state.open ??
         Chat(
           id: '${now.microsecondsSinceEpoch}',
-          title: _titleFrom(text),
+          title: _titleFrom(text.isNotEmpty ? text : attachments.first.name),
           createdAt: now,
           updatedAt: now,
           messages: const [],
           kind: state.kind,
         );
-    _post(base, text, model, isNew: state.open == null, now: now);
+    _post(base, text, model, attachments: attachments, isNew: state.open == null, now: now);
+    return true;
   }
 
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
   /// come while another chat is open). [branch]: the message is a new version of one in [base]'s place, written in
   /// that conversation, which starts as a copy of [forkFrom]'s (null: it goes on in [base]'s own conversation).
   void _post(Chat base, String text, ModelFile model,
-      {required bool isNew, DateTime? now, String? branch, String? forkFrom, int versions = 0}) {
+      {List<ChatAttachment> attachments = const [],
+      required bool isNew,
+      DateTime? now,
+      String? branch,
+      String? forkFrom,
+      int versions = 0}) {
     now ??= DateTime.now();
     final conv = branch ?? base.conversationId;
     final stored = conv == base.id ? null : conv;
     final user = ChatMessage(Role.user, text,
-        node: base.nextNode, version: versions, versions: versions + 1, conv: stored);
+        node: base.nextNode, version: versions, versions: versions + 1, conv: stored, attachments: attachments);
     final reply = ChatMessage(Role.assistant, '', node: base.nextNode + 1, conv: stored);
     final chat = base.copyWith(updatedAt: now, messages: [...base.messages, user, reply], nextNode: base.nextNode + 2);
     // (A new version of the chat's first message shares nothing with the old one: no state to copy.)
@@ -475,6 +497,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       cancelEdit();
     }
     final edit = Editing(chatId: chat.id, node: node, branch: _newBranch(chat.id));
+    ref.read(chatLinesProvider.notifier).used('branch');
     editText = message.text;
     state = state.copyWith(editing: () => edit);
     final backend = ref.read(backendProvider);
@@ -507,13 +530,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
     text = text.trim();
     final edit = state.editing;
     final chat = state.open;
-    if (edit == null || chat == null || chat.id != edit.chatId || text.isEmpty) return;
+    if (edit == null || chat == null || chat.id != edit.chatId) return;
     if (state.replyingId != null || _benchmarking) return;
     final index = chat.messages.indexWhere((m) => m.node == edit.node);
     if (index < 0) return cancelEdit();
+    final keptAttachments = chat.messages[index].attachments;
+    if (text.isEmpty && keptAttachments.isEmpty) return;
     editText = null;
     state = state.copyWith(editing: () => null);
     _post(chat.copyWith(messages: chat.messages.sublist(0, index)), text, model,
+        attachments: keptAttachments,
         isNew: false,
         branch: edit.branch,
         forkFrom: chat.conversationId,
@@ -651,8 +677,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final open = state.open;
     if (open == null || state.replyingId != null || _benchmarking) return;
     final queue = ref.read(queueProvider.notifier)..release(open.id);
-    final text = queue.take(open.id);
-    if (text != null) _post(open, text, model, isNew: false);
+    final next = queue.take(open.id);
+    if (next != null) _post(open, next.text, model, attachments: next.attachments, isNew: false);
   }
 
   /// After a reply in [chat] ended by itself: the next waiting message, unless the queue is on hold.
@@ -661,8 +687,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (ref.read(queueProvider)[chat.id]?.hold != null) return;
     final model = ref.read(catalogFilesProvider)[state.byId(chat.id)?.modelId]?.file ?? ref.read(pickedModelProvider)?.file;
     if (model == null) return queue.hold(chat.id, QueueHold.stopped);
-    final text = queue.take(chat.id);
-    if (text != null) _post(chat, text, model, isNew: false);
+    final next = queue.take(chat.id);
+    if (next != null) _post(chat, next.text, model, attachments: next.attachments, isNew: false);
   }
 
   /// Gives the chat a new title; an empty one keeps the old title. Its place in the list does not change.
@@ -692,6 +718,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     List<ChatMessage> marked(List<ChatMessage> messages) =>
         [for (var i = 0; i < messages.length; i++) messages[i].node == node ? messages[i].withBookmark(bookmark) : messages[i]];
     ref.read(chatStoreProvider).setBookmark(chat.id, node, bookmark);
+    if (bookmark) ref.read(chatLinesProvider.notifier).used('bookmark');
     // The chat being replied to keeps its own copy of the messages: marked there too.
     if (_replying?.id == chat.id) _replying = _replying!.copyWith(messages: marked(_replying!.messages));
     state = state.copyWith(open: () => chat.copyWith(messages: marked(chat.messages)));
@@ -703,6 +730,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (info == null || info.archived) return;
     final now = DateTime.now();
     ref.read(chatStoreProvider).setArchived(id, now, now);
+    ref.read(chatLinesProvider.notifier).used('archive');
     _eraseState(id);
     state = state.copyWith(
       chats: [for (final c in state.chats) c.id == id ? c.withArchived(now, now: now) : c],
@@ -723,6 +751,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Pins the chat at the bottom of the pinned ones.
   void pin(String id) {
     if (state.pinned.contains(id)) return;
+    ref.read(chatLinesProvider.notifier).used('pin');
     _setPins([...state.pinned, id]);
   }
 
@@ -916,7 +945,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // Saved empty when the user flipped while it was written: it goes again.
       ref.read(chatStoreProvider).removeMessage(chat.id, last.node!);
     }
-    if (finished) ref.read(chimeProvider).replyDone();
+    if (finished) {
+      ref.read(chimeProvider).replyDone();
+      ref.read(prefsProvider.notifier).countReply();
+      if ((stats?.modelName, stats?.contextLength) case (final model?, final length?)) {
+        ref.read(chatLinesProvider.notifier).replied(model, length, stats!);
+      }
+    }
     state = state.copyWith(
       replyingId: () => null,
       replyingPath: const [],

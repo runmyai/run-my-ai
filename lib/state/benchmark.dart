@@ -10,12 +10,14 @@ import '../benchmark/disturbance.dart';
 import '../benchmark/engine_stats.dart';
 import '../benchmark/hardware.dart';
 import '../benchmark/memory_layout.dart';
+import '../benchmark/metrics.dart' show readingsBetween;
 import '../benchmark/prompts.dart';
 import '../benchmark/series.dart';
 import '../benchmark/share.dart';
 import '../data/chat_db.dart' show ChatDb;
 import '../data/models.dart';
 import '../engine/engine_flags.dart';
+import '../engine/tuning.dart' show topReadSpeed;
 import '../engine/engine_process.dart';
 import 'about.dart';
 import 'chats.dart';
@@ -39,6 +41,7 @@ class BenchmarkState {
     this.revision = 0,
     this.replyTokens = 0,
     this.promptProgress,
+    this.promptPass,
     this.disturbed = const [],
     this.counters = EngineCounters.unknown,
     this.note,
@@ -50,6 +53,8 @@ class BenchmarkState {
     this.turns = const [],
     this.turnFirstTokenMillis,
     this.turnStartSeconds,
+    this.tests = const [],
+    this.testIndex = 0,
   });
 
   final BenchmarkPhase phase;
@@ -70,6 +75,10 @@ class BenchmarkState {
   /// tokens in all).
   final int replyTokens;
   final (int, int)? promptProgress;
+
+  /// How far the engine is in a prompt it reads layer by layer (layers finished, layers in all), from its live counters;
+  /// null when it is not reading one that way, or does not say.
+  final (int, int)? promptPass;
 
   /// Why this run is not a fair one, as far as it has shown.
   final List<String> disturbed;
@@ -99,6 +108,13 @@ class BenchmarkState {
   /// When the turn going on was sent, in seconds on [live]'s time axis; null while no turn is going on.
   final double? turnStartSeconds;
 
+  /// The tests of the running (or last) run in the order they run, and which of them is going on (from 0).
+  final List<BenchmarkTest> tests;
+  final int testIndex;
+
+  /// The test going on; null before the run's tests began.
+  BenchmarkTest? get test => phase == BenchmarkPhase.measuring && testIndex < tests.length ? tests[testIndex] : null;
+
   bool get running => phase != BenchmarkPhase.idle;
 
   BenchmarkState copyWith({
@@ -110,6 +126,7 @@ class BenchmarkState {
     int? revision,
     int? replyTokens,
     (int, int)? Function()? promptProgress,
+    (int, int)? Function()? promptPass,
     List<String>? disturbed,
     EngineCounters? counters,
     String? Function()? note,
@@ -121,6 +138,8 @@ class BenchmarkState {
     List<TurnRecord>? turns,
     int? Function()? turnFirstTokenMillis,
     double? Function()? turnStartSeconds,
+    List<BenchmarkTest>? tests,
+    int? testIndex,
   }) => BenchmarkState(
     phase: phase ?? this.phase,
     setup: setup ?? this.setup,
@@ -130,6 +149,7 @@ class BenchmarkState {
     revision: revision ?? this.revision,
     replyTokens: replyTokens ?? this.replyTokens,
     promptProgress: promptProgress != null ? promptProgress() : this.promptProgress,
+    promptPass: promptPass != null ? promptPass() : this.promptPass,
     disturbed: disturbed ?? this.disturbed,
     counters: counters ?? this.counters,
     note: note != null ? note() : this.note,
@@ -141,6 +161,8 @@ class BenchmarkState {
     turns: turns ?? this.turns,
     turnFirstTokenMillis: turnFirstTokenMillis != null ? turnFirstTokenMillis() : this.turnFirstTokenMillis,
     turnStartSeconds: turnStartSeconds != null ? turnStartSeconds() : this.turnStartSeconds,
+    tests: tests ?? this.tests,
+    testIndex: testIndex ?? this.testIndex,
   );
 }
 
@@ -163,7 +185,9 @@ final runVersionsProvider = Provider<Future<({String? engine, String? app})> Fun
 class BenchmarkNotifier extends Notifier<BenchmarkState> {
   StreamSubscription<ReplyEvent>? _reply;
   Completer<String>? _replied;
-  var _stopped = false;
+  /// The run going on. Stop moves it on, so nothing a stopped run does afterwards reaches the page, or the engine of a
+  /// run started after it.
+  var _run = 0;
   EngineControl? _control;
 
   @override
@@ -194,8 +218,9 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
 
   /// What would stop the run from starting with the present setup at [contextLength]; null when it can start.
   String? problem({required int contextLength}) {
-    final test = state.setup.test;
-    return test.fits(contextLength) ? null : '${test.label} needs a longer context length.';
+    final setup = state.setup;
+    if (setup.tests.isEmpty) return 'Choose a test.';
+    return setup.runnable(contextLength).isEmpty ? 'The chosen tests need a longer context length.' : null;
   }
 
   /// Deletes [run] from the history.
@@ -209,10 +234,9 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
     );
   }
 
-  /// The measured message of the setup's test, and its length in tokens as the engine counts them (null for the short
-  /// one of the reply-speed test).
-  Future<({String text, int? tokens})> _prompt(EngineInsight? insight) async {
-    final test = state.setup.test;
+  /// The measured message of [test], and its length in tokens as the engine counts them (null for the short one of the
+  /// reply-speed test).
+  Future<({String text, int? tokens})> _prompt(BenchmarkTest test, EngineInsight? insight) async {
     final tokens = test.promptTokens;
     if (tokens == null) return (text: replySpeedRequest, tokens: null);
     final corpus = await ref.read(promptCorpusProvider(test.story!).future);
@@ -224,10 +248,13 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
   static String _recorded(String text) =>
       text.length <= 20000 ? text : '${text.substring(0, 2000)}\n[… ${text.length} characters in all]';
 
-  /// Runs the benchmark with [file] at [contextLength], with the model's automatic preset.
+  /// Runs the benchmark with [file] at [contextLength], with the model's automatic preset: the warm-ups once, then each
+  /// chosen test that fits, each from the conversation as it was right after the warm-ups.
   Future<void> start(ModelFile file, String modelName, int contextLength, {ModelThinking? thinking}) async {
     final backend = ref.read(backendProvider);
-    if (state.running ||
+    final tests = state.setup.runnable(contextLength);
+    if (tests.isEmpty ||
+        state.running ||
         backend is! EngineControl ||
         ref.read(chatsProvider).replyingId != null ||
         ref.read(serveProvider).busy) {
@@ -241,7 +268,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
     var run = profiles.runWith(file, autoProfileId, contextLength);
     final profileName = profiles.auto(file).name;
 
-    _stopped = false;
+    final myRun = ++_run;
+    bool stopped() => myRun != _run;
     final series = RunSeries();
     state = state.copyWith(
       phase: BenchmarkPhase.loading,
@@ -250,6 +278,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       revision: 0,
       replyTokens: 0,
       promptProgress: () => null,
+      promptPass: () => null,
       disturbed: const [],
       counters: EngineCounters.unknown,
       note: () => null,
@@ -259,6 +288,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       profileId: () => autoProfileId,
       turns: const [],
       turnStartSeconds: () => null,
+      tests: tests,
+      testIndex: 0,
     );
     final monitor = ref.read(hardwareMonitorProvider)();
     StreamSubscription<SystemSample>? watching;
@@ -273,10 +304,9 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       if (insight != null &&
           !EngineFlags.parse(run.flags).arguments.any((a) => a == timingFlag) &&
           await insight.acceptsFlag(timingFlag)) {
-        run = run.withFlags('${run.flags} $timingFlag 1');
         added.add('$timingFlag 1');
       }
-      run = run.forBenchmark();
+      run = run.forBenchmark(added: added.join(' '));
 
       // The readings need a moment to arrive, and the CPU's load is the difference between two readings.
       await monitor.start();
@@ -296,12 +326,19 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       double? liveTokens, livePrompt, firstToken;
       var replyTokens = 0;
       var tickCount = 0;
+      final storage = ref.read(storageProvider);
+      final highestPower = storage.readPowerLimits();
+      // The drive's top read speed, as the autotuner measured it for this model: the read speed's limit.
+      final ssdTop = backend is TuneControl ? topReadSpeed((backend as TuneControl).savedTune(file)) : null;
       watching = monitor.samples.listen((s) {
-        if (!ref.mounted) return;
+        if (!ref.mounted || stopped()) return;
         final stale = runClock.elapsed - engineSeen > const Duration(seconds: 4);
+        final values = {...s.values};
+        if (addHighestPowerLimits(values, monitor.info.gpus, highestPower)) storage.writePowerLimits(highestPower);
         series.add(now(), {
-          ...s.values,
+          ...values,
           if (!stale) ...engineValues,
+          'ssd.readTop': ssdTop,
           'speed.tokens': liveTokens,
           'speed.prompt': livePrompt,
           'speed.ttft': firstToken,
@@ -315,13 +352,12 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
 
       // The engine's counters, once a second, from when it answers.
       final tracker = EngineStatsTracker();
-      EngineSnapshot? atReplyStart;
       var missing = 0;
       var asking = false;
       Future<EngineSnapshot?> poll() async {
         final json = await insight?.liveStats();
         final snapshot = json == null ? null : EngineSnapshot.parse(json);
-        if (!ref.mounted) return snapshot;
+        if (!ref.mounted || stopped()) return snapshot;
         if (snapshot == null) {
           if (++missing >= 3 && state.counters != EngineCounters.available) {
             polling?.cancel();
@@ -332,14 +368,16 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         missing = 0;
         engineValues = tracker.add(snapshot);
         engineSeen = runClock.elapsed;
-        if (state.counters != EngineCounters.available) state = state.copyWith(counters: EngineCounters.available);
+        state = state.copyWith(counters: EngineCounters.available, promptPass: () => snapshot.promptPass);
         return snapshot;
       }
 
+      // (Stopped during the checks before it: no model is loaded.)
+      if (stopped()) return;
       final loadClock = Stopwatch()..start();
       await control.startEngine(file, run);
       final loadMillis = loadClock.elapsedMilliseconds;
-      if (_stopped) return;
+      if (stopped()) return;
       if (insight != null) {
         polling = Timer.periodic(const Duration(seconds: 1), (_) async {
           if (asking) return;
@@ -359,7 +397,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         ModelThinking.optional => ref.read(prefsProvider).thinking,
       };
       final history = <ChatMessage>[];
-      Future<String> say(String text, {required bool warmup, void Function(ReplyEvent)? onEvent}) {
+      Future<String> say(String text, {required bool warmup, required int maxTokens, void Function(ReplyEvent)? onEvent}) {
         history.add(ChatMessage(Role.user, text));
         final replied = Completer<String>();
         _replied = replied;
@@ -382,7 +420,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               messages: [...history],
               run: run,
               thinking: thinkingOn ?? false,
-              maxTokens: setup.replyLength,
+              maxTokens: maxTokens,
             )
             .listen(
               (event) {
@@ -430,7 +468,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
           liveTokens = null;
           livePrompt = null;
           // The turn's record: the engine's own figures for it first, the app's times as the fallback.
-          if (!_stopped) {
+          if (!stopped()) {
             double n(String key) => (turnTimings[key] as num?)?.toDouble() ?? 0;
             final promptMillis = n('prompt_ms');
             final record = TurnRecord(
@@ -451,92 +489,123 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               startSeconds: startSeconds,
               endSeconds: endSeconds,
             );
-            state = state.copyWith(turns: [...state.turns, record], turnStartSeconds: () => null);
+            state = state.copyWith(turns: [...state.turns, record], turnStartSeconds: () => null, promptPass: () => null);
           }
           return reply;
         });
       }
 
+      // (The warm-ups' replies may be as long as the first test's, as they were when a run took one test.)
       if (setup.warmups.isNotEmpty) series.beginPhase(PhaseBand.warmUp, now());
-      for (var i = 0; i < setup.warmups.length && !_stopped; i++) {
+      for (var i = 0; i < setup.warmups.length && !stopped(); i++) {
         state = state.copyWith(phase: BenchmarkPhase.warmingUp, warmup: i, promptProgress: () => null);
-        await say(setup.warmups[i], warmup: true);
+        await say(setup.warmups[i], warmup: true, maxTokens: tests.first.replyCap);
       }
-      if (_stopped) return;
+      if (stopped()) return;
 
-      state = state.copyWith(phase: BenchmarkPhase.measuring, promptProgress: () => null);
-      final prompt = await _prompt(insight);
-      if (_stopped) return;
-      final clock = Stopwatch()..start();
-      series.beginPhase(PhaseBand.prompt, now());
-      final reply = await say(
-        prompt.text,
-        warmup: false,
-        onEvent: (event) {
-          switch (event) {
-            case ReplyText() || ReplyThinking():
-              // (The prompt's speed keeps its last value through the reply, the way the TTFT does, so the graphs and
-              // the number keep showing it.)
-              if (firstToken == null) {
-                firstToken = clock.elapsedMicroseconds / 1e6;
-                series.beginPhase(PhaseBand.reply, now());
-                if (insight != null) unawaited(poll().then((s) => atReplyStart ??= s));
-              }
-              replyTokens++;
-            default:
-              break;
-          }
-        },
-      );
-      if (_stopped) return;
-      final turn = state.turns.isEmpty ? null : state.turns.last;
+      // Each test starts from the conversation as it was right after the warm-ups: the engine reuses what it has of
+      // that start by itself.
+      final afterWarmups = [...history];
+      final done = <TestResult>[];
+      EngineSnapshot? end;
+      for (var i = 0; i < tests.length; i++) {
+        final test = tests[i];
+        history
+          ..clear()
+          ..addAll(afterWarmups);
+        replyTokens = 0;
+        firstToken = null;
+        EngineSnapshot? atReplyStart;
+        state = state.copyWith(phase: BenchmarkPhase.measuring, testIndex: i, replyTokens: 0, promptProgress: () => null, promptPass: () => null);
+        final prompt = await _prompt(test, insight);
+        if (stopped()) return;
+        final clock = Stopwatch()..start();
+        series.beginPhase(PhaseBand.prompt, now());
+        final reply = await say(
+          prompt.text,
+          warmup: false,
+          maxTokens: test.replyCap,
+          onEvent: (event) {
+            switch (event) {
+              case ReplyText() || ReplyThinking():
+                // (The prompt's speed keeps its last value through the reply, the way the TTFT does, so the graphs and
+                // the number keep showing it.)
+                if (firstToken == null) {
+                  firstToken = clock.elapsedMicroseconds / 1e6;
+                  series.beginPhase(PhaseBand.reply, now());
+                  if (insight != null) unawaited(poll().then((s) => atReplyStart ??= s));
+                }
+                replyTokens++;
+              default:
+                break;
+            }
+          },
+        );
+        if (stopped()) return;
+        final turn = state.turns.last;
+        end = insight == null ? null : await poll();
+        final moeStream = turn.engineStats;
+        // (The request's own figures first; the counters' difference for an engine that only gives those.)
+        var parts = timeParts(moeStream);
+        if (parts.isEmpty && atReplyStart != null && end != null) parts = timePartsBetween(atReplyStart!, end);
+        var layers = layersOf(moeStream);
+        if (layers.isEmpty && atReplyStart != null && end != null) layers = layersBetween(atReplyStart!, end);
+        done.add(
+          TestResult(
+            testId: test.id,
+            label: test.label,
+            turn: turn,
+            promptText: _recorded(prompt.text),
+            replyText: reply.length > 4000 ? reply.substring(0, 4000) : reply,
+            timeParts: parts,
+            layers: layers,
+            readings: turn.startSeconds == null ? const {} : readingsBetween(series, turn.startSeconds!, turn.endSeconds ?? now()),
+          ),
+        );
+      }
       series.endPhases(now());
-      final measured = clock.elapsedMilliseconds;
       polling?.cancel();
       polling = null;
-      final end = insight == null ? null : await poll();
       await watching.cancel();
       watching = null;
 
-      final moeStream = turn?.engineStats ?? const {};
-      // (The request's own figures first; the counters' difference for an engine that only gives those.)
-      var parts = timeParts(moeStream);
-      if (parts.isEmpty && atReplyStart != null && end != null) parts = timePartsBetween(atReplyStart!, end);
-      var layers = layersOf(moeStream);
-      if (layers.isEmpty && atReplyStart != null && end != null) layers = layersBetween(atReplyStart!, end);
+      // The headline fields carry the main test: the reply speed when it ran, else the first prompt.
+      final main = done.firstWhere((t) => t.isReplySpeed, orElse: () => done.first);
+      final turn = main.turn;
       final result = BenchmarkResult(
         at: DateTime.now(),
         modelName: modelName,
         contextLength: run.contextLength,
         profileName: profileName,
-        flags: run.flags,
+        flags: [run.flags, ...added].join(' '),
         memoryCapGiB: run.memoryCapGiB,
         vramHeadroom: {
           if (backend is TuneControl)
             for (final c in (backend as TuneControl).cards) c.key: run.vramHeadroom.of(c.key),
         },
-        promptLabel: setup.test.label,
-        replyLength: setup.replyLength,
+        promptLabel: [for (final t in tests) t.label].join(' + '),
+        replyLength: main.test.replyCap,
         warmups: setup.warmups,
         loadMillis: loadMillis,
-        firstTokenMillis: turn?.firstTokenMillis ?? 0,
-        promptTokens: turn?.promptTokens ?? 0,
-        promptMillis: turn?.promptMillis ?? 0,
-        replyTokens: turn?.replyTokens ?? 0,
-        replyMillis: turn?.replyMillis ?? 0,
-        tokenGaps: turn?.tokenGaps ?? const [],
-        engineStats: moeStream,
+        firstTokenMillis: turn.firstTokenMillis,
+        promptTokens: turn.promptTokens,
+        promptMillis: turn.promptMillis,
+        replyTokens: turn.replyTokens,
+        replyMillis: turn.replyMillis,
+        tokenGaps: turn.tokenGaps,
+        engineStats: turn.engineStats,
         log: control.logLines.length > 200 ? control.logLines.sublist(control.logLines.length - 200) : control.logLines,
         disturbed: disturbances(series, before: before),
-        promptText: _recorded(prompt.text),
+        promptText: main.promptText,
         thinking: thinkingOn,
-        replyText: reply.length > 4000 ? reply.substring(0, 4000) : reply,
-        stopReason: turn?.stopReason,
-        tokenMillis: turn?.tokenMillis ?? const [],
-        totalMillis: measured,
-        timeParts: parts,
-        layers: layers,
+        replyText: main.replyText,
+        stopReason: turn.stopReason,
+        tokenMillis: turn.tokenMillis,
+        totalMillis: turn.totalMillis,
+        timeParts: main.timeParts,
+        layers: main.layers,
         turns: state.turns,
+        tests: done,
         series: series.shrunk(200),
         memory: MemoryLayout.read(
           control.logLines,
@@ -567,39 +636,56 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       // Shared in the background when the user allows it; it never holds up the page.
       unawaited(ref.read(benchmarkSharerProvider).share(saved, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
     } on EngineFailure catch (failure) {
-      state = state.copyWith(error: () => failure.message);
+      if (!stopped()) state = state.copyWith(error: () => failure.message);
     } on Exception catch (e) {
-      state = state.copyWith(error: () => 'The run could not be finished: $e');
+      if (!stopped()) state = state.copyWith(error: () => 'The run could not be finished: $e');
     } finally {
       polling?.cancel();
       await watching?.cancel();
       await monitor.stop();
-      // A run's conversation is not kept, and the engine is not left running behind it.
+      // The engine is not left running behind a run, and the run's conversation is not kept. The engine stops first:
+      // it answers a request to delete the conversation only once the prompt it reads is done (minutes on a long
+      // prompt), and with no engine running the app deletes the files itself. (A stopped run: Stop has stopped the
+      // engine and reset the page already, and a run started since may own both.)
+      if (!stopped()) await control.stopEngine();
       if (chatId != null) await control.eraseChatState(chatId);
-      await control.stopEngine();
-      _reply = null;
-      _replied = null;
-      if (ref.mounted) {
+      if (!stopped()) {
+        _reply = null;
+        _replied = null;
+      }
+      if (ref.mounted && !stopped()) {
         state = state.copyWith(
           phase: BenchmarkPhase.idle,
           modelId: () => null,
           profileId: () => null,
           promptProgress: () => null,
+          promptPass: () => null,
           turnStartSeconds: () => null,
-          note: _stopped ? () => 'Stopped. Nothing was saved.' : null,
         );
       }
     }
   }
 
-  /// Stops the run; nothing of it is kept.
+  /// Stops the run; nothing of it is kept. The page is back at once; the engine ends and the run tidies up in the
+  /// background.
   void stop() {
-    _stopped = true;
+    if (!state.running) return;
+    _run++;
     final replied = _replied;
     unawaited(_reply?.cancel());
+    _reply = null;
+    _replied = null;
     if (replied != null && !replied.isCompleted) replied.complete('');
-    // (Still loading: the engine is told to stop, and the load ends.)
-    if (state.phase == BenchmarkPhase.loading) unawaited(_control?.stopEngine());
+    unawaited(_control?.stopEngine());
+    state = state.copyWith(
+      phase: BenchmarkPhase.idle,
+      modelId: () => null,
+      profileId: () => null,
+      promptProgress: () => null,
+      promptPass: () => null,
+      turnStartSeconds: () => null,
+      note: () => 'Stopped. Nothing was saved.',
+    );
   }
 }
 

@@ -1,3 +1,4 @@
+import 'attachments.dart';
 import 'reply_stats.dart';
 
 /// A model in the Store, with the files (quantizations) it can be downloaded as.
@@ -6,21 +7,43 @@ class CatalogModel {
     required this.id,
     required this.name,
     required this.lab,
-    required this.description,
     required this.parameters,
     required this.activeParameters,
+    required this.madeBy,
+    required this.country,
+    required this.released,
+    required this.type,
+    required this.input,
+    required this.output,
+    required this.maxContext,
     required this.files,
     this.thinking = ModelThinking.none,
+    this.visionFile,
   });
 
   final String id;
   final String name;
   final String lab;
-  final String description;
   final String parameters;
   final String activeParameters;
+
+  /// The details shown under the card: who made it, where, when, what it is for, what it reads and writes, and its
+  /// longest context. Written as the Store shows them.
+  final String madeBy;
+  final String country;
+  final String released;
+  final String type;
+  final String input;
+  final String output;
+  final String maxContext;
   final List<ModelFile> files;
   final ModelThinking thinking;
+
+  /// The file that lets the model see images (its vision projector), looked for by this name next to the model's files;
+  /// null for a model that reads text only.
+  final String? visionFile;
+
+  bool get supportsVision => visionFile != null;
 }
 
 /// Whether a model thinks before it answers: never, always, or as the user chooses.
@@ -34,6 +57,7 @@ class ModelFile {
     required this.sizeBytes,
     this.repo,
     this.parts = const [],
+    this.extraParts = const [],
   });
 
   final String id;
@@ -47,6 +71,13 @@ class ModelFile {
   /// The files it is made of in [repo], used together from one folder: the weights first (the file the engine loads),
   /// then its data files.
   final List<String> parts;
+
+  /// Files downloaded with [parts] into the same folder but not needed to run the model (Qwen's vision file: a model
+  /// downloaded before it existed still counts as downloaded).
+  final List<String> extraParts;
+
+  /// Every file a download fetches and a delete removes.
+  List<String> get allParts => [...parts, ...extraParts];
 }
 
 enum Role { user, assistant }
@@ -64,10 +95,14 @@ class ChatMessage {
     this.versions = 1,
     this.conv,
     this.stats,
+    this.attachments = const [],
   });
 
   final Role role;
   final String text;
+
+  /// Images or files sent with this message (empty for plain text messages).
+  final List<ChatAttachment> attachments;
 
   /// The user marked it as a bookmark of the chat (a place to jump back to).
   final bool bookmark;
@@ -100,21 +135,28 @@ class ChatMessage {
   /// engine's numbers.
   final ReplyStats? stats;
 
-  ChatMessage copyWith(
-          {String? text, bool? bookmark, String? thinking, int? thinkingMillis, bool? stopped, ReplyStats? stats}) =>
-      ChatMessage(
-        role,
-        text ?? this.text,
-        bookmark: bookmark ?? this.bookmark,
-        thinking: thinking ?? this.thinking,
-        thinkingMillis: thinkingMillis ?? this.thinkingMillis,
-        stopped: stopped ?? this.stopped,
-        node: node,
-        version: version,
-        versions: versions,
-        conv: conv,
-        stats: stats ?? this.stats,
-      );
+  ChatMessage copyWith({
+    String? text,
+    bool? bookmark,
+    String? thinking,
+    int? thinkingMillis,
+    bool? stopped,
+    ReplyStats? stats,
+    List<ChatAttachment>? attachments,
+  }) => ChatMessage(
+    role,
+    text ?? this.text,
+    bookmark: bookmark ?? this.bookmark,
+    thinking: thinking ?? this.thinking,
+    thinkingMillis: thinkingMillis ?? this.thinkingMillis,
+    stopped: stopped ?? this.stopped,
+    node: node,
+    version: version,
+    versions: versions,
+    conv: conv,
+    stats: stats ?? this.stats,
+    attachments: attachments ?? this.attachments,
+  );
 
   ChatMessage withBookmark(bool bookmark) => copyWith(bookmark: bookmark);
 
@@ -122,10 +164,20 @@ class ChatMessage {
   ChatMessage asStopped({int? thinkingMillis}) =>
       copyWith(stopped: true, thinkingMillis: this.thinkingMillis ?? (thinking.isEmpty ? null : thinkingMillis));
 
-  Map<String, Object?> toJson() => {'role': role.name, 'text': text};
+  Map<String, Object?> toJson() => {
+    'role': role.name,
+    'text': text,
+    if (attachments.isNotEmpty) 'attachments': [for (final a in attachments) a.toJson()],
+  };
 
-  factory ChatMessage.fromJson(Map<String, Object?> json) =>
-      ChatMessage(Role.values.byName(json['role']! as String), json['text']! as String);
+  factory ChatMessage.fromJson(Map<String, Object?> json) => ChatMessage(
+    Role.values.byName(json['role']! as String),
+    json['text']! as String,
+    attachments: [
+      for (final raw in json['attachments'] as List? ?? const [])
+        if (raw is Map) ChatAttachment.fromJson(raw.cast<String, Object?>()),
+    ],
+  );
 }
 
 /// The part of the app a chat belongs to: each has its own chats.

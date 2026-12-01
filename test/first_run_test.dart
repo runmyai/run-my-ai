@@ -1,7 +1,9 @@
 // The first-start screens: the welcome screen (shown once, with the benchmark sharing choice), the Settings switch for
-// the same choice, the chat window without a model (Send off), the bubble at the Store (shown once), and the chat's
-// texts before the very first message.
+// the same choice, the chat window without a model (Send off), the bubble at the Store (shown once), the chat's
+// texts before the very first message, the lines under the message box, the top bar's feedback button, the one-time
+// star card and the Community page.
 // Run: flutter test test/first_run_test.dart
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -13,7 +15,9 @@ import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/reply_stats.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/state/chat_lines.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/first_run.dart';
 import 'package:runmyai/state/prefs.dart';
@@ -23,8 +27,12 @@ import 'package:runmyai/state/today.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
+import 'package:runmyai/ui/chat_lines.dart';
+import 'package:runmyai/ui/community_links.dart';
+import 'package:runmyai/ui/look.dart';
 import 'package:runmyai/ui/settings/privacy_section.dart';
 import 'package:runmyai/ui/shell.dart';
+import 'package:runmyai/ui/thinking_toggle.dart';
 import 'package:runmyai/ui/sidebar.dart';
 import 'package:runmyai/ui/welcome.dart';
 
@@ -44,8 +52,14 @@ class _Backend extends DummyBackend {
     required EngineRun run,
     bool thinking = false,
     int? maxTokens,
-  }) => Stream.value(const ReplyText('ok'));
+  }) => held?.stream ?? Stream.value(const ReplyText('ok'));
 }
+
+/// While set, a reply is written until the test closes it.
+StreamController<ReplyEvent>? held;
+
+/// The links opened (no browser in a test).
+final opened = <String>[];
 
 /// The app's folders in the test's folder.
 class _Folders extends FoldersNotifier {
@@ -59,6 +73,8 @@ class _Folders extends FoldersNotifier {
 void main() {
   late Directory dir;
   setUp(() {
+    held = null;
+    opened.clear();
     dir = Directory.systemTemp.createTempSync('runmyai-firstrun-');
     // The window plugin is not there in a test: the window is never maximized.
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -75,13 +91,15 @@ void main() {
     Map<String, Object?> seen = const {},
     bool downloaded = true,
     Brightness brightness = Brightness.light,
+    bool starForced = false,
+    String model = 'dummy/test',
   }) async {
     tester.view.physicalSize = const Size(1600, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final storage = Storage(dir);
     storage.writeFirstRun(seen);
-    if (downloaded) storage.writeLibrary(const LibraryData(downloaded: {'dummy/test'}, picked: 'dummy/test'));
+    if (downloaded) storage.writeLibrary(LibraryData(downloaded: {model}, picked: model));
     final store = (await tester.runAsync(() => ChatStore.open(dir)))!;
     addTearDown(() => tester.runAsync(store.close));
     final container = ProviderContainer(
@@ -90,6 +108,11 @@ void main() {
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(_Backend()),
         todayProvider.overrideWith(_Today.new),
+        starCardForcedProvider.overrideWithValue(starForced),
+        linkOpenerProvider.overrideWithValue((url) async {
+          opened.add(url);
+          return true;
+        }),
       ],
     );
     addTearDown(container.dispose);
@@ -139,6 +162,20 @@ void main() {
     });
   }
 
+  testWidgets('the sharing choice is a small, quiet line under Get started', (tester) async {
+    await open(tester);
+    final context = tester.element(find.byKey(welcome));
+    final label = tester.widget<Text>(find.text(shareBenchmarksLabel));
+    expect((label.style!.fontSize, label.style!.color), (12, context.colors.textMuted));
+    expect(find.text(shareBenchmarksNote), findsOneWidget, reason: 'its note still readable under it');
+    expect(tester.getSize(find.byType(Checkbox)).width, lessThanOrEqualTo(16), reason: 'a small box');
+    expect(
+      tester.getTopLeft(find.byKey(const Key('welcome-share'))).dy,
+      greaterThan(tester.getBottomLeft(find.byKey(const Key('welcome-start'))).dy),
+      reason: 'low on the screen, under the main button',
+    );
+  });
+
   testWidgets('unticking the box on the welcome screen is saved, and Settings shows and changes the same choice', (
     tester,
   ) async {
@@ -161,7 +198,7 @@ void main() {
       ),
     );
     expect(find.text(shareBenchmarksLabel), findsOneWidget);
-    expect(find.text('Anonymous, never your chats. You can turn this off anytime in Settings.'), findsOneWidget);
+    expect(find.byTooltip(shareBenchmarksNote), findsOneWidget, reason: 'its line is a tooltip in Settings');
     expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
     await tester.tap(find.byKey(const Key('share-check')));
     await tester.pump();
@@ -174,6 +211,16 @@ void main() {
     expect(find.text('Download a model from the Store to start'), findsNWidgets(2), reason: 'the page and the box');
     expect(find.text('Start a new chat'), findsNothing);
     expect(tester.widget<AppIconButton>(find.byKey(const Key('send'))).onTap, isNull);
+  });
+
+  testWidgets('the attach button sits outside the message box, on its left, level with Send', (tester) async {
+    await open(tester, model: 'flint-40b/UD-Q4_K_XL');
+    final attach = tester.getRect(find.byKey(const Key('attach')));
+    final box = tester.getRect(find.ancestor(of: find.byType(TextField), matching: find.byType(LookBox)).first);
+    expect(attach.right, lessThanOrEqualTo(box.left), reason: 'left of the box, not inside it');
+    expect(attach.center.dy, tester.getRect(find.byKey(const Key('send'))).center.dy);
+    expect(find.byType(ThinkingToggle), findsOneWidget);
+    expect(tester.getRect(find.byType(ThinkingToggle)).left, box.left, reason: 'the thinking switch stays above the box');
   });
 
   testWidgets('the bubble at the Store shows after the welcome screen and goes for good when closed', (tester) async {
@@ -201,6 +248,288 @@ void main() {
     tester.takeException();
     expect(find.text('Download models here'), findsNothing);
     expect(Storage(dir).readFirstRun()['storeHintClosed'], isTrue);
+  });
+
+  testWidgets('the feedback button in the top bar, next to the bell, opens the feedback form', (tester) async {
+    await open(tester, seen: sent);
+    final button = find.byKey(const Key('feedback-open'));
+    expect(button, findsOneWidget);
+    expect(find.byTooltip('Send feedback'), findsOneWidget);
+    expect(tester.getCenter(button).dy, tester.getCenter(find.byKey(const Key('bell'))).dy, reason: 'in the same row');
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('feedback-title')), findsOneWidget);
+    expect(find.byKey(const Key('feedback-message')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('feedback-close')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('feedback-title')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('one line under the message box: at the start and every 10 minutes the next of the round; a line with a link opens it from anywhere on it; a click hides it', (
+    tester,
+  ) async {
+    // (A user of some days, so the asks may show; line 1 shown last; the round's next lines known.)
+    Storage(dir).writeChatLines({
+      'firstUse': DateTime.now().subtract(const Duration(days: 3)).toIso8601String(),
+      'at': 1,
+      'round': [2, 3, 6],
+    });
+    final container = await open(tester, seen: sent);
+    final strip = find.byType(ChatLineStrip);
+    expect(tester.getSize(strip).height, ChatLineStrip.height);
+    expect(find.descendant(of: strip, matching: find.byKey(const Key('chat-line-2'))), findsOneWidget,
+        reason: 'the next of the round, not the line shown last');
+    expect(tester.getRect(strip).top, greaterThanOrEqualTo(tester.getRect(find.byKey(const Key('send'))).bottom));
+
+    // Its plain words open the Discord too, and the line goes for 3 days: the next one takes its place.
+    await tester.tapOnText(find.textRange.ofSubstring('Join us on'));
+    await tester.pumpAndSettle();
+    expect(opened, [discordUrl]);
+    expect(find.byKey(const Key('chat-line-2')), findsNothing);
+    expect(find.byKey(const Key('chat-line-3')), findsOneWidget);
+    expect((Storage(dir).readChatLines()['clicks']! as Map)['2'], hasLength(1));
+
+    // Any of its words open the feedback box.
+    await tester.tapOnText(find.textRange.ofSubstring('Have an idea'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('feedback-title')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('feedback-close')));
+    await tester.pumpAndSettle();
+
+    // Ten minutes on, the next line rolls in.
+    await tester.pump(lineEvery);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat-line-3')), findsNothing);
+    expect(find.byKey(const Key('chat-line-6')), findsOneWidget);
+    expect(tester.getSize(strip).height, ChatLineStrip.height, reason: 'no jump');
+
+    // Replies slower than usual bring the line about tuning at once.
+    final lines = container.read(chatLinesProvider.notifier);
+    for (final speed in const <double>[40, 40, 40, 40, 40, 20, 20, 20]) {
+      lines.replied('M', 4096, ReplyStats(wordsPerSecond: speed, replyTokens: 100));
+    }
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat-line-1')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('chat-line-tap-1')));
+    expect(container.read(sectionProvider), Section.store);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('opened with 10 chats or more, the search line comes in at once, and only once', (tester) async {
+    Storage(dir).writeChatLines({'firstUse': DateTime.now().toIso8601String(), 'at': 7});
+    // The chats of an earlier session.
+    await tester.runAsync(() async {
+      final earlier = await ChatStore.open(dir);
+      for (var i = 0; i < searchAfterChats; i++) {
+        earlier.createChat(ChatInfo(id: 'c$i', title: 'chat $i', createdAt: DateTime(2026), updatedAt: DateTime(2026)));
+      }
+      await earlier.flush();
+      await earlier.close();
+    });
+    final container = await open(tester, seen: sent);
+    await tester.pumpAndSettle();
+    expect(container.read(chatsProvider).chats, hasLength(searchAfterChats));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('chat-line-15')), findsOneWidget);
+    expect(Storage(dir).readChatLines()['moments'], ['search']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the Community row above Store opens the page: three cards and the six accounts; no icon row', (
+    tester,
+  ) async {
+    final container = await open(tester, seen: sent);
+    for (final name in ['star', 'discord', 'youtube', 'x', 'linkedin', 'huggingface', 'sponsor']) {
+      expect(find.byKey(Key('community-icon-$name')), findsNothing, reason: name);
+    }
+    final row = find.byKey(const Key('community'));
+    expect(tester.getTopLeft(row).dy, lessThan(tester.getTopLeft(find.byKey(const Key('store'))).dy));
+    await tester.tap(row);
+    await tester.pump();
+    expect(container.read(sectionProvider), Section.community);
+    expect(find.text("Run My AI is free and open source. Here's how to follow along and help."), findsOneWidget);
+    final boxes = [
+      for (final id in ['star', 'discord', 'sponsor']) find.byKey(Key('community-card-$id-box')),
+    ];
+    for (final box in boxes) {
+      expect(box, findsOneWidget);
+    }
+    expect(tester.getSize(boxes[0]), tester.getSize(boxes[1]), reason: 'equal size');
+    expect(tester.getSize(boxes[1]), tester.getSize(boxes[2]));
+    expect(tester.getTopLeft(boxes[0]).dy, tester.getTopLeft(boxes[2]).dy, reason: 'side by side');
+    for (final (title, button, url) in [
+      ('Star us on GitHub', 'star', starUsUrl),
+      ('Join the Discord', 'discord', discordUrl),
+      ('Sponsor', 'sponsor', sponsorUrl),
+    ]) {
+      expect(find.text(title), findsWidgets);
+      await tester.tap(find.byKey(Key('community-card-$button')));
+      expect(opened.last, url);
+    }
+    expect(find.text('Follow us'), findsOneWidget);
+    for (final (name, url) in communityLinks) {
+      await tester.tap(find.byKey(Key('follow-$name')));
+      expect(opened.last, url, reason: name);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the Community page stacks its cards on a narrow window', (tester) async {
+    final container = await open(tester, seen: sent);
+    tester.view.physicalSize = const Size(900, 900);
+    container.read(sectionProvider.notifier).select(Section.community);
+    await tester.pump();
+    final star = find.byKey(const Key('community-card-star-box')),
+        sponsor = find.byKey(const Key('community-card-sponsor-box'));
+    expect(tester.getTopLeft(sponsor).dy, greaterThan(tester.getBottomLeft(star).dy));
+    expect(tester.getSize(star).width, tester.getSize(sponsor).width);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a settings file from an older version with the line under the message box still reads', (tester) async {
+    File('${dir.path}/settings.json').writeAsStringSync('{"bell": false, "communityStep": 1}');
+    expect(Storage(dir).readPrefs().bell, isFalse);
+    final container = await open(tester, seen: sent);
+    expect(container.read(prefsProvider).bell, isFalse);
+    expect(find.byKey(const Key('line-star')), findsNothing);
+    expect(find.byKey(const Key('line-discord')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  group('the star card', () {
+    const seen = {'welcomeShown': true, 'storeHintClosed': true, 'firstMessageSent': true};
+    final card = find.byKey(const Key('star-card'));
+
+    Future<void> send(WidgetTester tester, String text) async {
+      await tester.enterText(find.byType(TextField), text);
+      await tester.tap(find.byKey(const Key('send')));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    // (The app ends here: the pending timers go with the widgets.)
+    Future<void> end(WidgetTester tester) => tester.pumpWidget(const SizedBox());
+
+    testWidgets('while a reply comes in, the sidebar list and the message box are not built again for each piece', (
+      tester,
+    ) async {
+      final container = await open(tester, seen: seen);
+      held = StreamController<ReplyEvent>();
+      await send(tester, 'one');
+      expect(find.byKey(const Key('stop')), findsOneWidget, reason: 'the box shows the reply is being written');
+      final builds = <String, int>{};
+      debugOnRebuildDirtyWidget = (element, _) {
+        final name = element.widget.runtimeType.toString();
+        builds[name] = (builds[name] ?? 0) + 1;
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = null);
+      for (var i = 0; i < 20; i++) {
+        held!.add(ReplyText('word$i '));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(container.read(chatsProvider).open!.messages.last.text, contains('word19'), reason: 'the reply itself grows');
+      expect(builds['LiveReply'] ?? 0, greaterThan(0), reason: 'and is drawn as it grows');
+      expect(builds['ChatList'] ?? 0, 0);
+      expect(builds['_MessageBox'] ?? 0, 0);
+      debugOnRebuildDirtyWidget = null;
+      await held!.close();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(const Key('send')), findsOneWidget, reason: 'the box follows the end of the reply');
+      await end(tester);
+    });
+
+    testWidgets('the live reply speed is off by default; switching it on is kept', (tester) async {
+      expect(Storage(dir).readPrefs().showSpeed, isFalse);
+      final container = await open(tester, seen: seen);
+      expect(container.read(prefsProvider).showSpeed, isFalse);
+      container.read(prefsProvider.notifier).setShowSpeed(true);
+      expect(Storage(dir).readPrefs().showSpeed, isTrue);
+      await end(tester);
+    });
+
+    testWidgets('it shows after the third finished reply, not before and not while a reply is written', (tester) async {
+      await open(tester, seen: seen);
+      await send(tester, 'one');
+      await send(tester, 'two');
+      expect(Storage(dir).readPrefs().starReplies, 2);
+      expect(card, findsNothing);
+
+      held = StreamController<ReplyEvent>();
+      await send(tester, 'three');
+      expect(card, findsNothing, reason: 'the third reply is still being written');
+      held!.add(const ReplyText('ok'));
+      await held!.close();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(Storage(dir).readPrefs().starReplies, 3);
+      expect(card, findsOneWidget);
+      expect(find.text(starCardText), findsOneWidget);
+      expect(
+        tester.getBottomLeft(card).dy,
+        lessThan(tester.getTopLeft(find.byType(TextField)).dy),
+        reason: 'it never covers the message box',
+      );
+
+      held = StreamController<ReplyEvent>();
+      await send(tester, 'four');
+      expect(card, findsNothing, reason: 'hidden while the next reply is written');
+      await held!.close();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(card, findsOneWidget, reason: 'back once it finished');
+      expect(Storage(dir).readPrefs().starReplies, 3, reason: 'the count stops at three');
+      await end(tester);
+
+      await open(tester, seen: seen);
+      expect(card, findsOneWidget, reason: 'not handled yet: it is still there after a restart');
+      await end(tester);
+    });
+
+    for (final button in ['star-card-star', 'star-card-close']) {
+      testWidgets('$button closes it for good, also after a restart', (tester) async {
+        Storage(dir).writePrefs(const PrefsData(starReplies: 3));
+        await open(tester, seen: seen);
+        expect(card, findsOneWidget);
+        await tester.tap(find.byKey(Key(button)));
+        await tester.pump();
+        expect(card, findsNothing);
+        expect(opened, button == 'star-card-star' ? [starUsUrl] : isEmpty);
+        expect(Storage(dir).readPrefs().starCardClosed, isTrue);
+        await send(tester, 'more');
+        expect(card, findsNothing);
+        await end(tester);
+
+        await open(tester, seen: seen);
+        expect(card, findsNothing);
+        await end(tester);
+      });
+    }
+
+    testWidgets('the design switch shows it at once whatever was saved; a button closes it for this session only', (
+      tester,
+    ) async {
+      Storage(dir).writePrefs(const PrefsData(starCardClosed: true));
+      await open(tester, seen: seen, starForced: true);
+      expect(card, findsOneWidget);
+      await tester.tap(find.byKey(const Key('star-card-close')));
+      await tester.pump();
+      expect(card, findsNothing);
+      expect(Storage(dir).readPrefs().starReplies, 0, reason: 'nothing counted or saved by it');
+      await end(tester);
+
+      Storage(dir).writePrefs(const PrefsData());
+      await open(tester, seen: seen, starForced: true);
+      expect(card, findsOneWidget);
+      await tester.tap(find.byKey(const Key('star-card-close')));
+      await tester.pump();
+      expect(Storage(dir).readPrefs().starCardClosed, isFalse);
+      await end(tester);
+      await open(tester, seen: seen, starForced: true);
+      expect(card, findsOneWidget, reason: 'again at the next start');
+      await end(tester);
+    });
   });
 
   testWidgets(

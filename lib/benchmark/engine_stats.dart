@@ -1,7 +1,8 @@
 // The engine's own numbers: the live counters it serves at GET /moe-stream/stats, and the figures it puts in the
 // final response of a request (`timings.moe_stream`). The stats document has the counters since the model was loaded
 // under `total`, those of the request going on under `request`, and the engine's layout under `layout`; each of those
-// figures has a `prompt` and a `reply` part, per-layer numbers and, with --moe-stream-timing, `time_per_word`. They are
+// figures has a `prompt` and a `reply` part, per-layer numbers and, with --moe-stream-timing, `time_per_word`; while a
+// prompt is read layer by layer, `prompt_pass` says how far it is. They are
 // read leniently: a counter may be at the top of the document or in its `reply` part, under any of the names listed
 // here, and a counter the engine does not give leaves its series out of the graphs.
 
@@ -66,9 +67,19 @@ Map<String, double> _splitHandoff(Map<String, double> parts, double? copies) {
 /// The part of the token's time that runs beside the others (not added to the token).
 const timeBesideParts = {'GPU'};
 
+/// Whether [parts] split the token's time at all: the SSD wait alone is no split (an engine started without
+/// --moe-stream-timing gives only that).
+bool hasTimeSplit(Map<String, double> parts) => parts.keys.any((k) => k != 'SSD wait' && !timeBesideParts.contains(k));
+
 /// One reading of the engine's counters (they count from when the model was loaded) and gauges.
 class EngineSnapshot {
-  const EngineSnapshot({required this.counters, required this.gauges, this.layers = const [], this.layout = const {}});
+  const EngineSnapshot({
+    required this.counters,
+    required this.gauges,
+    this.layers = const [],
+    this.layout = const {},
+    this.promptPass,
+  });
 
   final Map<String, double> counters;
   final Map<String, double> gauges;
@@ -78,6 +89,10 @@ class EngineSnapshot {
 
   /// The engine's layout document (`layout` of the stats), as it came.
   final Map<String, Object?> layout;
+
+  /// How far a prompt read layer by layer is: the layers finished and the layers of the pass (`prompt_pass` of the
+  /// stats while it is active); null at other times and from an engine that does not say.
+  final (int, int)? promptPass;
 
   /// Null when [json] is not a document of counters.
   static EngineSnapshot? parse(Object? json) {
@@ -134,7 +149,11 @@ class EngineSnapshot {
     gauge('gpuLayers', ['gpu_layers', 'whole_gpu_layers']);
     gauge('ramExperts', ['layout.ram_slots_total', 'ram_experts', 'ram_experts_filled']);
     gauge('vramExperts', ['layout.vram_experts_total', 'vram_experts', 'vram_experts_filled']);
-    if (counters.isEmpty && gauges.isEmpty) return null;
+    final pass = doc['prompt_pass'];
+    final (int, int)? promptPass = pass is Map && pass['active'] == true && pass['layer'] is num && pass['layers'] is num && (pass['layers'] as num) > 0
+        ? ((pass['layer'] as num).toInt().clamp(0, (pass['layers'] as num).toInt()), (pass['layers'] as num).toInt())
+        : null;
+    if (counters.isEmpty && gauges.isEmpty && promptPass == null) return null;
 
     final raw = total['per_layer'] ?? total['layers_detail'] ?? (total['layers'] is List ? total['layers'] : null);
     final layers = <Map<String, double>>[
@@ -142,7 +161,7 @@ class EngineSnapshot {
         for (final layer in raw)
           if (layer is Map) _layerCounters(layer.cast<String, Object?>()),
     ];
-    return EngineSnapshot(counters: counters, gauges: gauges, layers: layers, layout: layout);
+    return EngineSnapshot(counters: counters, gauges: gauges, layers: layers, layout: layout, promptPass: promptPass);
   }
 
   /// The experts the engine keeps in RAM (the pools' size, unless it says how many are filled), and in VRAM.

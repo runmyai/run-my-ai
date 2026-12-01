@@ -1,16 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../backend/backend.dart';
 import '../engine/commands.dart';
+import '../state/benchmark.dart';
 import '../state/chats.dart';
 import '../state/library.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
+import '../state/serve.dart';
 import '../theme.dart';
+import 'buttons.dart';
 import 'clicky.dart';
 import 'menu_panel.dart';
 
-/// The model picker at the top of the chat: only downloaded models.
+/// The model picker at the top of the chat: only downloaded models, the context length and, while a model is loaded, a
+/// button that unloads it.
 class ModelPicker extends ConsumerWidget {
   const ModelPicker({super.key, this.showContext = true});
 
@@ -72,7 +77,40 @@ class ModelPicker extends ConsumerWidget {
       ),
     );
     if (!showContext) return modelMenu;
-    return Row(mainAxisSize: MainAxisSize.min, children: [modelMenu, const SizedBox(width: 4), const _ContextPicker()]);
+    return Row(mainAxisSize: MainAxisSize.min, children: [modelMenu, const SizedBox(width: 4), const _ContextPicker(), const UnloadButton()]);
+  }
+}
+
+/// Unloads the model while one is loaded, giving back its memory; the next message loads it again. Not there while nothing
+/// is loaded, a model is hosted or a benchmark runs (their own Stop unloads it); greyed while a reply is being written.
+class UnloadButton extends ConsumerWidget {
+  const UnloadButton({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final backend = ref.watch(backendProvider);
+    if (backend is! EngineControl) return const SizedBox.shrink();
+    final control = backend as EngineControl;
+    if (ref.watch(serveProvider.select((s) => s.busy)) || ref.watch(benchmarkProvider.select((s) => s.running))) {
+      return const SizedBox.shrink();
+    }
+    final replying = ref.watch(chatsProvider.select((s) => s.replyingId != null));
+    return ValueListenableBuilder<EngineState>(
+      valueListenable: control.engineState,
+      builder: (context, engine, _) => engine.phase != EnginePhase.ready
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.only(left: 4),
+              child: AppIconButton(
+                key: const Key('unload-model'),
+                icon: Icons.eject_outlined,
+                tooltip: replying ? 'The model is replying. Stop the reply first.' : 'Unload the model',
+                size: 30,
+                iconSize: 17,
+                onTap: replying ? null : control.stopEngine,
+              ),
+            ),
+    );
   }
 }
 

@@ -26,10 +26,13 @@ class PrefsData {
     this.thinking = false,
     this.engineFolder,
     this.speedHighlighted = false,
+    this.showSpeed = false,
     this.stateLimitGiB = defaultStateLimitGiB,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
+    this.starReplies = 0,
+    this.starCardClosed = false,
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -58,6 +61,9 @@ class PrefsData {
   /// The speed under a reply stands out (blue and bold) instead of looking like normal text.
   final bool speedHighlighted;
 
+  /// The speed (tokens/s) is shown under the latest reply; off by default.
+  final bool showSpeed;
+
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
@@ -70,6 +76,10 @@ class PrefsData {
 
   /// The graphics card memory left free on each card, by the card's key (lib/engine/tuning.dart, [cardKeys]).
   final Map<String, double> vramHeadroom;
+
+  /// Finished replies counted toward the star card (up to the count it shows after), and whether it was closed for good.
+  final int starReplies;
+  final bool starCardClosed;
 }
 
 /// Where the window was when it was last moved or resized: its normal size and place (also kept
@@ -97,7 +107,9 @@ class WindowData {
 ///   library.json       downloaded model files and the picked one
 ///   folds.json         the chat list's folded groups, by section
 ///   first_run.json     which first-start screens and hints have been seen
+///   chat_lines.json    the lines under the message box: the first day of use, the links clicked, the usual reply speeds
 ///   serve.json         the Serve panel's port and API key
+///   power_limits.json  the highest power limit each graphics card has been given (the Benchmark page's bars)
 ///   chat-index.db      the index of the chats (the list and the search), made from the chat files
 ///   benchmarks.db      the Benchmark page's history of runs
 /// The chats themselves are files in the chats folder ([chatsDir], lib/data/chat_db.dart).
@@ -132,6 +144,7 @@ class Storage {
       thinking: json['thinking'] as bool? ?? false,
       engineFolder: json['engineFolder'] as String?,
       speedHighlighted: json['speedHighlighted'] as bool? ?? false,
+      showSpeed: json['showSpeed'] as bool? ?? false,
       stateLimitGiB: (json['stateLimitGiB'] as num?)?.toDouble() ?? PrefsData.defaultStateLimitGiB,
       shareBenchmarks: json['shareBenchmarks'] as bool? ?? true,
       vramHeadroomGiB: (json['vramHeadroomGiB'] as num?)?.toDouble(),
@@ -139,6 +152,8 @@ class Storage {
         for (final MapEntry(:key, :value) in (json['vramHeadroom'] as Map? ?? const {}).entries)
           if (value is num) '$key': value.toDouble(),
       },
+      starReplies: json['starReplies'] as int? ?? 0,
+      starCardClosed: json['starCardClosed'] as bool? ?? false,
     );
   }
 
@@ -152,10 +167,13 @@ class Storage {
     'thinking': data.thinking,
     'engineFolder': data.engineFolder,
     'speedHighlighted': data.speedHighlighted,
+    'showSpeed': data.showSpeed,
     'stateLimitGiB': data.stateLimitGiB,
     'shareBenchmarks': data.shareBenchmarks,
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,
     if (data.vramHeadroom.isNotEmpty) 'vramHeadroom': data.vramHeadroom,
+    if (data.starReplies != 0) 'starReplies': data.starReplies,
+    if (data.starCardClosed) 'starCardClosed': true,
   });
 
   WindowData? readWindow() {
@@ -228,6 +246,11 @@ class Storage {
 
   void writeFirstRun(Map<String, Object?> seen) => _writeJson(File(_path('first_run.json')), seen);
 
+  /// What the lines under the message box go by, as written by [writeChatLines].
+  Map<String, Object?> readChatLines() => _readJson(File(_path('chat_lines.json'))) ?? const {};
+
+  void writeChatLines(Map<String, Object?> lines) => _writeJson(File(_path('chat_lines.json')), lines);
+
   /// Each model's engine profiles, as written by [writeProfiles].
   Map<String, Object?> readProfiles() => _readJson(File(_path('profiles.json'))) ?? const {};
 
@@ -238,21 +261,31 @@ class Storage {
 
   void writeBenchmarkSetup(Map<String, Object?> setup) => _writeJson(File(_path('benchmark.json')), setup);
 
+  /// The highest power limit each graphics card has been given on this PC, by the card's name, as written by
+  /// [writePowerLimits].
+  Map<String, double> readPowerLimits() => {
+    for (final e in (_readJson(File(_path('power_limits.json'))) ?? const {}).entries)
+      if (e.value is num) e.key: (e.value! as num).toDouble(),
+  };
+
+  void writePowerLimits(Map<String, double> limits) => _writeJson(File(_path('power_limits.json')), limits);
+
   /// What Serve was last set to ({port, apiKey}), as written by [writeServeSetup]; null: never set.
   Map<String, Object?>? readServeSetup() => _readJson(File(_path('serve.json')));
 
   void writeServeSetup(Map<String, Object?> setup) => _writeJson(File(_path('serve.json')), setup);
 
   /// The messages waiting to be sent, by chat.
-  Map<String, List<String>> readQueues() {
+  /// The messages waiting in each chat, as saved: each a text, or a map with its text and attachments.
+  Map<String, List<Object>> readQueues() {
     final json = _readJson(File(_path('queues.json'))) ?? const {};
     return {
       for (final e in json.entries)
-        if (e.value is List) e.key: (e.value! as List).whereType<String>().toList(),
+        if (e.value is List) e.key: [for (final m in e.value! as List) if (m is String || m is Map) m as Object],
     };
   }
 
-  void writeQueues(Map<String, List<String>> queues) => _writeJson(File(_path('queues.json')), queues);
+  void writeQueues(Map<String, List<Object>> queues) => _writeJson(File(_path('queues.json')), queues);
 
   Map<String, Object?>? _readJson(File f) {
     if (!f.existsSync()) return null;

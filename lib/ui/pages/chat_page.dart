@@ -1,12 +1,21 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../attachments/clipboard_and_drop.dart';
+import '../../attachments/file_extractor.dart';
+import '../../attachments/image_processor.dart';
+import '../../attachments/supported_formats.dart';
+import '../../backend/backend.dart';
+import '../../data/attachments.dart';
 import '../../data/models.dart';
 import '../../data/reply_stats.dart';
 import '../../search/chat_search.dart';
@@ -22,8 +31,11 @@ import '../../state/queue.dart';
 import '../../state/search.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
+import '../../system/folders.dart';
 import '../../theme.dart';
+import '../attachment_widgets.dart';
 import '../buttons.dart';
+import '../chat_lines.dart';
 import '../folded_text.dart';
 import '../follow.dart';
 import '../live_reply.dart';
@@ -31,6 +43,7 @@ import '../look.dart';
 import '../marked_text.dart';
 import '../markdown/md_view.dart';
 import '../menu_panel.dart';
+import '../community_links.dart';
 import '../reply_card.dart';
 import '../thinking_block.dart';
 import '../thinking_toggle.dart';
@@ -403,6 +416,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
       _updateBookmark();
     });
 
+    // The model is sent the images of a message (only then does a reply first read them).
+    final imagesSent = model != null && ref.watch(imageSupportProvider(model.file.id)).value == ImageSupport.ready;
     final mark = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.12));
     final markHere = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.28));
 
@@ -440,11 +455,13 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 message,
                 chatId: chat!.id,
                 index: index,
+                dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
                 marks: find != null && matches.contains(index) ? highlightsIn(message, find.query) : const [],
                 markStyle: find?.messageIndex == index ? markHere : mark,
                 lastReply: last && message.role == Role.assistant,
                 live: live,
                 loading: live ? loadingModel : null,
+                readingImage: live && imagesSent && index > 0 && messages[index - 1].attachments.any((a) => a.sendsImages),
                 motion: motion,
                 open: _open.contains(index),
                 onToggle: () => _toggle(index),
@@ -460,183 +477,194 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
 
     // A wheel, touchpad or click on the conversation stops a slide: the user takes over.
     void handsOn() => _slider?.stop();
-    return Column(
+    final page = Column(
       children: [
         Expanded(
-          child: Listener(
-            onPointerDown: (_) => handsOn(),
-            onPointerSignal: (_) => handsOn(),
-            onPointerPanZoomStart: (_) => handsOn(),
-            child: loading
-                ? const SizedBox.shrink()
-                : messages.isEmpty
-                ? Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      // Dark 3: the logo, large and barely there, behind it.
-                      if (c.slashes)
-                        IgnorePointer(
-                          child: Opacity(
-                            opacity: c.isLight ? 0.05 : 0.035,
-                            child: Image.asset(
-                              c.isLight ? 'assets/logo/mark-light.png' : 'assets/logo/mark-dark.png',
-                              width: 420,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Listener(
+                  onPointerDown: (_) => handsOn(),
+                  onPointerSignal: (_) => handsOn(),
+                  onPointerPanZoomStart: (_) => handsOn(),
+                  child: loading
+                      ? const SizedBox.shrink()
+                      : messages.isEmpty
+                      ? Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            // Dark 3: the logo, large and barely there, behind it.
+                            if (c.slashes)
+                              IgnorePointer(
+                                child: Opacity(
+                                  opacity: c.isLight ? 0.05 : 0.035,
+                                  child: Image.asset(
+                                    c.isLight ? 'assets/logo/mark-light.png' : 'assets/logo/mark-dark.png',
+                                    width: 420,
+                                  ),
+                                ),
+                              ),
+                            Text(
+                              model == null ? noModelText : (firstMessage ? sendToLoad(model) : 'Start a new chat'),
+                              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w500, color: c.text),
                             ),
-                          ),
-                        ),
-                      Text(
-                        model == null ? noModelText : (firstMessage ? sendToLoad(model) : 'Start a new chat'),
-                        style: TextStyle(fontSize: 24, fontWeight: FontWeight.w500, color: c.text),
-                      ),
-                    ],
-                  )
-                : Stack(
-                    children: [
-                      NotificationListener<Notification>(
-                        onNotification: (n) {
-                          final m = switch (n) {
-                            ScrollUpdateNotification(:final metrics, depth: 0) => metrics,
-                            ScrollMetricsNotification(:final metrics, depth: 0) => metrics,
-                            _ => null,
-                          };
-                          if (m != null) {
-                            _scrolled.value = m.pixels > m.minScrollExtent + 1;
-                            if (n is ScrollUpdateNotification && (n.scrollDelta ?? 0) != 0) {
-                              _moving.value = true;
-                              _still?.cancel();
-                              _still = Timer(const Duration(milliseconds: 150), () {
-                                if (!mounted) return;
-                                _updateCover();
-                                _moving.value = false;
-                              });
-                            }
-                            _updateCover();
-                            _updateBookmark();
-                          }
-                          return _follow.handle(n);
-                        },
-                        child: Opacity(
-                          opacity: _opening ? 0 : 1,
-                          child: _follow.scrollbar(
-                            context,
-                            // Keyed by chat, so every chat starts afresh.
-                            ListView.builder(
-                              key: ValueKey(chat!.id),
-                              controller: _scroll,
-                              physics: _follow.physics,
-                              // Below: room for the new line of a reply being written, where it shows until
-                              // the page has moved up by it.
-                              padding: const EdgeInsets.only(top: _room, bottom: _bottomRoom),
-                              itemCount: messages.length,
-                              itemBuilder: (context, i) => message(i),
-                            ),
-                          ),
-                        ),
-                      ),
-                      // At the top row: moving, a soft edge; still, a line left cut there is hidden whole.
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        top: 0,
-                        child: IgnorePointer(
-                          child: ListenableBuilder(
-                            listenable: Listenable.merge([_cover, _moving]),
-                            builder: (context, _) =>
-                                _TopCover(cover: _cover.value, moving: _moving.value, color: c.page),
-                          ),
-                        ),
-                      ),
-                      // Scrolled: a very light, short shadow just under the top row.
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        top: 0,
-                        height: 4,
-                        child: IgnorePointer(
-                          child: ValueListenableBuilder<bool>(
-                            valueListenable: _scrolled,
-                            builder: (context, scrolled, _) => AnimatedOpacity(
-                              key: const Key('top-shadow'),
-                              opacity: scrolled ? 1 : 0,
-                              duration: const Duration(milliseconds: 150),
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [
-                                      c.shadow.withValues(alpha: c.shadow.a * 0.1),
-                                      c.shadow.withValues(alpha: 0),
-                                    ],
+                          ],
+                        )
+                      : Stack(
+                          children: [
+                            NotificationListener<Notification>(
+                              onNotification: (n) {
+                                final m = switch (n) {
+                                  ScrollUpdateNotification(:final metrics, depth: 0) => metrics,
+                                  ScrollMetricsNotification(:final metrics, depth: 0) => metrics,
+                                  _ => null,
+                                };
+                                if (m != null) {
+                                  _scrolled.value = m.pixels > m.minScrollExtent + 1;
+                                  if (n is ScrollUpdateNotification && (n.scrollDelta ?? 0) != 0) {
+                                    _moving.value = true;
+                                    _still?.cancel();
+                                    _still = Timer(const Duration(milliseconds: 150), () {
+                                      if (!mounted) return;
+                                      _updateCover();
+                                      _moving.value = false;
+                                    });
+                                  }
+                                  _updateCover();
+                                  _updateBookmark();
+                                }
+                                return _follow.handle(n);
+                              },
+                              child: Opacity(
+                                opacity: _opening ? 0 : 1,
+                                child: _follow.scrollbar(
+                                  context,
+                                  // Keyed by chat, so every chat starts afresh.
+                                  ListView.builder(
+                                    key: ValueKey(chat!.id),
+                                    controller: _scroll,
+                                    physics: _follow.physics,
+                                    // Below: room for the new line of a reply being written, where it shows until
+                                    // the page has moved up by it.
+                                    padding: const EdgeInsets.only(top: _room, bottom: _bottomRoom),
+                                    itemCount: messages.length,
+                                    itemBuilder: (context, i) => message(i),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      ),
-                      // "↓": there is text below that the page is not following.
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 8,
-                        child: Center(
-                          child: ValueListenableBuilder<bool>(
-                            valueListenable: _follow.below,
-                            builder: (context, below, _) => IgnorePointer(
-                              ignoring: !below,
-                              child: AnimatedOpacity(
-                                opacity: below ? 1 : 0,
-                                duration: const Duration(milliseconds: 150),
-                                child: AppIconButton(
-                                  key: const Key('jump-newest'),
-                                  tooltip: 'Jump to newest',
-                                  icon: Icons.arrow_downward,
-                                  look: IconButtonLook.outlined,
-                                  round: true,
-                                  onTap: _toNewest,
+                            // At the top row: moving, a soft edge; still, a line left cut there is hidden whole.
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              top: 0,
+                              child: IgnorePointer(
+                                child: ListenableBuilder(
+                                  listenable: Listenable.merge([_cover, _moving]),
+                                  builder: (context, _) =>
+                                      _TopCover(cover: _cover.value, moving: _moving.value, color: c.page),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      ),
-                      // The bookmarks: dashes at the right edge, a card with their names on hover.
-                      if (messages.any((m) => m.bookmark))
-                        Positioned(
-                          // (Clear of the scroll bar.)
-                          right: 16,
-                          top: 12,
-                          bottom: 12,
-                          child: Center(
-                            child: ValueListenableBuilder<int?>(
-                              valueListenable: _bookmarkHere,
-                              builder: (context, here, _) => _BookmarkRail(
-                                bookmarks: [
-                                  for (var i = 0; i < messages.length; i++)
-                                    if (messages[i].bookmark) (index: i, title: messages[i].text),
-                                ],
-                                here: here,
-                                onJump: _toBookmark,
+                            // Scrolled: a very light, short shadow just under the top row.
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              top: 0,
+                              height: 4,
+                              child: IgnorePointer(
+                                child: ValueListenableBuilder<bool>(
+                                  valueListenable: _scrolled,
+                                  builder: (context, scrolled, _) => AnimatedOpacity(
+                                    key: const Key('top-shadow'),
+                                    opacity: scrolled ? 1 : 0,
+                                    duration: const Duration(milliseconds: 150),
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [
+                                            c.shadow.withValues(alpha: c.shadow.a * 0.1),
+                                            c.shadow.withValues(alpha: 0),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
+                            // "↓": there is text below that the page is not following.
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 8,
+                              child: Center(
+                                child: ValueListenableBuilder<bool>(
+                                  valueListenable: _follow.below,
+                                  builder: (context, below, _) => IgnorePointer(
+                                    ignoring: !below,
+                                    child: AnimatedOpacity(
+                                      opacity: below ? 1 : 0,
+                                      duration: const Duration(milliseconds: 150),
+                                      child: AppIconButton(
+                                        key: const Key('jump-newest'),
+                                        tooltip: 'Jump to newest',
+                                        icon: Icons.arrow_downward,
+                                        look: IconButtonLook.outlined,
+                                        round: true,
+                                        onTap: _toNewest,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            // The bookmarks: dashes at the right edge, a card with their names on hover.
+                            if (messages.any((m) => m.bookmark))
+                              Positioned(
+                                // (Clear of the scroll bar.)
+                                right: 16,
+                                top: 12,
+                                bottom: 12,
+                                child: Center(
+                                  child: ValueListenableBuilder<int?>(
+                                    valueListenable: _bookmarkHere,
+                                    builder: (context, here, _) => _BookmarkRail(
+                                      bookmarks: [
+                                        for (var i = 0; i < messages.length; i++)
+                                          if (messages[i].bookmark) (index: i, title: messages[i].text),
+                                      ],
+                                      here: here,
+                                      onJump: _toBookmark,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
-                    ],
-                  ),
+                ),
+              ),
+              // The one-time star card, above the message box at the right.
+              const Positioned(right: 24, bottom: 16, child: StarCard()),
+            ],
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 0),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
-              child: const _MessageBox(),
+              // The lines take the room under the box that was empty, so the box stays where it was.
+              child: const Column(mainAxisSize: MainAxisSize.min, children: [_MessageBox(), ChatLineStrip()]),
             ),
           ),
         ),
       ],
     );
+    // Files dropped anywhere on the page are attached to the message (Windows, Linux and macOS alike).
+    return DropTarget(onDragDone: (drop) => attachToMessageBox([for (final f in drop.files) f.path]), child: page);
   }
 
   /// Opens a long sent message, or folds it. Folding a message whose top is above the view keeps its arrow where it
@@ -852,8 +880,10 @@ class FindBar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final state = ref.watch(findProvider);
+    // (The open chat, which changes with every piece of a reply, is watched only while a find is on.)
+    if (state == null) return const SizedBox.shrink();
     final chat = ref.watch(chatsProvider.select((s) => s.open));
-    if (state == null || chat == null || state.chatId != chat.id) return const SizedBox.shrink();
+    if (chat == null || state.chatId != chat.id) return const SizedBox.shrink();
     final matches = matchingMessages(chat, state.query);
     if (matches.isEmpty) return const SizedBox.shrink();
     final at = matches.indexOf(state.messageIndex) + 1;
@@ -900,11 +930,13 @@ class _Message extends StatelessWidget {
     this.message, {
     required this.chatId,
     required this.index,
+    this.dataDir,
     this.marks = const [],
     this.markStyle,
     this.lastReply = false,
     this.live = false,
     this.loading,
+    this.readingImage = false,
     this.motion = smoothMotion,
     this.open = false,
     this.onToggle,
@@ -914,6 +946,7 @@ class _Message extends StatelessWidget {
   });
 
   final ChatMessage message;
+  final Directory? dataDir;
 
   /// The chat the message is in and its place there (what its thinking block is remembered by).
   final String chatId;
@@ -938,6 +971,9 @@ class _Message extends StatelessWidget {
 
   /// The model being loaded for it, if one is.
   final String? loading;
+
+  /// The reply answers a message with images, which the engine reads first.
+  final bool readingImage;
 
   /// How it moves while written.
   final Motion motion;
@@ -964,7 +1000,10 @@ class _Message extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (loading != null)
-              Text('Loading $loading…', key: const Key('model-loading'), style: TextStyle(fontSize: 13, color: c.textMuted)),
+              Text('Loading $loading…', key: const Key('model-loading'), style: TextStyle(fontSize: 13, color: c.textMuted))
+            // Until the first token: the image is read (and the vision file loaded with the first image).
+            else if (readingImage && message.text.isEmpty && message.thinking.isEmpty)
+              Text('Reading the image…', key: const Key('reading-image'), style: TextStyle(fontSize: 13, color: c.textMuted)),
             if (message.thinking.isNotEmpty)
               ThinkingBlock(
                 chatId: chatId,
@@ -1008,13 +1047,25 @@ class _Message extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           child: child!,
         ),
-        child: FoldedText(
-          text: text,
-          plain: message.text,
-          style: style,
-          open: open,
-          onToggle: onToggle ?? () {},
-          arrowKey: arrowKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (message.attachments.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.only(bottom: message.text.isNotEmpty ? 8 : 0),
+                child: MessageAttachmentsView(attachments: message.attachments, dataDir: dataDir),
+              ),
+            if (message.text.isNotEmpty || message.attachments.isEmpty)
+              FoldedText(
+                text: text,
+                plain: message.text,
+                style: style,
+                open: open,
+                onToggle: onToggle ?? () {},
+                arrowKey: arrowKey,
+              ),
+          ],
         ),
       ),
     );
@@ -1052,7 +1103,7 @@ class _ReplySpeedLine extends ConsumerWidget {
       final shown = s.speed;
       return shown != null && shown.chatId == s.openId && (shown.node == null || shown.node == node) ? shown : null;
     }));
-    if (speed == null) return const SizedBox.shrink();
+    if (speed == null || !ref.watch(prefsProvider.select((p) => p.showSpeed))) return const SizedBox.shrink();
     final highlighted = ref.watch(prefsProvider.select((p) => p.speedHighlighted));
     final c = context.colors;
     final color = !highlighted
@@ -1492,6 +1543,12 @@ class _MessageBox extends ConsumerStatefulWidget {
 /// Puts the cursor in the message box (if it is on screen).
 void focusMessageBox() => _MessageBoxState._shown?._focus.requestFocus();
 
+/// Attaches the files at [paths] (dropped on the window) to the message in the box (if it is on screen).
+void attachToMessageBox(List<String> paths) {
+  final box = _MessageBoxState._shown;
+  if (box != null && box.mounted && paths.isNotEmpty) unawaited(box._attachPaths(paths));
+}
+
 /// Types [text] into the message box where its cursor is (replacing any chosen text) and puts the cursor there;
 /// false when the box is not on screen.
 bool typeIntoMessageBox(String text) {
@@ -1521,6 +1578,16 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// The box holds the text of the message being edited, not a draft: what is typed is not kept as the draft, which
   /// is still there when the editing ends.
   var _editing = false;
+  var _attaching = false;
+  String? _attachError;
+
+  static const _largePasteThreshold = 20000;
+  // The attach button, left of the box: level with Send (the box's bottom padding). Its room stays while a message is
+  // edited (the button hides then), so the box does not change width.
+  static const _attachSize = 34.0;
+  static const _attachGap = 8.0;
+  static const _attachLift = 6.0;
+  static const _attachRoom = _attachSize + _attachGap;
 
   @override
   void initState() {
@@ -1539,6 +1606,202 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     _text.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  /// Whether images can be sent with [model] now (worked out ahead by imageSupportProvider), and the engine's limits for
+  /// them.
+  Future<({ImageSupport support, int patchAlign, int maxTokens})> _vision(CatalogEntry? model) async {
+    final support = model == null ? ImageSupport.none : await ref.read(imageSupportProvider(model.file.id).future);
+    final backend = ref.read(backendProvider);
+    final live = backend is VisionControl ? (backend as VisionControl).visionCapabilities.value : null;
+    return (
+      support: support,
+      patchAlign: live?.patchAlign ?? SmartImageProcessor.defaultPatchAlign,
+      maxTokens: live?.imageMaxTokens ?? SmartImageProcessor.defaultModelMaxTokens,
+    );
+  }
+
+  Future<void> _pickFiles() async {
+    final model = ref.read(shownModelProvider);
+    final vision = await _vision(model);
+    final files = await openFiles(
+      acceptedTypeGroups: SupportedFormats.pickerTypeGroups(images: vision.support == ImageSupport.ready),
+    );
+    if (files.isEmpty || !mounted) return;
+    await _attachPaths([for (final f in files) f.path]);
+  }
+
+  /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
+  static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
+
+  Future<void> _attachPaths(List<String> paths) async {
+    if (paths.isEmpty || !mounted) return;
+    if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
+    final model = ref.read(shownModelProvider);
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    final vision = await _vision(model);
+    final images = vision.support == ImageSupport.ready;
+    final added = <ChatAttachment>[];
+    final errors = <String>[];
+    final leftOut = <String>[];
+    for (final p in paths) {
+      final name = SupportedFormats.baseNameOf(p);
+      if (!images && SupportedFormats.classify(name) == SupportedFileCategory.image) {
+        leftOut.add(name);
+        continue;
+      }
+      try {
+        final f = File(p);
+        if (!f.existsSync()) continue;
+        final att = await FileAttachmentExtractor.fromFile(
+          f,
+          modelSupportsVision: images,
+          patchAlign: vision.patchAlign,
+          modelMaxTokens: vision.maxTokens,
+        );
+        added.add(att);
+      } catch (e) {
+        errors.add(e is FormatException ? e.message : 'Could not attach "$name": $e');
+      }
+    }
+    if (leftOut.isNotEmpty) errors.insert(0, '${imageNote(vision.support, model)} Not attached: ${leftOut.join(', ')}.');
+    if (!mounted) return;
+    if (_editing && added.isNotEmpty) {
+      errors.insert(0, _noFilesWhileEditing);
+    } else if (added.isNotEmpty) {
+      ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
+    }
+    setState(() {
+      _attaching = false;
+      _attachError = errors.isEmpty ? null : errors.join('\n');
+    });
+    _focus.requestFocus();
+  }
+
+  Future<void> _handlePaste() async {
+    // Plain text goes in at once. Only a paste without text, or with text that names files, looks for copied images
+    // and files on the clipboard (on Linux that starts a program).
+    final pasted = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (!mounted) return;
+    if (pasted == null || pasted.isEmpty || DesktopClipboardAndDrop.namesFiles(pasted)) {
+      final ClipboardAttachmentPayload? media;
+      try {
+        media = await DesktopClipboardAndDrop.readClipboardMedia();
+      } on FormatException catch (e) {
+        if (mounted) setState(() => _attachError = 'Could not read the clipboard: ${e.message}');
+        return;
+      }
+      if (!mounted) return;
+      if (media != null && media.filePaths.isNotEmpty) {
+        await _attachPaths(media.filePaths);
+        return;
+      }
+      if (media?.imageBytes case final image? when image.isNotEmpty) {
+        if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
+        final model = ref.read(shownModelProvider);
+        final key = _draft;
+        setState(() {
+          _attaching = true;
+          _attachError = null;
+        });
+        try {
+          final vision = await _vision(model);
+          if (vision.support != ImageSupport.ready) throw FormatException('${imageNote(vision.support, model)} The image was not attached.');
+          final att = await FileAttachmentExtractor.fromBytes(
+            name: media!.imageName,
+            bytes: image,
+            modelSupportsVision: true,
+            patchAlign: vision.patchAlign,
+            modelMaxTokens: vision.maxTokens,
+          );
+          if (_editing) throw const FormatException(_noFilesWhileEditing);
+          if (mounted) ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
+        } catch (e) {
+          if (mounted) {
+            setState(() => _attachError = e is FormatException ? e.message : 'Could not paste image: $e');
+          }
+        } finally {
+          if (mounted) setState(() => _attaching = false);
+        }
+        _focus.requestFocus();
+        return;
+      }
+    }
+
+    // Text: a huge paste (>= 20k chars) becomes an attached text chip.
+    if (pasted == null || pasted.isEmpty) return;
+    if (!_editing && pasted.length >= _largePasteThreshold) {
+      final key = _draft;
+      final att = ChatAttachment(
+        id: 'att_${DateTime.now().microsecondsSinceEpoch}',
+        name: 'pasted-text.txt',
+        kind: AttachmentKind.text,
+        mimeType: 'text/plain',
+        sizeBytes: pasted.length,
+        formatLabel: 'TXT',
+        estimatedTokens: FileAttachmentExtractor.estimateTextTokens(pasted),
+        extractedText: pasted,
+      );
+      ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
+      return;
+    }
+    final value = _text.value;
+    final sel = value.selection.isValid ? value.selection : TextSelection.collapsed(offset: value.text.length);
+    _text.value = TextEditingValue(
+      text: value.text.replaceRange(sel.start, sel.end, pasted),
+      selection: TextSelection.collapsed(offset: sel.start + pasted.length),
+    );
+  }
+
+  Future<void> _cycleImageMode(ChatAttachment attachment) async {
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    try {
+      final vision = await _vision(ref.read(shownModelProvider));
+      final updated = await FileAttachmentExtractor.changeImageQuality(
+        attachment,
+        mode: attachment.qualityMode.next,
+        patchAlign: vision.patchAlign,
+        modelMaxTokens: vision.maxTokens,
+      );
+      if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
+    } catch (e) {
+      if (mounted) setState(() => _attachError = 'Could not resize "${attachment.name}": $e');
+    } finally {
+      if (mounted) setState(() => _attaching = false);
+    }
+  }
+
+  Future<void> _togglePdfMode(ChatAttachment attachment) async {
+    final key = _draft;
+    setState(() {
+      _attaching = true;
+      _attachError = null;
+    });
+    try {
+      final vision = await _vision(ref.read(shownModelProvider));
+      final updated = await FileAttachmentExtractor.togglePdfMode(
+        attachment,
+        asImages: !attachment.pdfAsImages,
+        modelSupportsVision: vision.support == ImageSupport.ready,
+        patchAlign: vision.patchAlign,
+        modelMaxTokens: vision.maxTokens,
+      );
+      if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _attachError = e is FormatException ? e.message : 'Could not re-process PDF: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _attaching = false);
+    }
   }
 
   /// Every change of the text (or the cursor) is kept as the draft (while a message is edited, as the text of the
@@ -1577,11 +1840,16 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     );
   }
 
-  void _send() {
+  /// The message is being taken (its images saved): Send does nothing meanwhile.
+  var _sending = false;
+
+  Future<void> _send() async {
     final model = ref.read(shownModelProvider);
     final chats = ref.read(chatsProvider);
     final text = _text.text;
-    if (model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
+    final key = _draft;
+    final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
+    if (_sending || model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
@@ -1589,35 +1857,77 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       _focus.requestFocus();
       return;
     }
-    if (text.trim().isEmpty) {
+    if (text.trim().isEmpty && attachments.isEmpty) {
       // An empty box and a queue on hold: Enter starts the queue again.
       if (ref.read(queueProvider)[chats.openId]?.hold != null) ref.read(chatsProvider.notifier).sendQueued(model.file);
       return;
     }
     // (An opened chat whose messages are still on their way cannot take a message yet: the text stays.)
     if (chats.openId != null && chats.open == null) return;
-    // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too.
+    // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too; it comes back if
+    // the message is not taken. The attachments stay until it is.
     _text.clear();
-    ref.read(chatsProvider.notifier).send(text, model.file);
+    setState(() => _attachError = null);
+    _sending = true;
+    var taken = false;
+    try {
+      taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
+    } on FileSystemException catch (e) {
+      if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+    } finally {
+      _sending = false;
+    }
+    if (!mounted) return;
+    if (!taken) return _restoreDraft(key, text);
+    if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focus.requestFocus();
   }
 
+  /// A message that was not taken: its text is the draft of [key] again (and in the box, if the box still shows it).
+  void _restoreDraft(String key, String text) {
+    ref.read(draftsProvider.notifier).set(key, text);
+    if (_draft == key && !_editing && _text.text.isEmpty) {
+      _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+    }
+  }
+
   /// Ctrl+Enter: during this chat's reply, the message waits for its turn; otherwise it is sent as with Enter.
-  void _sendOrQueue() {
+  Future<void> _sendOrQueue() async {
     final chats = ref.read(chatsProvider);
     final id = chats.openId;
     if (id == null || chats.replyingId != id || chats.editing != null) return _send();
     final text = _text.text.trim();
-    if (text.isEmpty) return;
+    final key = _draft;
+    final attachments = ref.read(draftAttachmentsProvider.notifier).of(key);
+    if ((text.isEmpty && attachments.isEmpty) || _sending) return;
     _text.clear();
-    ref.read(queueProvider.notifier).add(id, text);
+    // Its images are saved now (the chat's folder), so it keeps them while it waits, also over a restart.
+    var saved = attachments;
+    if (attachments.isNotEmpty) {
+      _sending = true;
+      try {
+        saved = await saveAttachmentImages(attachments, attachmentsDirIn(ref.read(foldersProvider).chats), id);
+      } on FileSystemException catch (e) {
+        if (mounted) {
+          setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+          _restoreDraft(key, text);
+        }
+        return;
+      } finally {
+        _sending = false;
+      }
+      if (!mounted) return;
+      ref.read(draftAttachmentsProvider.notifier).clear(key);
+    }
+    ref.read(queueProvider.notifier).add(id, text, attachments: saved);
     _focus.requestFocus();
   }
 
   /// A waiting message clicked: it comes back to the box to be changed (after anything already typed there).
   void _editQueued(String chatId, QueuedMessage message) {
     ref.read(queueProvider.notifier).remove(chatId, message.id);
+    ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
     final typed = _text.text;
     _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
     _text.selection = TextSelection.collapsed(offset: _text.text.length);
@@ -1641,7 +1951,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     });
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
-    final chats = ref.watch(chatsProvider);
+    // Only what the box shows: not the open chat's messages, which change with every piece of a reply.
+    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing)));
+    final chats = ref.read(chatsProvider);
     final replyingHere = chats.replyingId != null && chats.replyingId == chats.openId;
     final replyingElsewhere = chats.replyingId != null && !replyingHere;
 
@@ -1662,6 +1974,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final failure = chats.replyingId == null && chats.failure?.chatId == chats.openId ? chats.failure : null;
     final canThink = model != null && model.model.thinking != ModelThinking.none;
     final queue = ref.watch(queueProvider)[chats.openId];
+    final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
+    final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1676,10 +1990,29 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
         if (canThink)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
+          Padding(
+            // Above the box's left edge, not above the attach button.
+            padding: const EdgeInsets.only(left: _attachRoom),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
+            ),
           ),
+        Padding(
+          padding: const EdgeInsets.only(left: _attachRoom),
+          child: DraftAttachmentsStrip(
+            attachments: attachments,
+            dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
+            imagesReady: images == ImageSupport.ready,
+            imagesNote: imageNote(images, model),
+            busy: _attaching,
+            error: _attachError,
+            onRemove: (a) => ref.read(draftAttachmentsProvider.notifier).remove(_draft, a.id),
+            onCycleImageMode: (a) => unawaited(_cycleImageMode(a)),
+            onTogglePdfMode: (a) => unawaited(_togglePdfMode(a)),
+            onDismissError: () => setState(() => _attachError = null),
+          ),
+        ),
         if (hint != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
@@ -1722,72 +2055,109 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
               ],
             ),
           ),
-        LookBox(
-          padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
-          fill: c.inputFill,
-          edge: c.inputBorder,
-          radius: 16,
-          // It floats a little above the page.
-          shadows: [
-            BoxShadow(
-              color: c.shadow.withValues(alpha: c.shadow.a * 0.6),
-              blurRadius: 18,
-              offset: const Offset(0, 6),
-            ),
-            BoxShadow(
-              color: c.shadow.withValues(alpha: c.shadow.a * 0.35),
-              blurRadius: 3,
-              offset: const Offset(0, 1),
-            ),
-          ],
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                // Enter sends; Shift+Enter starts a new line.
-                child: CallbackShortcuts(
-                  bindings: {
-                    const SingleActivator(LogicalKeyboardKey.enter): _send,
-                    const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
-                  },
-                  child: TextField(
-                    controller: _text,
-                    focusNode: _focus,
-                    autofocus: true,
-                    minLines: 1,
-                    maxLines: 8,
-                    style: TextStyle(fontSize: 15, color: c.text),
-                    cursorColor: c.text,
-                    decoration: InputDecoration(
-                      hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
-                      hintStyle: TextStyle(color: c.textMuted),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                    ),
-                  ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            // Attach sits outside the box, on its left; it stays level with the box's last line as the box grows.
+            if (_editing)
+              const SizedBox(width: _attachRoom)
+            else ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: _attachLift),
+                child: AppIconButton(
+                  key: const Key('attach'),
+                  tooltip: 'Attach images or files (or paste / drop)',
+                  icon: Icons.attach_file_rounded,
+                  look: IconButtonLook.outlined,
+                  round: true,
+                  size: _attachSize,
+                  onTap: _attaching ? null : () => unawaited(_pickFiles()),
                 ),
               ),
-              const SizedBox(width: 8),
-              replyingHere
-                  ? AppIconButton(
-                      key: const Key('stop'),
-                      tooltip: 'Stop',
-                      icon: Icons.stop_rounded,
-                      look: IconButtonLook.outlined,
-                      round: true,
-                      onTap: () => ref.read(chatsProvider.notifier).stop(),
-                    )
-                  : AppIconButton(
-                      key: const Key('send'),
-                      tooltip: busy ?? 'Send',
-                      icon: Icons.arrow_upward,
-                      look: IconButtonLook.main,
-                      round: true,
-                      onTap: busy == null && hint == null ? _send : null,
-                    ),
+              const SizedBox(width: _attachGap),
             ],
-          ),
+            Expanded(
+              child: LookBox(
+                padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+                fill: c.inputFill,
+                edge: c.inputBorder,
+                radius: 16,
+                // It floats a little above the page.
+                shadows: [
+                  BoxShadow(
+                    color: c.shadow.withValues(alpha: c.shadow.a * 0.6),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
+                  ),
+                  BoxShadow(
+                    color: c.shadow.withValues(alpha: c.shadow.a * 0.35),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    const SizedBox(width: 8),
+                    Expanded(
+                      // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if
+                      // present.
+                      child: Actions(
+                        actions: <Type, Action<Intent>>{
+                          PasteTextIntent: CallbackAction<PasteTextIntent>(
+                            onInvoke: (_) {
+                              unawaited(_handlePaste());
+                              return null;
+                            },
+                          ),
+                        },
+                        child: CallbackShortcuts(
+                          bindings: {
+                            const SingleActivator(LogicalKeyboardKey.enter): _send,
+                            const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                          },
+                          child: TextField(
+                            controller: _text,
+                            focusNode: _focus,
+                            autofocus: true,
+                            minLines: 1,
+                            maxLines: 8,
+                            style: TextStyle(fontSize: 15, color: c.text),
+                            cursorColor: c.text,
+                            decoration: InputDecoration(
+                              hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
+                              hintStyle: TextStyle(color: c.textMuted),
+                              border: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    replyingHere
+                        ? AppIconButton(
+                            key: const Key('stop'),
+                            tooltip: 'Stop',
+                            icon: Icons.stop_rounded,
+                            look: IconButtonLook.outlined,
+                            round: true,
+                            onTap: () => ref.read(chatsProvider.notifier).stop(),
+                          )
+                        : AppIconButton(
+                            key: const Key('send'),
+                            tooltip: busy ?? 'Send',
+                            icon: Icons.arrow_upward,
+                            look: IconButtonLook.main,
+                            round: true,
+                            onTap: busy == null && hint == null ? _send : null,
+                          ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -1891,7 +2261,11 @@ class _QueueRow extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  message.text.replaceAll('\n', ' '),
+                  [
+                    if (message.text.isNotEmpty) message.text.replaceAll('\n', ' '),
+                    if (message.attachments.isNotEmpty)
+                      message.attachments.length == 1 ? message.attachments.single.name : '${message.attachments.length} files',
+                  ].join(' · '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13.5, color: c.textSecondary),

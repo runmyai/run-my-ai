@@ -28,7 +28,11 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    // Show() restores a window to its normal size: a window the app maximized meanwhile is already visible and stays
+    // as it is (else it opened maximized, then jumped back and the app saved it as not maximized).
+    if (!::IsWindowVisible(GetHandle())) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is

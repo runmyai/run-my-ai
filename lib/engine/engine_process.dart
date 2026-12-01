@@ -20,6 +20,40 @@ class EngineStopped extends EngineFailure {
   const EngineStopped() : super('The engine was stopped while it loaded the model.');
 }
 
+/// Why the engine ended by itself, in words for the user, from its exit code and its last lines of output: out of memory
+/// when either says so, a crash, or [otherwise]. (Its last ordinary line is not the reason: it is only what came before.)
+String engineStopReason(int? exitCode, List<String> log, {String otherwise = 'The engine stopped unexpectedly.'}) {
+  final text = log.join('\n').toLowerCase();
+  final status = Platform.isWindows ? exitCode?.toSigned(32) : null;   // an NTSTATUS, as Windows reports a crash
+  if (text.contains('out of memory') || text.contains('bad_alloc') || status == _statusNoMemory || status == _statusCommitLimit) {
+    return 'The engine ran out of memory and stopped.';
+  }
+  if (!Platform.isWindows && exitCode == 128 + 9) {
+    // killed (the watcher reports 128 + the signal): with nobody asking for it, Linux's out-of-memory killer
+    return 'The system stopped the engine, most likely because the computer ran out of memory.';
+  }
+  final crashed = Platform.isWindows
+      // an NTSTATUS error code: an access violation, or abort() - which the MSVC runtime ends with 0xC0000409 (a fail-fast), not
+      // the exit code 3 of older runtimes, kept for those
+      ? exitCode == 3 || (status != null && status < 0)
+      : exitCode == 128 + 6 || exitCode == 128 + 11 || exitCode == 128 + 7 || exitCode == 128 + 4;   // abort, segfault, bus, illegal
+  return crashed ? 'The engine crashed and stopped.' : otherwise;
+}
+
+/// The engine's last line that reports an error, if any: shown with the reason, as it may say more.
+String? engineErrorLine(List<String> log) {
+  for (final line in log.reversed) {
+    final l = line.trim();
+    if (_errorWords.hasMatch(l)) return l;
+  }
+  return null;
+}
+
+// (not a bare "failed": the engine's counters at its end say "0 failed reads")
+final _errorWords = RegExp(r'\berror\b|\bfailed to\b|ggml_assert|assertion|\babort|exception|out of memory', caseSensitive: false);
+const _statusNoMemory = -1073741801;     // 0xC0000017, Windows
+const _statusCommitLimit = -1073741523;  // 0xC000012D, Windows: the commit limit (RAM + page file) reached
+
 /// One running engine (llama-server) with its model, closed with the app even if the app crashes.
 ///
 /// The engine runs under a small watcher that waits on a pipe from the app. The operating system closes that pipe
@@ -44,6 +78,8 @@ class EngineProcess {
     exited = _process.exitCode.then((code) {
       _running = false;
       _win32Job?.close();
+      exitCode = code;
+      _addLine('[the engine ended with exit code $code]');   // (in the log a bug report carries)
       return code;
     });
   }
@@ -138,6 +174,9 @@ exit "\$code"
   /// Completes with its exit code when it has ended.
   late final Future<int> exited;
 
+  /// Its exit code once it has ended.
+  int? exitCode;
+
   bool get running => _running;
 
   /// Its output so far, the most recent lines only.
@@ -160,7 +199,11 @@ exit "\$code"
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 1);
     try {
       while (true) {
-        if (!_running) throw EngineFailure('The engine stopped while loading the model.', log: lastLines(_failureLines));
+        if (!_running) {
+          final code = await exited;
+          final log = lastLines(_failureLines);
+          throw EngineFailure(engineStopReason(code, log, otherwise: 'The engine stopped while loading the model.'), log: log);
+        }
         if (await _healthy(client)) return;
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
@@ -181,7 +224,7 @@ exit "\$code"
     }
   }
 
-  /// Stops the engine and returns when it has ended.
+  /// Stops the engine and returns when it has ended, or soon after it was forced to.
   Future<void> stop() async {
     if (Platform.isWindows) {
       _process.kill();
@@ -189,7 +232,8 @@ exit "\$code"
         await exited.timeout(const Duration(seconds: _graceSeconds));
       } on TimeoutException {
         _win32Job?.close();
-        await exited;
+        // as on Linux: stop waiting for an engine that does not end even then, so no later start waits forever
+        await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);
       }
       return;
     }
@@ -198,7 +242,19 @@ exit "\$code"
     } on IOException {
       // The watcher is already gone.
     }
-    await exited;
+    // The watcher forces the engine after its grace; past that, the app forces it (and the watcher) itself, and stops
+    // waiting for an engine that does not end even then.
+    try {
+      await exited.timeout(const Duration(seconds: _graceSeconds + 2));
+    } on TimeoutException {
+      try {
+        await Process.run('pkill', ['-KILL', '-P', '${_process.pid}']);
+      } on ProcessException {
+        // No pkill: the watcher alone is stopped.
+      }
+      _process.kill(ProcessSignal.sigkill);
+      await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);
+    }
   }
 
   /// A port nothing is using now.

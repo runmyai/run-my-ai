@@ -147,7 +147,12 @@ Future<({String build, bool mixed})> pickEngineBuildHere() async {
         await _run('powershell', [
               '-NoProfile',
               '-Command',
-              r"Get-CimInstance Win32_VideoController | ForEach-Object { $_.AdapterCompatibility + '|' + $_.AdapterRAM }",
+              // the cards present; each one's memory from its driver's 64-bit value when there (AdapterRAM is 32-bit: any
+              // card above 4 GiB read as 4 GiB, so a big AMD card beside a smaller NVIDIA one got the CUDA build)
+              r"$r = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue; "
+              r"Get-CimInstance Win32_VideoController | ForEach-Object { $n = $_.Name; "
+              r"$q = ($r | Where-Object DriverDesc -eq $n | Select-Object -First 1).'HardwareInformation.qwMemorySize'; "
+              r"$_.AdapterCompatibility + '|' + $(if ($q) { $q } else { $_.AdapterRAM }) }",
             ]) ??
             '',
       ),

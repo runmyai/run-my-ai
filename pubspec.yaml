@@ -1,7 +1,7 @@
 name: runmyai
 description: "Run My AI - run AI models on your own computer"
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.3.0+3
 
 environment:
   sdk: ^3.13.7
@@ -21,6 +21,8 @@ dependencies:
   flutter_math_fork: ^0.7.4
   re_highlight: ^0.0.3
   ed25519_edwards: ^0.3.2
+  desktop_drop: ^0.8.4
+  pdfrx_engine: ^0.9.3
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -38,4 +40,5 @@ flutter:
     - assets/licenses/
     - assets/author/
     - assets/benchmark/
+    - assets/social/
     - assets/benchmark/stories/

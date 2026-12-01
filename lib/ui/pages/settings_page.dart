@@ -11,17 +11,20 @@ import '../../state/library.dart';
 import '../../state/providers.dart';
 import '../../system/chime.dart';
 import '../../theme.dart';
+import '../benchmark/fold.dart';
 import '../buttons.dart';
 import '../context_settings.dart';
-import '../settings/feedback_section.dart';
 import '../settings/privacy_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
+import '../settings/setting_name.dart';
 import 'about_page.dart';
 
 /// Settings: the theme (System, Light or Dark; the developer's build also has the other theme families, reply motion and
-/// the speed's look), the sound when a reply finishes, the saved chats' disk limit and the RAM left free, the engine folder,
-/// the context length track with each length's cache type, and a button that opens About in place of the settings.
+/// the speed's look), the sound when a reply finishes, the graphics card memory left free, the folders (with the saved
+/// chat states' disk limit in their row), the KV cache type for each context length, and a button that opens About in
+/// place of the settings. Each setting's description shows as a tooltip on its name; Folders is a drop-down, closed at
+/// first.
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
@@ -63,10 +66,7 @@ class _SettingsList extends ConsumerWidget {
           style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 24),
-        Text(
-          'Theme',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
+        const SettingName('Theme'),
         const SizedBox(height: 12),
         if (!devBuild)
           Align(
@@ -130,14 +130,9 @@ class _SettingsList extends ConsumerWidget {
           ),
         if (devBuild) ...[
           const SizedBox(height: 28),
-          Text(
+          const SettingName(
             'Reply motion',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            'How a reply comes onto the screen while it is being written.',
-            style: TextStyle(fontSize: 13, color: c.textSecondary),
+            description: 'How a reply comes onto the screen while it is being written.',
           ),
           const SizedBox(height: 12),
           Wrap(
@@ -153,12 +148,7 @@ class _SettingsList extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 28),
-          Text(
-            'Generation speed',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-          ),
-          const SizedBox(height: 2),
-          Text('How the speed under a reply looks.', style: TextStyle(fontSize: 13, color: c.textSecondary)),
+          const SettingName('Generation speed', description: 'How the speed under a reply looks.'),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -179,27 +169,27 @@ class _SettingsList extends ConsumerWidget {
           ),
         ],
         const SizedBox(height: 28),
+        const SettingName(
+          'Show live reply speed',
+          description: 'How fast the model writes, in tokens per second, shown under the latest reply.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(id: 'show-speed-off', label: 'Off', chosen: !prefs.showSpeed, onTap: () => notifier.setShowSpeed(false)),
+            _Choice(id: 'show-speed-on', label: 'On', chosen: prefs.showSpeed, onTap: () => notifier.setShowSpeed(true)),
+          ],
+        ),
+        const SizedBox(height: 28),
         const _Sound(),
         const SizedBox(height: 28),
-        const _StateLimit(),
-        const SizedBox(height: 20),
-        const _Headroom(),
         const _VramHeadroom(),
-        const SizedBox(height: 28),
-        const FoldersSection(),
+        Fold(title: 'Folders', titleStyle: settingsFoldTitle(c), tooltip: foldersAbout, child: const FoldersSection()),
         const SizedBox(height: 28),
         const _Context(),
         const SizedBox(height: 28),
-        const PrivacySection(),
-        const SizedBox(height: 28),
-        const FeedbackSection(),
-        const SizedBox(height: 28),
-        Text(
-          'About',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text('Versions, credits and licences.', style: TextStyle(fontSize: 13, color: c.textSecondary)),
+        const SettingName('Credits'),
         const SizedBox(height: 12),
         Align(
           alignment: Alignment.centerLeft,
@@ -210,114 +200,15 @@ class _SettingsList extends ConsumerWidget {
             onTap: onAbout,
           ),
         ),
+        const SizedBox(height: 40),
+        const PrivacySection(),
       ],
     );
   }
 }
 
-/// The most the chats' saved states may take on the disk. A change applies the next time the engine starts.
-class _StateLimit extends ConsumerStatefulWidget {
-  const _StateLimit();
-
-  @override
-  ConsumerState<_StateLimit> createState() => _StateLimitState();
-}
-
-class _StateLimitState extends ConsumerState<_StateLimit> {
-  late final _text = TextEditingController(text: _show(ref.read(prefsProvider).stateLimitGiB));
-
-  static String _show(double gib) => gib == gib.roundToDouble() ? '${gib.round()}' : '$gib';
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.colors;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Saved chats',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          'How much disk space chats may use to continue quickly. When it is full the oldest are removed; your chats themselves are never touched.',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            SizedBox(
-              width: 100,
-              child: TextField(
-                key: const Key('state-limit'),
-                controller: _text,
-                onChanged: (text) {
-                  final gib = double.tryParse(text.trim());
-                  if (gib != null && gib > 0) ref.read(prefsProvider.notifier).setStateLimit(gib);
-                },
-                style: TextStyle(fontSize: 13, color: c.text),
-                cursorColor: c.text,
-                decoration: InputDecoration(
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: c.inputBorder),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: c.text.withValues(alpha: 0.35)),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text('GB', style: TextStyle(fontSize: 13, color: c.textMuted)),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-/// The RAM left free for the system and other apps while a model runs (shared by all models).
-class _Headroom extends ConsumerWidget {
-  const _Headroom();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final c = context.colors;
-    final entry = ref.watch(shownModelProvider);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Memory headroom',
-          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          'Free memory left for your operating system and other apps, so your computer stays responsive.',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
-        ),
-        const SizedBox(height: 12),
-        if (entry == null)
-          Text('Download a model from the Store first.', style: TextStyle(fontSize: 13, color: c.textMuted))
-        else
-          HeadroomInput(file: entry.file),
-      ],
-    );
-  }
-}
-
-/// The graphics card memory (VRAM) left free for the desktop and other apps while a model runs: one row per card the
-/// engine can use (the same for every model).
+/// The graphics card memory (VRAM) left free for the desktop and other apps while a model runs: a drop-down with one row
+/// per card the engine can use (the same for every model), shown only when there is such a card.
 class _VramHeadroom extends ConsumerWidget {
   const _VramHeadroom();
 
@@ -341,40 +232,37 @@ class _VramHeadroom extends ConsumerWidget {
     return '${gb.endsWith('.0') ? gb.substring(0, gb.length - 2) : gb} GB';
   }
 
+  // A drop-down, closed at first, with one row per card; the gap under it comes with it, so nothing is left when hidden.
   Widget _section(AppColors c, List<({String key, String name, String desc, int mib})> cards) => Padding(
-    padding: const EdgeInsets.only(top: 20),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'VRAM headroom',
-          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          'Graphics card memory (VRAM) left free for your desktop and other apps, so they have room to grow while a model runs. A change applies the next time the model loads.',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
-        ),
-        for (final card in cards) ...[
-          const SizedBox(height: 12),
-          Text(
-            [
-              if (card.desc.isNotEmpty) card.desc else if (card.name.isEmpty) 'Graphics card',
-              if (card.name.isNotEmpty) card.name,
-              _gb(card.mib),
-            ].join(', '),
-            key: Key('vram-card-${card.key}'),
-            style: TextStyle(fontSize: 13, color: c.text),
-          ),
-          const SizedBox(height: 6),
-          VramHeadroomInput(card: card.key),
+    padding: const EdgeInsets.only(bottom: 28),
+    child: Fold(
+      title: 'VRAM headroom',
+      titleStyle: settingsFoldTitle(c),
+      tooltip: 'How much graphics card memory to leave free for your desktop and other apps. Applies the next time a model loads.',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final (i, card) in cards.indexed) ...[
+            if (i > 0) const SizedBox(height: 12),
+            Text(
+              [
+                if (card.desc.isNotEmpty) card.desc else if (card.name.isEmpty) 'Graphics card',
+                if (card.name.isNotEmpty) card.name,
+                _gb(card.mib),
+              ].join(', '),
+              key: Key('vram-card-${card.key}'),
+              style: TextStyle(fontSize: 13, color: c.text),
+            ),
+            const SizedBox(height: 6),
+            VramHeadroomInput(card: card.key),
+          ],
         ],
-      ],
+      ),
     ),
   );
 }
 
-/// The context length new chats load the shown model with, and each length's cache type.
+/// The KV cache quantization picker: the type the shown model's context cache is stored in, for each context length.
 class _Context extends ConsumerWidget {
   const _Context();
 
@@ -385,14 +273,9 @@ class _Context extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'Context length',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          'How much text a chat can hold, and how its memory is stored at each length. A change applies the next time the model loads.',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
+        const SettingName(
+          'KV cache quantization',
+          description: 'How precisely the context cache is stored at each context length. A smaller type uses less memory and is slightly less exact. Applies the next time the model loads.',
         ),
         const SizedBox(height: 12),
         if (entry == null)
@@ -437,12 +320,7 @@ class _SoundState extends ConsumerState<_Sound> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'Notification Sound',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text('A sound when a response finishes.', style: TextStyle(fontSize: 13, color: c.textSecondary)),
+        const SettingName('Notification Sound', description: 'Plays a sound when a reply is finished.'),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,

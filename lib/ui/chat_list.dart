@@ -236,7 +236,9 @@ class _ChatListState extends ConsumerState<ChatList> {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final state = ref.watch(chatsProvider);
+    // Only what the list shows: not the open chat's messages, which change with every piece of a reply.
+    ref.watch(chatsProvider.select((s) => (s.chats, s.pinned, s.kind, s.openId, s.replyingId)));
+    final state = ref.read(chatsProvider);
     final today = ref.watch(todayProvider);
     final chats = state.shown;
     final notifier = ref.read(chatsProvider.notifier);

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +12,7 @@ import '../system/downloads.dart';
 import '../system/folders.dart';
 import 'chats.dart';
 import 'download_events.dart';
+import 'prefs.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'tuning_runs.dart';
@@ -60,6 +62,8 @@ class LibraryState {
     this.downloads = const {},
     this.picked,
     this.contextLength = defaultContextLength,
+    this.removing = const {},
+    this.removeFailed = const {},
   });
 
   /// Ids of the downloaded model files.
@@ -73,6 +77,12 @@ class LibraryState {
 
   /// The context length last picked: the one a new chat starts with (as far as its model can run it).
   final int contextLength;
+
+  /// Ids of the model files being deleted: no longer downloaded for the app, their files still going.
+  final Set<String> removing;
+
+  /// Why the last delete of a model file failed, by file id (its files are still there).
+  final Map<String, String> removeFailed;
 }
 
 /// The downloads server (tests use their own).
@@ -87,6 +97,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
   ModelFile? _active;
   Future<void>? _activeRun;
   void Function()? _stopActive;
+  var _held = false;        // a model is being tuned: no download runs
+  ModelFile? _heldActive;   // the download stopped for it: it continues first
 
   @override
   LibraryState build() {
@@ -113,13 +125,14 @@ class LibraryNotifier extends Notifier<LibraryState> {
       for (final f in _catalogFiles)
         if (f.repo != null) f,
     ];
+    // (A model being deleted is not downloaded any more, though its files are still there for a moment.)
     final found = {
       for (final f in files)
-        if (folders.folderWith(f.parts) != null) f.id,
+        if (!state.removing.contains(f.id) && folders.folderWith(f.parts) != null) f.id,
     };
     final downloads = {...state.downloads};
     for (final f in files) {
-      if (found.contains(f.id) || downloads.containsKey(f.id)) continue;
+      if (found.contains(f.id) || downloads.containsKey(f.id) || state.removing.contains(f.id)) continue;
       final bytes = downloadedBytes(folders.models, f);
       if (bytes != null) downloads[f.id] = DownloadStatus(DownloadPhase.paused, done: bytes, total: f.sizeBytes);
     }
@@ -138,7 +151,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   /// Downloads [file], or puts it in line behind the one downloading; also continues a paused one.
   void download(ModelFile file) {
-    if (state.downloaded.contains(file.id) || _active?.id == file.id || _queue.any((f) => f.id == file.id)) return;
+    if (state.downloaded.contains(file.id) ||
+        state.removing.contains(file.id) ||
+        _active?.id == file.id ||
+        _queue.any((f) => f.id == file.id)) {
+      return;
+    }
     _queue.add(file);
     _setStatus(
       file.id,
@@ -160,7 +178,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   /// Pauses every download (before the models folder moves).
   Future<void> pauseAll() async {
-    for (final f in [..._queue]) {
+    for (final f in [..._queue, ?_heldActive]) {
       pause(f.id);
     }
     final running = _activeRun;
@@ -177,12 +195,39 @@ class LibraryNotifier extends Notifier<LibraryState> {
       await running;
     }
     final file = _catalogFiles.where((f) => f.id == fileId).firstOrNull;
-    if (file != null && file.repo != null) deleteModelFiles(ref.read(foldersProvider).models, file);
+    if (file != null && file.repo != null) await deleteModelFiles(ref.read(foldersProvider).models, file);
     _update(downloaded: state.downloaded, downloads: {...state.downloads}..remove(fileId), picked: state.picked);
   }
 
+  /// A model is about to be tuned: the download that is going stops (what is written stays) and none starts until
+  /// [releaseDownloads], so the drive and the CPU are free of the app's own work while the PC is measured. Its row
+  /// shows it as waiting in line, not as paused: the stop is not the user's.
+  Future<void> holdDownloads() async {
+    _held = true;
+    final active = _active, running = _activeRun;
+    // (the one that has just ended, whose tune this is, needs no stop)
+    if (active == null || running == null || state.downloaded.contains(active.id)) return;
+    _heldActive = active;
+    _stopActive?.call();
+    await running;
+  }
+
+  /// The tune is over: the download stopped for it continues (unless it was paused or cancelled meanwhile), then the
+  /// line as before.
+  void releaseDownloads() {
+    _held = false;
+    final file = _heldActive;
+    _heldActive = null;
+    if (file != null &&
+        state.downloads[file.id]?.phase == DownloadPhase.queued &&
+        !_queue.any((f) => f.id == file.id)) {
+      _queue.insert(0, file);
+    }
+    _next();
+  }
+
   void _next() {
-    if (_active != null || _queue.isEmpty) return;
+    if (_held || _active != null || _queue.isEmpty) return;
     final file = _active = _queue.removeAt(0);
     _setStatus(
       file.id,
@@ -198,7 +243,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
       if (done) {
         _finished(file);
       } else if (state.downloads[file.id] case final status?) {
-        _setStatus(file.id, status.as(DownloadPhase.paused));
+        // (stopped for a tune: it waits in line and continues by itself)
+        _setStatus(file.id, status.as(_heldActive?.id == file.id ? DownloadPhase.queued : DownloadPhase.paused));
       }
     } on DownloadFailure catch (e) {
       if (!ref.mounted) return;
@@ -274,12 +320,35 @@ class LibraryNotifier extends Notifier<LibraryState> {
     ref.read(tuningRunsProvider.notifier).afterDownload(file);
   }
 
+  /// Deletes [file]: it is no longer downloaded for the app at once (it leaves the Store's Downloaded row and the model
+  /// picker); stopping the engine that runs it and deleting its files follow. If the files could not be deleted it is
+  /// downloaded again, with the reason.
   Future<void> delete(ModelFile file) async {
-    await ref.read(backendProvider).deleteDownload(file);
+    if (state.removing.contains(file.id)) return;
     final downloaded = {...state.downloaded}..remove(file.id);
     final picked = state.picked == file.id ? downloaded.firstOrNull : state.picked;
-    _update(downloaded: downloaded, downloads: state.downloads, picked: picked);
-    // (Still downloaded when it is also in a folder models are read from.)
+    _update(
+      downloaded: downloaded,
+      downloads: state.downloads,
+      picked: picked,
+      removing: {...state.removing, file.id},
+      removeFailed: {...state.removeFailed}..remove(file.id),
+    );
+    String? failed;
+    try {
+      await ref.read(backendProvider).deleteDownload(file);
+    } on FileSystemException catch (e) {
+      failed = e.osError?.message ?? e.message;
+    }
+    if (!ref.mounted) return;
+    _update(
+      downloaded: failed != null && file.repo == null ? {...state.downloaded, file.id} : state.downloaded,
+      downloads: state.downloads,
+      picked: state.picked,
+      removing: {...state.removing}..remove(file.id),
+      removeFailed: failed == null ? state.removeFailed : {...state.removeFailed, file.id: failed},
+    );
+    // (Still downloaded when it is also in a folder models are read from, or when its files could not be deleted.)
     if (file.repo != null) _scan();
   }
 
@@ -297,6 +366,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
     downloads: {...state.downloads, fileId: status},
     picked: state.picked,
     contextLength: state.contextLength,
+    removing: state.removing,
+    removeFailed: state.removeFailed,
   );
 
   void pickContext(int contextLength) => _update(
@@ -311,9 +382,18 @@ class LibraryNotifier extends Notifier<LibraryState> {
     required Map<String, DownloadStatus> downloads,
     required String? picked,
     int? contextLength,
+    Set<String>? removing,
+    Map<String, String>? removeFailed,
   }) {
     final length = contextLength ?? state.contextLength;
-    state = LibraryState(downloaded: downloaded, downloads: downloads, picked: picked, contextLength: length);
+    state = LibraryState(
+      downloaded: downloaded,
+      downloads: downloads,
+      picked: picked,
+      contextLength: length,
+      removing: removing ?? state.removing,
+      removeFailed: removeFailed ?? state.removeFailed,
+    );
     ref.read(storageProvider).writeLibrary(LibraryData(downloaded: downloaded, picked: picked, contextLength: length));
   }
 }
@@ -333,6 +413,19 @@ final pickedModelProvider = Provider<CatalogEntry?>((ref) {
 final shownModelProvider = Provider<CatalogEntry?>((ref) {
   final own = ref.watch(chatsProvider.select((s) => s.byId(s.openId)?.modelId));
   return ref.watch(catalogFilesProvider)[own] ?? ref.watch(pickedModelProvider);
+});
+
+/// Whether images can be sent with the model file [fileId]: worked out once, and again when the folders, the models on this
+/// computer, the engine folder or the engine (an update) change.
+final imageSupportProvider = FutureProvider.family<ImageSupport, String>((ref, fileId) async {
+  ref.watch(foldersProvider);
+  ref.watch(libraryProvider.select((s) => s.downloaded));
+  ref.watch(prefsProvider.select((p) => p.engineFolder));
+  ref.watch(updatesProvider.select((s) => s.updating));
+  final entry = ref.watch(catalogFilesProvider)[fileId];
+  if (entry == null || !entry.model.supportsVision) return ImageSupport.none;
+  final backend = ref.watch(backendProvider);
+  return backend is VisionControl ? (backend as VisionControl).imageSupport(entry.file) : ImageSupport.ready;
 });
 
 /// The context lengths the shown model offers, and the one the chat window shows.

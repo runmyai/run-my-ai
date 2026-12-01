@@ -37,7 +37,7 @@ class _Monitor extends HardwareMonitor {
   @override
   Future<void> start() async {
     _timer = Timer.periodic(const Duration(milliseconds: 4), (_) {
-      _ticks.add(SystemSample(0.004 * ++_n, {'cpu.load': 5, 'cpu.other': 1, 'gpu.0.load': 1, 'sys.battery': 0}));
+      _ticks.add(SystemSample(0.004 * ++_n, {'cpu.load': 5, 'cpu.other': 1, 'gpu.0.load': 1, 'gpu.0.powerLimit': 95, 'sys.battery': 0}));
     });
   }
 
@@ -54,6 +54,9 @@ class _Backend implements Backend, EngineControl {
   /// The text of the message each reply answers, and the most tokens it was allowed.
   final texts = <String>[];
   final caps = <int?>[];
+
+  /// The whole conversation each reply was asked for.
+  final asked = <List<ChatMessage>>[];
 
   /// The request settings of each reply.
   final runs = <EngineRun>[];
@@ -74,6 +77,7 @@ class _Backend implements Backend, EngineControl {
     int? maxTokens,
   }) async* {
     prompts.add(messages.length);
+    asked.add([...messages]);
     texts.add(messages.last.text);
     caps.add(maxTokens);
     runs.add(run);
@@ -91,7 +95,7 @@ class _Backend implements Backend, EngineControl {
   }
 
   @override
-  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async => calls.add('start:${run.flags}');
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async => calls.add('start:${[run.flags, if (run.addedFlags.isNotEmpty) run.addedFlags].join(' ')}');
   @override
   Future<void> stopEngine() async => calls.add('stop');
   @override
@@ -153,10 +157,82 @@ class _InsightBackend extends _Backend implements EngineInsight {
   Future<int?> countTokens(String text) async => text.length ~/ 4;
 }
 
+/// An engine with the autotuner's measurement of the drive.
+class _TunedBackend extends _Backend implements TuneControl {
+  @override
+  List<({String key, String name, String desc, int mib})> get cards => const [];
+  @override
+  bool get sharesRam => false;
+  @override
+  ValueListenable<String?> get tuning => ValueNotifier(null);
+  @override
+  Map<String, dynamic>? savedTune(ModelFile file) => {'threads': 8, 'read_gbps': [1.5, 3.0, 5.5, 5.4, 5.2, 5.0]};
+  @override
+  Future<Map<String, dynamic>?> tune(ModelFile file) async => null;
+}
+
 /// An engine whose automatic preset already sets the timing flag.
 class _TimedPresetBackend extends _InsightBackend {
   @override
   Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --auto --moe-stream-timing 0'};
+}
+
+/// An engine that answers a request to erase a conversation only once it has stopped (a running one would be reading
+/// a long prompt).
+class _BusyEraseBackend extends _Backend {
+  var _running = false;
+
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    _running = true;
+    await super.startEngine(file, run, restart: restart);
+  }
+
+  @override
+  Future<void> stopEngine() async {
+    _running = false;
+    await super.stopEngine();
+  }
+
+  @override
+  Future<void> eraseChatState(String chatId) async {
+    if (_running) await Completer<void>().future;
+    await super.eraseChatState(chatId);
+  }
+}
+
+/// An engine whose process, once it ran, takes its time to end after a stop (as a busy one does), until [release].
+class _SlowStopBackend extends _Backend {
+  final _ended = Completer<void>();
+  var _running = false;
+  void release() => _ended.complete();
+
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    _running = true;
+    await super.startEngine(file, run, restart: restart);
+  }
+
+  @override
+  Future<void> stopEngine() async {
+    calls.add('stop');
+    final wasRunning = _running;
+    _running = false;
+    if (wasRunning) await _ended.future;
+  }
+}
+
+/// An engine whose first stop (the one a run asks for before it loads) takes until [release].
+class _SlowFirstStopBackend extends _Backend {
+  final _first = Completer<void>();
+  var _stops = 0;
+  void release() => _first.complete();
+
+  @override
+  Future<void> stopEngine() async {
+    calls.add('stop');
+    if (++_stops == 1) await _first.future;
+  }
 }
 
 /// An engine whose [holdAt]-th reply never ends by itself; the ones before it do.
@@ -213,22 +289,22 @@ void main() {
   group('context options', () {
     const m = 1000000;
     test('the standard lengths up to the model\'s longest', () {
-      expect(contextOptions(262144).map(contextLabel), ['4k', '8k', '16k', '32k', '65k', '131k', '262k']);
+      expect(contextOptions(262144).map(contextLabel), ['4k', '8k', '16k', '32k', '65k', '100k', '131k', '200k', '262k']);
       expect(contextOptions(300000).last, 262144);
     });
 
     test('at the top of the list', () {
       expect(contextOptions(10485760).map(contextLabel).last, '10M');
-      expect(contextOptions(2097152).map(contextLabel).toList().sublist(7), ['524k', '1M', '2M']);
+      expect(contextOptions(2097152).map(contextLabel).toList().sublist(9), ['524k', '1M', '2M']);
     });
 
     test('a 15M model: after 10M, 15M', () {
-      expect(contextOptions(15000000).map(contextLabel).toList().sublist(10), ['5M', '10M', '15M']);
+      expect(contextOptions(15000000).map(contextLabel).toList().sublist(12), ['5M', '10M', '15M']);
     });
 
     test('above 10M the only further option is the model\'s own longest', () {
       final options = contextOptions(20 * m);
-      expect(options.map(contextLabel).toList().sublist(11), ['10M', '20M']);
+      expect(options.map(contextLabel).toList().sublist(13), ['10M', '20M']);
       expect(options.last, 20 * m);
     });
 
@@ -267,8 +343,8 @@ void main() {
       expect(BenchmarkTest.all.map((t) => t.label), ['Reply speed', 'Prompt 8k', 'Prompt 25k', 'Prompt 50k', 'Prompt 100k']);
       expect(BenchmarkTest.all.map((t) => t.promptTokens), [null, 8000, 25000, 50000, 100000]);
       expect(BenchmarkTest.all.map((t) => t.replyCap), [2000, 200, 200, 200, 200]);
-      expect(BenchmarkTest.replySpeed.description, 'Two warm-up messages, then a long story.');
-      expect(BenchmarkTest.prompts[1].description, 'Two warm-up messages, then a story of 25k tokens and a short review.');
+      expect(BenchmarkTest.replySpeed.description, 'a long story');
+      expect(BenchmarkTest.prompts[1].description, 'a story of 25k tokens and a short review');
     });
 
     test('every prompt test has a story of its own in the app, longer than three characters for each of its tokens', () {
@@ -296,27 +372,12 @@ void main() {
       expect(const BenchmarkSetup().warmups, warmupMessages);
     });
 
-    test('the context dropdown lists the preset\'s lengths, and 100k and 200k greyed in their place', () {
-      const presets = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
-      expect([for (final c in contextChoices(presets)) (contextLabel(c.length), c.available)], [
-        ('4k', true),
-        ('8k', true),
-        ('16k', true),
-        ('32k', true),
-        ('65k', true),
-        ('100k', false),
-        ('131k', true),
-        ('200k', false),
-        ('262k', true),
-      ]);
-      // A length the preset does have is not greyed.
-      expect(contextChoices([4096, 100000]).map((c) => (c.length, c.available)), [(4096, true), (100000, true), (200000, false)]);
-    });
-
     test('a saved context length is kept when the preset has it, else the default one', () {
       const presets = [4096, 8192, 65536, 131072];
       expect(contextChoice(presets, 8192), 8192);
       expect(contextChoice(presets, 100000), 65536, reason: 'no preset for it');
+      expect(contextChoice(autoContextLengths, 100000), 100000, reason: '100k is an Auto length');
+      expect(contextChoice(autoContextLengths, 200000), 200000, reason: '200k is an Auto length');
       expect(contextChoice(presets, 12345), 65536);
       expect(contextChoice(const [4096, 8192], 65536), 8192, reason: 'the closest the preset has below the default');
     });
@@ -337,9 +398,8 @@ void main() {
 
     test('opens with the defaults, keeping the context length', () {
       final setup = BenchmarkSetup.fromJson(before);
-      expect((setup.contextLength, setup.kvCache, setup.test), (32768, KvCache.q8, BenchmarkTest.replySpeed));
+      expect((setup.contextLength, setup.kvCache, setup.tests), (32768, KvCache.q8, BenchmarkSetup.defaultTests));
       expect(setup.warmups, warmupMessages, reason: 'the warm-ups are the test\'s, not the saved ones');
-      expect(setup.replyLength, 2000);
     });
 
     test('a setup with nothing, or with the wrong kinds of values, is the default one', () {
@@ -349,15 +409,15 @@ void main() {
         const {'contextLength': null, 'kvCache': 'q5_9', 'test': 'prompt-1m'},
       ]) {
         final setup = BenchmarkSetup.fromJson(json);
-        expect((setup.contextLength, setup.kvCache, setup.test), (defaultContextLength, KvCache.q8, BenchmarkTest.replySpeed), reason: '$json');
+        expect((setup.contextLength, setup.kvCache, setup.tests), (defaultContextLength, KvCache.q8, BenchmarkSetup.defaultTests), reason: '$json');
       }
     });
 
     test('what it writes now reads back', () {
-      final setup = BenchmarkSetup(contextLength: 8192, kvCache: KvCache.fp16, test: BenchmarkTest.prompts.last);
-      expect(setup.toJson(), {'contextLength': 8192, 'kvCache': 'fp16', 'test': 'prompt-100k'});
+      final setup = BenchmarkSetup(contextLength: 8192, kvCache: KvCache.fp16, tests: [BenchmarkTest.prompts.last]);
+      expect(setup.toJson(), {'contextLength': 8192, 'kvCache': 'fp16', 'tests': ['prompt-100k']});
       final again = BenchmarkSetup.fromJson(setup.toJson());
-      expect((again.contextLength, again.kvCache, again.test), (8192, KvCache.fp16, BenchmarkTest.prompts.last));
+      expect((again.contextLength, again.kvCache, again.tests.single), (8192, KvCache.fp16, BenchmarkTest.prompts.last));
     });
   });
 
@@ -400,7 +460,7 @@ void main() {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
       await notifier.start(_file, 'M', 4096);
-      expect(backend.calls, ['stop', 'start:-c 4096 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'erase', 'stop']);
+      expect(backend.calls, ['stop', 'start:-c 4096 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'stop', 'erase']);
       expect(backend.prompts, [1, 3, 5], reason: 'one conversation');
       expect(backend.runs.every((r) => !r.keepState && r.reportProgress), isTrue, reason: 'nothing is saved for a run');
       final state = container.read(benchmarkProvider);
@@ -411,6 +471,13 @@ void main() {
       expect(await store.benchmarks(), hasLength(1));
       expect(result.id, isNotNull);
       expect(state.history.single.id, result.id);
+    });
+
+    test('the drive\'s top read speed the autotuner measured is the read speed\'s limit', () async {
+      await open(_TunedBackend());
+      await container.read(benchmarkProvider.notifier).start(_file, 'M', 4096);
+      final tops = container.read(benchmarkProvider).result!.series!.series('ssd.readTop')!;
+      expect(tops.whereType<double>().toSet(), {5.5});
     });
 
     test('it keeps the engine\'s token times, how the reply ended, the phases, the machine and the record', () async {
@@ -440,6 +507,18 @@ void main() {
       // It comes back whole from the database.
       final again = (await store.benchmarks()).single;
       expect(again.$2, contains('"tokenMillis"'));
+    });
+
+    test("the GPU power bar's top is the card's highest limit on this PC, kept between runs", () async {
+      await open(_Backend());
+      await container.read(benchmarkProvider.notifier).start(_file, 'M', 4096);
+      expect(container.read(benchmarkProvider).result!.series!.peak('gpu.0.powerTop'), 95);
+      expect(Storage(dir).readPowerLimits(), {'Test GPU': 95.0});
+      // A higher limit given once stays the top when the card runs lower.
+      Storage(dir).writePowerLimits({'Test GPU': 105});
+      await container.read(benchmarkProvider.notifier).start(_file, 'M', 4096);
+      expect(container.read(benchmarkProvider).result!.series!.peak('gpu.0.powerTop'), 105);
+      expect(Storage(dir).readPowerLimits(), {'Test GPU': 105.0});
     });
 
     test('the engine\'s counters, once a second, give the parts of a token and each layer; the timing flag is added', () async {
@@ -479,7 +558,7 @@ void main() {
     test('a prompt test sends its own story and then its request, cut to its size by the engine\'s own count', () async {
       await open(_InsightBackend());
       final notifier = container.read(benchmarkProvider.notifier);
-      notifier.setSetup(BenchmarkSetup(test: BenchmarkTest.prompts.first));
+      notifier.setSetup(BenchmarkSetup(tests: [BenchmarkTest.prompts.first]));
       await notifier.start(_file, 'M', 65536);
       final r = container.read(benchmarkProvider).result!;
       expect((r.promptLabel, r.replyLength), ('Prompt 8k', 200));
@@ -502,7 +581,7 @@ void main() {
         }
         await open(_InsightBackend());
         final notifier = container.read(benchmarkProvider.notifier);
-        notifier.setSetup(BenchmarkSetup(test: test));
+        notifier.setSetup(BenchmarkSetup(tests: [test]));
         await notifier.start(_file, 'M', 262144);
         expect(backend.texts.take(2), [
           'Hello bro, how are you? what are you doing? tell me in 5 sentences.',
@@ -525,6 +604,56 @@ void main() {
       }
     });
 
+    test('several tests: the warm-ups once, then each test in order from right after the warm-ups, one result', () async {
+      await open(_InsightBackend());
+      final notifier = container.read(benchmarkProvider.notifier);
+      // (Chosen out of order: they run in the list's order, the reply speed first and the prompts small to large.)
+      notifier.setSetup(const BenchmarkSetup(tests: []).toggled(BenchmarkTest.prompt25k).toggled(BenchmarkTest.prompts.first).toggled(BenchmarkTest.replySpeed));
+      expect(container.read(benchmarkProvider).setup.tests, [BenchmarkTest.replySpeed, BenchmarkTest.prompts.first, BenchmarkTest.prompt25k]);
+      await notifier.start(_file, 'M', 65536);
+      expect(backend.texts.take(3), [...warmupMessages, replySpeedRequest]);
+      expect(backend.texts, hasLength(5), reason: 'no warm-up between the tests');
+      expect(backend.texts[3], startsWith('Story ${BenchmarkTest.prompts.first.story}'));
+      expect(backend.texts[4], startsWith('Story ${BenchmarkTest.prompt25k.story}'));
+      // Each test is sent after the warm-ups and their replies, without the test before it.
+      expect(backend.prompts, [1, 3, 5, 5, 5]);
+      for (final later in backend.asked.skip(3)) {
+        expect([for (final m in later.take(4)) (m.role, m.text)], [for (final m in backend.asked[2].take(4)) (m.role, m.text)]);
+      }
+      expect(backend.caps, [2000, 2000, 2000, 200, 200]);
+      // The engine is stopped at the run's end, then its conversation erased, once.
+      expect(backend.calls.where((c) => c == 'erase'), hasLength(1));
+      expect(backend.calls.sublist(backend.calls.length - 2), ['stop', 'erase']);
+      final r = container.read(benchmarkProvider).result!;
+      expect([for (final t in r.tests) t.testId], ['reply', 'prompt-8k', 'prompt-25k']);
+      expect(r.turns.map((t) => t.warmup), [true, true, false, false, false]);
+      expect(r.tests.every((t) => t.timeParts.isNotEmpty), isTrue);
+      expect(r.tests[2].promptText, startsWith('Story ${BenchmarkTest.prompt25k.story}'));
+      // The headline is the reply speed's; the label names every test.
+      expect((r.promptLabel, r.replyLength, r.promptText), ('Reply speed + Prompt 8k + Prompt 25k', 2000, replySpeedRequest));
+      // One saved result holds every test, and reads back whole.
+      final saved = (await store.benchmarks()).single;
+      final again = BenchmarkResult.fromJson((jsonDecode(saved.$2) as Map).cast<String, Object?>());
+      expect([for (final t in again.testResults) (t.testId, t.turn.promptTokens, t.timeParts.keys.length)], [
+        for (final t in r.tests) (t.testId, t.turn.promptTokens, t.timeParts.keys.length),
+      ]);
+      // Each test keeps the machine's readings over its own turn, as averages and peaks.
+      expect([for (final t in r.tests) t.readings['cpu.load']], everyElement((5.0, 5.0)));
+      expect([for (final t in again.testResults) t.readings], [for (final t in r.tests) t.readings]);
+    });
+
+    test('a test that does not fit the context is left out of the run; the others run', () async {
+      await open(_Backend());
+      final notifier = container.read(benchmarkProvider.notifier);
+      expect(container.read(benchmarkProvider).setup.tests, BenchmarkSetup.defaultTests);
+      expect(notifier.problem(contextLength: 4096), isNull);
+      await notifier.start(_file, 'M', 4096);
+      expect(backend.texts, [...warmupMessages, replySpeedRequest]);
+      expect(container.read(benchmarkProvider).result!.tests.single.testId, 'reply');
+      notifier.setSetup(const BenchmarkSetup(tests: []));
+      expect(notifier.problem(contextLength: 4096), 'Choose a test.');
+    });
+
     test('a run always uses the model\'s automatic preset at the chosen length, whatever the KV cache choice', () async {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
@@ -545,10 +674,10 @@ void main() {
     test('a prompt test that does not fit the context cannot start; the reply-speed test always can', () async {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
-      notifier.setSetup(const BenchmarkSetup(test: BenchmarkTest.replySpeed));
+      notifier.setSetup(const BenchmarkSetup(tests: [BenchmarkTest.replySpeed]));
       expect(notifier.problem(contextLength: 4096), isNull);
-      notifier.setSetup(BenchmarkSetup(test: BenchmarkTest.prompts[2]));
-      expect(notifier.problem(contextLength: 32768), 'Prompt 50k needs a longer context length.');
+      notifier.setSetup(BenchmarkSetup(tests: [BenchmarkTest.prompts[2]]));
+      expect(notifier.problem(contextLength: 32768), 'The chosen tests need a longer context length.');
       expect(notifier.problem(contextLength: 65536), isNull);
     });
 
@@ -565,10 +694,12 @@ void main() {
       });
       final notifier = container.read(benchmarkProvider.notifier);
       final setup = container.read(benchmarkProvider).setup;
-      expect((setup.contextLength, setup.kvCache, setup.test), (32768, KvCache.q8, BenchmarkTest.replySpeed));
+      expect((setup.contextLength, setup.kvCache, setup.tests), (32768, KvCache.q8, BenchmarkSetup.defaultTests));
       await notifier.start(_file, 'M', setup.contextLength);
-      // (The stand-in's presets are 4k and 64k: the run uses what it is given.)
-      expect(backend.texts, [...warmupMessages, replySpeedRequest]);
+      // (The stand-in's presets are 4k and 64k: the run uses what it is given.) Its tests are the default ones.
+      expect(backend.texts.take(3), [...warmupMessages, replySpeedRequest]);
+      expect(backend.texts, hasLength(4));
+      expect(backend.texts.last, endsWith(promptReviewRequest));
       expect(await store.benchmarks(), hasLength(1));
     });
 
@@ -586,6 +717,65 @@ void main() {
       final state = container.read(benchmarkProvider);
       expect((state.running, state.result), (false, null));
       expect(state.note, contains('Nothing was saved'));
+      expect(await store.benchmarks(), isEmpty);
+    });
+
+    test('Stop during a long prompt ends the run at once, though the engine would answer the erase only after the prompt', () async {
+      final busy = _BusyEraseBackend();
+      await open(busy);
+      final notifier = container.read(benchmarkProvider.notifier);
+      busy.hold = true;
+      final run = notifier.start(_file, 'M', 4096);
+      while (container.read(benchmarkProvider).phase != BenchmarkPhase.warmingUp) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      notifier.stop();
+      await run.timeout(const Duration(seconds: 2));
+      expect(container.read(benchmarkProvider).running, isFalse);
+      expect(busy.calls.sublist(busy.calls.length - 2), ['stop', 'erase'], reason: 'the engine stops first, then the files go');
+    });
+
+    test('Stop puts the page back at once while the engine still ends; a run started right after is left alone', () async {
+      final slow = _SlowStopBackend();
+      await open(slow);
+      final notifier = container.read(benchmarkProvider.notifier);
+      slow.hold = true;
+      final first = notifier.start(_file, 'M', 4096);
+      while (container.read(benchmarkProvider).phase != BenchmarkPhase.warmingUp) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      notifier.stop();
+      var state = container.read(benchmarkProvider);
+      expect((state.running, state.note), (false, 'Stopped. Nothing was saved.'), reason: 'at once, not after the engine ended');
+      final stopsAfterStop = slow.calls.where((c) => c == 'stop').length;
+
+      // A new run right away: the first run's tidy-up must neither stop its engine nor reset its page.
+      slow.hold = false;
+      final second = notifier.start(_file, 'M', 4096);
+      slow.release();
+      await first;
+      await second;
+      state = container.read(benchmarkProvider);
+      expect(state.result, isNotNull, reason: 'the second run finished and was kept');
+      expect(await store.benchmarks(), hasLength(1));
+      // The second run's own stops (before it loads, at its end): the first run's tidy-up added none.
+      expect(slow.calls.where((c) => c == 'stop').length, stopsAfterStop + 2);
+    });
+
+    test('Stop before the model loads: no model is loaded', () async {
+      final slow = _SlowFirstStopBackend();
+      await open(slow);
+      final notifier = container.read(benchmarkProvider.notifier);
+      final run = notifier.start(_file, 'M', 4096);
+      while (slow.calls.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      notifier.stop();
+      expect(container.read(benchmarkProvider).running, isFalse);
+      slow.release();
+      await run;
+      expect(slow.calls.where((c) => c.startsWith('start')), isEmpty);
       expect(await store.benchmarks(), isEmpty);
     });
 
@@ -744,9 +934,9 @@ void main() {
 
     test('the setup is remembered', () async {
       await open(_Backend());
-      container.read(benchmarkProvider.notifier).setSetup(BenchmarkSetup(contextLength: 8192, kvCache: KvCache.q4, test: BenchmarkTest.prompts.last));
+      container.read(benchmarkProvider.notifier).setSetup(BenchmarkSetup(contextLength: 8192, kvCache: KvCache.q4, tests: [BenchmarkTest.prompts.last]));
       final again = BenchmarkSetup.fromJson(Storage(dir).readBenchmarkSetup()!);
-      expect((again.contextLength, again.kvCache, again.test), (8192, KvCache.q4, BenchmarkTest.prompts.last));
+      expect((again.contextLength, again.kvCache, again.tests.single), (8192, KvCache.q4, BenchmarkTest.prompts.last));
     });
   });
 }

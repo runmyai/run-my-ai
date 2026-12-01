@@ -21,10 +21,13 @@ class Prefs {
     this.thinking = false,
     this.engineFolder,
     this.speedHighlighted = false,
+    this.showSpeed = false,
     this.stateLimitGiB = PrefsData.defaultStateLimitGiB,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
+    this.starReplies = 0,
+    this.starCardClosed = false,
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -60,6 +63,9 @@ class Prefs {
   /// The speed under a reply stands out (blue and bold) instead of looking like normal text.
   final bool speedHighlighted;
 
+  /// The speed (tokens/s) is shown under the latest reply; off by default.
+  final bool showSpeed;
+
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
@@ -71,6 +77,10 @@ class Prefs {
 
   /// The graphics card memory (VRAM) the engine leaves free on each card, by [cardKeys].
   final Map<String, double> vramHeadroom;
+
+  /// Finished replies counted toward the star card (see [starCardAfter]), and whether it was closed for good.
+  final int starReplies;
+  final bool starCardClosed;
 
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
@@ -90,9 +100,12 @@ class Prefs {
     bool? thinking,
     String? Function()? engineFolder,
     bool? speedHighlighted,
+    bool? showSpeed,
     double? stateLimitGiB,
     bool? shareBenchmarks,
     Map<String, double>? vramHeadroom,
+    int? starReplies,
+    bool? starCardClosed,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -105,10 +118,13 @@ class Prefs {
     thinking: thinking ?? this.thinking,
     engineFolder: engineFolder != null ? engineFolder() : this.engineFolder,
     speedHighlighted: speedHighlighted ?? this.speedHighlighted,
+    showSpeed: showSpeed ?? this.showSpeed,
     stateLimitGiB: stateLimitGiB ?? this.stateLimitGiB,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
+    starReplies: starReplies ?? this.starReplies,
+    starCardClosed: starCardClosed ?? this.starCardClosed,
   );
 }
 
@@ -141,10 +157,13 @@ class PrefsNotifier extends Notifier<Prefs> {
       thinking: saved.thinking,
       engineFolder: saved.engineFolder,
       speedHighlighted: saved.speedHighlighted,
+      showSpeed: saved.showSpeed,
       stateLimitGiB: saved.stateLimitGiB,
       shareBenchmarks: saved.shareBenchmarks,
       vramHeadroomGiB: saved.vramHeadroomGiB,
       vramHeadroom: saved.vramHeadroom,
+      starReplies: saved.starReplies,
+      starCardClosed: saved.starCardClosed,
     );
   }
 
@@ -168,12 +187,22 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void setSpeedHighlighted(bool on) => _save(state.copyWith(speedHighlighted: on));
 
+  void setShowSpeed(bool on) => _save(state.copyWith(showSpeed: on));
+
   void setShareBenchmarks(bool on) => _save(state.copyWith(shareBenchmarks: on));
 
   /// The graphics card memory to leave free on the card [card] (its key), at least [minVramHeadroomGiB]. Applies the next
   /// time the model loads. Always saved as the card's own value: a card with one no longer takes the older single value.
   void setVramHeadroom(String card, double gib) =>
       _save(state.copyWith(vramHeadroom: {...state.vramHeadroom, card: max(gib, minVramHeadroomGiB)}));
+
+  /// One more finished reply toward the star card, until it has shown or was closed.
+  void countReply() {
+    if (state.starCardClosed || state.starReplies >= starCardAfter) return;
+    _save(state.copyWith(starReplies: state.starReplies + 1));
+  }
+
+  void closeStarCard() => _save(state.copyWith(starCardClosed: true));
 
   void toggleThinking() => _save(state.copyWith(thinking: !state.thinking));
 
@@ -211,15 +240,21 @@ class PrefsNotifier extends Notifier<Prefs> {
             thinking: prefs.thinking,
             engineFolder: prefs.engineFolder,
             speedHighlighted: prefs.speedHighlighted,
+            showSpeed: prefs.showSpeed,
             stateLimitGiB: prefs.stateLimitGiB,
             soundName: prefs.soundName,
             soundFile: prefs.soundFile,
             shareBenchmarks: prefs.shareBenchmarks,
             vramHeadroomGiB: prefs.vramHeadroomGiB,
             vramHeadroom: prefs.vramHeadroom,
+            starReplies: prefs.starReplies,
+            starCardClosed: prefs.starCardClosed,
           ),
         );
   }
 }
+
+/// The star card shows after this many finished replies ever.
+const starCardAfter = 3;
 
 final prefsProvider = NotifierProvider<PrefsNotifier, Prefs>(PrefsNotifier.new);

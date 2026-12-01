@@ -5,35 +5,18 @@ import '../../state/feedback.dart';
 import '../../theme.dart';
 import '../buttons.dart';
 
-/// Settings: a line and a button that opens the feedback form.
-class FeedbackSection extends StatelessWidget {
-  const FeedbackSection({super.key});
+/// The top bar's feedback button: it opens the feedback form.
+class FeedbackButton extends StatelessWidget {
+  const FeedbackButton({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final c = context.colors;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Send feedback',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          'An idea, a bug, or something you like: it goes straight to us.',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
-        ),
-        const SizedBox(height: 12),
-        AppButton(
-          key: const Key('feedback-open'),
-          label: 'Send feedback',
-          icon: Icons.chat_bubble_outline,
-          onTap: () => showDialog<void>(context: context, builder: (_) => const FeedbackForm()),
-        ),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => AppIconButton(
+    key: const Key('feedback-open'),
+    icon: Icons.mail_outline,
+    tooltip: 'Send feedback',
+    onTap: () => showDialog<void>(context: context, builder: (_) => const FeedbackForm()),
+    size: 32,
+  );
 }
 
 /// The feedback form: the kind, the message, an email for a reply, and whether the engine's log goes with it.

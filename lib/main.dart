@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -27,10 +29,20 @@ import 'window/app_window.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final storage = await Storage.open();
-  final (chatStore, _) = await (
-    ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir).chats)),
-    setUpWindow(storage),
-  ).wait;
+  final ChatStore chatStore;
+  if (FolderSet.savedIn(storage.dir)) {
+    (chatStore, _) = await (
+      ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir).chats)),
+      setUpWindow(storage),
+    ).wait;
+  } else {
+    // The first start chooses the main folder, which asks the system about its drives (on Windows through PowerShell,
+    // seconds): the window shows meanwhile, and the asking is done in the background.
+    await setUpWindow(storage);
+    runApp(const _Starting());
+    final main = await Isolate.run(defaultMainFolder);
+    chatStore = await ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir, chooseMain: () => main).chats));
+  }
   final section = Section.values.where((s) => s.name == forcedSection).firstOrNull;
   final themeMode = switch (forcedTheme) {
     'light' || 'silklight' || 'dusk' => ThemeMode.light,
@@ -49,6 +61,17 @@ Future<void> main() async {
   scheduleScreenshot();
   // In the background: the Linux app menu entry and icon (the dock shows the app's icon through it).
   if (Platform.isLinux) unawaited(addToAppMenu());
+}
+
+/// The window's first frame while the first start chooses the main folder: the app's background only.
+class _Starting extends StatelessWidget {
+  const _Starting();
+
+  @override
+  Widget build(BuildContext context) {
+    final light = PlatformDispatcher.instance.platformBrightness == Brightness.light;
+    return ColoredBox(color: light ? AppColors.light.page : AppColors.dark3.page);
+  }
 }
 
 /// The app with its data folder, chats database and backend (main() and the tests choose them).

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../search/chat_search.dart';
+import 'chat_lines.dart';
 import 'chats.dart';
 import 'providers.dart';
 
@@ -19,7 +20,10 @@ class SearchNotifier extends Notifier<SearchState> {
   @override
   SearchState build() => const SearchState();
 
-  void open() => state = SearchState(open: true, text: state.text);
+  void open() {
+    ref.read(chatLinesProvider.notifier).used('search');
+    state = SearchState(open: true, text: state.text);
+  }
 
   void setText(String text) => state = SearchState(open: true, text: text);
 

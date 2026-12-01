@@ -16,6 +16,7 @@ import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/open_url.dart';
 import 'package:runmyai/theme.dart';
+import 'package:runmyai/ui/community_links.dart';
 import 'package:runmyai/ui/pages/about_page.dart';
 import 'package:runmyai/ui/pages/settings_page.dart';
 
@@ -51,6 +52,7 @@ void main() {
         'assets/licenses/LICENSE-run-my-ai': 'LICENSE',
         'assets/licenses/LICENSE-tokenwing': '../llama.cpp/LICENSE',
         'assets/licenses/LICENSE-ik_llama.cpp': '../llama.cpp/licenses/LICENSE-ik_llama.cpp',
+        'assets/licenses/LICENSE-pdfium': '../pdfium/LICENSE',
       };
       expect([for (final (_, asset) in bundledLicenses) asset], sources.keys);
       for (final MapEntry(key: asset, value: source) in sources.entries) {
@@ -101,7 +103,7 @@ void main() {
     tearDown(() => dir.deleteSync(recursive: true));
 
     Future<void> open(WidgetTester tester) async {
-      tester.view.physicalSize = const Size(1000, 2400);
+      tester.view.physicalSize = const Size(1000, 2800);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       await tester.pumpWidget(
@@ -148,20 +150,89 @@ void main() {
       expect(find.textContaining('are made by Harin Mani Karri'), findsOneWidget);
       expect(find.textContaining('llama.cpp'), findsWidgets);
 
+      expect(find.byKey(Key('licence-${bundledLicenses[0].$1}')), findsNothing, reason: 'the licences start closed');
+      expect(find.text('Licences'), findsOneWidget, reason: 'only their heading shows');
+      await tester.tap(find.byKey(const Key('fold-Licences')));
+      await tester.pump();
+      await tester.pump();
+      for (final (name, _) in bundledLicenses) {
+        expect(find.byKey(Key('licence-$name')), findsOneWidget, reason: name);
+      }
       expect(find.textContaining('Permission is hereby granted'), findsNothing, reason: 'a licence opens when chosen');
       await tester.tap(find.byKey(Key('licence-${bundledLicenses[1].$1}')));
       await tester.pump();
       expect(find.textContaining('The ggml authors', findRichText: true), findsOneWidget);
       expect(find.textContaining('Harin Mani Karri', findRichText: true), findsWidgets);
 
+      expect(find.byKey(const Key('licence-a_test_package')), findsNothing, reason: 'the packages\' licences start closed');
+      await tester.tap(find.byKey(const Key('fold-Flutter and its packages')));
+      await tester.pump();
+      await tester.pump();
       await tester.tap(find.byKey(const Key('licence-a_test_package')));
       await tester.pump();
       expect(find.text('A test licence text.', findRichText: true), findsOneWidget);
+
+      // The thanks sentence leaves out the user name of the co-founder, who has his own card.
+      final thanks = find.textContaining('whose designs and code it started from');
+      expect(tester.widget<Text>(thanks).data, isNot(contains('grawnchtoader')));
+      expect(tester.widget<Text>(thanks).data, contains('freedomljc, leloch and hikarioyama'));
 
       await tester.tap(find.byKey(const Key('about-back')));
       await tester.pump();
       expect(find.byKey(const Key('about-page')), findsNothing);
       expect(find.byKey(const Key('about-link')), findsOneWidget);
+    });
+
+    testWidgets('it shows the star ask, Sponsor and all six community links, in order', (tester) async {
+      await open(tester);
+      expect(find.byKey(const Key('community-star')), findsOneWidget);
+      expect(find.byKey(const Key('community-sponsor')), findsOneWidget);
+      expect(communityLinks.map((l) => l.$1), ['GitHub', 'Discord', 'YouTube', 'X', 'LinkedIn', 'Hugging Face']);
+      for (final (label, _) in communityLinks) {
+        expect(find.byKey(Key('community-link-$label')), findsOneWidget, reason: label);
+      }
+    });
+
+    testWidgets('Settings calls the link Credits with no description; the page keeps its title', (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            storageProvider.overrideWithValue(Storage(dir)),
+            backendProvider.overrideWithValue(DummyBackend()),
+            shownModelProvider.overrideWithValue(null),
+          ],
+          child: MaterialApp(
+            theme: buildTheme(Brightness.light),
+            home: const Scaffold(body: SettingsPage()),
+          ),
+        ),
+      );
+      tester.view.physicalSize = const Size(1000, 2800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pump();
+      expect(find.text('Credits'), findsOneWidget);
+      expect(find.text('About'), findsNothing);
+      expect(find.text('Versions, credits and licences.'), findsNothing);
+      expect(find.byTooltip('Versions, credits and licences.'), findsNothing);
+      expect(find.ancestor(of: find.text('Credits'), matching: find.byType(Tooltip)), findsNothing);
+      expect(find.text('About Run My AI'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('about-link')));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pump();
+      expect(find.text('About'), findsOneWidget, reason: 'the page\'s title');
+    });
+
+    testWidgets('Model credits start closed and name each model\'s maker, quantized file and licence', (tester) async {
+      await open(tester);
+      expect(find.byKey(const Key('model-credit-Ling 3.0 Flash')), findsNothing);
+      await tester.tap(find.byKey(const Key('fold-Model credits')));
+      await tester.pump();
+      for (final m in modelCredits) {
+        expect(find.byKey(Key('model-credit-${m.model}')), findsOneWidget);
+        expect(find.text('Made by ${m.maker}. Quantized file by ${m.quant}. Licence: ${m.licence}.'), findsOneWidget);
+      }
+      expect([for (final m in modelCredits) m.model], ['Ling 3.0 Flash', 'Flint 40B', 'Qwen3.8 Flash Next']);
     });
   });
 }

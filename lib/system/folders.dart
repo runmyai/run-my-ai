@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../benchmark/hardware.dart';
 import '../state/providers.dart';
+import 'win32_drives.dart';
 
 /// The name of the app's main folder, on the drive it is put on.
 const mainFolderName = 'Run My AI';
@@ -83,6 +85,9 @@ class FolderSet {
       ],
     );
   }
+
+  /// Whether folders were saved in [dataDir] already (not the first start).
+  static bool savedIn(Directory dataDir) => File(_join(dataDir.path, 'folders.json')).existsSync();
 
   /// The folders saved in [dataDir] (folders.json), or, the first time, new ones in the main folder chosen for this
   /// computer ([chooseMain], by default [defaultMainFolder]), saved at once so the choice never changes by itself.
@@ -256,20 +261,13 @@ String chooseMainFolderLinux({
 /// One Windows drive: its letter ("D:"), filesystem, free bytes and kind.
 typedef WindowsDrive = ({String letter, String fileSystem, int free, DriveKind kind});
 
-/// The kind of a Windows disk from what PowerShell's Get-PhysicalDisk says, `MediaType/BusType` (for example
-/// `SSD/NVMe` or `HDD/SATA`); unknown when it says neither.
-DriveKind parseWindowsKind(String text) {
-  final parts = text.trim().split('/');
-  if (parts.length != 2) return DriveKind.unknown;
-  final (media, bus) = (parts[0].toLowerCase(), parts[1].toLowerCase());
-  if (bus == 'usb') return DriveKind.usb;
-  if (media == 'ssd' || bus == 'nvme') return DriveKind.ssd;
-  return media == 'hdd' ? DriveKind.hardDisk : DriveKind.unknown;
+/// The kind of a Windows disk from what it says of itself ([Win32Drives.diskFacts]): its bus ([busType], Windows'
+/// STORAGE_BUS_TYPE: 7 USB, 17 NVMe) and whether it incurs a seek penalty (a spinning disk); unknown when neither tells.
+DriveKind windowsDriveKind({int? busType, bool? seekPenalty}) {
+  if (busType == 7) return DriveKind.usb;
+  if (seekPenalty == false || busType == 17) return DriveKind.ssd;
+  return seekPenalty == true ? DriveKind.hardDisk : DriveKind.unknown;
 }
-
-/// PowerShell: the physical disk behind the drive letter in `$l`, as `MediaType/BusType`; empty when it fails.
-const _psKindOfLetter =
-    r"try { $d = Get-Partition -DriveLetter $l -ErrorAction Stop | Get-Disk | Get-PhysicalDisk; $d.MediaType + '/' + $d.BusType } catch { '' }";
 
 /// Where the main folder goes on Windows: `<drive>:\Run My AI` on the fixed NTFS drive with the most free space,
 /// SSDs before hard disks; USB drives are left out.
@@ -314,36 +312,26 @@ String defaultMainFolder() {
 
 /// The fixed drives (Windows' type 3) with their filesystem, free bytes and kind.
 List<WindowsDrive> _windowsDrives() {
-  final r = Process.runSync('powershell', [
-    '-NoProfile',
-    '-Command',
-    [
-      r"Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $l = $_.DeviceID.Substring(0,1); ",
-      r"$_.DeviceID + '|' + $_.FileSystem + '|' + $_.FreeSpace + '|' + $( ",
-      _psKindOfLetter,
-      r" ) }",
-    ].join(),
-  ]);
+  final w = Win32Drives.open();
+  if (w == null) return const [];
   return [
-    for (final line in const LineSplitter().convert(r.stdout as String))
-      if (line.trim().split('|') case [final letter, final fs, final free, final kind] when int.tryParse(free) != null)
-        (letter: letter, fileSystem: fs, free: int.parse(free), kind: parseWindowsKind(kind)),
+    for (final d in w.fixedDrives())
+      (letter: d.letter, fileSystem: d.fileSystem, free: d.free, kind: _windowsKindOf(w, d.letter)),
   ];
 }
 
-/// The kind of the drive that holds [path] (which may not exist yet); unknown when the system cannot say. On Windows
-/// it asks PowerShell for the physical disk behind the drive letter, for at most 8 seconds.
+DriveKind _windowsKindOf(Win32Drives w, String letter) {
+  final facts = w.diskFacts(letter.substring(0, 1));
+  return windowsDriveKind(busType: facts.busType, seekPenalty: facts.seekPenalty);
+}
+
+/// The kind of the drive that holds [path] (which may not exist yet); unknown when the system cannot say.
 Future<DriveKind> driveKindOf(String path) async {
   try {
     if (Platform.isWindows) {
       final letter = RegExp(r'^([A-Za-z]):').firstMatch(path)?[1];
-      if (letter == null) return DriveKind.unknown;
-      final r = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        "\$l = '$letter'; $_psKindOfLetter",
-      ]).timeout(const Duration(seconds: 8));
-      return parseWindowsKind(r.stdout as String);
+      final w = Win32Drives.open();
+      return letter == null || w == null ? DriveKind.unknown : _windowsKindOf(w, letter);
     }
     if (!Platform.isLinux) return DriveKind.unknown;
     var dir = Directory(path);
@@ -367,15 +355,7 @@ Future<int?> freeBytes(String path) async {
     dir = dir.parent;
   }
   try {
-    if (Platform.isWindows) {
-      final quoted = dir.path.replaceAll("'", "''");
-      final r = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        "[System.IO.DriveInfo]::new('$quoted').AvailableFreeSpace",
-      ]);
-      return int.tryParse((r.stdout as String).trim());
-    }
+    if (Platform.isWindows) return Win32Drives.open()?.freeBytes(dir.path);
     final r = await Process.run('df', ['-PB1', '--', dir.path]);
     return parseDf(r.stdout as String).values.firstOrNull;
   } on ProcessException {
@@ -405,25 +385,28 @@ Future<void> moveFolder(
   Future<int?> Function(String path) free = freeBytes,
 }) async {
   final a = Directory(from).absolute.path, b = Directory(to).absolute.path;
-  if (a == b) return;
+  // (On Windows `D:\AI` and `d:/ai` name the same folder: compared case-blind, with one kind of separator)
+  final ka = _pathKey(a), kb = _pathKey(b);
+  if (ka == kb) return;
   final sep = Platform.pathSeparator;
-  if (b.startsWith('$a$sep') || a.startsWith('$b$sep')) {
+  if (kb.startsWith('$ka$sep') || ka.startsWith('$kb$sep')) {
     throw const FolderMoveFailure('The new folder cannot be inside the old one, or the old one inside it.');
   }
-  Directory(b).createSync(recursive: true);
-  if (!Directory(a).existsSync()) return;
+  // (The file work is done off the screen's thread, so the app stays usable and the progress moves, also for a folder
+  // of thousands of files.)
+  await Directory(b).create(recursive: true);
+  if (!await Directory(a).exists()) return;
 
-  final entries = [
-    for (final e in Directory(a).listSync(recursive: true, followLinks: false))
-      if (e is! Directory) e,
-  ];
+  final entries = await Directory(a).list(recursive: true, followLinks: false).where((e) => e is! Directory).toList();
   String target(FileSystemEntity e) => '$b${e.path.substring(a.length)}';
+  final sizes = <FileSystemEntity, int>{};
   for (final e in entries) {
-    if (FileSystemEntity.typeSync(target(e), followLinks: false) != FileSystemEntityType.notFound) {
+    if (await FileSystemEntity.type(target(e), followLinks: false) != FileSystemEntityType.notFound) {
       throw FolderMoveFailure('The new folder already has a file named ${e.path.substring(a.length + 1)}.');
     }
+    sizes[e] = e is File ? await e.length() : 0;
   }
-  int size(FileSystemEntity e) => e is File ? e.lengthSync() : 0;
+  int size(FileSystemEntity e) => sizes[e]!;
   final total = entries.fold<int>(0, (sum, e) => sum + size(e));
   var done = 0;
   progress?.call(0, total);
@@ -433,17 +416,20 @@ Future<void> moveFolder(
   try {
     for (final e in entries) {
       final dest = target(e), bytes = size(e);
-      Directory(File(dest).parent.path).createSync(recursive: true);
+      await Directory(File(dest).parent.path).create(recursive: true);
       if (!copying) {
         try {
-          e.renameSync(dest);
+          await e.rename(dest);
           renamed.add((e.path, dest));
           done += bytes;
           progress?.call(done, total);
           continue;
-        } on FileSystemException {
+        } on FileSystemException catch (failure) {
           // Another drive (or the first file could not be renamed): copied instead, after a space check.
           if (renamed.isNotEmpty) rethrow;
+          // On Windows only "another drive" (ERROR_NOT_SAME_DEVICE) means that: a file held open elsewhere (Explorer's
+          // preview, a virus scanner) turned a move on one drive into a full copy, the originals left behind
+          if (Platform.isWindows && failure.osError?.errorCode != _errorNotSameDevice) rethrow;
           copying = true;
           final room = await free(b);
           if (room != null && room < total + spareBytes) {
@@ -475,7 +461,7 @@ Future<void> moveFolder(
     );
   }
   for (final (src, _) in copied) {
-    _delete(src.path);
+    await _deleteLater(src.path);
   }
   _removeEmpty(Directory(a));
 }
@@ -492,6 +478,17 @@ void _delete(String path) {
   }
 }
 
+/// [_delete] off the screen's thread.
+Future<void> _deleteLater(String path) async {
+  try {
+    await FileSystemEntity.type(path, followLinks: false) == FileSystemEntityType.link
+        ? await Link(path).delete()
+        : await File(path).delete();
+  } on FileSystemException {
+    // Already gone.
+  }
+}
+
 /// Copies a file (through a temporary name, so a half copy never looks like a whole one) or recreates a link,
 /// telling [copiedBytes] how far it is.
 Future<void> _copy(FileSystemEntity e, String dest, void Function(int copiedBytes) copiedBytes) async {
@@ -500,6 +497,18 @@ Future<void> _copy(FileSystemEntity e, String dest, void Function(int copiedByte
     return;
   }
   final tmp = File('$dest.moving');
+  if (Platform.isWindows) {
+    // Windows' file copy sets the new file to its full length first, so its length says nothing about the progress
+    // (the bar went to the end at once and stood there for minutes on a large model): copied here, counting bytes
+    try {
+      await _copyCounting(e as File, tmp, copiedBytes);
+      tmp.renameSync(dest);
+    } on Exception {
+      _delete(tmp.path);
+      rethrow;
+    }
+    return;
+  }
   // File.copy keeps the file's permissions (the engine's programs stay runnable); its progress is read on the side.
   final watch = Timer.periodic(const Duration(milliseconds: 300), (_) {
     try {
@@ -518,6 +527,39 @@ Future<void> _copy(FileSystemEntity e, String dest, void Function(int copiedByte
     watch.cancel();
   }
 }
+
+/// Copies [src] to [dst] in chunks, telling [copiedBytes] how far it got at most every 300 ms, and keeps the file's
+/// time (the saved hashes of the model files go by it: a new time would make the app read a whole model again).
+Future<void> _copyCounting(File src, File dst, void Function(int copiedBytes) copiedBytes) async {
+  // 8 MB at a time: a file stream's 64 KB chunks copied at 0.5 GB/s between two NVMe drives
+  final buf = Uint8List(8 << 20);
+  final told = Stopwatch()..start();
+  final input = await src.open();
+  try {
+    final output = await dst.open(mode: FileMode.write);
+    try {
+      var n = 0;
+      for (var got = await input.readInto(buf); got > 0; got = await input.readInto(buf)) {
+        await output.writeFrom(buf, 0, got);
+        n += got;
+        if (told.elapsedMilliseconds >= 300) {
+          told.reset();
+          copiedBytes(n);
+        }
+      }
+    } finally {
+      await output.close();
+    }
+  } finally {
+    await input.close();
+  }
+  await dst.setLastModified(await src.lastModified());
+}
+
+const _errorNotSameDevice = 17;
+
+/// A path as compared: on Windows case-blind and with backslashes only (one folder, however it is written).
+String _pathKey(String path) => Platform.isWindows ? path.replaceAll('/', r'\').toLowerCase() : path;
 
 /// Removes [dir] and the folders in it once they are empty; a folder with anything left in it stays.
 void _removeEmpty(Directory dir) {

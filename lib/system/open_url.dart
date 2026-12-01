@@ -5,10 +5,21 @@ import 'dart:io';
 Future<bool> openUrl(String url) async {
   final uri = Uri.tryParse(url);
   if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) return false;
+  return _open(url);
+}
+
+/// Opens the file at [path] with the computer's default program for it. Returns whether the opener accepted it; it
+/// never throws. A file that is not there is not opened.
+Future<bool> openPath(String path) async {
+  if (!File(path).existsSync()) return false;
+  return _open(path);
+}
+
+Future<bool> _open(String target) async {
   final (program, arguments) = switch (Platform.operatingSystem) {
-    'windows' => ('rundll32', ['url.dll,FileProtocolHandler', url]),
-    'macos' => ('open', [url]),
-    _ => ('xdg-open', [url]),
+    'windows' => ('rundll32', ['url.dll,FileProtocolHandler', target]),
+    'macos' => ('open', [target]),
+    _ => ('xdg-open', [target]),
   };
   try {
     final result = await Process.run(program, arguments);

@@ -210,8 +210,22 @@ final _highlight = Highlight()
   ..registerAliases(['jsonc', 'json5'], 'json');
 
 /// [code] cut into pieces by syntax: where each starts, how long it is, and its highlight.js scope (null for plain
-/// text). One plain piece for a language that is not known (or none given).
+/// text). One plain piece for a language that is not known (or none given). The latest results are kept: a code
+/// block highlighted while the reply was written is not highlighted again when the finished reply takes over.
 List<({int at, int length, String? scope})> highlightCode(String code, String language) {
+  final key = (code, language);
+  final kept = _highlighted.remove(key);
+  final pieces = kept ?? _highlightNow(code, language);
+  _highlighted[key] = pieces;
+  if (_highlighted.length > _highlightedMax) _highlighted.remove(_highlighted.keys.first);
+  return pieces;
+}
+
+/// The latest highlights, the oldest first.
+final _highlighted = <(String, String), List<({int at, int length, String? scope})>>{};
+const _highlightedMax = 32;
+
+List<({int at, int length, String? scope})> _highlightNow(String code, String language) {
   final plain = [(at: 0, length: code.length, scope: null)];
   if (language.isEmpty || code.isEmpty || _highlight.getLanguage(language) == null) return plain;
   try {

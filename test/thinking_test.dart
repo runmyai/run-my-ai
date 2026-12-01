@@ -1,6 +1,7 @@
 // The thinking block (lib/ui/thinking_block.dart) and what it remembers per message (lib/state/thinking.dart).
 // Run: flutter test test/thinking_test.dart
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/state/thinking.dart';
@@ -187,25 +188,79 @@ void main() {
       await end(tester);
     });
 
-    testWidgets('is closed while it thinks, with the latest line under the header', (tester) async {
-      await start(tester, text: 'First line\nSecond line');
-      expect(preview, findsOneWidget);
-      expect(find.descendant(of: preview, matching: find.text('Second line')), findsOneWidget);
-      expect(find.byType(SelectableText), findsNothing);
+    Text lineText(WidgetTester tester) => tester.widget<Text>(find.descendant(of: preview, matching: find.byType(Text)).last);
 
-      update(text: 'First line\nSecond line\nThird line');
-      await settle(tester);
-      expect(find.descendant(of: preview, matching: find.text('Third line')), findsOneWidget);
-      expect(find.text('Second line'), findsNothing);
+    testWidgets('shows no line before the first sentence ends, then that sentence at once', (tester) async {
+      await start(tester, text: 'Let me think about');
+      expect(preview, findsNothing);
+      expect(find.byType(SelectionArea), findsNothing);
+
+      now = const Duration(milliseconds: 300);
+      update(text: 'Let me think about this. Then');
+      await tester.pump();
+      expect(lineText(tester).data, 'Let me think about this.');
       await end(tester);
+    });
+
+    testWidgets('a newer sentence within 1.5 s waits until 1.5 s, and nothing changes without one', (tester) async {
+      await start(tester, text: 'One. ');
+      expect(lineText(tester).data, 'One.');
+
+      now = const Duration(milliseconds: 500);
+      update(text: 'One. Two? Thr');
+      await tester.pump();
+      expect(lineText(tester).data, 'One.');
+
+      now = const Duration(milliseconds: 1200);
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(lineText(tester).data, 'One.', reason: 'not yet at 1.2 s');
+
+      now = const Duration(milliseconds: 1500);
+      await tester.pump(const Duration(milliseconds: 300));
+      await settle(tester);
+      expect(lineText(tester).data, 'Two?');
+      expect(find.descendant(of: preview, matching: find.text('One.')), findsNothing);
+
+      // No newer finished sentence: the line stays as it is.
+      now = const Duration(milliseconds: 4000);
+      update(text: 'One. Two? Three more words');
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.descendant(of: preview, matching: find.byType(Text)), findsOneWidget);
+      expect(lineText(tester).data, 'Two?');
+      await end(tester);
+    });
+
+    testWidgets('a line break ends a sentence, and a long one is cut with an ellipsis', (tester) async {
+      await start(tester, text: 'First line\n\nSecond');
+      expect(lineText(tester).data, 'First line');
+
+      now = const Duration(seconds: 2);
+      final long = 'word ' * 100;
+      update(text: 'First line\n$long!\n');
+      await settle(tester);
+      final line = lineText(tester);
+      expect(line.data, '${long.trim()}!');
+      expect(line.maxLines, 1);
+      expect(line.overflow, TextOverflow.ellipsis);
+      expect(tester.getSize(preview).width, lessThanOrEqualTo(400));
+      await end(tester);
+    });
+
+    test('the latest finished sentence skips empty stretches and the unfinished end', () {
+      expect(latestFinishedSentence(''), isNull);
+      expect(latestFinishedSentence('no end yet'), isNull);
+      expect(latestFinishedSentence('Done. ...\n\n  and more'), 'Done.');
+      expect(latestFinishedSentence('A! B?'), 'B?');
     });
 
     testWidgets('the preview goes when the thinking ends, and the block stays closed', (tester) async {
       await start(tester, text: 'One\nTwo');
+      expect(preview, findsOneWidget);
       update(thinking: false, millis: 3000);
       await settle(tester);
       expect(preview, findsNothing);
-      expect(find.byType(SelectableText), findsNothing);
+      expect(titleText(tester), 'Thought for 3 s');
+      expect(find.byType(SelectionArea), findsNothing);
       await end(tester);
     });
 
@@ -213,20 +268,51 @@ void main() {
       await start(tester, text: 'One\nTwo');
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
       expect(preview, findsNothing);
 
       update(thinking: false, millis: 3000);
       await settle(tester);
       // It stays open as the user left it.
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
 
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsNothing);
+      expect(find.byType(SelectionArea), findsNothing);
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
+      await end(tester);
+    });
+
+    testWidgets('opened, a long thought is in groups of lines, the finished ones kept; copied whole, it is the thought', (
+      tester,
+    ) async {
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      final text = List.generate(20, (i) => i.isEven ? 'Line $i of the thought.' : '').join('\n');
+      await start(tester, text: text);
+      await tester.tap(title);
+      await settle(tester);
+      final groups = find.descendant(of: find.byType(SelectionArea), matching: find.byType(Text));
+      expect(groups, findsNWidgets(3));
+      final first = tester.widget<Text>(groups.first).data;
+
+      final grown = '$text\nMore at the end.';
+      update(text: grown);
+      await tester.pump();
+      expect(tester.widget<Text>(groups.first).data, first, reason: 'a finished group stays as it was');
+
+      final region = tester.state<SelectableRegionState>(find.byType(SelectableRegion));
+      region.selectAll(SelectionChangedCause.keyboard);
+      await tester.pump();
+      region.copySelection(SelectionChangedCause.keyboard);
+      await tester.pump();
+      expect(copied, grown, reason: 'with the line breaks between the groups');
       await end(tester);
     });
 
@@ -243,19 +329,19 @@ void main() {
       update(show: true);
       await settle(tester);
       expect(titleText(tester), 'Thinking… 7 s');
-      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.byType(SelectionArea), findsOneWidget);
       await end(tester);
     });
 
-    testWidgets('the header pulses while it thinks and rests when it is done', (tester) async {
+    testWidgets('the header shimmers while it thinks and is plain when it is done', (tester) async {
       await start(tester);
-      double opacity() => tester.widget<FadeTransition>(find.ancestor(of: title, matching: find.byType(FadeTransition)).first).opacity.value;
+      final mask = find.descendant(of: title, matching: find.byType(ShaderMask));
       await tester.pump(const Duration(milliseconds: 750));
-      expect(opacity(), lessThan(1));
+      expect(mask, findsOneWidget);
       update(thinking: false, millis: 3000);
-      await tester.pump();
       await settle(tester);
-      expect(opacity(), 1);
+      expect(mask, findsNothing);
+      expect(titleText(tester), 'Thought for 3 s');
       await end(tester);
     });
 
@@ -286,5 +372,12 @@ void main() {
       expect(position().pixels, 0);
       await end(tester);
     });
+  });
+
+  test('a thought in groups of lines, joined with line breaks, is the thought', () {
+    for (final text in ['', 'one line', 'a\nb', List.generate(17, (i) => 'line $i').join('\n'), 'ends with a break\n', '\n\n\n']) {
+      expect(thoughtGroups(text).join('\n'), text);
+    }
+    expect(thoughtGroups(List.generate(17, (i) => 'l$i').join('\n')), hasLength(3));
   });
 }

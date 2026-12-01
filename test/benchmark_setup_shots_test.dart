@@ -31,7 +31,13 @@ const _model = CatalogModel(
   id: 'm',
   name: 'Ling 3.0 Flash',
   lab: 'L',
-  description: '',
+  madeBy: '',
+  country: '',
+  released: '',
+  type: '',
+  input: '',
+  output: '',
+  maxContext: '',
   parameters: '124B',
   activeParameters: '5B',
   files: [_file],
@@ -182,10 +188,9 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    shotTest('the setup with the Test drop-down open, $name', (tester) async {
+    shotTest('the setup with a test greyed for the context length, $name', (tester) async {
       await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 16384)), brightness);
-      await open(tester, 'benchmark-test');
-      await save(tester, 'setup-test-open-$name');
+      await save(tester, 'setup-test-greyed-$name');
       expect(tester.takeException(), isNull);
     });
 
@@ -197,7 +202,7 @@ void main() {
     });
 
     shotTest('the setup with a problem line, $name', (tester) async {
-      await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 8192, test: BenchmarkTest.prompts[2])), brightness);
+      await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 8192, tests: [BenchmarkTest.prompts[2]])), brightness);
       await save(tester, 'setup-problem-$name');
       expect(tester.takeException(), isNull);
     });
