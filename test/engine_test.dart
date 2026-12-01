@@ -293,6 +293,38 @@ void main() {
       expect(engine.lastLines(1), hasLength(1));
     });
 
+    test('one the system kills is named as running out of memory; its own out-of-memory line too', () async {
+      if (!Platform.isWindows) {
+        final killed = await start(r'kill -KILL $$', const []);
+        expect(await killed.exited, 128 + 9);
+        expect(engineStopReason(killed.exitCode, killed.log), contains('ran out of memory'));
+      }
+      final oom = await start('echo "CUDA error: out of memory"; exit 1', ['cmd', '/c', 'echo CUDA error: out of memory& exit /b 1']);
+      await expectLater(
+        oom.waitUntilReady(),
+        throwsA(isA<EngineFailure>().having((e) => e.message, 'message', 'The engine ran out of memory and stopped.')),
+      );
+      expect(oom.log.last, '[the engine ended with exit code 1]', reason: 'the exit code goes into the log a bug report carries');
+    });
+
+    test('the reason: out of memory, a crash, or the plain words; the last error line, never an ordinary one', () {
+      const ordinary = ['llama_moe_stream: elastic RAM keep-free short by 531 MiB at 259.830 s: covered'];
+      expect(engineStopReason(1, ordinary), 'The engine stopped unexpectedly.');
+      expect(engineStopReason(1, ordinary, otherwise: 'Stopped while loading.'), 'Stopped while loading.');
+      expect(engineStopReason(1, const ['terminate called after throwing an instance of std::bad_alloc']), contains('ran out of memory'));
+      if (Platform.isWindows) {
+        expect(engineStopReason(0xC0000017, const []), contains('ran out of memory'));
+        expect(engineStopReason(-1073741819, const []), 'The engine crashed and stopped.');   // an access violation
+      } else {
+        expect(engineStopReason(128 + 11, const []), 'The engine crashed and stopped.');
+        expect(engineStopReason(128 + 15, const []), 'The engine stopped unexpectedly.', reason: 'a polite stop is no crash');
+      }
+      expect(engineErrorLine(ordinary), isNull);
+      expect(engineErrorLine(const ['llama_moe_stream: reads 4211, 0 failed reads']), isNull);
+      expect(engineErrorLine(const ['GGML_ASSERT(x) failed', 'loading', 'done']), 'GGML_ASSERT(x) failed');
+      expect(engineErrorLine(const ['error: model not found', 'Assertion failed']), 'Assertion failed');
+    });
+
     test('waiting for one that ends says it stopped, with its last lines', () async {
       final engine = await start('echo bad flag; exit 1', ['cmd', '/c', 'echo bad flag& exit /b 1']);
       await expectLater(

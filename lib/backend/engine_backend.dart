@@ -523,9 +523,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       }
       _engine = engine;
       _engineState.value = EngineState(EnginePhase.ready, modelId: id, run: run);
-      unawaited(engine.exited.then((_) {
+      unawaited(engine.exited.then((code) {
         if (identical(_engine, engine)) _engineState.value = const EngineState(EnginePhase.stopped);
-        onEnded?.call(EngineFailure('The engine stopped.', log: engine.lastLines(4)));
+        final log = engine.lastLines(12);
+        onEnded?.call(EngineFailure(engineStopReason(code, log), log: log));
       }));
     } on Exception {
       _engineState.value = const EngineState(EnginePhase.stopped);
@@ -897,12 +898,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   /// The failure to report when the connection to [engine] broke.
   static Future<EngineFailure> _broken(EngineProcess? engine) async {
+    if (engine == null) return const EngineFailure('The engine stopped unexpectedly.');
     // (A crash closes the connection a moment before the process is seen to have ended.)
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    final message = engine == null || !engine.running
-        ? 'The engine stopped unexpectedly.'
-        : 'The connection to the engine broke.';
-    return EngineFailure(message, log: engine?.lastLines(12) ?? const []);
+    try {
+      await engine.exited.timeout(const Duration(seconds: 1));
+    } on TimeoutException {
+      // still running: only the connection broke
+    }
+    final log = engine.lastLines(12);
+    final message = engine.running ? 'The connection to the engine broke.' : engineStopReason(engine.exitCode, log);
+    return EngineFailure(message, log: log);
   }
 
   Future<void> _stream(

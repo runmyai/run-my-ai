@@ -188,10 +188,10 @@ class ServeNotifier extends Notifier<ServeState> {
     );
   }
 
-  /// A failure in words for the Serve page: what happened, then the last line the engine wrote.
+  /// A failure in words for the Serve page: what happened, then the engine's last error line if it wrote one.
   static String _words(EngineFailure e) {
-    final last = e.log.map((l) => l.trim()).where((l) => l.isNotEmpty).lastOrNull;
-    return last == null ? e.message : '${e.message} Last line: $last';
+    final error = engineErrorLine(e.log);
+    return error == null ? e.message : '${e.message} The engine said: $error';
   }
 }
 
