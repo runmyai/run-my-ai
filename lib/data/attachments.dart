@@ -154,7 +154,8 @@ class ChatAttachment {
   /// Whether [extractedText] or PDF pages were truncated to stay within safe prompt bounds.
   final bool truncated;
 
-  /// Original local file path when available (used for re-processing on quality or PDF mode toggle before send).
+  /// Original local file path when available: re-processing on a quality or PDF mode toggle before send; the preview
+  /// draws a PDF's pages from it and opens the file in its own program (kept with the sent message for that).
   final String? sourcePath;
 
   /// Source image dimensions before smart downscaling.
@@ -241,6 +242,7 @@ class ChatAttachment {
     'estimatedTokens': estimatedTokens,
     if (extractedText != null) 'extractedText': extractedText,
     if (truncated) 'truncated': true,
+    if (sourcePath != null) 'sourcePath': sourcePath,
     if (originalWidth != null) 'originalWidth': originalWidth,
     if (originalHeight != null) 'originalHeight': originalHeight,
     if (qualityMode != ImageQualityMode.auto) 'qualityMode': qualityMode.name,
@@ -263,6 +265,7 @@ class ChatAttachment {
     estimatedTokens: (json['estimatedTokens'] as num?)?.toInt() ?? 0,
     extractedText: json['extractedText'] as String?,
     truncated: json['truncated'] as bool? ?? false,
+    sourcePath: json['sourcePath'] as String?,
     originalWidth: (json['originalWidth'] as num?)?.toInt(),
     originalHeight: (json['originalHeight'] as num?)?.toInt(),
     qualityMode: ImageQualityMode.values.asNameMap()[json['qualityMode']] ?? ImageQualityMode.auto,
