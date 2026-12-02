@@ -63,8 +63,18 @@ class _Hub {
   var _links = 0;
   final _served = <String, int>{};
 
-  /// How many files are being sent at once now, and at most.
+  /// How many files are being sent at once now, and at most; how many were when each request came.
   var active = 0, maxActive = 0;
+  final activeAtStart = <int>[];
+
+  /// Each answer sent in pieces of this many bytes, one per [trickleEvery] on each connection, or, when [shared], one
+  /// per [trickleEvery] over all connections together (a line that is full).
+  int? trickle;
+  var trickleEvery = const Duration(milliseconds: 10), shared = false;
+  Future<void> _gate = Future.value();
+
+  /// How many requests to the file server get 429 (too many requests).
+  var busy = 0;
 
   late HttpServer _server;
 
@@ -133,7 +143,13 @@ class _Hub {
     final response = request.response;
     active++;
     maxActive = max(maxActive, active);
+    activeAtStart.add(active);
     try {
+      if (busy > 0) {
+        busy--;
+        response.statusCode = HttpStatus.tooManyRequests;
+        return await response.close();
+      }
       var range = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(request.headers.value(HttpHeaders.rangeHeader) ?? '');
       if (range != null && refuseRange > 0) {
         refuseRange--;
@@ -160,6 +176,14 @@ class _Hub {
       if (cutShort > 0) {
         cutShort--;
         response.add(bytes.sublist(first, first + (last - first + 1) ~/ 2));
+      } else if (trickle case final piece?) {
+        for (var at = first; at <= last; at += piece) {
+          await (shared
+              ? (_gate = _gate.then((_) => Future<void>.delayed(trickleEvery)))
+              : Future<void>.delayed(trickleEvery));
+          response.add(bytes.sublist(at, min(at + piece, last + 1)));
+          await response.flush();
+        }
       } else {
         response.add(bytes.sublist(first, last + 1));
       }
@@ -210,6 +234,7 @@ void main() {
     Duration idleTimeout = const Duration(seconds: 30),
     int partBytes = 32 << 20,
     int connections = 8,
+    Duration rampEvery = const Duration(seconds: 3),
   }) => ModelDownload(
     _model,
     '${dir.path}/models',
@@ -220,6 +245,7 @@ void main() {
     idleTimeout: idleTimeout,
     partBytes: partBytes,
     connections: connections,
+    rampEvery: rampEvery,
   );
 
   /// A download stopped when half of the weights came (the connection hangs there), as a pause or a closed app does;
@@ -642,6 +668,35 @@ void main() {
       throwsA(isA<DownloadFailure>().having((e) => e.message, 'message', contains('did not allow'))),
     );
     expect(hub.requests, ['m.gguf']);
+  });
+
+  test('while each connection is slow, the connections double up to the most', () async {
+    hub.trickle = 50;
+    expect(await download(partBytes: 500, connections: 16, rampEvery: const Duration(milliseconds: 150)).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    expect(hub.maxActive, 16);
+    expect(hub.requests, ['m.gguf', 'm.vram-experts.json']);
+  });
+
+  test('when more connections bring no more speed (the line is full), it goes back to the count before', () async {
+    hub
+      ..trickle = 100
+      ..shared = true;
+    expect(await download(partBytes: 500, connections: 16, rampEvery: const Duration(milliseconds: 150)).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    // 4, then 8 tried: no faster, so 4 again
+    expect(hub.maxActive, 8);
+    expect(hub.activeAtStart.reversed.skip(1).take(5), everyElement(lessThanOrEqualTo(4)));
+  });
+
+  test('a server that says it is busy gets half the connections each time', () async {
+    hub
+      ..busy = 2
+      ..delay = const Duration(milliseconds: 5);
+    expect(await download(partBytes: 500, connections: 4).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    // 4, then 2, then 1: the last parts come one at a time
+    expect(hub.activeAtStart.reversed.skip(1).take(10), everyElement(1));
   });
 
   group('the Store', () {

@@ -270,8 +270,10 @@ const downloadIdleTimeout = Duration(seconds: 30);
 /// where it goes, with its [PartRecord] (saved twice a second and when it stops). Hugging Face counts every request to
 /// its own address of a file as one download, so a file larger than [partBytes] is asked there once, without following
 /// the answer's redirect: the address it names (Hugging Face's file server, valid for about an hour, where requests
-/// are not counted) then gives the file in parts of [partBytes] over [connections] connections at once, as a download
-/// manager does; the address is asked again only when that one has expired, and when a paused download continues. A
+/// are not counted) then gives the file in parts of [partBytes] over several connections at once, as a download
+/// manager does: 4 at first, twice as many every [rampEvery] while the speed keeps rising by a tenth or more, then
+/// back to the count before and kept there, [connections] at most, half when the server says it is busy. The
+/// address is asked again only when that one has expired, and when a paused download continues. A
 /// smaller file comes with one request to Hugging Face's address. A broken connection continues from the last byte
 /// it wrote; a pause or a closed app continue with the bytes not written yet. A finished file is checked against
 /// Hugging Face's checksum and only then gets its name. [stop] pauses it (what is written stays).
@@ -286,12 +288,16 @@ class ModelDownload {
     this.retryDelay = const Duration(seconds: 1),
     this.idleTimeout = downloadIdleTimeout,
     this.known,
-    this.connections = 8,
+    this.connections = 32,
     this.partBytes = 32 << 20,
+    this.rampEvery = const Duration(seconds: 3),
   }) : server = server ?? huggingFace;
 
-  /// How many connections a large file comes over at once.
+  /// The most connections a large file comes over at once.
   final int connections;
+
+  /// How often the speed is looked at while the number of connections is still being found.
+  final Duration rampEvery;
 
   /// The size of the parts a large file is fetched in; a file this size or smaller comes with one request.
   final int partBytes;
@@ -564,6 +570,18 @@ class _Fetch {
 
   DownloadFailure? _failure;
 
+  /// How many connections may run, and how many do ([_running]: theirs, until they end).
+  late var _target = min(4, d.connections);
+  var _active = 0;
+  final _running = <Future<void>>[];
+
+  /// Whether [_target] is found: then it changes only when the server says it is busy. [_warm]: whether the first
+  /// stretch went by (it has the connections' start in it, so it is not compared).
+  var _settled = false, _warm = false;
+
+  /// The bytes received; at the last look, and the most in one stretch between two looks, with the count then.
+  var _received = 0, _looked = 0, _best = -1, _before = 1;
+
   bool get _halt => d._stopped || _failure != null || _restart;
 
   /// True when every byte is written; false when stopped. Throws [DownloadFailure].
@@ -588,8 +606,18 @@ class _Fetch {
                 ],
         );
       // (more than one connection only where requests are not counted as downloads)
-      final n = _counted(_link!) || _whole ? 1 : min(d.connections, _queue.length);
-      await Future.wait([for (var i = 0; i < n; i++) _connection()]);
+      if (_counted(_link!) || _whole) {
+        _target = 1;
+        _settled = true;
+      }
+      _fill();
+      final looks = _settled ? null : Timer.periodic(d.rampEvery, (_) => _look());
+      while (_running.isNotEmpty) {
+        final now = List.of(_running);
+        _running.clear();
+        await Future.wait(now);
+      }
+      looks?.cancel();
       if (_failure case final failure?) throw failure;
       if (d._stopped) return false;
       if (_restart) {
@@ -647,21 +675,57 @@ class _Fetch {
   /// Whether a request to [link] counts as a download at Hugging Face (its own address of a file).
   bool _counted(Uri link) => link.host == url.host && link.path.contains('/resolve/');
 
+  /// Starts connections up to [_target] while parts are left.
+  void _fill() {
+    for (var n = min(_target - _active, _queue.length); n > 0; n--) {
+      _active++;
+      _running.add(_connection());
+    }
+  }
+
+  /// Every [ModelDownload.rampEvery] until the count is found (after the first stretch): twice the connections while the
+  /// bytes received since the last look are a tenth or more above the most before; when they are not, back to the
+  /// count before, kept from then.
+  void _look() {
+    final got = _received - _looked;
+    _looked = _received;
+    if (_settled) return;
+    if (!_warm) {
+      _warm = true;
+      return;
+    }
+    if (got > _best * 1.1) {
+      _best = got;
+      _before = _target;
+      if (_target >= d.connections) {
+        _settled = true;
+        return;
+      }
+      _target = min(_target * 2, d.connections);
+      _fill();
+    } else {
+      _target = _before;
+      _settled = true;
+    }
+  }
+
   /// Ends the file's download with [failure]: the other connections are dropped at once.
   void _fail(DownloadFailure failure) {
     _failure ??= failure;
     client.close(force: true);
   }
 
-  /// One connection: takes the next part not fetched yet until none is left, writes it where it goes as it arrives,
-  /// and after a break continues the part from its last byte written (six tries in a row without a new byte at most).
+  /// One connection: takes the next part not fetched yet until none is left (or more run than [_target]), writes it
+  /// where it goes as it arrives, and after a break continues the part from its last byte written (six tries in a row
+  /// without a new byte at most).
   Future<void> _connection() async {
     final link = _link!;
-    final out = await part.open(mode: FileMode.append);
     final buffer = BytesBuilder(copy: false);
     var tries = 0;
+    RandomAccessFile? out;
     try {
-      while (!_halt && _queue.isNotEmpty) {
+      out = await part.open(mode: FileMode.append);
+      while (!_halt && _queue.isNotEmpty && _active <= _target) {
         var (at, end) = _queue.removeAt(0);
         final from = at;
         var pending = 0;
@@ -670,8 +734,9 @@ class _Fetch {
           final bytes = buffer.takeBytes();
           // (never past the part's end, whatever the server sent)
           final keep = min(bytes.length, end - at);
-          await out.setPosition(at);
-          await out.writeFrom(bytes, 0, keep);
+          final file = out!;
+          await file.setPosition(at);
+          await file.writeFrom(bytes, 0, keep);
           record.add(at, at + keep);
           at += keep;
           pending -= bytes.length;
@@ -702,6 +767,7 @@ class _Fetch {
           await for (final data in response.timeout(d.idleTimeout)) {
             buffer.add(data);
             pending += data.length;
+            _received += data.length;
             d._flowing += data.length;
             if (buffer.length >= 4 << 20) await flush();
           }
@@ -734,14 +800,25 @@ class _Fetch {
               return;
             }
             if (!_retryable(e.status)) return _fail(DownloadFailure(_refused(e.status)));
+            if (e.status == 429 || e.status == 503) {
+              // the server is busy: half the connections from now on (the others end after their part)
+              _target = max(1, _target ~/ 2);
+              _settled = true;
+            }
           }
           tries = at > from ? 1 : tries + 1;
           if (tries >= 6) return _fail(_keepsBreaking);
           await Future<void>.delayed(d.retryDelay * (1 << (tries - 1)));
         }
       }
+    } on FileSystemException catch (e) {
+      // (the file could not be opened)
+      if (!_halt) {
+        _fail(DownloadFailure('Could not write the download in ${d.folder}: ${e.osError?.message ?? e.message}'));
+      }
     } finally {
-      await out.close();
+      _active--;
+      await out?.close();
     }
   }
 }
