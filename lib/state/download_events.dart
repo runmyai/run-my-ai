@@ -19,9 +19,9 @@ import 'providers.dart';
 // downloaded and the versions. Never a chat, a name or a folder.
 
 /// The version of the document's layout.
-const downloadEventDocVersion = 1;
+const downloadEventDocVersion = 2;
 
-/// The `downloadEvents` document the database's rules allow: [kind] is `model` or `engine`; every text within its limit.
+/// The `downloads` document the database's rules allow: [kind] is `model` or `engine`; every text within its limit.
 Map<String, Object?> downloadEventDocument({
   required String installId,
   required String day,
@@ -86,7 +86,7 @@ class DownloadEvents {
       );
       for (var attempt = 0; ; attempt++) {
         try {
-          await _ref.read(firestoreProvider).create('downloadEvents', doc);
+          await _ref.read(firestoreProvider).create('downloads', doc);
           return;
         } on Object catch (e) {
           debugPrint('Download event not sent: $e');

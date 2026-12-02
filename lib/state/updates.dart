@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
+import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
 import '../engine/engine_download.dart';
 import '../system/downloads.dart';
@@ -121,9 +122,10 @@ class UpdatesState {
 /// GitHub's API (tests use their own server).
 final gitHubApiProvider = Provider<Uri>((ref) => gitHubApi());
 
-/// Where the app asks for new versions first: the website answers with GitHub's list of releases and counts one check a
-/// day (the app's version and system, nothing that tells one PC from another). GitHub's API is asked when it does not
-/// answer. None when GitHub's address is replaced (a release tested from a local server).
+/// Where the app asks for new versions first: the website answers with GitHub's list of releases and, for the app's own
+/// check, keeps one record a day per install (this install's random id, the app's version and system): that is how the
+/// daily users are counted. GitHub's API is asked when it does not answer. None when GitHub's address is replaced (a
+/// release tested from a local server).
 final websiteReleasesProvider = Provider<Uri?>(
   (ref) => Platform.environment.containsKey('RUNMYAI_GITHUB_API') ? null : Uri.parse('$websiteUrl/api/releases'),
 );
@@ -166,7 +168,6 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
     }
 
     try {
-      _count = _firstCheckToday();
       final app = await quietly(() => _checkApp(client));
       final engine = await quietly(() => _checkEngine(client));
       final models = await quietly(() => _checkModels(client)) ?? const <ModelUpdate>[];
@@ -177,30 +178,21 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
     }
   }
 
-  /// Whether this check is the first of the day (only that one is counted by the website).
-  var _count = false;
-
-  bool _firstCheckToday() {
-    final file = File('${ref.read(storageProvider).dir.path}${Platform.pathSeparator}last_update_check');
-    final today = DateTime.now().toIso8601String().substring(0, 10);
-    try {
-      if (file.existsSync() && file.readAsStringSync().trim() == today) return false;
-      file.writeAsStringSync(today);
-    } on FileSystemException {
-      return false;
-    }
-    return true;
-  }
-
   /// The releases of [repo] (`run-my-ai` or `tokenwing`): from the website, else from GitHub at [path].
   Future<List<GitHubRelease>> _releases(HttpClient client, String repo, String path) async {
     if (ref.read(websiteReleasesProvider) case final site?) {
-      final count = _count;
-      _count = false;
+      // the app's own check carries what the website counts (the engine's check would count app users as engine users);
+      // the website keeps one record a day per install, so every start may send it
+      final counted = repo == 'run-my-ai';
       try {
         return await gitHubReleases(
           client,
-          site.replace(queryParameters: {'repo': repo, if (count) ...{'v': appVersion, 'os': '$thisOs-$thisArch'}}),
+          site.replace(
+            queryParameters: {
+              'repo': repo,
+              if (counted) ...{'v': appVersion, 'os': '$thisOs-$thisArch', 'id': installIdIn(ref.read(storageProvider).dir)},
+            },
+          ),
         );
       } on Object {
         // the website is down or changed: GitHub itself

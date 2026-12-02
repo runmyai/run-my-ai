@@ -74,7 +74,7 @@ void main() {
                   (((jsonDecode(body) as Map)['writes'] as List).single
                           as Map)['update']
                       as Map;
-              expect(update['name'], contains('/documents/downloadEvents/'));
+              expect(update['name'], contains('/documents/downloads/'));
               fieldsSent.add({
                 for (final e in (update['fields'] as Map).entries)
                   e.key as String: (e.value as Map).values.single,
