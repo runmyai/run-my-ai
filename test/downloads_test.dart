@@ -1,6 +1,7 @@
-// Model downloads: one request per file, continuing after a break or a stop with one request from the last byte
-// written, checksums, the space check, the line of downloads in the Store. Against a small local server that answers
-// as Hugging Face does.
+// Model downloads: a small file with one request, a large one asked at Hugging Face once and fetched in parts over
+// several connections from the address it redirects to; continuing after a break or a stop with what is not written
+// yet, checksums, the space check, the line of downloads in the Store. Against a small local server that answers as
+// Hugging Face does.
 // Run: flutter test test/downloads_test.dart
 import 'dart:async';
 import 'dart:convert';
@@ -54,6 +55,27 @@ class _Hub {
   /// The wait before each answer is sent.
   var delay = Duration.zero;
 
+  /// Whether Hugging Face's address sends the file itself instead of redirecting to the file server.
+  var noRedirect = false;
+
+  /// After how many answers an address on the file server has expired (403); each redirect names a new one.
+  int? expireLinkAfter;
+  var _links = 0;
+  final _served = <String, int>{};
+
+  /// How many files are being sent at once now, and at most; how many were when each request came.
+  var active = 0, maxActive = 0;
+  final activeAtStart = <int>[];
+
+  /// Each answer sent in pieces of this many bytes, one per [trickleEvery] on each connection, or, when [shared], one
+  /// per [trickleEvery] over all connections together (a line that is full).
+  int? trickle;
+  var trickleEvery = const Duration(milliseconds: 10), shared = false;
+  Future<void> _gate = Future.value();
+
+  /// How many requests to the file server get 429 (too many requests).
+  var busy = 0;
+
   late HttpServer _server;
 
   Uri get uri => Uri.parse('http://127.0.0.1:${_server.port}');
@@ -99,45 +121,76 @@ class _Hub {
           response.statusCode = status;
           return response.close();
         }
-        return response.redirect(uri.resolve('/cdn/$repo/${path.split('/').last}'), status: HttpStatus.found);
-      }
-      if (path.startsWith('/cdn/$repo/')) {
         final name = path.split('/').last;
-        final bytes = files[name]!;
-        var range = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(request.headers.value(HttpHeaders.rangeHeader) ?? '');
-        if (range != null && refuseRange > 0) {
-          refuseRange--;
-          asked.add('$name ${range[1]}- refused');
-          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        if (noRedirect) return request.method == 'HEAD' ? response.close() : _serve(request, name, files[name]!);
+        return response.redirect(uri.resolve('/cdn/${_links++}/$repo/$name'), status: HttpStatus.found);
+      }
+      if (path.startsWith('/cdn/') && path.split('/').skip(3).take(2).join('/') == repo) {
+        final link = path.split('/')[2];
+        if (expireLinkAfter case final n? when (_served[link] = (_served[link] ?? 0) + 1) > n) {
+          response.statusCode = HttpStatus.forbidden;
           return response.close();
         }
-        if (ignoreRange) range = null;
-        final first = range == null ? 0 : int.parse(range[1]!),
-            last = range == null || range[2]!.isEmpty ? bytes.length - 1 : int.parse(range[2]!);
-        asked.add('$name $first-$last');
-        await Future<void>.delayed(delay);
-        response.statusCode = range == null ? 200 : 206;
-        response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $first-$last/${bytes.length}');
-        if (hangHalfWay > 0) {
-          hangHalfWay--;
-          response
-            ..bufferOutput = false
-            ..contentLength = last - first + 1;
-          response.add(bytes.sublist(first, first + (last - first + 1) ~/ 2));
-          await response.flush();
-          return Completer<void>().future;
-        }
-        if (cutShort > 0) {
-          cutShort--;
-          response.add(bytes.sublist(first, first + (last - first + 1) ~/ 2));
-        } else {
-          response.add(bytes.sublist(first, last + 1));
-        }
-        return response.close();
+        return _serve(request, path.split('/').last, files[path.split('/').last]!);
       }
     }
     response.statusCode = 404;
     return response.close();
+  }
+
+  /// Sends [name]'s bytes in the range asked.
+  Future<void> _serve(HttpRequest request, String name, List<int> bytes) async {
+    final response = request.response;
+    active++;
+    maxActive = max(maxActive, active);
+    activeAtStart.add(active);
+    try {
+      if (busy > 0) {
+        busy--;
+        response.statusCode = HttpStatus.tooManyRequests;
+        return await response.close();
+      }
+      var range = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(request.headers.value(HttpHeaders.rangeHeader) ?? '');
+      if (range != null && refuseRange > 0) {
+        refuseRange--;
+        asked.add('$name ${range[1]}- refused');
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        return await response.close();
+      }
+      if (ignoreRange) range = null;
+      final first = range == null ? 0 : int.parse(range[1]!),
+          last = range == null || range[2]!.isEmpty ? bytes.length - 1 : int.parse(range[2]!);
+      asked.add('$name $first-$last');
+      await Future<void>.delayed(delay);
+      response.statusCode = range == null ? 200 : 206;
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $first-$last/${bytes.length}');
+      if (hangHalfWay > 0) {
+        hangHalfWay--;
+        response
+          ..bufferOutput = false
+          ..contentLength = last - first + 1;
+        response.add(bytes.sublist(first, first + (last - first + 1) ~/ 2));
+        await response.flush();
+        return await Completer<void>().future;
+      }
+      if (cutShort > 0) {
+        cutShort--;
+        response.add(bytes.sublist(first, first + (last - first + 1) ~/ 2));
+      } else if (trickle case final piece?) {
+        for (var at = first; at <= last; at += piece) {
+          await (shared
+              ? (_gate = _gate.then((_) => Future<void>.delayed(trickleEvery)))
+              : Future<void>.delayed(trickleEvery));
+          response.add(bytes.sublist(at, min(at + piece, last + 1)));
+          await response.flush();
+        }
+      } else {
+        response.add(bytes.sublist(first, last + 1));
+      }
+      return await response.close();
+    } finally {
+      active--;
+    }
   }
 }
 
@@ -179,6 +232,9 @@ void main() {
     Future<int?> Function(String)? free,
     void Function(DownloadProgress)? onProgress,
     Duration idleTimeout = const Duration(seconds: 30),
+    int partBytes = 32 << 20,
+    int connections = 8,
+    Duration rampEvery = const Duration(seconds: 3),
   }) => ModelDownload(
     _model,
     '${dir.path}/models',
@@ -187,6 +243,9 @@ void main() {
     onProgress: onProgress,
     retryDelay: Duration.zero,
     idleTimeout: idleTimeout,
+    partBytes: partBytes,
+    connections: connections,
+    rampEvery: rampEvery,
   );
 
   /// A download stopped when half of the weights came (the connection hangs there), as a pause or a closed app does;
@@ -352,7 +411,13 @@ void main() {
       extraParts: ['m.mmproj.gguf'],
     );
     final models = '${dir.path}/models';
-    final download = ModelDownload(withExtra, models, server: hub.uri, free: (_) async => 1 << 40, retryDelay: Duration.zero);
+    final download = ModelDownload(
+      withExtra,
+      models,
+      server: hub.uri,
+      free: (_) async => 1 << 40,
+      retryDelay: Duration.zero,
+    );
     expect(await download.run(), isTrue);
     expect(File('$models/m.mmproj.gguf').readAsBytesSync(), _data);
     await deleteModelFiles(models, withExtra);
@@ -374,7 +439,11 @@ void main() {
       hub.refuseRange = refuse ? 1 : 0;
       expect(await download().run(), isTrue);
       expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights, reason: 'refuse $refuse');
-      expect(weightsAsked(), refuse ? ['m.gguf 8000- refused', 'm.gguf 0-19999'] : ['m.gguf 0-19999']);
+      // (the whole file sent for a range is dropped unread; the file then comes with one request without a range)
+      expect(
+        weightsAsked(),
+        refuse ? ['m.gguf 8000- refused', 'm.gguf 0-19999'] : ['m.gguf 0-19999', 'm.gguf 0-19999'],
+      );
       await deleteModelFiles('${dir.path}/models', _model);
       hub.asked.clear();
     }
@@ -463,6 +532,171 @@ void main() {
       download().run(),
       throwsA(isA<DownloadFailure>().having((e) => e.message, 'message', contains('did not allow'))),
     );
+  });
+
+  test('a record joins the stretches written; what is missing is the rest', () {
+    final r = PartRecord(size: 100)
+      ..add(30, 40)
+      ..add(60, 70);
+    expect(
+      [r.written, r.ahead, r.have, r.end],
+      [
+        0,
+        [(30, 40), (60, 70)],
+        20,
+        70,
+      ],
+    );
+    expect(r.missing(), [(0, 30), (40, 60), (70, 100)]);
+    r
+      ..add(0, 30)
+      ..add(40, 60);
+    expect([r.written, r.ahead], [70, isEmpty]);
+    r
+      ..add(80, 90)
+      ..add(85, 95)
+      ..add(10, 20);
+    expect(
+      [r.written, r.ahead, r.end],
+      [
+        70,
+        [(80, 95)],
+        95,
+      ],
+    );
+    r.cut(88);
+    expect(
+      [r.written, r.ahead, r.have],
+      [
+        70,
+        [(80, 88)],
+        78,
+      ],
+    );
+    final file = File('${dir.path}/r.json');
+    r.write(file);
+    final back = PartRecord.read(file)!;
+    expect(
+      [back.written, back.ahead],
+      [
+        70,
+        [(80, 88)],
+      ],
+    );
+    // a stretch that does not make sense is left out (its bytes are fetched again)
+    file.writeAsStringSync(
+      jsonEncode({
+        'size': 100,
+        'written': 10,
+        'ahead': [
+          [50, 40],
+          [90, 120],
+          'x',
+          [20, 30],
+        ],
+      }),
+    );
+    expect(PartRecord.read(file)!.ahead, [(20, 30)]);
+  });
+
+  test('a large file is asked at Hugging Face once and comes in parts over several connections', () async {
+    hub.delay = const Duration(milliseconds: 20);
+    expect(await download(partBytes: 3000, connections: 4).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    expect(hub.requests, ['m.gguf', 'm.vram-experts.json']);
+    expect(weightsAsked().toSet(), {for (var a = 0; a < 20000; a += 3000) 'm.gguf $a-${min(a + 3000, 20000) - 1}'});
+    expect(weightsAsked(), hasLength(7));
+    expect(hub.maxActive, inInclusiveRange(2, 4));
+    expect(File('${dir.path}/models/m.gguf.part.json').existsSync(), isFalse);
+  });
+
+  test('a part whose connection breaks off continues from its last byte written, not counted again', () async {
+    hub.cutShort = 3;
+    expect(await download(partBytes: 3000, connections: 4).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    expect(hub.requests, ['m.gguf', 'm.vram-experts.json']);
+    expect(weightsAsked(), hasLength(10));
+  });
+
+  test('paused with parts written out of order, Resume fetches only what is missing and asks once', () async {
+    hub.hangHalfWay = 1;
+    final seen = <int>[];
+    final first = download(partBytes: 4000, connections: 4, onProgress: (p) => seen.add(p.done));
+    final going = first.run();
+    // four parts come whole, one sends half and hangs
+    for (var i = 0; i < 300 && (seen.isEmpty || seen.last < 18000); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(seen.last, 18000);
+    first.stop();
+    expect(await going, isFalse);
+    final record = PartRecord.read(File('${dir.path}/models/m.gguf.part.json'))!;
+    expect(record.have, 18000);
+    expect(downloadedBytes('${dir.path}/models', _model), 18000);
+
+    hub.asked.clear();
+    hub.requests.clear();
+    expect(await download(partBytes: 4000, connections: 4).run(), isTrue);
+    expect(hub.requests, ['m.gguf', 'm.vram-experts.json']);
+    final again = RegExp(r'm\.gguf (\d+)-(\d+)').firstMatch(weightsAsked().single)!;
+    expect(int.parse(again[2]!) - int.parse(again[1]!) + 1, 2000);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+  });
+
+  test('when the file server\'s address expires, Hugging Face is asked once more and the file continues', () async {
+    hub.expireLinkAfter = 2;
+    expect(await download(partBytes: 3000, connections: 2).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    // seven parts, two per address
+    expect(hub.requests.where((r) => r == 'm.gguf'), hasLength(4));
+  });
+
+  test('a large file Hugging Face sends itself comes over one connection (each request there counts)', () async {
+    hub
+      ..noRedirect = true
+      ..delay = const Duration(milliseconds: 5);
+    expect(await download(partBytes: 3000, connections: 4).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    expect(hub.maxActive, 1);
+    expect(weightsAsked(), hasLength(7));
+  });
+
+  test('a large file\'s refusal is said plainly, not retried', () async {
+    hub.refuse = 403;
+    await expectLater(
+      download(partBytes: 3000).run(),
+      throwsA(isA<DownloadFailure>().having((e) => e.message, 'message', contains('did not allow'))),
+    );
+    expect(hub.requests, ['m.gguf']);
+  });
+
+  test('while each connection is slow, the connections double up to the most', () async {
+    hub.trickle = 50;
+    expect(await download(partBytes: 500, connections: 16, rampEvery: const Duration(milliseconds: 150)).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    expect(hub.maxActive, 16);
+    expect(hub.requests, ['m.gguf', 'm.vram-experts.json']);
+  });
+
+  test('when more connections bring no more speed (the line is full), it goes back to the count before', () async {
+    hub
+      ..trickle = 100
+      ..shared = true;
+    expect(await download(partBytes: 500, connections: 16, rampEvery: const Duration(milliseconds: 150)).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    // 4, then 8 tried: no faster, so 4 again
+    expect(hub.maxActive, 8);
+    expect(hub.activeAtStart.reversed.skip(1).take(5), everyElement(lessThanOrEqualTo(4)));
+  });
+
+  test('a server that says it is busy gets half the connections each time', () async {
+    hub
+      ..busy = 2
+      ..delay = const Duration(milliseconds: 5);
+    expect(await download(partBytes: 500, connections: 4).run(), isTrue);
+    expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
+    // 4, then 2, then 1: the last parts come one at a time
+    expect(hub.activeAtStart.reversed.skip(1).take(10), everyElement(1));
   });
 
   group('the Store', () {
@@ -566,41 +800,44 @@ void main() {
       },
     );
 
-    test('Delete: the model leaves the app at once while its files go; a failed delete brings it back and says why', () async {
-      final file = File('${dir.path}/models/n.gguf')
-        ..createSync(recursive: true)
-        ..writeAsBytesSync(secondBytes);
-      container = open();
-      addTearDown(container.dispose);
-      await container.read(catalogProvider.future);
-      await until(() => library().downloaded.contains('n/q'));
-      final notifier = container.read(libraryProvider.notifier);
+    test(
+      'Delete: the model leaves the app at once while its files go; a failed delete brings it back and says why',
+      () async {
+        final file = File('${dir.path}/models/n.gguf')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(secondBytes);
+        container = open();
+        addTearDown(container.dispose);
+        await container.read(catalogProvider.future);
+        await until(() => library().downloaded.contains('n/q'));
+        final notifier = container.read(libraryProvider.notifier);
 
-      // The files cannot be deleted: downloaded again, with the reason.
-      backend.deleting = (_) async => throw FileSystemException('Access is denied', file.path);
-      await notifier.delete(second);
-      expect(library().downloaded, contains('n/q'));
-      expect(library().removeFailed['n/q'], 'Access is denied');
-      expect(library().removing, isEmpty);
+        // The files cannot be deleted: downloaded again, with the reason.
+        backend.deleting = (_) async => throw FileSystemException('Access is denied', file.path);
+        await notifier.delete(second);
+        expect(library().downloaded, contains('n/q'));
+        expect(library().removeFailed['n/q'], 'Access is denied');
+        expect(library().removing, isEmpty);
 
-      // Deleting takes a while: gone from the app at once, no download of it meanwhile.
-      final release = Completer<void>();
-      backend.deleting = (_) async {
-        await release.future;
-        file.deleteSync();
-      };
-      final deleting = notifier.delete(second);
-      expect(library().downloaded, isNot(contains('n/q')));
-      expect(library().removing, {'n/q'});
-      expect(library().removeFailed, isEmpty, reason: 'a new try clears the old reason');
-      notifier.download(second);
-      expect(library().downloads.containsKey('n/q'), isFalse, reason: 'not downloaded again while it is removed');
-      release.complete();
-      await deleting;
-      expect(library().removing, isEmpty);
-      expect(library().downloaded, isNot(contains('n/q')));
-      expect(file.existsSync(), isFalse);
-    });
+        // Deleting takes a while: gone from the app at once, no download of it meanwhile.
+        final release = Completer<void>();
+        backend.deleting = (_) async {
+          await release.future;
+          file.deleteSync();
+        };
+        final deleting = notifier.delete(second);
+        expect(library().downloaded, isNot(contains('n/q')));
+        expect(library().removing, {'n/q'});
+        expect(library().removeFailed, isEmpty, reason: 'a new try clears the old reason');
+        notifier.download(second);
+        expect(library().downloads.containsKey('n/q'), isFalse, reason: 'not downloaded again while it is removed');
+        release.complete();
+        await deleting;
+        expect(library().removing, isEmpty);
+        expect(library().downloaded, isNot(contains('n/q')));
+        expect(file.existsSync(), isFalse);
+      },
+    );
 
     test('a failed download says why and can be resumed', () async {
       container = open();
