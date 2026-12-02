@@ -191,6 +191,18 @@ void main() {
       expect(post.write['currentDocument'], {'exists': false});
     });
 
+    test('a document under a given name: a second one is refused by the database (409) and counts as there', () async {
+      final post = _Post();
+      expect(await Firestore(post: post.call).create('machines', {}, id: '2030-05-06_abc'), 'machines/2030-05-06_abc');
+      expect((post.write['update']! as Map)['name'], endsWith('/documents/machines/2030-05-06_abc'));
+      expect(await Firestore(post: _Post(409).call).create('machines', {}, id: '2030-05-06_abc'), 'machines/2030-05-06_abc');
+      expect(
+        Firestore(post: _Post(409).call).create('feedback', {}),
+        throwsA(isA<FirestoreFailure>()),
+        reason: 'a random name that exists is a real failure',
+      );
+    });
+
     test('a refusal is a failure', () async {
       expect(Firestore(post: _Post(403).call).create('feedback', {}), throwsA(isA<FirestoreFailure>()));
     });

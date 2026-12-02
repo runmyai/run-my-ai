@@ -57,18 +57,20 @@ class Firestore {
     ],
   };
 
-  /// Creates a document in [collection] under a new random name; returns that name. Throws [FirestoreFailure] when the
+  /// Creates a document in [collection] under [id] (one record per day and install: a second one is refused by the
+  /// database, 409, and counts as there) or a new random name; returns that name. Throws [FirestoreFailure] when the
   /// database refuses it or cannot be reached.
-  Future<String> create(String collection, Map<String, Object?> fields) async {
+  Future<String> create(String collection, Map<String, Object?> fields, {String? id}) async {
     const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    final id = String.fromCharCodes([for (var i = 0; i < 20; i++) letters.codeUnitAt(_random.nextInt(letters.length))]);
+    final given = id != null;
+    id ??= String.fromCharCodes([for (var i = 0; i < 20; i++) letters.codeUnitAt(_random.nextInt(letters.length))]);
     final (int, String) answer;
     try {
       answer = await _post(commitUrl, jsonEncode(createRequest(collection, id, fields)));
     } on Exception catch (e) {
       throw FirestoreFailure('$e');
     }
-    if (answer.$1 != 200) throw FirestoreFailure('HTTP ${answer.$1}: ${answer.$2}');
+    if (answer.$1 != 200 && !(given && answer.$1 == 409)) throw FirestoreFailure('HTTP ${answer.$1}: ${answer.$2}');
     return '$collection/$id';
   }
 

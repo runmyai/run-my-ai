@@ -153,11 +153,19 @@ class _Server {
     ],
   };
 
+  /// The query of every check that reached the website, in order.
+  final siteQueries = <Map<String, String>>[];
+
   Future<void> start() async {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final path = request.uri.path, response = request.response;
-      if (path == '/repos/runmyai/run-my-ai/releases') {
+      if (path == '/site/api/releases') {
+        // the website: what each check sent, then the repo's list
+        siteQueries.add(request.uri.queryParameters);
+        final repo = request.uri.queryParameters['repo'];
+        response.write(jsonEncode((repo == 'run-my-ai' ? appReleases : engineReleases).reversed.toList()));
+      } else if (path == '/repos/runmyai/run-my-ai/releases') {
         response.write(jsonEncode(appReleases.reversed.toList()));
       } else if (path == '/repos/runmyai/tokenwing/releases') {
         response.write(jsonEncode(engineReleases.reversed.toList()));
@@ -328,7 +336,7 @@ void main() {
         newWeights = utf8.encode('weights v2, larger'),
         vram = utf8.encode('[1, 2]');
 
-    ProviderContainer make({List<Override> extra = const [], bool fromAppImage = true}) {
+    ProviderContainer make({List<Override> extra = const [], bool fromAppImage = true, Uri? site}) {
       final c = ProviderContainer(
         overrides: [
           storageProvider.overrideWithValue(Storage(Directory('${dir.path}/data'))),
@@ -337,7 +345,7 @@ void main() {
           chimeProvider.overrideWith(_Chime.new),
           foldersProvider.overrideWith(() => _Folders(main)),
           gitHubApiProvider.overrideWithValue(hub.uri),
-          websiteReleasesProvider.overrideWithValue(null),
+          websiteReleasesProvider.overrideWithValue(site),
           downloadServerProvider.overrideWithValue(hub.uri),
           updatesEnabledProvider.overrideWithValue(true),
           appFileProvider.overrideWithValue(fromAppImage ? appImage : null),
@@ -516,6 +524,24 @@ void main() {
       File('$main/models/m.correction').deleteSync();
       await c.read(updatesProvider.notifier).check();
       expect(c.read(updatesProvider).models, isEmpty);
+    });
+
+    test('the website counts the app: its check carries the install id, version and system; the engine check none', () async {
+      final c = make(site: hub.uri.resolve('/site/api/releases'));
+      final updates = c.read(updatesProvider.notifier);
+      await updates.check();
+      await updates.check();
+      final id = File('${dir.path}/data/install-id').readAsStringSync();
+      expect(id, matches(RegExp(r'^[0-9a-f]{32}$')));
+      final counted = {'repo': 'run-my-ai', 'v': appVersion, 'os': '$thisOs-$thisArch', 'id': id};
+      // (every check sends it: the website keeps one record a day per install; the notifier also checks by itself at start)
+      final app = hub.siteQueries.where((q) => q['repo'] == 'run-my-ai').toList();
+      final engine = hub.siteQueries.where((q) => q['repo'] == 'tokenwing').toList();
+      expect(app.length, greaterThanOrEqualTo(2));
+      expect(app, everyElement(counted));
+      expect(engine.length, app.length);
+      expect(engine, everyElement({'repo': 'tokenwing'}));
+      expect(c.read(updatesProvider).app, isNotNull, reason: 'the list still comes from the website');
     });
 
     test('a failed check says nothing', () async {

@@ -18,15 +18,15 @@ import 'library.dart';
 import 'prefs.dart';
 import 'providers.dart';
 
-// A small "app stats" document, at most once a day, when the user shares benchmark results and app stats: it tells how
-// many installs are in use and with which versions and kinds of PC. It holds this install's random name, the versions,
-// the system, the processor and graphics cards, the names of the downloaded models and the day. Never a chat, a name
-// or a folder.
+// A small "machines" document, at most once a day, when the user shares benchmark results and app stats: it tells with
+// which versions and kinds of PC the app is used. It holds this install's random name, the versions, the system, the
+// processor, graphics cards and memory, the names of the downloaded models and the day. Never a chat, a name or a
+// folder. (How many use the app each day comes from the update check, see updates.dart.)
 
 /// The version of the document's layout.
-const appStatsDocVersion = 1;
+const appStatsDocVersion = 2;
 
-/// The `appStats` document the database's rules allow: every text and list within its limit.
+/// The `machines` document the database's rules allow: every text and list within its limit.
 Map<String, Object?> appStatsDocument({
   required String installId,
   required String day,
@@ -43,6 +43,7 @@ Map<String, Object?> appStatsDocument({
   'os': cutText(hardware.os.isNotEmpty ? hardware.os : Platform.operatingSystem, 120),
   'cpu': cutText(hardware.cpu, 120),
   'gpus': [for (final g in hardware.gpus.take(8)) cutText(g, 120)],
+  'ramGiB': (hardware.ramGiB * 10).round() / 10,
   'models': [for (final m in models.take(20)) cutText(m, 80)],
 };
 
@@ -107,7 +108,7 @@ class AppStatsSender {
       // (The user may have turned sharing off while the machine was read.)
       if (!_ref.read(prefsProvider).shareBenchmarks) return;
       lastSent = doc;
-      await _ref.read(firestoreProvider).create('appStats', doc);
+      await _ref.read(firestoreProvider).create('machines', doc, id: '${day}_${doc['installId']}');
       kept.writeAsStringSync(day);
     } on Object catch (e) {
       debugPrint('App stats not sent: $e');
