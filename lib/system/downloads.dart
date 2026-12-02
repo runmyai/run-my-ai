@@ -77,8 +77,8 @@ String _refused(int status) => switch (status) {
 bool _retryable(int status) => status == 408 || status == 429 || status >= 500;
 
 /// What has been downloaded of a file so far, kept next to it (`<name>.part.json`) so a download continues where it
-/// stopped, also after the app was closed: the file's size and checksum, and how many bytes from its start are
-/// [written].
+/// stopped, also after the app was closed: the file's size and checksum, how many bytes from its start are [written],
+/// and the stretches written further on ([ahead]).
 class PartRecord {
   PartRecord({required this.size, this.sha256, this.gitSha1, this.written = 0});
 
@@ -87,10 +87,69 @@ class PartRecord {
   final String? gitSha1;
   int written;
 
+  /// Stretches (from, to) written past [written], in order, apart from each other and from the first stretch: parts
+  /// that came over other connections while the ones before them were still coming.
+  final ahead = <(int, int)>[];
+
+  /// All the bytes written.
+  int get have => ahead.fold(written, (sum, r) => sum + r.$2 - r.$1);
+
+  /// The end of the last stretch written.
+  int get end => ahead.isEmpty ? written : ahead.last.$2;
+
+  /// Records the bytes from [from] to [to] as written.
+  void add(int from, int to) {
+    if (to <= from || to <= written) return;
+    final all = [...ahead, (from, to)]..sort((a, b) => a.$1.compareTo(b.$1));
+    ahead.clear();
+    for (final (a, b) in all) {
+      if (a <= written) {
+        written = max(written, b);
+      } else if (ahead.isNotEmpty && a <= ahead.last.$2) {
+        ahead.last = (ahead.last.$1, max(ahead.last.$2, b));
+      } else {
+        ahead.add((a, b));
+      }
+    }
+  }
+
+  /// The stretches (from, to) not written yet, in order.
+  List<(int, int)> missing() {
+    final gaps = <(int, int)>[];
+    var at = written;
+    for (final (a, b) in ahead) {
+      if (a > at) gaps.add((at, a));
+      at = b;
+    }
+    if (at < size) gaps.add((at, size));
+    return gaps;
+  }
+
+  /// Keeps only what lies in the first [length] bytes (a record not yet on the disk can be ahead of its file).
+  void cut(int length) {
+    written = min(written, length);
+    final kept = [
+      for (final (a, b) in ahead)
+        if (a < length) (a, min(b, length)),
+    ];
+    ahead
+      ..clear()
+      ..addAll(kept);
+  }
+
   /// Whether this record is for that file (same size and checksum), so its bytes can be kept.
   bool isFor(RemoteFile f) => size == f.size && sha256 == f.sha256 && gitSha1 == f.gitSha1;
 
-  Map<String, Object?> toJson() => {'size': size, 'sha256': sha256, 'gitSha1': gitSha1, 'written': written};
+  Map<String, Object?> toJson() => {
+    'size': size,
+    'sha256': sha256,
+    'gitSha1': gitSha1,
+    'written': written,
+    if (ahead.isNotEmpty)
+      'ahead': [
+        for (final (a, b) in ahead) [a, b],
+      ],
+  };
 
   /// The record in [file]; null when there is none or it cannot be read. A record of an older version of the app,
   /// which fetched a file in parts of `partBytes` (`done`: the parts written, `started`: the bytes written of each
@@ -115,12 +174,19 @@ class PartRecord {
         }
       }
       if (written == null) return null;
-      return PartRecord(
+      final record = PartRecord(
         size: size,
         sha256: json['sha256'] as String?,
         gitSha1: json['gitSha1'] as String?,
         written: written.clamp(0, size),
       );
+      // (a stretch that does not make sense is left out: its bytes are fetched again)
+      if (json['ahead'] case final List ahead) {
+        for (final r in ahead) {
+          if (r case [final int a, final int b] when 0 <= a && a < b && b <= size) record.add(a, b);
+        }
+      }
+      return record;
     } on FileSystemException {
       // None.
     } on FormatException {
@@ -152,7 +218,7 @@ int? downloadedBytes(String folder, ModelFile file) {
     final record = PartRecord.read(File(_join(folder, '$name.part.json')));
     if (record != null) {
       started = true;
-      bytes += record.written;
+      bytes += record.have;
     } else if (whole.existsSync()) {
       bytes += whole.lengthSync();
     }
@@ -200,10 +266,16 @@ final _hashers = <String, FileHasher>{};
 /// connection, and the system would only give up on it after minutes).
 const downloadIdleTimeout = Duration(seconds: 30);
 
-/// One model's download into [folder]: its files one after another, each fetched with one streaming request and
-/// written as it arrives to `<name>.part` next to where it goes, with its [PartRecord] (saved twice a second and when
-/// it stops). A broken connection, a pause or a closed app continue with one new request from the last byte written,
-/// as a browser does (Hugging Face counts every request to a file as one download). A finished file is checked against
+/// One model's download into [folder]: its files one after another, each written as it arrives to `<name>.part` next to
+/// where it goes, with its [PartRecord] (saved twice a second and when it stops). Hugging Face counts every request to
+/// its own address of a file as one download, so a file larger than [partBytes] is asked there once, without following
+/// the answer's redirect: the address it names (Hugging Face's file server, valid for about an hour, where requests
+/// are not counted) then gives the file in parts of [partBytes] over several connections at once, as a download
+/// manager does: 4 at first, twice as many every [rampEvery] while the speed keeps rising by a tenth or more, then
+/// back to the count before and kept there, [connections] at most, half when the server says it is busy. The
+/// address is asked again only when that one has expired, and when a paused download continues. A
+/// smaller file comes with one request to Hugging Face's address. A broken connection continues from the last byte
+/// it wrote; a pause or a closed app continue with the bytes not written yet. A finished file is checked against
 /// Hugging Face's checksum and only then gets its name. [stop] pauses it (what is written stays).
 class ModelDownload {
   ModelDownload(
@@ -216,7 +288,19 @@ class ModelDownload {
     this.retryDelay = const Duration(seconds: 1),
     this.idleTimeout = downloadIdleTimeout,
     this.known,
+    this.connections = 32,
+    this.partBytes = 32 << 20,
+    this.rampEvery = const Duration(seconds: 3),
   }) : server = server ?? huggingFace;
+
+  /// The most connections a large file comes over at once.
+  final int connections;
+
+  /// How often the speed is looked at while the number of connections is still being found.
+  final Duration rampEvery;
+
+  /// The size of the parts a large file is fetched in; a file this size or smaller comes with one request.
+  final int partBytes;
 
   /// The files' sizes and checksums when the caller knows them already (from a signed list): Hugging Face's own list
   /// of the repo's files is not read then.
@@ -260,7 +344,7 @@ class ModelDownload {
     _client?.close(force: true);
   }
 
-  int get _done => _base + _kept.values.fold<int>(0, (sum, r) => sum + r.written) + _flowing;
+  int get _done => _base + _kept.values.fold<int>(0, (sum, r) => sum + r.have) + _flowing;
 
   /// Downloads every file not yet there. True when all are there and checked; false when [stop] was called. Throws
   /// [DownloadFailure].
@@ -326,10 +410,10 @@ class ModelDownload {
   /// Writes the file's record when it has changed since it was last written ([flush]: see [PartRecord.write]).
   void _save({bool flush = true}) {
     final record = _record, file = _recordFile;
-    if (record == null || file == null || (record.written == _saved && (_savedOnDisk || !flush))) return;
+    if (record == null || file == null || (record.have == _saved && (_savedOnDisk || !flush))) return;
     try {
       record.write(file, flush: flush);
-      _saved = record.written;
+      _saved = record.have;
       _savedOnDisk = flush;
     } on FileSystemException {
       // The drive is gone or full: the file's own writes fail and say so.
@@ -367,11 +451,11 @@ class ModelDownload {
     // never more than the file holds (the record of a file the system did not finish writing can be ahead of it);
     // written at once, so an older version's record is in this one's form from now on
     record
-      ..written = min(record.written, part.lengthSync())
+      ..cut(part.lengthSync())
       ..write(recordFile);
     _record = _kept[f.name] = record;
     _recordFile = recordFile;
-    _saved = record.written;
+    _saved = record.have;
     _savedOnDisk = true;
     // git's checksum is for small files only: those are checked whole at the end
     if (f.sha256 != null) {
@@ -383,7 +467,7 @@ class ModelDownload {
     final bool finished;
     FileHasher? hasher;
     try {
-      finished = await _stream(client, url, part, record);
+      finished = await _bytes(client, url, part, record);
     } finally {
       _save();
       _recordFile = null;
@@ -425,67 +509,277 @@ class ModelDownload {
     }
   }
 
-  /// Fetches the file from its first byte not yet written to its end with one request, and when the connection
-  /// breaks, with one more from the last byte written (six tries in a row without a new byte at most). What came is
-  /// written and recorded also when it stops. False when stopped.
-  Future<bool> _stream(HttpClient client, Uri url, File part, PartRecord record) async {
-    // (Append mode opens without cutting the file; whatever lies past the bytes recorded is cut and fetched again.)
+  /// Fetches the bytes of the file not written yet (see the class). False when stopped.
+  Future<bool> _bytes(HttpClient client, Uri url, File part, PartRecord record) async {
+    // (Append mode opens without cutting the file; whatever lies past the last stretch recorded is cut, fetched again.)
     final out = await part.open(mode: FileMode.append);
-    var pending = 0, tries = 0;
-    final buffer = BytesBuilder(copy: false);
-    // The bytes are counted as written only once they are in the file, so the progress never goes back.
-    Future<void> flush() async {
-      final bytes = buffer.takeBytes();
-      // (never past the file's end, whatever the server sent)
-      final keep = min(bytes.length, record.size - record.written);
-      await out.writeFrom(bytes, 0, keep);
-      record.written += keep;
-      pending -= bytes.length;
-      _flowing -= bytes.length;
-      _hasher?.feed(record.written);
-    }
-
-    void drop() {
-      buffer.clear();
-      _flowing -= pending;
-      pending = 0;
-    }
-
     try {
-      await out.truncate(record.written);
-      await out.setPosition(record.written);
-      while (record.written < record.size) {
-        final from = record.written;
+      await out.truncate(record.end);
+    } finally {
+      await out.close();
+    }
+    return _Fetch(this, client, url, part, record).run();
+  }
+
+  /// Cuts the file back to nothing and starts its running checksum again.
+  Future<void> _restart(File part, PartRecord record) async {
+    final out = await part.open(mode: FileMode.append);
+    try {
+      await out.truncate(0);
+    } finally {
+      await out.close();
+    }
+    record
+      ..written = 0
+      ..ahead.clear();
+    if (_hasher != null) {
+      _hashers.remove(part.path)?.close();
+      _hasher = _hashers[part.path] = FileHasher(part.path);
+    }
+  }
+}
+
+const _keepsBreaking = DownloadFailure(
+  'The download keeps breaking off. Check the internet connection, then press Resume.',
+);
+
+/// One file's bytes not written yet, fetched in parts over one or more connections ([ModelDownload] says how).
+class _Fetch {
+  _Fetch(this.d, this.client, this.url, this.part, this.record);
+
+  final ModelDownload d;
+  final HttpClient client;
+
+  /// The file's address at Hugging Face.
+  final Uri url;
+  final File part;
+  final PartRecord record;
+
+  /// Where the bytes come from: [url], or the address Hugging Face's answer for it named.
+  Uri? _link;
+
+  /// The parts (from, to) not taken by a connection yet, in order.
+  final _queue = <(int, int)>[];
+
+  /// Set by a connection whose server sent the whole file for a part, or has no such part (the file changed): the file
+  /// starts over and comes [_whole], with one request without a range.
+  var _restart = false, _whole = false;
+
+  /// Set by a connection that found [_link] expired: Hugging Face's address is asked again.
+  var _expired = false;
+
+  DownloadFailure? _failure;
+
+  /// How many connections may run, and how many do ([_running]: theirs, until they end).
+  late var _target = min(4, d.connections);
+  var _active = 0;
+  final _running = <Future<void>>[];
+
+  /// Whether [_target] is found: then it changes only when the server says it is busy. [_warm]: whether the first
+  /// stretch went by (it has the connections' start in it, so it is not compared).
+  var _settled = false, _warm = false;
+
+  /// The bytes received; at the last look, and the most in one stretch between two looks, with the count then.
+  var _received = 0, _looked = 0, _best = -1, _before = 1;
+
+  bool get _halt => d._stopped || _failure != null || _restart;
+
+  /// True when every byte is written; false when stopped. Throws [DownloadFailure].
+  Future<bool> run() async {
+    var rounds = 0;
+    while (true) {
+      final before = record.have;
+      if (_link == null || _expired) {
+        _expired = false;
+        final link = await _resolve();
+        if (link == null) return false;
+        _link = link;
+      }
+      _queue
+        ..clear()
+        ..addAll(
+          _whole
+              ? [(0, record.size)]
+              : [
+                  for (final (a, b) in record.missing())
+                    for (var x = a; x < b; x += d.partBytes) (x, min(x + d.partBytes, b)),
+                ],
+        );
+      // (more than one connection only where requests are not counted as downloads)
+      if (_counted(_link!) || _whole) {
+        _target = 1;
+        _settled = true;
+      }
+      _fill();
+      final looks = _settled ? null : Timer.periodic(d.rampEvery, (_) => _look());
+      while (_running.isNotEmpty) {
+        final now = List.of(_running);
+        _running.clear();
+        await Future.wait(now);
+      }
+      looks?.cancel();
+      if (_failure case final failure?) throw failure;
+      if (d._stopped) return false;
+      if (_restart) {
+        _restart = false;
+        _whole = true;
+        await d._restart(part, record);
+        rounds++;
+      } else {
+        if (record.have == record.size) return true;
+        // the address expired: asked again at once when bytes came on it, else after a wait growing with each try
+        rounds = record.have > before ? 0 : rounds + 1;
+      }
+      if (rounds >= 6) throw _keepsBreaking;
+      if (rounds > 1) {
+        await Future<void>.delayed(d.retryDelay * (1 << (rounds - 2)));
+        if (d._stopped) return false;
+      }
+    }
+  }
+
+  /// The address the bytes come from: for a file larger than a part, the one Hugging Face's address redirects to (asked
+  /// once, without following it: the request Hugging Face counts); else Hugging Face's address. Null when stopped.
+  Future<Uri?> _resolve() async {
+    if (record.size <= d.partBytes) return url;
+    var tries = 0;
+    while (true) {
+      try {
+        // (a renamed repo's address redirects to its new one at Hugging Face, also counted: asked in turn)
+        var at = url;
+        for (var hop = 0; hop < 3; hop++) {
+          final request = await client.headUrl(at);
+          request.followRedirects = false;
+          final response = await request.close();
+          await response.drain<void>();
+          final to = response.headers.value(HttpHeaders.locationHeader);
+          if (response.isRedirect && to != null) {
+            at = at.resolve(to);
+            if (_counted(at)) continue;
+            return at;
+          }
+          if (response.statusCode == 200) return at;
+          throw _Status(response.statusCode);
+        }
+        return at;
+      } on Exception catch (e) {
+        if (d._stopped) return null;
+        if (e is _Status && !_retryable(e.status)) throw DownloadFailure(_refused(e.status));
+        if (++tries >= 6) throw _keepsBreaking;
+        await Future<void>.delayed(d.retryDelay * (1 << (tries - 1)));
+        if (d._stopped) return null;
+      }
+    }
+  }
+
+  /// Whether a request to [link] counts as a download at Hugging Face (its own address of a file).
+  bool _counted(Uri link) => link.host == url.host && link.path.contains('/resolve/');
+
+  /// Starts connections up to [_target] while parts are left.
+  void _fill() {
+    for (var n = min(_target - _active, _queue.length); n > 0; n--) {
+      _active++;
+      _running.add(_connection());
+    }
+  }
+
+  /// Every [ModelDownload.rampEvery] until the count is found (after the first stretch): twice the connections while the
+  /// bytes received since the last look are a tenth or more above the most before; when they are not, back to the
+  /// count before, kept from then.
+  void _look() {
+    final got = _received - _looked;
+    _looked = _received;
+    if (_settled) return;
+    if (!_warm) {
+      _warm = true;
+      return;
+    }
+    if (got > _best * 1.1) {
+      _best = got;
+      _before = _target;
+      if (_target >= d.connections) {
+        _settled = true;
+        return;
+      }
+      _target = min(_target * 2, d.connections);
+      _fill();
+    } else {
+      _target = _before;
+      _settled = true;
+    }
+  }
+
+  /// Ends the file's download with [failure]: the other connections are dropped at once.
+  void _fail(DownloadFailure failure) {
+    _failure ??= failure;
+    client.close(force: true);
+  }
+
+  /// One connection: takes the next part not fetched yet until none is left (or more run than [_target]), writes it
+  /// where it goes as it arrives, and after a break continues the part from its last byte written (six tries in a row
+  /// without a new byte at most).
+  Future<void> _connection() async {
+    final link = _link!;
+    final buffer = BytesBuilder(copy: false);
+    var tries = 0;
+    RandomAccessFile? out;
+    try {
+      out = await part.open(mode: FileMode.append);
+      while (!_halt && _queue.isNotEmpty && _active <= _target) {
+        var (at, end) = _queue.removeAt(0);
+        final from = at;
+        var pending = 0;
+        // The bytes are counted as written only once they are in the file, so the progress never goes back.
+        Future<void> flush() async {
+          final bytes = buffer.takeBytes();
+          // (never past the part's end, whatever the server sent)
+          final keep = min(bytes.length, end - at);
+          final file = out!;
+          await file.setPosition(at);
+          await file.writeFrom(bytes, 0, keep);
+          record.add(at, at + keep);
+          at += keep;
+          pending -= bytes.length;
+          d._flowing -= bytes.length;
+          d._hasher?.feed(record.written);
+        }
+
+        void drop() {
+          buffer.clear();
+          d._flowing -= pending;
+          pending = 0;
+        }
+
         try {
-          final request = await client.getUrl(url);
-          if (from > 0) request.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-');
+          final request = await client.getUrl(link);
+          if (!_whole) request.headers.set(HttpHeaders.rangeHeader, 'bytes=$at-${end - 1}');
           final response = await request.close();
           final status = response.statusCode;
-          if (from > 0 && (status == 200 || status == 416)) {
-            // the server ignored the range and sends the whole file, or has no such range (the file changed): the
-            // file starts over, from this answer (200) or from a new request without a range (416)
-            await _restart(out, part, record);
-            if (status == 416) {
-              await response.drain<void>();
-              continue;
+          if (status != (_whole ? 200 : 206)) {
+            // dropped unread (from a server that ignores ranges it can be the whole file)
+            (await response.detachSocket()).destroy();
+            if (!_whole && (status == 200 || status == 416)) {
+              _restart = true;
+              break;
             }
-          } else if (status != 200 && status != 206) {
-            await response.drain<void>();
             throw _Status(status);
           }
-          await for (final data in response.timeout(idleTimeout)) {
+          await for (final data in response.timeout(d.idleTimeout)) {
             buffer.add(data);
             pending += data.length;
-            _flowing += data.length;
+            _received += data.length;
+            d._flowing += data.length;
             if (buffer.length >= 4 << 20) await flush();
           }
           await flush();
-          if (record.written == record.size) return true;
-          throw const SocketException('the connection ended early');
+          if (at < end) throw const SocketException('the connection ended early');
+          tries = 0;
         } on FileSystemException catch (e) {
           drop();
-          if (_stopped) return false;
-          throw DownloadFailure('Could not write the download in $folder: ${e.osError?.message ?? e.message}');
+          if (!_halt) {
+            _fail(DownloadFailure('Could not write the download in ${d.folder}: ${e.osError?.message ?? e.message}'));
+          }
+          return;
         } on Exception catch (e) {
           // what came before the break is good: written, so the retry or the Resume continues after it
           try {
@@ -493,33 +787,38 @@ class ModelDownload {
           } on FileSystemException {
             drop();
           }
-          if (record.written == record.size) return true;
-          if (_stopped) return false;
-          if (e is _Status && !_retryable(e.status)) throw DownloadFailure(_refused(e.status));
-          tries = record.written > from ? 1 : tries + 1;
-          if (tries >= 6) {
-            throw const DownloadFailure(
-              'The download keeps breaking off. Check the internet connection, then press Resume.',
-            );
+          if (at < end) _queue.insert(0, (at, end));
+          if (_halt) return;
+          if (_whole && at < end) {
+            // without ranges a broken file starts over
+            _restart = true;
+            return;
           }
-          await Future<void>.delayed(retryDelay * (1 << (tries - 1)));
-          if (_stopped) return false;
+          if (e is _Status) {
+            if (!_counted(link) && (e.status == 401 || e.status == 403 || e.status == 410)) {
+              _expired = true;
+              return;
+            }
+            if (!_retryable(e.status)) return _fail(DownloadFailure(_refused(e.status)));
+            if (e.status == 429 || e.status == 503) {
+              // the server is busy: half the connections from now on (the others end after their part)
+              _target = max(1, _target ~/ 2);
+              _settled = true;
+            }
+          }
+          tries = at > from ? 1 : tries + 1;
+          if (tries >= 6) return _fail(_keepsBreaking);
+          await Future<void>.delayed(d.retryDelay * (1 << (tries - 1)));
         }
       }
-      return true;
+    } on FileSystemException catch (e) {
+      // (the file could not be opened)
+      if (!_halt) {
+        _fail(DownloadFailure('Could not write the download in ${d.folder}: ${e.osError?.message ?? e.message}'));
+      }
     } finally {
-      await out.close();
-    }
-  }
-
-  /// Cuts the file back to nothing and starts its running checksum again.
-  Future<void> _restart(RandomAccessFile out, File part, PartRecord record) async {
-    await out.truncate(0);
-    await out.setPosition(0);
-    record.written = 0;
-    if (_hasher != null) {
-      _hashers.remove(part.path)?.close();
-      _hasher = _hashers[part.path] = FileHasher(part.path);
+      _active--;
+      await out?.close();
     }
   }
 }
