@@ -286,7 +286,7 @@ class ModelDownload {
     this.retryDelay = const Duration(seconds: 1),
     this.idleTimeout = downloadIdleTimeout,
     this.known,
-    this.connections = 8,
+    this.connections = 32,
     this.partBytes = 32 << 20,
   }) : server = server ?? huggingFace;
 
@@ -703,7 +703,8 @@ class _Fetch {
             buffer.add(data);
             pending += data.length;
             d._flowing += data.length;
-            if (buffer.length >= 4 << 20) await flush();
+            // (1 MiB per connection held at most: 32 MiB over 32 connections)
+            if (buffer.length >= 1 << 20) await flush();
           }
           await flush();
           if (at < end) throw const SocketException('the connection ended early');
