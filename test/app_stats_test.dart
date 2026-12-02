@@ -91,7 +91,7 @@ void main() {
       hardware: HardwareInfo(cpu: 'c' * 300, gpus: [for (var i = 0; i < 12; i++) 'g' * 300], os: ''),
       models: [for (var i = 0; i < 30; i++) 'm' * 200],
     );
-    expect(doc.keys, {'v', 'installId', 'day', 'appVersion', 'engineVersion', 'os', 'cpu', 'gpus', 'models'});
+    expect(doc.keys, {'v', 'installId', 'day', 'appVersion', 'engineVersion', 'os', 'cpu', 'gpus', 'ramGiB', 'models'});
     expect((doc['engineVersion']! as String).length, 80);
     expect((doc['cpu']! as String).length, 120);
     expect(doc['os'], Platform.operatingSystem);
@@ -107,8 +107,10 @@ void main() {
     await sender.sendIfDue();
     expect(posted, hasLength(1));
     final write = ((posted.single['writes']! as List).single as Map)['update'] as Map;
-    expect(write['name'], contains('/documents/appStats/'));
-    expect(fields().keys, {'v', 'installId', 'day', 'appVersion', 'engineVersion', 'os', 'cpu', 'gpus', 'models'});
+    final id = File('${dir.path}/install-id').readAsStringSync();
+    expect(write['name'], endsWith('/documents/machines/2030-05-06_$id'), reason: 'one record per day and install');
+    expect(fields().keys, {'v', 'installId', 'day', 'appVersion', 'engineVersion', 'os', 'cpu', 'gpus', 'ramGiB', 'models'});
+    expect(fields()['ramGiB'], {'doubleValue': 30.0});
     expect((fields()['day']! as Map)['stringValue'], '2030-05-06');
     expect((fields()['installId']! as Map)['stringValue'], File('${dir.path}/install-id').readAsStringSync());
     expect((fields()['cpu']! as Map)['stringValue'], 'Ryzen AI 9 HX 370');
