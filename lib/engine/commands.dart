@@ -131,13 +131,17 @@ String autoCommand(int length, {String? vramFree, bool elastic = false, List<Str
 ].join(' ');
 
 /// [args] with the model's data taken from separate files next to the model file at [modelPath] where they exist
-/// (`<model>.correction`, `<model>.vram-experts.json`), instead of the copy inside the model file: an update of that data
-/// then downloads a few MB, not the model. A flag that says `model` gets the file; with a graphics card in use a flag
-/// the command does not have is added (the engine's own default is the copy inside the model file). [exists] is for
-/// tests.
+/// (`<model>.correction`, `<model>.vram-experts.json`, `<model>.share-file.txt`), instead of the copy inside the model
+/// file: an update of that data then downloads a few MB, not the model. A flag that says `model` gets the file; with a
+/// graphics card in use a flag the command does not have is added (the engine's own default is the copy inside the model
+/// file). [exists] is for tests.
 List<String> withModelData(List<String> args, String modelPath, {bool Function(String path)? exists}) {
   final there = exists ?? (String p) => File(p).existsSync();
-  const files = {'--moe-stream-correction': '.correction', '--moe-stream-vram-experts-file': '.vram-experts.json'};
+  const files = {
+    '--moe-stream-correction': '.correction',
+    '--moe-stream-vram-experts-file': '.vram-experts.json',
+    '--moe-stream-share-file': '.share-file.txt',
+  };
   final out = [
     for (var i = 0; i < args.length; i++)
       if (i > 0 && args[i] == 'model' && files[args[i - 1]] != null && there('$modelPath${files[args[i - 1]]}'))
@@ -151,6 +155,140 @@ List<String> withModelData(List<String> args, String modelPath, {bool Function(S
     for (final MapEntry(key: flag, value: ending) in files.entries) {
       if (!out.contains(flag) && there('$modelPath$ending')) out.addAll([flag, '$modelPath$ending']);
     }
+  }
+  return out;
+}
+
+/// The context cache type a command runs with (its `-ctk` or `-ctv` flag), or null if unset.
+String? kvTypeOf(String command) {
+  final args = EngineFlags.parse(command).arguments;
+  for (var i = 0; i < args.length; i++) {
+    for (final flag in const ['-ctk', '--cache-type-k', '-ctv', '--cache-type-v']) {
+      if (args[i] == flag && i + 1 < args.length) return args[i + 1];
+      if (args[i].startsWith('$flag=')) return args[i].substring(flag.length + 1);
+    }
+  }
+  return null;
+}
+
+bool _hasFlag(List<String> args, String flag) => args.any((a) => a == flag || a.startsWith('$flag='));
+
+String? _flagValue(List<String> args, String flag) {
+  for (var i = 0; i < args.length; i++) {
+    if (args[i] == flag && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith('$flag=')) return args[i].substring(flag.length + 1);
+  }
+  return null;
+}
+
+List<String> _stripFlags(List<String> args, Set<String> flags) {
+  final out = <String>[];
+  for (var i = 0; i < args.length; i++) {
+    final a = args[i];
+    final eq = a.indexOf('=');
+    final name = eq > 0 ? a.substring(0, eq) : a;
+    if (flags.contains(name)) {
+      // Skip a separate argument value when present and not another flag.
+      if (eq < 0 && i + 1 < args.length && !args[i + 1].startsWith('-')) i++;
+      continue;
+    }
+    out.add(a);
+  }
+  return out;
+}
+
+const _kvOffloadFlags = {'--kv-offload', '--kv-vram-tokens', '--kv-ram-tokens', '--kv-page-tokens', '--kv-disk-path'};
+
+/// Adjusts QSA tiered KV offload flags (`--kv-offload {none,ram,nvme}`, `--kv-vram-tokens`, `--kv-ram-tokens`,
+/// `--kv-page-tokens`, `--kv-disk-path`) for the running engine:
+/// - When [supported] is false (older engine builds without tiered KV), strips them so the engine starts cleanly.
+/// - When [supported] is true and `--kv-offload nvme` is requested without `--kv-disk-path`, supplies [kvDiskPath]
+///   (an unbuffered Direct-I/O file in the app's cache folder, never inside an mmap'd model file).
+List<String> withKvOffloadArgs(List<String> args, {required bool supported, String? kvDiskPath}) {
+  if (!supported) return _stripFlags(args, _kvOffloadFlags);
+  final tier = _flagValue(args, '--kv-offload');
+  if (tier == 'nvme' && kvDiskPath != null && kvDiskPath.isNotEmpty && !_hasFlag(args, '--kv-disk-path')) {
+    return [...args, '--kv-disk-path', kvDiskPath];
+  }
+  return args;
+}
+
+const _wvFastpathFlags = {'--wv-fastpath', '--wv-runtime', '--wv-model-dir', '--wv-greedy-fastpath'};
+
+/// Whether [dir] looks like an on-disk Qwen4 WV-v6.4 or NVFP4 checkpoint folder (`config.json` alongside
+/// `embed_head_global.safetensors` or `model_layer_00.safetensors`). [exists] is for tests.
+bool isWvModelDir(String dir, {bool Function(String path)? exists}) {
+  final there = exists ?? (String p) => File(p).existsSync();
+  final sep = Platform.pathSeparator;
+  final base = dir.endsWith(sep) || dir.endsWith('/') ? dir.substring(0, dir.length - 1) : dir;
+  if (!there('$base${sep}config.json')) return false;
+  return there('$base${sep}embed_head_global.safetensors') || there('$base${sep}model_layer_00.safetensors');
+}
+
+/// Finds a Qwen4 WV-v6.4 / NVFP4 checkpoint folder matching [modelPath]:
+/// 1. The folder containing [modelPath] itself (e.g. a launcher GGUF placed inside the WV folder);
+/// 2. Sibling `<modelStem>` or `<modelStem>.wv` folders next to [modelPath] or in [folders].
+String? findWvModelDir(
+  String modelPath,
+  Iterable<String> folders, {
+  bool Function(String path)? exists,
+}) {
+  final f = File(modelPath);
+  final parent = f.parent.path;
+  if (isWvModelDir(parent, exists: exists)) return parent;
+  final name = f.uri.pathSegments.isNotEmpty ? f.uri.pathSegments.last : modelPath;
+  final stem = name.endsWith('.gguf') ? name.substring(0, name.length - 5) : name;
+  final sep = Platform.pathSeparator;
+  for (final folder in {parent, ...folders}) {
+    final base = folder.endsWith(sep) || folder.endsWith('/') ? folder.substring(0, folder.length - 1) : folder;
+    for (final cand in ['$base$sep$stem', '$base$sep$stem.wv']) {
+      if (isWvModelDir(cand, exists: exists)) return cand;
+    }
+  }
+  return null;
+}
+
+/// Finds the `wv_runtime_core` shared library (`.dll` on Windows, `.so` on Linux) in the first of [folders] that has it.
+String? findWvRuntime(Iterable<String> folders, {bool Function(String path)? exists, bool? isWindows}) {
+  final there = exists ?? (String p) => File(p).existsSync();
+  final win = isWindows ?? Platform.isWindows;
+  final sep = win ? r'\' : '/';
+  final names = win
+      ? const ['wv_runtime_core.dll', 'wv_runtime_core-win_amd64-all.dll']
+      : const ['wv_runtime_core.so', 'libwv_runtime_core.so', 'wv_runtime_core-manylinux_2_28_x86_64-all.so'];
+  for (final folder in folders) {
+    final base = folder.endsWith(sep) || folder.endsWith('/') ? folder.substring(0, folder.length - 1) : folder;
+    for (final name in names) {
+      final cand = '$base$sep$name';
+      if (there(cand)) return cand;
+    }
+  }
+  return null;
+}
+
+/// Adjusts embedded `wv_q4_*` fast-path flags (`--wv-fastpath`, `--wv-model-dir`, `--wv-runtime`, `--wv-greedy-fastpath`)
+/// for the running engine:
+/// - When [supported] is false (older engine builds), strips them cleanly.
+/// - When [supported] is true and the user did not explicitly set `--wv-fastpath off`, wires [wvModelDir] and
+///   [wvRuntimePath] whenever detected (defaulting to `--wv-fastpath auto` so streamed-MoE/8 GB cards fall back safely).
+List<String> withWvFastpathArgs(
+  List<String> args, {
+  required bool supported,
+  String? wvModelDir,
+  String? wvRuntimePath,
+}) {
+  if (!supported) return _stripFlags(args, _wvFastpathFlags);
+  final mode = _flagValue(args, '--wv-fastpath');
+  if (mode == 'off') return args;
+  final out = [...args];
+  final active = mode == 'on' || mode == 'auto' || wvModelDir != null;
+  if (!active) return out;
+  if (mode == null) out.addAll(['--wv-fastpath', 'auto']);
+  if (wvModelDir != null && wvModelDir.isNotEmpty && !_hasFlag(out, '--wv-model-dir')) {
+    out.addAll(['--wv-model-dir', wvModelDir]);
+  }
+  if (wvRuntimePath != null && wvRuntimePath.isNotEmpty && !_hasFlag(out, '--wv-runtime')) {
+    out.addAll(['--wv-runtime', wvRuntimePath]);
   }
   return out;
 }

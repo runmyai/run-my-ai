@@ -74,6 +74,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// never passed: loaded at start it would hold memory the model streams with, for every chat.
   static const _onDemand = '--mmproj-on-demand';
 
+  /// Engine options added in TokenWing's Qwen4 tiered QSA KV & embedded wv_q4_* fast-path release.
+  static const _kvOffloadFlag = '--kv-offload';
+  static const _wvFastpathFlag = '--wv-fastpath';
+
   /// [local]'s vision file: next to the model file, else in a folder models are read from; null when it has none.
   String? _visionPath(_LocalModel local) {
     final name = local.model.visionFile;
@@ -271,20 +275,43 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     return cardsFrom(tune);
   }
 
-  /// The key a model's result is kept under: the model file (name and size) and the autotuner build (size and time),
-  /// so either changing measures again; null when the autotuner or the model file is missing.
-  String? _tuneKey(_LocalModel local) {
+  /// The key a model's result is kept under: the model file (name and size), the autotuner build (size and time), and
+  /// optionally the context length + KV cache type when the autotuner plans QSA tiered KV offload; null when the
+  /// autotuner or the model file is missing.
+  String? _tuneKey(_LocalModel local, {int? contextLength, String? kvType}) {
     final tool = File('$_engineFolder/autotuner${Platform.isWindows ? '.exe' : ''}');
     final model = File(_modelPath(local));
     final m = model.statSync(), a = tool.statSync();
     if (m.type == FileSystemEntityType.notFound || a.type == FileSystemEntityType.notFound) return null;
-    return '${model.uri.pathSegments.last}:${m.size}:${a.size}:${a.modified.millisecondsSinceEpoch}';
+    final base = '${model.uri.pathSegments.last}:${m.size}:${a.size}:${a.modified.millisecondsSinceEpoch}';
+    if (contextLength != null && contextLength > 0) {
+      return '$base:c=$contextLength:kv=${kvType ?? 'q8_0'}';
+    }
+    return base;
   }
+
+  /// Unbuffered Direct-I/O file path for cold QSA KV pages when `--kv-offload nvme` is active.
+  String get _kvDiskPath => '$_activeStateFolder${Platform.pathSeparator}qsa_kv_cold.kv';
+
+  /// Finds an on-disk Qwen4 WV-v6.4 / NVFP4 checkpoint folder matching [local], if present.
+  String? _wvModelDir(_LocalModel local) =>
+      findWvModelDir(_modelPath(local), {_modelFolder(local), ..._folders.modelFolders});
+
+  /// Finds `wv_runtime_core` (`.dll` / `.so`) in the engine folder or next to the model, if present.
+  String? _wvRuntimePath(_LocalModel local, String? wvDir) =>
+      findWvRuntime([_engineFolder, _modelFolder(local), ?wvDir]);
 
   @override
   Map<String, dynamic>? savedTune(ModelFile file) {
     final local = _models.where((m) => m.model.files.contains(file)).firstOrNull;
     final key = local == null ? null : _tuneKey(local);
+    if (key == null) return null;
+    final kept = (_savedTune?['models'] as Map<String, dynamic>?)?[key];
+    return kept is Map<String, dynamic> ? kept : null;
+  }
+
+  Map<String, dynamic>? _savedTuneFor(_LocalModel local, {int? contextLength, String? kvType}) {
+    final key = _tuneKey(local, contextLength: contextLength, kvType: kvType);
     if (key == null) return null;
     final kept = (_savedTune?['models'] as Map<String, dynamic>?)?[key];
     return kept is Map<String, dynamic> ? kept : null;
@@ -307,33 +334,64 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     }();
   }
 
-  /// Runs the autotuner for [local] (the cards, threads, fast cores, SSD readers at the model's expert size), with the busy
-  /// check beside it, and keeps the result in autotuner.json per model.
-  Future<Map<String, dynamic>?> _measure(_LocalModel local) async {
+  Future<Map<String, dynamic>?> _tuneFor(_LocalModel local, {int? contextLength, String? kvType}) {
+    final before = _tuneRun;
+    return _tuneRun = () async {
+      await before;
+      return _measure(local, contextLength: contextLength, kvType: kvType);
+    }();
+  }
+
+  /// Runs the autotuner for [local] (the cards, threads, fast cores, SSD readers at the model's expert size, and QSA
+  /// tiered KV offload plan when supported), with the busy check beside it, and keeps the result in autotuner.json.
+  Future<Map<String, dynamic>?> _measure(_LocalModel local, {int? contextLength, String? kvType}) async {
     final id = local.model.files.first.id;
     try {
       final folder = _engineFolder;
-      final key = _tuneKey(local);
+      final key = _tuneKey(local, contextLength: contextLength, kvType: kvType);
       if (key == null) return null;
       _tuning.value = id;
       final model = _modelPath(local);
-      final p = await Process.start('$folder/autotuner${Platform.isWindows ? '.exe' : ''}', ['--file', model],
-          workingDirectory: folder);
-      final meter = BusyMeter.start(p.pid, model);
-      final out = p.stdout.transform(utf8.decoder).join();
-      unawaited(p.stderr.drain<void>());
-      // a hung autotuner (a broken driver, a stalled disk) is stopped: the engine then starts with its own picks
-      final code = await p.exitCode.timeout(const Duration(seconds: 30), onTimeout: () {
-        p.kill();
-        return -1;
-      });
-      final busy = meter?.stop() ?? false;
-      if (code != 0) return null;
-      final t = parseAutotunerJson(await out);
+      final supportsQsa = await acceptsFlag(_kvOffloadFlag);
+      final wvDir = _wvModelDir(local);
+      final exe = '$folder/autotuner${Platform.isWindows ? '.exe' : ''}';
+      final args = autotunerArgs(
+        model,
+        contextLength: contextLength,
+        kvType: kvType,
+        kvDiskPath: supportsQsa ? _kvDiskPath : null,
+        wvDir: wvDir,
+        supportsQsaArgs: supportsQsa,
+      );
+
+      Future<({int code, String out, bool busy})> invoke(List<String> cli) async {
+        final p = await Process.start(exe, cli, workingDirectory: folder);
+        final meter = BusyMeter.start(p.pid, model);
+        final out = p.stdout.transform(utf8.decoder).join();
+        unawaited(p.stderr.drain<void>());
+        // a hung autotuner (a broken driver, a stalled disk) is stopped: the engine then starts with its own picks
+        final code = await p.exitCode.timeout(const Duration(seconds: 30), onTimeout: () {
+          p.kill();
+          return -1;
+        });
+        final busy = meter?.stop() ?? false;
+        return (code: code, out: await out, busy: busy);
+      }
+
+      var res = await invoke(args);
+      // Graceful fallback if a custom engine folder pairs a newer llama-server with an older autotuner binary.
+      if (res.code != 0 && args.length > 2) {
+        res = await invoke(['--file', model]);
+      }
+      if (res.code != 0) return null;
+      final t = parseAutotunerJson(res.out);
       if (t == null) return null;
-      t['busy'] = busy;
+      t['busy'] = res.busy;
       final store = _savedTune;
       final models = <String, dynamic>{...?(store?['models'] as Map<String, dynamic>?), key: t};
+      // Also keep the base key populated so savedTune(file) and card discovery stay warm.
+      final baseKey = _tuneKey(local);
+      if (baseKey != null && !models.containsKey(baseKey)) models[baseKey] = t;
       _tuneFile.writeAsStringSync(jsonEncode({
         'version': _tuneVersion,
         'gpus': t['gpus'] ?? store?['gpus'] ?? const [],
@@ -350,8 +408,13 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   /// What the autotuner measured on this PC for [local]: the kept result, or measured now for a model never tuned (one
   /// found in a folder, or a tune that failed); first waits for a tune that is running.
-  Future<Map<String, dynamic>?> _tuned(_LocalModel local) async {
+  Future<Map<String, dynamic>?> _tuned(_LocalModel local, {int? contextLength, String? kvType}) async {
     await _tuneRun;
+    final supportsQsa = await acceptsFlag(_kvOffloadFlag);
+    if (supportsQsa && contextLength != null && contextLength > 0) {
+      return _savedTuneFor(local, contextLength: contextLength, kvType: kvType) ??
+          await _tuneFor(local, contextLength: contextLength, kvType: kvType);
+    }
     final file = local.model.files.first;
     return savedTune(file) ?? await tune(file);
   }
@@ -1132,7 +1195,8 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     if (!File(program).existsSync()) throw EngineFailure('The engine is not in this folder: $folder');
     if (!File(_modelPath(local)).existsSync()) throw EngineFailure('The model file is not on this computer: ${_modelPath(local)}');
     final stops = _stops;
-    final tuned = await _tuned(local);
+    final kvType = kvTypeOf(run.flags);
+    final tuned = await _tuned(local, contextLength: run.contextLength, kvType: kvType);
     if (stops != _stops) throw const EngineStopped();
     // the Auto command as the autotuner's card list makes it now (the first start may have shown another), with the
     // user's context cache type from the Settings
@@ -1142,7 +1206,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     );
     final visionFile = _visionPath(local);
     final vision = visionFile != null && await acceptsFlag(_onDemand) ? visionFile : null;
+    final hasKvOffload = await acceptsFlag(_kvOffloadFlag);
+    final hasWvFastpath = await acceptsFlag(_wvFastpathFlag);
     if (stops != _stops) throw const EngineStopped();
+    final wvDir = hasWvFastpath ? _wvModelDir(local) : null;
+    final wvRuntime = hasWvFastpath ? _wvRuntimePath(local, wvDir) : null;
     final port = serve?.port ?? await EngineProcess.freePort();
     final hosting = serve == null ? null : serveSetup(alias: serve.alias, apiKey: serve.apiKey, environment: flags.environment);
     final EngineProcess engine;
@@ -1153,12 +1221,21 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           '-m',
           _modelPath(local),
           ...withVisionArgs(
-            withTuning(
-              withModelData([
-                // the model's data files are next to it
-                for (final a in flags.arguments) a.replaceAll('{models}', _modelFolder(local)),
-              ], _modelPath(local)),
-              tuned,
+            withWvFastpathArgs(
+              withKvOffloadArgs(
+                withTuning(
+                  withModelData([
+                    // the model's data files are next to it
+                    for (final a in flags.arguments) a.replaceAll('{models}', _modelFolder(local)),
+                  ], _modelPath(local)),
+                  tuned,
+                ),
+                supported: hasKvOffload,
+                kvDiskPath: _kvDiskPath,
+              ),
+              supported: hasWvFastpath,
+              wvModelDir: wvDir,
+              wvRuntimePath: wvRuntime,
             ),
             vision,
           ),
