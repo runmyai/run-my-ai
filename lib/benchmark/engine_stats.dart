@@ -126,6 +126,38 @@ class EngineSnapshot {
     for (final (id, _, names) in guessKinds) {
       count(id, names);
     }
+    count('kvVramHits', ['qsa_kv_tier.vram_hits']);
+    count('kvRamHits', ['qsa_kv_tier.ram_hits']);
+    count('kvNvmeHits', ['qsa_kv_tier.nvme_hits']);
+    count('kvNvmeWrites', ['qsa_kv_tier.nvme_writes']);
+    count('kvIoMs', ['qsa_kv_tier.kv_io_ms']);
+    count('wvPrefillCalls', ['wv_fastpath.prefill_calls']);
+    count('wvPrefillTokens', ['wv_fastpath.prefill_tokens']);
+    count('wvGreedySteps', ['wv_fastpath.greedy_steps']);
+    count('wvLogitsSteps', ['wv_fastpath.logits_steps']);
+    count('wvMtpCalls', ['wv_fastpath.mtp_calls']);
+    count('wvMtpAccepted', ['wv_fastpath.mtp_accepted']);
+    // Also read top-level qsa_kv_tier / wv_fastpath when total is a nested map (TokenWing /moe-stream/stats puts them at root).
+    if (!identical(total, doc)) {
+      for (final (id, names) in const [
+        ('kvVramHits', ['qsa_kv_tier.vram_hits']),
+        ('kvRamHits', ['qsa_kv_tier.ram_hits']),
+        ('kvNvmeHits', ['qsa_kv_tier.nvme_hits']),
+        ('kvNvmeWrites', ['qsa_kv_tier.nvme_writes']),
+        ('kvIoMs', ['qsa_kv_tier.kv_io_ms']),
+        ('wvPrefillCalls', ['wv_fastpath.prefill_calls']),
+        ('wvPrefillTokens', ['wv_fastpath.prefill_tokens']),
+        ('wvGreedySteps', ['wv_fastpath.greedy_steps']),
+        ('wvLogitsSteps', ['wv_fastpath.logits_steps']),
+        ('wvMtpCalls', ['wv_fastpath.mtp_calls']),
+        ('wvMtpAccepted', ['wv_fastpath.mtp_accepted']),
+      ]) {
+        if (!counters.containsKey(id)) {
+          final v = pickNumber(doc, names);
+          if (v != null) counters[id] = v;
+        }
+      }
+    }
     // The engine gives the uses and the shares; the counts are worked out from them.
     final uses = pickNumber(total, ['reply.expert_uses']);
     if (uses != null) {
@@ -149,6 +181,14 @@ class EngineSnapshot {
     gauge('gpuLayers', ['gpu_layers', 'whole_gpu_layers']);
     gauge('ramExperts', ['layout.ram_slots_total', 'ram_experts', 'ram_experts_filled']);
     gauge('vramExperts', ['layout.vram_experts_total', 'vram_experts', 'vram_experts_filled']);
+    gauge('kvVramPages', ['qsa_kv_tier.vram_pages']);
+    gauge('kvRamPages', ['qsa_kv_tier.ram_pages']);
+    gauge('kvNvmePages', ['qsa_kv_tier.nvme_pages']);
+    gauge('kvRamMissRate', ['qsa_kv_tier.ram_miss_rate']);
+    gauge('kvNvmeMissRate', ['qsa_kv_tier.nvme_miss_rate']);
+    if (doc['wv_fastpath'] is Map && (doc['wv_fastpath']! as Map)['active'] == true) {
+      gauges['wvFastpathActive'] = 1;
+    }
     final pass = doc['prompt_pass'];
     final (int, int)? promptPass = pass is Map && pass['active'] == true && pass['layer'] is num && pass['layers'] is num && (pass['layers'] as num) > 0
         ? ((pass['layer'] as num).toInt().clamp(0, (pass['layers'] as num).toInt()), (pass['layers'] as num).toInt())
