@@ -50,9 +50,47 @@ int? kvCacheBytes({required String modelId, required int tokens, required String
     'flint-40b' => (cells * 14 * 1024 + (tokens < 262144 ? 2816 : 1792) * 35 * 1024) * bpe,
     // 12 attention layers (key, value and indexer key); the recurrent layers and the n-gram layer have a fixed state.
     'qwen3.8-flash-next' => cells * 12 * 1280 * bpe + 118038528,
+    // Qwen4-35B-A3B (40L: 10 QSA attention layers + 30 GDN recurrent layers with ~60 MiB fixed state).
+    'qwen4-35b' || 'qwen4-35b-a3b' => cells * 10 * 1056 * bpe + 62914560,
     _ => -1,
   };
   return bytes < 0 ? null : bytes.round();
+}
+
+/// The 3-pool QSA hybrid KV cache breakdown (always-VRAM fixed GDN state, always-VRAM compressed 4-token QSA indexer
+/// keys, tierable raw QSA KV cache, and strictly required VRAM hot minimum = 4,096 tokens).
+typedef QsaKvPoolsBytes = ({int gdnStateBytes, int idxKBytes, int qsaKvBytes, int hotMinBytes});
+
+/// Splits a Qwen4/QFN hybrid model's KV cache into its 3 physical pools (`B_gdn_state`, `B_idx_k(ctx)`, `B_qsa_kv(ctx)`,
+/// plus `B_kv_hot_min`), or null for non-QSA models.
+QsaKvPoolsBytes? qsaKvPoolsBytes({required String modelId, required int tokens, required String quant}) {
+  final double kvBpe = switch (quant) {
+    'f16' => 2.0,
+    'q4_0' => 18.0 / 32.0,
+    _ => 34.0 / 32.0,
+  };
+  final int qsaLayers;
+  final int gdnState;
+  switch (modelId) {
+    case 'qwen4-35b':
+    case 'qwen4-35b-a3b':
+      qsaLayers = 10;
+      gdnState = 62914560; // ~60 MiB fixed across 30 GDN layers regardless of -c
+    case 'qwen3.8-flash-next':
+      qsaLayers = 12;
+      gdnState = 118038528; // ~112.6 MiB fixed across 36 GDN layers + PLE conv state
+    default:
+      return null;
+  }
+  final cells = (tokens + 255) ~/ 256 * 256;
+  // Compressed 4-token QSA indexer keys: 128 dims / 4 tokens = 32 values/tok/layer (64 B/tok/layer BF16, 32 B FP8/Q8).
+  final double idxBpe = quant == 'f16' ? 2.0 : 1.0;
+  final idxK = (cells * qsaLayers * 32 * idxBpe).round();
+  // Raw QSA K+V: 2 KV heads * 256 head_dim * 2 (K+V) = 1024 values/tok/layer (2 KiB/tok/layer BF16).
+  final qsaKv = (cells * qsaLayers * 1024 * kvBpe).round();
+  final hotCells = tokens < 4096 ? cells : 4096;
+  final hotMin = (hotCells * qsaLayers * 1024 * kvBpe).round();
+  return (gdnStateBytes: gdnState, idxKBytes: idxK, qsaKvBytes: qsaKv, hotMinBytes: hotMin);
 }
 
 /// A size in bytes as the picker shows it: MB rounded to a multiple of 25 (never under 25), or GB to one decimal

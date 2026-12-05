@@ -11,6 +11,8 @@ class MemoryLayout {
     this.kvMiB,
     this.memoryCapGiB,
     this.freeRamGiB,
+    this.kvOffloadTier,
+    this.wvFastpath,
   });
 
   /// Expert slots per streamed layer in RAM, and how many layers are streamed.
@@ -28,8 +30,20 @@ class MemoryLayout {
   final double? memoryCapGiB;
   final double? freeRamGiB;
 
+  /// QSA tiered KV offload mode (`none`, `ram`, `nvme`), when active or specified.
+  final String? kvOffloadTier;
+
+  /// Whether the embedded `wv_q4_*` fast-path backend ran for this session.
+  final bool? wvFastpath;
+
   bool get isEmpty =>
-      ramSlots == null && vramExpertsPerLayer == null && gpuLayers == null && kvMiB == null && freeRamGiB == null;
+      ramSlots == null &&
+      vramExpertsPerLayer == null &&
+      gpuLayers == null &&
+      kvMiB == null &&
+      freeRamGiB == null &&
+      kvOffloadTier == null &&
+      wvFastpath == null;
 
   /// What the engine's output [lines] and the [flags] it was started with say.
   factory MemoryLayout.read(
@@ -62,6 +76,14 @@ class MemoryLayout {
       return null;
     }
 
+    String? flagStr(String name) {
+      for (var i = 0; i < args.length; i++) {
+        if (args[i] == name && i + 1 < args.length) return args[i + 1];
+        if (args[i].startsWith('$name=')) return args[i].substring(name.length + 1);
+      }
+      return null;
+    }
+
     // What the engine says of its own layout (its stats) is more exact than its log and the command.
     num? first(String key) {
       final v = layout[key];
@@ -70,6 +92,17 @@ class MemoryLayout {
     }
 
     final gpuList = layout['whole_gpu_layers'];
+    final qsaKv = layout['qsa_kv_tier'];
+    final wvFp = layout['wv_fastpath'];
+    final kvTier = (qsaKv is Map && qsaKv['tier'] is String)
+        ? qsaKv['tier'] as String
+        : (layout['kv_offload_tier'] is String ? layout['kv_offload_tier'] as String : flagStr('--kv-offload'));
+    final wvFlag = flagStr('--wv-fastpath');
+    final wvActive = (wvFp is Map && wvFp['active'] is bool)
+        ? wvFp['active'] as bool
+        : (layout['wv_fastpath_active'] is bool
+            ? layout['wv_fastpath_active'] as bool
+            : (wvFlag == 'on' ? true : (wvFlag == 'off' ? false : null)));
     return MemoryLayout(
       ramSlots: first('ram_slots_per_layer')?.toInt() ?? slots ?? flag('--moe-stream-slots'),
       streamedLayers: (layout['streamed_layers'] as num?)?.toInt() ?? layers,
@@ -78,6 +111,8 @@ class MemoryLayout {
       kvMiB: (layout['kv_cache_mib'] as num?)?.toDouble() ?? kv,
       memoryCapGiB: memoryCapGiB,
       freeRamGiB: freeRamGiB,
+      kvOffloadTier: kvTier,
+      wvFastpath: wvActive,
     );
   }
 
@@ -89,6 +124,8 @@ class MemoryLayout {
     'kvMiB': kvMiB,
     'memoryCapGiB': memoryCapGiB,
     'freeRamGiB': freeRamGiB,
+    if (kvOffloadTier != null) 'kvOffloadTier': kvOffloadTier,
+    if (wvFastpath != null) 'wvFastpath': wvFastpath,
   };
 
   factory MemoryLayout.fromJson(Map<String, Object?> json) => MemoryLayout(
@@ -99,5 +136,7 @@ class MemoryLayout {
     kvMiB: (json['kvMiB'] as num?)?.toDouble(),
     memoryCapGiB: (json['memoryCapGiB'] as num?)?.toDouble(),
     freeRamGiB: (json['freeRamGiB'] as num?)?.toDouble(),
+    kvOffloadTier: json['kvOffloadTier'] as String?,
+    wvFastpath: json['wvFastpath'] as bool?,
   );
 }

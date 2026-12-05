@@ -128,7 +128,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
     // (A model being deleted is not downloaded any more, though its files are still there for a moment.)
     final found = {
       for (final f in files)
-        if (!state.removing.contains(f.id) && folders.folderWith(f.parts) != null) f.id,
+        if (!state.removing.contains(f.id) && folders.folderWith(f.parts, subfolder: f.subfolder) != null) f.id,
     };
     final downloads = {...state.downloads};
     for (final f in files) {

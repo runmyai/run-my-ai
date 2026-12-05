@@ -24,18 +24,103 @@ double? topReadSpeed(Map<String, dynamic>? t) {
 
 /// [args] with the flags the autotuner recommends for this PC and model put in (`recommended_args` of its result [t]:
 /// `--moe-stream model`, the thread counts for replies and prompts, the fast cores, the SSD readers, the card of the
-/// expert pool or the shared-memory mode). A flag the command names already keeps the command's value. Without a result
-/// (the autotuner is missing, failed or was stopped) the command stands as it is: the engine then picks for itself.
+/// expert pool or the shared-memory mode, plus QSA tiered KV offload and `--wv-fastpath` when emitted). A flag the
+/// command names already (as `--flag val` or `--flag=val`) keeps the command's value. Without a result (the autotuner is
+/// missing, failed or was stopped) the command stands as it is: the engine then picks for itself.
 List<String> withTuning(List<String> args, Map<String, dynamic>? t) {
   final rec = [for (final a in (t?['recommended_args'] as List?) ?? const []) '$a'];
   final out = [...args];
+  bool has(String flag) => out.any((a) => a == flag || a.startsWith('$flag='));
   for (var i = 0; i < rec.length; i++) {
-    // (no recommended value starts with a dash: a model word, counts, a hex mask, a device name)
+    // (no recommended value starts with a dash: a model word, counts, a hex mask, a device name, a tier name, a path)
     final valued = i + 1 < rec.length && !rec[i + 1].startsWith('-');
-    if (!out.contains(rec[i])) out.addAll([rec[i], if (valued) rec[i + 1]]);
+    if (!has(rec[i])) out.addAll([rec[i], if (valued) rec[i + 1]]);
     if (valued) i++;
   }
   return out;
+}
+
+/// Command-line arguments passed to TokenWing's `autotuner` for [modelPath].
+/// When [supportsQsaArgs] is true, passes the requested context length, KV cache type, cold KV Direct-I/O file path,
+/// and optional WV-v6.4/NVFP4 directory so the autotuner runs the Qwen4 3-pool QSA KV knapsack (`none` / `ram` / `nvme`).
+List<String> autotunerArgs(
+  String modelPath, {
+  int? contextLength,
+  String? kvType,
+  String? kvDiskPath,
+  String? wvDir,
+  bool supportsQsaArgs = false,
+}) => [
+  '--file',
+  modelPath,
+  if (supportsQsaArgs) ...[
+    if (contextLength != null && contextLength > 0) ...['--ctx', '$contextLength'],
+    if (kvType != null && kvType.isNotEmpty) ...['--kv-type', kvType == 'f16' ? 'bf16' : 'fp8'],
+    if (kvDiskPath != null && kvDiskPath.isNotEmpty) ...['--kv-disk-path', kvDiskPath],
+    if (wvDir != null && wvDir.isNotEmpty) ...['--wv-dir', wvDir],
+  ],
+];
+
+/// The Qwen4/QFN 3-pool QSA tiered KV plan emitted by TokenWing's `autotuner` under `qsa_kv`.
+class QsaKvPlan {
+  const QsaKvPlan({
+    required this.tier,
+    required this.vramTokens,
+    required this.ramTokens,
+    required this.nvmeTokens,
+    required this.pageTokens,
+    this.bGdnStateMiB = 0,
+    this.bIdxKMiB = 0,
+    this.bQsaKvMiB = 0,
+    this.bKvHotMinMiB = 0,
+    this.qdKnee = 0,
+    this.qdMoe = 0,
+    this.qdKv = 0,
+    this.tKvIoMs = 0,
+    this.wvFastpath = false,
+  });
+
+  /// `none` (100% VRAM), `ram` (hot VRAM LRU + warm Host RAM), or `nvme` (VRAM + RAM + Direct-I/O cold NVMe).
+  final String tier;
+  final int vramTokens;
+  final int ramTokens;
+  final int nvmeTokens;
+  final int pageTokens;
+  final double bGdnStateMiB;
+  final double bIdxKMiB;
+  final double bQsaKvMiB;
+  final double bKvHotMinMiB;
+  final int qdKnee;
+  final int qdMoe;
+  final int qdKv;
+  final double tKvIoMs;
+  final bool wvFastpath;
+}
+
+/// Reads the `kv_plan` (or legacy `qsa_kv`) plan from an autotuner JSON document [t]; null when absent.
+QsaKvPlan? qsaKvPlanFrom(Map<String, dynamic>? t) {
+  final raw = t?['kv_plan'] ?? t?['qsa_kv'];
+  if (raw is! Map) return null;
+  final tier = raw['tier'] ?? raw['kv_offload'];
+  if (tier is! String || tier.isEmpty) return null;
+  int i(String k) => (raw[k] as num?)?.toInt() ?? 0;
+  double d(String k) => (raw[k] as num?)?.toDouble() ?? 0.0;
+  return QsaKvPlan(
+    tier: tier,
+    vramTokens: i('vram_tokens'),
+    ramTokens: i('ram_tokens'),
+    nvmeTokens: i('nvme_tokens'),
+    pageTokens: i('page_tokens'),
+    bGdnStateMiB: d('b_gdn_state_mib'),
+    bIdxKMiB: d('b_idx_k_mib'),
+    bQsaKvMiB: d('b_qsa_kv_mib'),
+    bKvHotMinMiB: d('b_kv_hot_min_mib'),
+    qdKnee: i('qd_knee'),
+    qdMoe: i('qd_moe'),
+    qdKv: i('qd_kv'),
+    tKvIoMs: d('t_kv_io_ms'),
+    wvFastpath: raw['wv_fastpath_eligible'] == true || raw['wv_fastpath'] == true || raw['full_weights_in_vram'] == true,
+  );
 }
 
 /// A size of graphics card memory as the engine reads it, in MiB.
