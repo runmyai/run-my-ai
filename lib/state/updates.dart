@@ -242,7 +242,7 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
     for (final model in catalog) {
       for (final file in model.files) {
         final repo = file.repo;
-        final folder = repo == null ? null : folders.folderWith(file.parts);
+        final folder = repo == null ? null : folders.folderWith(file.parts, subfolder: file.subfolder);
         if (repo == null || folder == null) continue;
         if (!lists.containsKey(repo)) lists[repo] = await _modelList(client, server, repo);
         final versions = lists[repo];

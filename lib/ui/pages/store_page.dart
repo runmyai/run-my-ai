@@ -164,7 +164,9 @@ class _FileRow extends ConsumerWidget {
     final folders = ref.watch(foldersProvider);
     final notifier = ref.read(libraryProvider.notifier);
     // Delete only removes what is in the models folder; a model read from another folder stays the user's.
-    final deletable = file.repo == null || folders.folderWith(file.parts) == folders.models;
+    final deletable =
+        file.repo == null ||
+        folders.folderWith(file.parts, subfolder: file.subfolder) == folders.downloadFolderFor(file.subfolder);
     final tune = ref.watch(
       tuningRunsProvider.select(
         (t) => (now: t.tuning == file.id, waiting: t.waiting.contains(file.id), busy: t.busy.contains(file.id)),

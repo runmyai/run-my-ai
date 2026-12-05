@@ -97,9 +97,9 @@ class QsaKvPlan {
   final bool wvFastpath;
 }
 
-/// Reads the `qsa_kv` plan from an autotuner JSON document [t]; null when absent (older autotuner or non-QSA model).
+/// Reads the `kv_plan` (or legacy `qsa_kv`) plan from an autotuner JSON document [t]; null when absent.
 QsaKvPlan? qsaKvPlanFrom(Map<String, dynamic>? t) {
-  final raw = t?['qsa_kv'];
+  final raw = t?['kv_plan'] ?? t?['qsa_kv'];
   if (raw is! Map) return null;
   final tier = raw['tier'] ?? raw['kv_offload'];
   if (tier is! String || tier.isEmpty) return null;
@@ -119,7 +119,7 @@ QsaKvPlan? qsaKvPlanFrom(Map<String, dynamic>? t) {
     qdMoe: i('qd_moe'),
     qdKv: i('qd_kv'),
     tKvIoMs: d('t_kv_io_ms'),
-    wvFastpath: raw['wv_fastpath'] == true || raw['full_weights_in_vram'] == true,
+    wvFastpath: raw['wv_fastpath_eligible'] == true || raw['wv_fastpath'] == true || raw['full_weights_in_vram'] == true,
   );
 }
 

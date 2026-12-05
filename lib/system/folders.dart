@@ -51,8 +51,20 @@ class FolderSet {
   List<String> get modelFolders => [models, ...readFrom];
 
   /// The folder that holds every one of [names] (a model's files, which are used together), or null.
-  String? folderWith(List<String> names) =>
-      modelFolders.where((dir) => names.every((n) => File(_join(dir, n)).existsSync())).firstOrNull;
+  /// When [subfolder] is set, checks `<dir>/<subfolder>` first (for isolated multi-file quants), then `<dir>`.
+  String? folderWith(List<String> names, {String? subfolder}) {
+    final candidates = <String>[
+      for (final dir in modelFolders) ...[
+        if (subfolder != null && subfolder.isNotEmpty) _join(dir, subfolder),
+        dir,
+      ],
+    ];
+    return candidates.where((dir) => names.every((n) => File(_join(dir, n)).existsSync())).firstOrNull;
+  }
+
+  /// Where a model's files are downloaded inside [models] (either `<models>/<subfolder>` or `<models>`).
+  String downloadFolderFor(String? subfolder) =>
+      (subfolder != null && subfolder.isNotEmpty) ? _join(models, subfolder) : models;
 
   FolderSet copyWith({String? models, List<String>? readFrom, String? chats, String? cache}) => FolderSet(
     main: main,

@@ -209,13 +209,17 @@ class PartRecord {
 
 String _join(String folder, String name) => '$folder${Platform.pathSeparator}$name';
 
+String _modelDir(String folder, ModelFile file) =>
+    (file.subfolder != null && file.subfolder!.isNotEmpty) ? _join(folder, file.subfolder!) : folder;
+
 /// How much of [file] is in [folder] while its download is unfinished (finished files and what is written of the
 /// others), or null when no download of it was started there.
 int? downloadedBytes(String folder, ModelFile file) {
+  final dir = _modelDir(folder, file);
   var started = false, bytes = 0;
   for (final name in file.allParts) {
-    final whole = File(_join(folder, name));
-    final record = PartRecord.read(File(_join(folder, '$name.part.json')));
+    final whole = File(_join(dir, name));
+    final record = PartRecord.read(File(_join(dir, '$name.part.json')));
     if (record != null) {
       started = true;
       bytes += record.have;
@@ -229,12 +233,19 @@ int? downloadedBytes(String folder, ModelFile file) {
 /// Deletes [file]'s files in [folder]: the finished ones, an unfinished download's `.part` file and record, and what
 /// the engine learned about the model next to it (`<name>.usage.json`).
 Future<void> deleteModelFiles(String folder, ModelFile file) async {
+  final dir = _modelDir(folder, file);
   for (final name in file.allParts) {
     for (final path in [name, '$name.part', '$name.part.json', '$name.part.json.tmp', '$name.usage.json']) {
-      final f = File(_join(folder, path));
+      final f = File(_join(dir, path));
       _hashers.remove(f.path)?.close();
       // (Not on the screen's thread: removing a file of tens of GB can take a while.)
       if (await f.exists()) await f.delete();
+    }
+  }
+  if (file.subfolder != null && file.subfolder!.isNotEmpty) {
+    final sub = Directory(dir);
+    if (await sub.exists() && await sub.list().isEmpty) {
+      await sub.delete();
     }
   }
 }
@@ -310,6 +321,8 @@ class ModelDownload {
   final String folder;
   final Uri server;
 
+  String get _targetDir => _modelDir(folder, file);
+
   /// Free bytes on a drive (tests give their own).
   final Future<int?> Function(String path) free;
   final void Function(DownloadProgress progress)? onProgress;
@@ -352,7 +365,8 @@ class ModelDownload {
     final client = _client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     Timer? ticks;
     try {
-      Directory(folder).createSync(recursive: true);
+      final dir = _targetDir;
+      Directory(dir).createSync(recursive: true);
       final List<RemoteFile> files;
       try {
         files = known ?? await remoteFiles(client, server, file.repo!, file.allParts);
@@ -364,21 +378,21 @@ class ModelDownload {
       _total = files.fold(0, (sum, f) => sum + f.size);
       var needed = spareBytes;
       for (final f in files) {
-        final record = PartRecord.read(File(_join(folder, '${f.name}.part.json')));
+        final record = PartRecord.read(File(_join(dir, '${f.name}.part.json')));
         if (_finished(f)) {
           _base += f.size;
-        } else if (record != null && record.isFor(f) && File(_join(folder, '${f.name}.part')).existsSync()) {
+        } else if (record != null && record.isFor(f) && File(_join(dir, '${f.name}.part')).existsSync()) {
           _kept[f.name] = record;
           needed += f.size - record.written;
         } else {
           needed += f.size;
         }
       }
-      final room = await free(folder);
+      final room = await free(dir);
       if (_stopped) return false;
       if (room != null && room < needed) {
         throw DownloadFailure(
-          'Not enough free space. Free ${((needed - room) / 1e9).toStringAsFixed(1)} GB on the drive of $folder '
+          'Not enough free space. Free ${((needed - room) / 1e9).toStringAsFixed(1)} GB on the drive of $dir '
           '(the download needs ${((needed - spareBytes) / 1e9).toStringAsFixed(1)} GB and 0.5 GB to spare), then '
           'press Resume.',
         );
@@ -403,7 +417,7 @@ class ModelDownload {
   }
 
   bool _finished(RemoteFile f) {
-    final whole = File(_join(folder, f.name));
+    final whole = File(_join(_targetDir, f.name));
     return whole.existsSync() && whole.lengthSync() == f.size && !File('${whole.path}.part.json').existsSync();
   }
 
@@ -439,7 +453,7 @@ class ModelDownload {
 
   /// One file: the rest of its bytes, then the check. False when stopped.
   Future<bool> _fetch(HttpClient client, RemoteFile f) async {
-    final part = File(_join(folder, '${f.name}.part'));
+    final part = File(_join(_targetDir, '${f.name}.part'));
     final recordFile = File('${part.path}.json');
     var record = PartRecord.read(recordFile);
     if (record == null || !record.isFor(f) || !part.existsSync()) {
@@ -489,7 +503,7 @@ class ModelDownload {
       recordFile.deleteSync();
       throw DownloadFailure('${f.name} was damaged in the download.', broken: true);
     }
-    final whole = File(_join(folder, f.name));
+    final whole = File(_join(_targetDir, f.name));
     if (whole.existsSync()) whole.deleteSync();
     part.renameSync(whole.path);
     recordFile.deleteSync();

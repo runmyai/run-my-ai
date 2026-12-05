@@ -123,12 +123,20 @@ const autoContextLengths = [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200
 /// - [vramFree]: the graphics memory kept free on each card (null: no card is used - the engine runs on the CPU);
 /// - [elastic]: the RAM follows the other programs' memory (not with a built-in GPU as the card: its memory is the RAM);
 /// - [modelFlags]: the model's own data files, where they are not named after the model file.
-String autoCommand(int length, {String? vramFree, bool elastic = false, List<String> modelFlags = const []}) => [
-  '-c $length -ctk q8_0 -ctv q8_0 --moe-stream model',
-  ...modelFlags,
-  if (vramFree == null) '--device none' else '--moe-stream-vram-free $vramFree',
-  if (elastic) '--moe-stream-elastic 1',
-].join(' ');
+String autoCommand(
+  int length, {
+  String? vramFree,
+  bool elastic = false,
+  List<String> modelFlags = const [],
+  bool wvFastpath = false,
+}) => wvFastpath
+    ? ['-c $length -ctk q8_0 -ctv q8_0 -ngl 999 --wv-fastpath on', ...modelFlags].join(' ')
+    : [
+        '-c $length -ctk q8_0 -ctv q8_0 --moe-stream model',
+        ...modelFlags,
+        if (vramFree == null) '--device none' else '--moe-stream-vram-free $vramFree',
+        if (elastic) '--moe-stream-elastic 1',
+      ].join(' ');
 
 /// [args] with the model's data taken from separate files next to the model file at [modelPath] where they exist
 /// (`<model>.correction`, `<model>.vram-experts.json`, `<model>.share-file.txt`), instead of the copy inside the model
@@ -266,24 +274,60 @@ String? findWvRuntime(Iterable<String> folders, {bool Function(String path)? exi
   return null;
 }
 
+const _moeStreamFlags = {
+  '--moe-stream',
+  '--moe-stream-vram-free',
+  '--moe-stream-ram-free',
+  '--moe-stream-elastic',
+  '--moe-stream-io-threads',
+  '--moe-stream-correction',
+  '--moe-stream-vram-experts-file',
+  '--moe-stream-share-file',
+  '--moe-stream-layer-order',
+  '--moe-stream-window',
+  '--moe-stream-pin',
+};
+
 /// Adjusts embedded `wv_q4_*` fast-path flags (`--wv-fastpath`, `--wv-model-dir`, `--wv-runtime`, `--wv-greedy-fastpath`)
 /// for the running engine:
 /// - When [supported] is false (older engine builds), strips them cleanly.
 /// - When [supported] is true and the user did not explicitly set `--wv-fastpath off`, wires [wvModelDir] and
-///   [wvRuntimePath] whenever detected (defaulting to `--wv-fastpath auto` so streamed-MoE/8 GB cards fall back safely).
+///   [wvRuntimePath] whenever detected (defaulting to `--wv-fastpath on` for [forceOn] vocab-only launcher GGUFs,
+///   and `--wv-fastpath auto` otherwise so streamed-MoE/8 GB cards fall back safely).
+/// - When `--wv-fastpath on` is active, strips conflicting `--moe-stream*` flags and `--device none`.
 List<String> withWvFastpathArgs(
   List<String> args, {
   required bool supported,
   String? wvModelDir,
   String? wvRuntimePath,
+  bool forceOn = false,
 }) {
   if (!supported) return _stripFlags(args, _wvFastpathFlags);
   final mode = _flagValue(args, '--wv-fastpath');
   if (mode == 'off') return args;
-  final out = [...args];
-  final active = mode == 'on' || mode == 'auto' || wvModelDir != null;
+  var out = [...args];
+  final active = forceOn || mode == 'on' || mode == 'auto' || wvModelDir != null;
   if (!active) return out;
-  if (mode == null) out.addAll(['--wv-fastpath', 'auto']);
+  final effectiveMode = forceOn ? 'on' : (mode ?? 'auto');
+  if (mode == null) {
+    out.addAll(['--wv-fastpath', effectiveMode]);
+  } else if (forceOn && mode != 'on') {
+    out = [..._stripFlags(out, const {'--wv-fastpath'}), '--wv-fastpath', 'on'];
+  }
+  if (effectiveMode == 'on') {
+    out = _stripFlags(out, _moeStreamFlags);
+    // Strip `--device none` if present from CPU-only defaults so wv_runtime_core uses GPU0.
+    final cleaned = <String>[];
+    for (var i = 0; i < out.length; i++) {
+      if (out[i] == '--device' && i + 1 < out.length && out[i + 1] == 'none') {
+        i++;
+        continue;
+      }
+      if (out[i] == '--device=none') continue;
+      cleaned.add(out[i]);
+    }
+    out = cleaned;
+  }
   if (wvModelDir != null && wvModelDir.isNotEmpty && !_hasFlag(out, '--wv-model-dir')) {
     out.addAll(['--wv-model-dir', wvModelDir]);
   }

@@ -32,15 +32,32 @@ import 'backend.dart';
 class _LocalModel {
   const _LocalModel({
     required this.model,
+    this.selectedFile,
     this.dataFlags = const [],
     this.cardDataFlags = const [],
     this.thinkingSwitch = false,
   });
 
   final CatalogModel model;
+  final ModelFile? selectedFile;
 
-  /// The file the engine loads: the weights, the first of the model's files.
-  String get path => model.files.first.parts.first;
+  /// The selected quantization file (defaults to the first quantization of [model]).
+  ModelFile get file => selectedFile ?? model.files.first;
+
+  /// Copy bound to a specific [ModelFile] quantization of this [model].
+  _LocalModel forFile(ModelFile f) => _LocalModel(
+    model: model,
+    selectedFile: f,
+    dataFlags: dataFlags,
+    cardDataFlags: cardDataFlags,
+    thinkingSwitch: thinkingSwitch,
+  );
+
+  /// The file the engine loads: the weights (or vocab-only WV launcher GGUF), the first of [file]'s parts.
+  String get path => file.parts.first;
+
+  /// Whether this quantization uses a vocab-only WV launcher GGUF backed by sibling WV-v6.4 / NVFP4 safetensors.
+  bool get isWvLauncher => path.endsWith('.wv-launcher.gguf');
 
   /// Its data files that are not named after the model file ({models} = its folder): on every PC ([dataFlags]), and
   /// with a graphics card in use ([cardDataFlags]). The others are found by their name (withModelData).
@@ -64,7 +81,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   @override
   Future<ImageSupport> imageSupport(ModelFile file) async {
-    final local = _models.where((m) => m.model.files.contains(file)).firstOrNull;
+    final local = _models.where((m) => m.model.files.contains(file)).firstOrNull?.forFile(file);
     if (local?.model.visionFile == null) return ImageSupport.none;
     if (_visionPath(local!) == null) return ImageSupport.missingFile;
     return await acceptsFlag(_onDemand) ? ImageSupport.ready : ImageSupport.oldEngine;
@@ -93,11 +110,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// Where the chats' saved states and snapshots are kept: one file per state, in the cache folder.
   String get _activeStateFolder => _folders.cache;
 
-  /// The folder holding all of [m]'s files: the models folder, or a folder models are read from; the models folder
-  /// when none has them (where they would be downloaded).
+  /// The folder holding all of [m]'s files: the models folder (or `<models>/<subfolder>`), or a folder models are read
+  /// from; the managed download folder when none has them yet.
   String _modelFolder(_LocalModel m) {
     final folders = _folders;
-    return folders.folderWith(m.model.files.first.parts) ?? folders.models;
+    return folders.folderWith(m.file.parts, subfolder: m.file.subfolder) ?? folders.downloadFolderFor(m.file.subfolder);
   }
 
   /// The model file the engine loads.
@@ -176,6 +193,53 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     extraParts: [_qwenVisionFile],
   );
 
+  // Shared top-level checkpoint files inside each Qwen4-35B WV-v6.4 repo (skips unused ple_q8_0 and vision_swz8).
+  static const _qwen4WvParts = [
+    'chat_template.jinja',
+    'codebooks_qwen4_fwht.safetensors',
+    'config.json',
+    'embed_head_global.safetensors',
+    'generation_config.json',
+    'manifest.json',
+    'merges.txt',
+    'model_layer_00.safetensors', 'model_layer_01.safetensors', 'model_layer_02.safetensors', 'model_layer_03.safetensors',
+    'model_layer_04.safetensors', 'model_layer_05.safetensors', 'model_layer_06.safetensors', 'model_layer_07.safetensors',
+    'model_layer_08.safetensors', 'model_layer_09.safetensors', 'model_layer_10.safetensors', 'model_layer_11.safetensors',
+    'model_layer_12.safetensors', 'model_layer_13.safetensors', 'model_layer_14.safetensors', 'model_layer_15.safetensors',
+    'model_layer_16.safetensors', 'model_layer_17.safetensors', 'model_layer_18.safetensors', 'model_layer_19.safetensors',
+    'model_layer_20.safetensors', 'model_layer_21.safetensors', 'model_layer_22.safetensors', 'model_layer_23.safetensors',
+    'model_layer_24.safetensors', 'model_layer_25.safetensors', 'model_layer_26.safetensors', 'model_layer_27.safetensors',
+    'model_layer_28.safetensors', 'model_layer_29.safetensors', 'model_layer_30.safetensors', 'model_layer_31.safetensors',
+    'model_layer_32.safetensors', 'model_layer_33.safetensors', 'model_layer_34.safetensors', 'model_layer_35.safetensors',
+    'model_layer_36.safetensors', 'model_layer_37.safetensors', 'model_layer_38.safetensors', 'model_layer_39.safetensors',
+    'mtp_layer_00.safetensors',
+    'ple_q4_0.safetensors',
+    'preprocessor_config.json',
+    'processor_config.json',
+    'tokenizer.json',
+    'tokenizer_config.json',
+    'video_preprocessor_config.json',
+    'vocab.json',
+  ];
+
+  static const _qwen4File16 = ModelFile(
+    id: 'qwen4-35b/WV-v6.4-16GB',
+    quantization: 'WV-v6.4 16GB',
+    sizeBytes: 26568083868,
+    repo: 'Grawnch/Qwen4-35B-A3B-WV-v6.4-16GB-SM120',
+    subfolder: 'Qwen4-35B-WV-v6.4-16GB',
+    parts: ['Qwen4-35B-WV-v6.4-16GB.wv-launcher.gguf', ..._qwen4WvParts],
+  );
+
+  static const _qwen4File12 = ModelFile(
+    id: 'qwen4-35b/WV-v6.4-12GB',
+    quantization: 'WV-v6.4 12GB',
+    sizeBytes: 24109699669,
+    repo: 'Grawnch/Qwen4-35B-A3B-WV-v6.4-12GB-SM120',
+    subfolder: 'Qwen4-35B-WV-v6.4-12GB',
+    parts: ['Qwen4-35B-WV-v6.4-12GB.wv-launcher.gguf', ..._qwen4WvParts],
+  );
+
   static const _models = [
     _LocalModel(
       model: CatalogModel(
@@ -213,6 +277,25 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         thinking: ModelThinking.always,
         files: [_flintFile],
       ),
+    ),
+    _LocalModel(
+      model: CatalogModel(
+        id: 'qwen4-35b',
+        name: 'Qwen4 35B',
+        lab: 'Qwen',
+        parameters: '35B',
+        activeParameters: '3B',
+        madeBy: 'Alibaba (Qwen team)',
+        country: 'China',
+        released: 'November 2026',
+        type: 'General-purpose',
+        input: 'Text',
+        output: 'Text',
+        maxContext: '262k tokens',
+        thinking: ModelThinking.optional,
+        files: [_qwen4File16, _qwen4File12],
+      ),
+      thinkingSwitch: true,
     ),
     _LocalModel(
       model: CatalogModel(
@@ -303,7 +386,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   @override
   Map<String, dynamic>? savedTune(ModelFile file) {
-    final local = _models.where((m) => m.model.files.contains(file)).firstOrNull;
+    final local = _models.where((m) => m.model.files.contains(file)).firstOrNull?.forFile(file);
     final key = local == null ? null : _tuneKey(local);
     if (key == null) return null;
     final kept = (_savedTune?['models'] as Map<String, dynamic>?)?[key];
@@ -345,7 +428,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// Runs the autotuner for [local] (the cards, threads, fast cores, SSD readers at the model's expert size, and QSA
   /// tiered KV offload plan when supported), with the busy check beside it, and keeps the result in autotuner.json.
   Future<Map<String, dynamic>?> _measure(_LocalModel local, {int? contextLength, String? kvType}) async {
-    final id = local.model.files.first.id;
+    final id = local.file.id;
     try {
       final folder = _engineFolder;
       final key = _tuneKey(local, contextLength: contextLength, kvType: kvType);
@@ -415,7 +498,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       return _savedTuneFor(local, contextLength: contextLength, kvType: kvType) ??
           await _tuneFor(local, contextLength: contextLength, kvType: kvType);
     }
-    final file = local.model.files.first;
+    final file = local.file;
     return savedTune(file) ?? await tune(file);
   }
 
@@ -461,11 +544,12 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           vramFree: none ? null : _vramFree(vramHeadroom),
           elastic: !sharesRam,
           modelFlags: [...m.dataFlags, if (!none) ...m.cardDataFlags],
+          wvFastpath: m.isWvLauncher,
         ),
     };
   }
 
-  static _LocalModel _local(ModelFile file) => _models.firstWhere((m) => m.model.files.contains(file));
+  static _LocalModel _local(ModelFile file) => _models.firstWhere((m) => m.model.files.contains(file)).forFile(file);
 
   EngineProcess? _engine;
 
@@ -782,7 +866,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final local = _local(model);
     final engine = _engine;
     // Never starts or swaps the engine: only one already running this model, this way.
-    if (engine == null || !isRunning(engine, local.model.files.first.id, run) || _readAheads.containsKey(to)) {
+    if (engine == null || !isRunning(engine, local.file.id, run) || _readAheads.containsKey(to)) {
       return false;
     }
     final turn = _Turn(to);
@@ -940,7 +1024,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   ) async {
     EngineProcess? engine;
     try {
-      final loaded = isRunning(_engine, local.model.files.first.id, run);
+      final loaded = isRunning(_engine, local.file.id, run);
       if (!loaded) out.add(ReplyLoading(local.model.name));
       engine = await _engineFor(local, run);
       if (!loaded && !turn.cancelled) out.add(const ReplyLoaded());
@@ -1147,7 +1231,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         // That load failed and whoever asked for it has reported it.
       }
       if (stops != _stops) throw const EngineStopped();
-      final id = local.model.files.first.id;
+      final id = local.file.id;
       final current = _engine;
       if (isRunning(current, id, run)) return current!;
       _engine = null;
@@ -1209,6 +1293,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final hasKvOffload = await acceptsFlag(_kvOffloadFlag);
     final hasWvFastpath = await acceptsFlag(_wvFastpathFlag);
     if (stops != _stops) throw const EngineStopped();
+    if (local.isWvLauncher && !hasWvFastpath) {
+      throw const EngineFailure(
+        'Update the engine to CUDA 13 (with bundled wv_runtime_core) to run this Qwen4 WV model.',
+      );
+    }
     final wvDir = hasWvFastpath ? _wvModelDir(local) : null;
     final wvRuntime = hasWvFastpath ? _wvRuntimePath(local, wvDir) : null;
     final port = serve?.port ?? await EngineProcess.freePort();
@@ -1236,6 +1325,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
               supported: hasWvFastpath,
               wvModelDir: wvDir,
               wvRuntimePath: wvRuntime,
+              forceOn: local.isWvLauncher,
             ),
             vision,
           ),
@@ -1251,7 +1341,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           '$port',
           ...?hosting?.arguments,
         ],
-        modelId: local.model.files.first.id,
+        modelId: local.file.id,
         contextLength: run.contextLength,
         port: port,
         // (Never the engine a chat would reuse: it answers only to its key.)

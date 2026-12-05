@@ -51,7 +51,7 @@ int? kvCacheBytes({required String modelId, required int tokens, required String
     // 12 attention layers (key, value and indexer key); the recurrent layers and the n-gram layer have a fixed state.
     'qwen3.8-flash-next' => cells * 12 * 1280 * bpe + 118038528,
     // Qwen4-35B-A3B (40L: 10 QSA attention layers + 30 GDN recurrent layers with ~60 MiB fixed state).
-    'qwen4-35b-a3b' => cells * 10 * 1056 * bpe + 62914560,
+    'qwen4-35b' || 'qwen4-35b-a3b' => cells * 10 * 1056 * bpe + 62914560,
     _ => -1,
   };
   return bytes < 0 ? null : bytes.round();
@@ -72,6 +72,7 @@ QsaKvPoolsBytes? qsaKvPoolsBytes({required String modelId, required int tokens, 
   final int qsaLayers;
   final int gdnState;
   switch (modelId) {
+    case 'qwen4-35b':
     case 'qwen4-35b-a3b':
       qsaLayers = 10;
       gdnState = 62914560; // ~60 MiB fixed across 30 GDN layers regardless of -c

@@ -1,11 +1,20 @@
 // Qwen4 tiered QSA KV offload, embedded wv_q4_* fast-path, supporting files, autotuner QSA KV plan,
 // and /moe-stream/stats telemetry parsing.
 // Run: flutter test test/qwen4_kv_and_wv_test.dart
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/benchmark/engine_stats.dart';
 import 'package:runmyai/benchmark/memory_layout.dart';
+import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/commands.dart';
 import 'package:runmyai/engine/tuning.dart';
+import 'package:runmyai/system/downloads.dart';
+import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/ui/context_settings.dart';
 
 void main() {
@@ -240,6 +249,169 @@ void main() {
       final roundtrip = MemoryLayout.fromJson(layout.toJson());
       expect(roundtrip.kvOffloadTier, 'ram');
       expect(roundtrip.wvFastpath, isTrue);
+    });
+  });
+
+  group('1-click Qwen4 35B Store catalog, subfolder isolation & WV launcher flags', () {
+    test('EngineBackend exposes Qwen4 35B with simple selector names and isolated subfolders', () async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai_q4_cat_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final backend = EngineBackend(Storage(tmp));
+      final catalog = await backend.loadCatalog();
+      final q4 = catalog.firstWhere((m) => m.id == 'qwen4-35b');
+      expect(q4.name, 'Qwen4 35B');
+      expect(q4.lab, 'Qwen');
+      expect(q4.files.map((f) => f.quantization).toList(), ['WV-v6.4 16GB', 'WV-v6.4 12GB']);
+      expect(q4.files[0].subfolder, 'Qwen4-35B-WV-v6.4-16GB');
+      expect(q4.files[1].subfolder, 'Qwen4-35B-WV-v6.4-12GB');
+      for (final f in q4.files) {
+        expect(f.parts.first, endsWith('.wv-launcher.gguf'));
+        expect(f.parts, contains('embed_head_global.safetensors'));
+        expect(f.parts, contains('ple_q4_0.safetensors'));
+        expect(f.parts, isNot(contains('ple_q8_0.safetensors')));
+        expect(f.parts.length, 56);
+      }
+      expect(kvCacheBytes(modelId: 'qwen4-35b', tokens: 65536, quant: 'q8_0'), isNotNull);
+      expect(qsaKvPoolsBytes(modelId: 'qwen4-35b', tokens: 65536, quant: 'q8_0'), isNotNull);
+    });
+
+    test('subfolder keeps sibling WV quants isolated across scan, downloadedBytes, and delete', () async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai_q4_sub_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final models = '${tmp.path}${Platform.pathSeparator}models';
+      final folders = FolderSet(
+        main: tmp.path,
+        models: models,
+        chats: '${tmp.path}${Platform.pathSeparator}chats',
+        cache: '${tmp.path}${Platform.pathSeparator}cache',
+      );
+      const f16 = ModelFile(
+        id: 'qwen4-35b/WV-v6.4-16GB',
+        quantization: 'WV-v6.4 16GB',
+        sizeBytes: 100,
+        repo: 'Grawnch/Qwen4-35B-A3B-WV-v6.4-16GB-SM120',
+        subfolder: 'Qwen4-35B-WV-v6.4-16GB',
+        parts: ['q16.wv-launcher.gguf', 'embed_head_global.safetensors'],
+      );
+      const f12 = ModelFile(
+        id: 'qwen4-35b/WV-v6.4-12GB',
+        quantization: 'WV-v6.4 12GB',
+        sizeBytes: 100,
+        repo: 'Grawnch/Qwen4-35B-A3B-WV-v6.4-12GB-SM120',
+        subfolder: 'Qwen4-35B-WV-v6.4-12GB',
+        parts: ['q12.wv-launcher.gguf', 'embed_head_global.safetensors'],
+      );
+      final d16 = Directory(folders.downloadFolderFor(f16.subfolder))..createSync(recursive: true);
+      final d12 = Directory(folders.downloadFolderFor(f12.subfolder))..createSync(recursive: true);
+      for (final n in f16.parts) {
+        File('${d16.path}${Platform.pathSeparator}$n').writeAsStringSync('16gb');
+      }
+      for (final n in f12.parts) {
+        File('${d12.path}${Platform.pathSeparator}$n').writeAsStringSync('12gb');
+      }
+
+      expect(folders.folderWith(f16.parts, subfolder: f16.subfolder), d16.path);
+      expect(folders.folderWith(f12.parts, subfolder: f12.subfolder), d12.path);
+
+      await deleteModelFiles(models, f16);
+      expect(d16.existsSync(), isFalse);
+      expect(folders.folderWith(f16.parts, subfolder: f16.subfolder), isNull);
+      // Deleting 16GB leaves 12GB untouched!
+      expect(folders.folderWith(f12.parts, subfolder: f12.subfolder), d12.path);
+    });
+
+    test('autoCommand(wvFastpath: true) and withWvFastpathArgs(forceOn: true) strip --moe-stream and parse kv_plan', () {
+      final cmd = autoCommand(65536, wvFastpath: true);
+      expect(cmd, contains('--wv-fastpath on'));
+      expect(cmd, isNot(contains('--moe-stream')));
+
+      final args = withWvFastpathArgs(
+        ['-c', '65536', '--moe-stream', 'model', '--moe-stream-elastic', '1', '--device', 'none'],
+        supported: true,
+        wvModelDir: '/models/Qwen4-35B-WV-v6.4-16GB',
+        wvRuntimePath: '/engine/wv_runtime_core.so',
+        forceOn: true,
+      );
+      expect(args, containsAllInOrder(['--wv-fastpath', 'on']));
+      expect(args, containsAllInOrder(['--wv-model-dir', '/models/Qwen4-35B-WV-v6.4-16GB']));
+      expect(args, containsAllInOrder(['--wv-runtime', '/engine/wv_runtime_core.so']));
+      expect(args, isNot(contains('--moe-stream')));
+      expect(args, isNot(contains('--moe-stream-elastic')));
+      expect(args, isNot(contains('none')));
+
+      final plan = qsaKvPlanFrom({
+        'kv_plan': {
+          'tier': 'none',
+          'vram_tokens': 65536,
+          'ram_tokens': 0,
+          'nvme_tokens': 0,
+          'page_tokens': 16,
+          'wv_fastpath_eligible': true,
+        },
+      })!;
+      expect(plan.tier, 'none');
+      expect(plan.vramTokens, 65536);
+      expect(plan.wvFastpath, isTrue);
+    });
+
+    test('ModelDownload writes multi-file WV checkpoint into its isolated subfolder and verifies SHA-256', () async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai_q4_dl_');
+      final payloadLauncher = utf8.encode('GGUF_LAUNCHER_BYTES');
+      final payloadWeights = utf8.encode('WV_SAFETENSORS_BYTES');
+      final shaLauncher = sha256.convert(payloadLauncher).toString();
+      final shaWeights = sha256.convert(payloadWeights).toString();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        await server.close(force: true);
+        tmp.deleteSync(recursive: true);
+      });
+      server.listen((req) async {
+        final p = req.uri.path;
+        if (p == '/api/models/test/qwen4/tree/main') {
+          req.response
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode([
+              {'type': 'file', 'path': 'q4.wv-launcher.gguf', 'lfs': {'oid': shaLauncher, 'size': payloadLauncher.length}},
+              {'type': 'file', 'path': 'embed_head_global.safetensors', 'lfs': {'oid': shaWeights, 'size': payloadWeights.length}},
+            ]));
+        } else if (p == '/test/qwen4/resolve/main/q4.wv-launcher.gguf') {
+          req.response.add(payloadLauncher);
+        } else if (p == '/test/qwen4/resolve/main/embed_head_global.safetensors') {
+          req.response.add(payloadWeights);
+        } else {
+          req.response.statusCode = 404;
+        }
+        await req.response.close();
+      });
+
+      const file = ModelFile(
+        id: 'qwen4-35b/WV-v6.4-16GB',
+        quantization: 'WV-v6.4 16GB',
+        sizeBytes: 39,
+        repo: 'test/qwen4',
+        subfolder: 'Qwen4-35B-WV-v6.4-16GB',
+        parts: ['q4.wv-launcher.gguf', 'embed_head_global.safetensors'],
+      );
+      final models = '${tmp.path}${Platform.pathSeparator}models';
+      final verified = <String>[];
+      final dl = ModelDownload(
+        file,
+        models,
+        server: Uri.http('${server.address.address}:${server.port}'),
+        free: (_) async => 1 << 40,
+        onVerified: (path, _) => verified.add(path),
+      );
+      expect(await dl.run(), isTrue);
+      final sub = '$models${Platform.pathSeparator}Qwen4-35B-WV-v6.4-16GB';
+      expect(File('$sub${Platform.pathSeparator}q4.wv-launcher.gguf').readAsBytesSync(), payloadLauncher);
+      expect(File('$sub${Platform.pathSeparator}embed_head_global.safetensors').readAsBytesSync(), payloadWeights);
+      expect(verified.length, 2);
+
+      // FolderSet locates it inside the subfolder and marks it deletable from managed models dir.
+      final folders = FolderSet(main: tmp.path, models: models, chats: tmp.path, cache: tmp.path);
+      expect(folders.folderWith(file.parts, subfolder: file.subfolder), sub);
+      expect(folders.downloadFolderFor(file.subfolder), sub);
     });
   });
 }

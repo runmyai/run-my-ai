@@ -56,6 +56,7 @@ class ModelFile {
     required this.quantization,
     required this.sizeBytes,
     this.repo,
+    this.subfolder,
     this.parts = const [],
     this.extraParts = const [],
   });
@@ -67,6 +68,10 @@ class ModelFile {
   /// The Hugging Face repo it is downloaded from ("owner/name"); null for a model that is not downloaded (the
   /// stand-in).
   final String? repo;
+
+  /// Optional subfolder inside the models folder where all of [allParts] live together (keeps multi-file checkpoints
+  /// whose internal filenames repeat across quantizations, such as WV-v6.4 safetensors, isolated per quantization).
+  final String? subfolder;
 
   /// The files it is made of in [repo], used together from one folder: the weights first (the file the engine loads),
   /// then its data files.
