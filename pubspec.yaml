@@ -23,6 +23,7 @@ dependencies:
   ed25519_edwards: ^0.3.2
   desktop_drop: ^0.8.4
   pdfrx_engine: ^0.9.3
+  pointycastle: ^4.0.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

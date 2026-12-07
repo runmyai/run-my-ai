@@ -1,0 +1,871 @@
+// Hosting on the home network and the internet: the steps, their messages, renewals and closing, with a stand-in
+// router, Let's Encrypt and engine (loopback only).
+// Run: flutter test test/serve_net/hosting_test.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/serve_net/acme.dart';
+import 'package:runmyai/serve_net/gate.dart';
+import 'package:runmyai/serve_net/hosting.dart';
+import 'package:runmyai/serve_net/router_doors.dart';
+import 'package:runmyai/system/serve_ports.dart';
+
+import 'fake_net.dart';
+
+void main() {
+  late Directory dir;
+  late HttpServer engine;
+  late FakeDoors doors;
+  ({String chain, String key})? certificate;
+  final saves = <List<Map<String, Object?>>>[];
+  var changes = 0;
+  late ServeGate gate;
+  var engineCalls = 0;
+
+  setUpAll(() async {
+    final certs = Directory.systemTemp.createTempSync('runmyai-hostcert-');
+    certificate = await makeTestCertificate(certs);
+    certs.deleteSync(recursive: true);
+  });
+
+  setUp(() async {
+    dir = Directory.systemTemp.createTempSync('runmyai-hosting-');
+    // The engine: answers with the key it was sent.
+    engine = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    engineCalls = 0;
+    engine.listen((r) {
+      engineCalls++;
+      r.response.write('engine saw ${r.headers.value('authorization')}');
+      r.response.close();
+    });
+    doors = FakeDoors();
+    gate = ServeGate()..setKeys([const ServeKey(id: 'main', name: 'Main', key: 'user-key')]);
+    saves.clear();
+    changes = 0;
+  });
+
+  tearDown(() async {
+    await engine.close(force: true);
+    dir.deleteSync(recursive: true);
+  });
+
+  NetworkHosting hosting(
+    FakeNet fake, {
+    ServeReach reach = ServeReach.internet,
+    ServeConnection connection = ServeConnection.ipv4,
+    int port = 443,
+    bool loaded = true,
+  }) => NetworkHosting(
+    net: fake.net,
+    reach: reach,
+    connection: connection,
+    port: port,
+    gate: gate,
+    enginePort: engine.port,
+    engineKey: 'engine-key',
+    certificateFolder: Directory('${dir.path}/serve-certificate'),
+    saveDoors: saves.add,
+    onChange: () => changes++,
+  )..modelLoading = !loaded; // the app marks the model loaded once the engine answers
+
+  /// GET [path] on [uri]'s server with [key]: the status and the body.
+  Future<(int, String)> get(Uri uri, String key, {String? trust}) async {
+    final client = trust == null
+        ? HttpClient()
+        : HttpClient(
+            context: SecurityContext(withTrustedRoots: false)..setTrustedCertificatesBytes(utf8.encode(trust)),
+          );
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $key');
+      final res = await req.close();
+      return (res.statusCode, await res.transform(utf8.decoder).join());
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  test('while the model loads, callers are told so (503 with when to retry); once loaded they pass', () async {
+    final port = await freePort();
+    final h = hosting(FakeNet(doors, null), reach: ServeReach.thisPc, port: port, loaded: false);
+    await h.start((_) {});
+    final at = Uri.parse('http://127.0.0.1:$port/v1/models');
+    final (status, body) = await get(at, 'user-key');
+    expect(status, HttpStatus.serviceUnavailable);
+    expect(body, contains('still loading'));
+    expect(engineCalls, 0, reason: 'nothing reaches the engine while it loads');
+    h.modelLoading = false;
+    expect(await get(at, 'user-key'), (200, 'engine saw Bearer engine-key'));
+    await h.stop();
+  });
+
+  test('This PC: the front door on 127.0.0.1 only, plain http, nothing asked of the router or the system', () async {
+    final port = await freePort();
+    final fake = FakeNet(doors, null);
+    final h = hosting(fake, reach: ServeReach.thisPc, port: port);
+    final steps = <String>[];
+    await h.start(steps.add);
+    expect(steps, isEmpty);
+    expect(h.links, ['http://127.0.0.1:$port/v1']);
+    expect(doors.log, isEmpty);
+    expect(fake.awake, 0);
+    expect(await get(Uri.parse('http://127.0.0.1:$port/v1/models'), 'user-key'), (200, 'engine saw Bearer engine-key'));
+    // Not on the PC's other addresses.
+    final others = [
+      for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4))
+        for (final a in i.addresses)
+          if (!a.isLoopback) a,
+    ];
+    for (final a in others) {
+      await expectLater(Socket.connect(a, port, timeout: const Duration(seconds: 2)), throwsA(isA<SocketException>()));
+    }
+    await h.stop();
+    await (await ServerSocket.bind(InternetAddress.loopbackIPv4, port)).close();
+  });
+
+  group('Your network', () {
+    test('passes requests to the engine with its own key; a new key works at once; stop frees the port', () async {
+      final port = await freePort();
+      final fake = FakeNet(doors, null)..home = [InternetAddress('192.168.1.20'), InternetAddress('10.0.0.7')];
+      final h = hosting(fake, reach: ServeReach.network, port: port);
+      final steps = <String>[];
+      await h.start(steps.add);
+      expect(steps, ['Opening port $port on this PC…']);
+      expect(h.links, ['http://192.168.1.20:$port/v1', 'http://10.0.0.7:$port/v1']);
+      expect(doors.log, isEmpty, reason: 'the router is not asked');
+      expect(fake.awake, 1, reason: 'a sleeping PC answers nobody on the network either');
+
+      final at = Uri.parse('http://127.0.0.1:$port/v1/models');
+      expect(await get(at, 'user-key'), (200, 'engine saw Bearer engine-key'));
+      expect((await get(at, 'wrong')).$1, 401);
+      gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: 'new-key')]);
+      // (The wrong key above makes this caller wait a second before it is checked again.)
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect((await get(at, 'user-key')).$1, 401, reason: 'the old key stops at once');
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      expect(await get(at, 'new-key'), (200, 'engine saw Bearer engine-key'));
+
+      await h.stop();
+      await (await ServerSocket.bind(InternetAddress.anyIPv4, port)).close();
+    });
+
+    test('a port another program uses is said plainly', () async {
+      final taken = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+      addTearDown(taken.close);
+      final h = hosting(FakeNet(doors, null), reach: ServeReach.network, port: taken.port);
+      await expectLater(
+        h.start((_) {}),
+        throwsA(
+          isA<HostingFailure>().having(
+            (f) => f.message,
+            'message',
+            'Another program on this PC already uses port ${taken.port}. Pick another port.',
+          ),
+        ),
+      );
+    });
+
+    test('home addresses: private IPv4 only, no VPN or virtual devices', () {
+      bool home(String device, String a) => isHomeAddress(device, InternetAddress(a));
+      expect(home('wlp2s0', '192.168.1.20'), isTrue);
+      expect(home('eth0', '10.1.2.3'), isTrue);
+      expect(home('eth0', '172.20.0.5'), isTrue);
+      expect(home('eth0', '172.32.0.5'), isFalse);
+      expect(home('eth0', '203.0.113.9'), isFalse);
+      expect(home('eth0', '169.254.3.4'), isFalse);
+      expect(home('lo', '127.0.0.1'), isFalse);
+      expect(home('wg0', '10.2.0.2'), isFalse);
+      expect(home('tun0', '10.8.0.2'), isFalse);
+      expect(home('docker0', '172.17.0.1'), isFalse);
+      expect(home('virbr0', '192.168.122.1'), isFalse);
+      expect(home('eth0', 'fd00::1'), isFalse);
+    });
+  });
+
+  group('Internet', () {
+    // (Decided when the tests are listed, before setUpAll makes the certificate.)
+    String? noOpenssl() => _hasOpenssl ? null : 'openssl not found';
+
+    test('router door, certificate checked behind door 80, https with the key; stop closes everything', () async {
+      final acme = FakeAcme(doors, certificate!);
+      final fake = FakeNet(doors, acme);
+      final h = hosting(fake);
+      final steps = <String>[];
+      await h.start(steps.add);
+      expect(steps, [
+        'Asking your router to open port 443…',
+        "Getting a certificate from Let's Encrypt (it checks this PC from the internet)…",
+      ]);
+      expect(acme.asked, [
+        ['203.0.113.9'],
+      ]);
+      expect(doors.log, ['open 443', 'open 80', 'close 80'], reason: 'door 80 only for the check');
+      expect(h.links, ['https://203.0.113.9/v1']);
+      expect(h.ipv6Link, isFalse);
+      expect(h.status, reachable);
+      expect(h.statusFine, isTrue);
+      expect(fake.awake, 1);
+      expect(saves.last.single['outsidePort'], 443, reason: 'the open door is kept on disk');
+
+      final inside = doors.held[(443, false)]!;
+      expect(inside, greaterThanOrEqualTo(1024));
+      final at = Uri.parse('https://127.0.0.1:$inside/v1/models');
+      expect(await get(at, 'user-key', trust: certificate!.chain), (200, 'engine saw Bearer engine-key'));
+      expect((await get(at, 'nope', trust: certificate!.chain)).$1, 401);
+
+      await h.stop();
+      expect(doors.held, isEmpty);
+      expect(doors.log.last, 'close');
+      expect(saves.last, isEmpty);
+      expect(fake.awake, 0, reason: 'the PC may sleep again');
+      await (await ServerSocket.bind(InternetAddress.anyIPv4, inside)).close();
+    }, skip: noOpenssl());
+
+    test('a saved certificate for the same address is used again without a check', () async {
+      final acme = FakeAcme(doors, certificate!);
+      final first = hosting(FakeNet(doors, acme));
+      await first.start((_) {});
+      await first.stop();
+      doors.log.clear();
+      final again = hosting(FakeNet(doors, acme));
+      await again.start((_) {});
+      expect(acme.asked, hasLength(1));
+      expect(doors.log, ['open 443']);
+      expect(again.status, startsWith('Ready. Last checked from the internet at '));
+      expect(again.statusFine, isTrue);
+      await again.stop();
+    }, skip: noOpenssl());
+
+    test('every router problem is said with its reason and tips; nothing is left open', () async {
+      for (final problem in DoorProblem.values) {
+        doors = FakeDoors()..answers[(8443, false)] = DoorResult.failed(problem);
+        final fake = FakeNet(doors, FakeAcme(doors, certificate ?? (chain: '', key: '')));
+        final h = hosting(fake, port: 8443);
+        await expectLater(
+          h.start((_) {}),
+          throwsA(isA<HostingFailure>().having((f) => f.message, 'message', doorMessage(problem, 8443))),
+        );
+        expect(doors.held, isEmpty);
+        expect(fake.awake, 0);
+      }
+      expect(
+        doorMessage(DoorProblem.sharedAddress, 443),
+        'Your internet provider shares one internet address among many homes, so nothing outside can reach this PC. '
+        "Hosting on the internet isn't possible on this connection. You can ask your internet provider for a public "
+        "IP address. 'Your network' still works.",
+      );
+      // A VPN's forwarded port cannot get a certificate (Let's Encrypt checks doors 80 and 443 only), so no message
+      // suggests one.
+      for (final p in DoorProblem.values) {
+        expect(doorMessage(p, 443), isNot(contains('port forwarding')), reason: p.name);
+      }
+      expect(doorMessage(DoorProblem.vpnActive, 443), contains('Turn the VPN off'));
+      expect(doorMessage(DoorProblem.doorTaken, 8443), contains('Port 8443 on your router is already taken'));
+      expect(doorMessage(DoorProblem.doorTaken, 8443), contains('Pick another port'));
+      expect(doorMessage(DoorProblem.noRouterAnswer, 443), contains("turn on 'UPnP'"));
+      expect(
+        doorMessage(DoorProblem.routerRefused, 443),
+        "Your router didn't allow it. Turn on 'UPnP' in your router's "
+        'settings, then try again.',
+      );
+    });
+
+    test('door 80 held by another device: someone else hosts already', () async {
+      doors.answers[(80, false)] = const DoorResult.failed(DoorProblem.doorTaken);
+      final h = hosting(FakeNet(doors, FakeAcme(doors, certificate ?? (chain: '', key: ''))));
+      await expectLater(
+        h.start((_) {}),
+        throwsA(
+          isA<HostingFailure>().having(
+            (f) => f.message,
+            'message',
+            contains('Port 80 on your router is already taken'),
+          ),
+        ),
+      );
+      expect(doors.held, isEmpty);
+    });
+
+    test('every certificate problem is said in plain words', () async {
+      final cases = {
+        const CertificateOutcome.failed(CertificateProblem.doorClosed, 'x'): startsWith(
+          "Let's Encrypt couldn't reach this PC from the internet, so it can't be reached by others either. Your "
+          'internet provider, your router or the phone sharing its connection may block incoming connections. You can ask',
+        ),
+        const CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x'): contains('may block incoming'),
+        const CertificateOutcome.failed(CertificateProblem.wrongAnswer, 'x'): equals(
+          "Another device or program in your home answers on port 80, so the certificate check can't pass. If you "
+          "forward port 80 to something in your router, the check can't use it.",
+        ),
+        CertificateOutcome.failed(
+          CertificateProblem.rateLimited,
+          'x',
+          retryAt: DateTime.now().add(const Duration(days: 3)),
+        ): matches(
+          RegExp(r"^Let's Encrypt has made too many certificates for this address lately\. Try again on \d+ \w+ at "),
+        ),
+        const CertificateOutcome.failed(CertificateProblem.rateLimited, 'x'): endsWith('Try again later.'),
+        const CertificateOutcome.failed(CertificateProblem.noConnection, 'x'): equals(
+          "Let's Encrypt couldn't be reached. Check the internet connection.",
+        ),
+        const CertificateOutcome.failed(CertificateProblem.addressRejected, "Let's Encrypt: no."): equals(
+          "The certificate couldn't be made. Let's Encrypt: no.",
+        ),
+      };
+      for (final MapEntry(key: outcome, value: matcher) in cases.entries) {
+        doors = FakeDoors();
+        final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))..failWith = outcome;
+        final fake = FakeNet(doors, acme);
+        await expectLater(
+          hosting(fake).start((_) {}),
+          throwsA(isA<HostingFailure>().having((f) => f.message, 'message', matcher)),
+        );
+        expect(doors.held, isEmpty, reason: '${outcome.problem}: door 80 and the main door are closed again');
+        expect(fake.awake, 0);
+      }
+    });
+
+    test('Automatic tries IPv6 when IPv4 fails, on the same port inside and out', () async {
+      final checkDoor = await freePort(), port = await freePort();
+      doors.answers[(port, false)] = const DoorResult.failed(DoorProblem.sharedAddress);
+      final acme = FakeAcme(doors, certificate!);
+      final h = hosting(
+        FakeNet(doors, acme, checkDoor: checkDoor),
+        connection: ServeConnection.automatic,
+        port: port,
+      );
+      await h.start((_) {});
+      expect(doors.log, ['open $port', 'close', 'open $port v6', 'open 80 v6', 'close 80 v6']);
+      expect(doors.held, {(port, true): port}, reason: 'IPv6: the outside door is the port on this PC');
+      expect(acme.asked.single, ['2001:db8::5']);
+      expect(h.links, ['https://[2001:db8::5]:$port/v1']);
+      expect(h.ipv6Link, isTrue);
+      expect(ipv6Only, 'Works only from devices that have IPv6');
+      // Listening on IPv6 at the port itself.
+      final at = Uri.parse('https://[::1]:$port/v1/models');
+      expect(await get(at, 'user-key', trust: certificate!.chain), (200, 'engine saw Bearer engine-key'));
+      await h.stop();
+    }, skip: noOpenssl());
+
+    test('Automatic with both failing says the IPv4 reason, then the IPv6 one', () async {
+      final port = await freePort();
+      doors.answers[(port, false)] = const DoorResult.failed(DoorProblem.sharedAddress);
+      doors.answers[(port, true)] = const DoorResult.failed(DoorProblem.noIpv6);
+      final h = hosting(
+        FakeNet(doors, FakeAcme(doors, certificate ?? (chain: '', key: '')), checkDoor: await freePort()),
+        connection: ServeConnection.automatic,
+        port: port,
+      );
+      await expectLater(
+        h.start((_) {}),
+        throwsA(
+          isA<HostingFailure>().having(
+            (f) => f.message,
+            'message',
+            '${doorMessage(DoorProblem.sharedAddress, port)}\nIPv6 didn\'t work either: '
+                '${doorMessage(DoorProblem.noIpv6, port)}',
+          ),
+        ),
+      );
+    });
+
+    test('IPv6 that cannot work is said before this PC\'s ports are looked at (so no admin password is asked for '
+        'nothing)', () async {
+      final port = await freePort();
+      // The port is taken on this PC: looking at the ports first would say so (or, for a low port, ask for the
+      // admin password) although the PC has no IPv6 address at all.
+      final taken = await ServerSocket.bind(InternetAddress.anyIPv6, port, v6Only: true);
+      addTearDown(taken.close);
+      doors.answers[(port, true)] = const DoorResult.failed(DoorProblem.noIpv6);
+      final h = hosting(
+        FakeNet(doors, null, checkDoor: await freePort()),
+        connection: ServeConnection.ipv6,
+        port: port,
+      );
+      await expectLater(
+        h.start((_) {}),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', doorMessage(DoorProblem.noIpv6, port))),
+      );
+    });
+
+    test('a PC with its own public address listens on the port itself (no router asked)', () async {
+      final checkDoor = await freePort(), port = await freePort();
+      doors.answers[(port, false)] = DoorResult.open(InternetAddress('198.51.100.4'), 0, DoorProtocol.direct);
+      final acme = FakeAcme(doors, certificate!);
+      final h = hosting(FakeNet(doors, acme, checkDoor: checkDoor), port: port);
+      await h.start((_) {});
+      expect(doors.log, ['open $port'], reason: 'no door 80 asked of a router');
+      expect(h.links, ['https://198.51.100.4:$port/v1']);
+      expect(await get(Uri.parse('https://127.0.0.1:$port/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.stop();
+    }, skip: noOpenssl());
+
+    test('door 80 kept for administrators: the system is asked once; declined says why', () async {
+      final calls = <String>[];
+      var allow = false;
+      final ports = ServePorts(
+        linux: () => true,
+        run: (exe, args) async {
+          calls.add(exe);
+          return ProcessResult(0, exe == 'pkexec' && allow ? 0 : 1, '', '');
+        },
+      );
+      // A port only administrators may listen on, as door 80 on Linux: one held by another user is refused the
+      // same way, so a stand-in socket would not do; the real check only runs where low ports need admin.
+      final lowPortsNeedAdmin =
+          Platform.isLinux &&
+          int.parse(File('/proc/sys/net/ipv4/ip_unprivileged_port_start').readAsStringSync().trim()) > 80;
+      if (!lowPortsNeedAdmin) {
+        markTestSkipped('ports below 1024 need no admin rights here');
+        return;
+      }
+      doors.answers[(8443, false)] = DoorResult.open(InternetAddress('198.51.100.4'), 0, DoorProtocol.direct);
+      final steps = <String>[];
+      final h = hosting(FakeNet(doors, null, ports: ports), port: 8443);
+      await expectLater(
+        h.start(steps.add),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', lowDoorsMessage(ipv6: false))),
+      );
+      expect(steps.last, lowDoorsAsk(ipv6: false));
+      expect(calls, ['pkexec']);
+      expect(
+        lowDoorsAsk(ipv6: true),
+        'Hosting over IPv6 needs port 80, which Linux keeps for administrators. Your system will ask for your '
+        'password once: after that, programs on this PC may use ports from 80 up, and it stays that way.',
+      );
+
+      // Allowed, but the setting did not take (still refused): said once more, not asked again.
+      allow = true;
+      calls.clear();
+      await expectLater(
+        hosting(FakeNet(doors, null, ports: ports), port: 8443).start((_) {}),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', lowDoorsMessage(ipv6: false))),
+      );
+      expect(calls, ['pkexec']);
+    });
+
+    test('the doors are renewed; a changed address gets a new certificate and a new link', () async {
+      final acme = FakeAcme(doors, certificate!);
+      final h = hosting(FakeNet(doors, acme));
+      await h.start((_) {});
+      final inside = doors.held[(443, false)]!;
+      doors.log.clear();
+
+      await h.check();
+      expect(doors.log, ['renew'], reason: 'nothing changed');
+      expect(h.status, reachable);
+      expect(acme.asked, hasLength(1));
+
+      doors.outside = InternetAddress('203.0.113.77');
+      await h.check();
+      expect(acme.asked.last, ['203.0.113.77']);
+      expect(doors.log, ['renew', 'renew', 'open 80', 'close 80']);
+      expect(h.links, ['https://203.0.113.77/v1']);
+      expect(h.status, 'Your internet address changed. New link: https://203.0.113.77/v1');
+      expect(h.statusFine, isTrue);
+      expect(changes, 2);
+      expect(await get(Uri.parse('https://127.0.0.1:$inside/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ), reason: 'served again on the same door');
+
+      // The router forgets the door: said; once it is back, the good line returns.
+      doors.renewAnswer = const DoorResult.failed(DoorProblem.routerRefused);
+      await h.check();
+      expect(h.status, doorMessage(DoorProblem.routerRefused, 443));
+      expect(h.statusFine, isFalse);
+      doors.renewAnswer = null;
+      await h.check();
+      expect(h.statusFine, isTrue);
+      await h.stop();
+    }, skip: noOpenssl());
+
+    test('a certificate half used up is renewed', () async {
+      final acme = FakeAcme(doors, certificate!)..issuedAt = DateTime.now().toUtc().subtract(const Duration(days: 4));
+      final h = hosting(FakeNet(doors, acme));
+      await h.start((_) {});
+      acme.issuedAt = null;
+      await h.check();
+      expect(acme.asked, hasLength(2));
+      expect(h.status, reachable);
+      await h.check();
+      expect(acme.asked, hasLength(2), reason: 'the new one lasts');
+      await h.stop();
+    }, skip: noOpenssl());
+
+    test('Stop while the certificate is fetched closes every door', () async {
+      final acme = FakeAcme(doors, certificate!)..hold = Completer<void>();
+      final fake = FakeNet(doors, acme);
+      final h = hosting(fake);
+      final starting = h.start((_) {});
+      while (acme.asked.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await h.stop();
+      acme.hold!.complete();
+      await expectLater(starting, throwsA(isA<HostingFailure>()));
+      expect(doors.held, isEmpty);
+      expect(fake.awake, 0);
+    }, skip: noOpenssl());
+
+    test('doors left by a run that crashed are closed from their records', () async {
+      final records = [
+        {'outsidePort': 443, 'ipv6': false, 'protocol': 'upnp'},
+      ];
+      await NetworkHosting.closeLeftovers(FakeNet(doors, null).net, records);
+      expect(doors.closedSaved, records);
+    });
+  });
+
+  group('Manual (ports forwarded in the router by hand)', () {
+    String? noOpenssl() => _hasOpenssl ? null : 'openssl not found';
+
+    /// A firewall that blocks every port; what it was asked is in [asked].
+    ServePorts blocking(List<String> asked) => ServePorts(
+      linux: () => true,
+      run: (exe, args) async {
+        final line = '$exe ${args.join(' ')}';
+        asked.add(line);
+        return ProcessResult(
+          0,
+          line.contains('--query-port') ? 1 : 0,
+          line.contains('--get-default-zone') ? 'public\n' : '',
+          '',
+        );
+      },
+    );
+
+    test('no router asked and nothing saved; this PC listens on the port and the check\'s door itself, the firewall '
+        'is asked once for both, the link has the looked-up address', () async {
+      final checkDoor = await freePort(), port = await freePort();
+      final asked = <String>[];
+      final acme = FakeAcme(doors, certificate!)..direct = checkDoor;
+      final fake = FakeNet(doors, acme, checkDoor: checkDoor, ports: blocking(asked));
+      final h = hosting(fake, connection: ServeConnection.manual, port: port);
+      final steps = <String>[];
+      await h.start(steps.add);
+      expect(steps, [
+        "Looking up this PC's internet address…",
+        "Getting a certificate from Let's Encrypt (it checks this PC from the internet)…",
+      ]);
+      expect(fake.lookups, 1);
+      expect(acme.asked.single, ['198.51.100.7'], reason: 'the check came in on the check\'s door on this PC');
+      expect(h.links, ['https://198.51.100.7:$port/v1']);
+      expect(h.ipv6Link, isFalse);
+      expect(h.status, reachable);
+      expect(asked.where((a) => a.contains('--add-port')), [
+        'firewall-cmd --add-port=$port/tcp --add-port=$checkDoor/tcp',
+      ]);
+      expect(fake.awake, 1);
+      expect(await get(Uri.parse('https://127.0.0.1:$port/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.check();
+      await h.stop();
+      expect(doors.log, isEmpty, reason: 'the router is never asked');
+      expect(saves, isEmpty, reason: 'no doors to keep on disk');
+      expect(asked.where((a) => a.contains('--remove-port')), [
+        'firewall-cmd --remove-port=$port/tcp --remove-port=$checkDoor/tcp',
+      ]);
+      expect(fake.awake, 0);
+      await (await ServerSocket.bind(InternetAddress.anyIPv4, port)).close();
+    }, skip: noOpenssl());
+
+    test('a VPN, a lookup that fails or a private address is said before anything opens', () async {
+      final cases = <String, void Function(FakeNet)>{
+        doorMessage(DoorProblem.vpnActive, 8443): (f) => f.vpn = true,
+        lookUpFailed: (f) => f.public = null,
+        doorMessage(DoorProblem.sharedAddress, 8443): (f) => f.public = InternetAddress('100.64.3.4'),
+      };
+      for (final MapEntry(key: message, value: set) in cases.entries) {
+        final asked = <String>[];
+        final fake = FakeNet(doors, null, checkDoor: await freePort(), ports: blocking(asked));
+        set(fake);
+        await expectLater(
+          hosting(fake, connection: ServeConnection.manual, port: 8443).start((_) {}),
+          throwsA(isA<HostingFailure>().having((f) => f.message, 'message', message)),
+        );
+        expect(fake.lookups, fake.vpn ? 0 : 1, reason: 'the VPN is said first');
+        expect(asked, isEmpty, reason: 'no firewall asked');
+        expect(doors.log, isEmpty);
+        expect(fake.awake, 0);
+      }
+      expect(
+        lookUpFailed,
+        "This PC's internet address couldn't be looked up. Check the internet connection and try again.",
+      );
+    });
+
+    test('a certificate check that does not get through points at the forwards, with the ports and this PC\'s '
+        'address', () async {
+      final port = await freePort();
+      Future<String> failure(CertificateProblem problem, {List<InternetAddress>? home}) async {
+        final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))
+          ..failWith = CertificateOutcome.failed(problem, 'x');
+        final fake = FakeNet(doors, acme, checkDoor: await freePort());
+        if (home != null) fake.home = home;
+        try {
+          await hosting(fake, connection: ServeConnection.manual, port: port).start((_) {});
+        } on HostingFailure catch (f) {
+          expect(fake.awake, 0);
+          return f.message;
+        }
+        fail('hosting started');
+      }
+
+      expect(
+        await failure(CertificateProblem.doorClosed),
+        "Let's Encrypt couldn't reach this PC from the internet. Check that your router forwards ports $port and 80 to "
+        'this PC (192.168.1.20), then try again.',
+      );
+      expect(await failure(CertificateProblem.doorNoAnswer, home: const []), contains('and 80 to this PC, then try'));
+      expect(
+        await failure(CertificateProblem.wrongAnswer),
+        'Port 80 on your router leads to another device or program. Forward port 80 to this PC (192.168.1.20) for the '
+        'certificate check.',
+      );
+      expect(
+        await failure(CertificateProblem.noConnection),
+        "Let's Encrypt couldn't be reached. Check the internet connection.",
+      );
+      expect(doors.log, isEmpty);
+    });
+
+    test('while hosting the address is looked up only every interval; a changed one gets a new certificate and link; '
+        'a failed lookup changes nothing and is tried again at the next check', () async {
+      final checkDoor = await freePort(), port = await freePort();
+      final acme = FakeAcme(doors, certificate!)..direct = checkDoor;
+      final fake = FakeNet(doors, acme, checkDoor: checkDoor)..lookUpEvery = const Duration(milliseconds: 400);
+      final h = hosting(fake, connection: ServeConnection.manual, port: port);
+      await h.start((_) {});
+      await h.check();
+      await h.check();
+      expect(fake.lookups, 1, reason: 'no lookup at the checks in between');
+      expect(acme.asked, hasLength(1));
+
+      fake.public = InternetAddress('198.51.100.8');
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      await h.check();
+      expect(fake.lookups, 2);
+      expect(acme.asked.last, ['198.51.100.8']);
+      expect(h.links, ['https://198.51.100.8:$port/v1']);
+      expect(h.status, addressChanged('https://198.51.100.8:$port/v1'));
+      expect(h.statusFine, isTrue);
+      await h.check();
+      expect(fake.lookups, 2);
+
+      fake.public = null;
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      await h.check();
+      await h.check();
+      expect(fake.lookups, 4, reason: 'a failed lookup is tried again at the next check');
+      expect(h.links, ['https://198.51.100.8:$port/v1']);
+      expect(h.statusFine, isTrue);
+      expect(acme.asked, hasLength(2));
+      expect(await get(Uri.parse('https://127.0.0.1:$port/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.stop();
+      expect(doors.log, isEmpty);
+    }, skip: noOpenssl());
+
+    test('the setup\'s note names the ports and this PC\'s home address', () {
+      expect(
+        forwardNote(8443, [InternetAddress('192.168.1.20'), InternetAddress('10.0.0.7')]),
+        'In your router, forward port 8443 and port 80 to this PC (192.168.1.20). Port 80 is for the certificate '
+        'check. To know your internet address, the app asks runmyai.org when hosting starts and every 30 minutes after.',
+      );
+      expect(forwardNote(443, const []), startsWith('In your router, forward port 443 and port 80 to this PC. '));
+      expect(
+        lowDoorsAsk(ipv6: false, manual: true),
+        'Hosting with ports forwarded in your router needs port 80, which Linux keeps for administrators. Your system '
+        'will ask for your password once: after that, programs on this PC may use ports from 80 up, and it stays '
+        'that way.',
+      );
+    });
+  });
+
+  group('the firewall', () {
+    // [active]: what firewalld lists as the zones with a network connection in them (none: the default zone counts).
+    ServePorts ports(
+      Map<String, int> answers,
+      List<String> asked, {
+      String zone = 'FedoraWorkstation',
+      String active = '',
+    }) => ServePorts(
+      linux: () => true,
+      run: (exe, args) async {
+        final line = '$exe ${args.join(' ')}';
+        asked.add(line);
+        if (answers['missing'] == 1) throw const ProcessException('firewall-cmd', []);
+        final rc = answers.entries.where((e) => line.contains(e.key)).firstOrNull?.value ?? 0;
+        final out = line.contains('--get-default-zone')
+            ? '$zone\n'
+            : line.contains('--get-active-zones')
+            ? active
+            : '';
+        return ProcessResult(0, rc, out, '');
+      },
+    );
+
+    test('blocked ports are opened in one go for the session and closed in one go (one admin prompt each)', () async {
+      final asked = <String>[];
+      final doors = await ports({'--query-port': 1}, asked).openFirewall([443, 80]);
+      expect(asked, [
+        'firewall-cmd --state',
+        'firewall-cmd --get-active-zones',
+        'firewall-cmd --get-default-zone',
+        'firewall-cmd --query-port=443/tcp',
+        'firewall-cmd --query-port=80/tcp',
+        'firewall-cmd --add-port=443/tcp --add-port=80/tcp',
+      ]);
+      expect(doors.refused, isFalse);
+      await doors.close!();
+      expect(asked.last, 'firewall-cmd --remove-port=443/tcp --remove-port=80/tcp');
+    });
+
+    test("the ports are opened in the zone the PC's network connection is in, not in a zone of virtual networks or "
+        'one that lets everything in', () async {
+      final asked = <String>[];
+      // As firewalld prints it: the zone, then what is in it.
+      const active = 'home\n  interfaces: wlp99s0\ndocker\n  interfaces: docker0\ntrusted\n  interfaces: tailscale0\n';
+      final doors = await ports({'--query-port': 1}, asked, active: active).openFirewall([8443, 80]);
+      expect(asked, [
+        'firewall-cmd --state',
+        'firewall-cmd --get-active-zones',
+        'firewall-cmd --zone=home --query-port=8443/tcp',
+        'firewall-cmd --zone=home --query-port=80/tcp',
+        'firewall-cmd --zone=home --add-port=8443/tcp --add-port=80/tcp',
+      ]);
+      await doors.close!();
+      expect(asked.last, 'firewall-cmd --zone=home --remove-port=8443/tcp --remove-port=80/tcp');
+      // The default zone, named as firewalld marks it; and connections only in zones that need nothing.
+      asked.clear();
+      await ports(
+        {'--query-port': 1},
+        asked,
+        active: 'FedoraWorkstation (default)\n  interfaces: wlp99s0\n',
+      ).openFirewall([80]);
+      expect(asked.last, 'firewall-cmd --zone=FedoraWorkstation --add-port=80/tcp');
+      expect(await ports({'--query-port': 1}, asked, active: 'trusted\n  interfaces: wlp99s0\n').openFirewall([80]), (
+        close: null,
+        refused: false,
+      ));
+    });
+
+    test('only the ports the firewall blocks are asked for', () async {
+      final asked = <String>[];
+      final doors = await ports({'--query-port=80/': 1}, asked).openFirewall([8443, 80]);
+      expect(asked.last, 'firewall-cmd --add-port=80/tcp');
+      await doors.close!();
+      expect(asked.last, 'firewall-cmd --remove-port=80/tcp');
+    });
+
+    test('nothing is done when the ports are let in, firewalld is off or missing, or the zone lets all in; declined '
+        'is said', () async {
+      final asked = <String>[];
+      const nothing = (close: null, refused: false);
+      expect(await ports({}, asked).openFirewall([8443]), nothing);
+      expect(await ports({'--state': 252}, asked).openFirewall([8443]), nothing);
+      expect(await ports({'missing': 1}, asked).openFirewall([8443]), nothing);
+      expect(await ports({'--query-port': 1}, asked, zone: 'trusted').openFirewall([8443]), nothing);
+      expect(await ports({'--query-port': 1, '--add-port': 1}, asked).openFirewall([8443]), (
+        close: null,
+        refused: true,
+      ));
+      expect(asked.where((a) => a.contains('--remove-port')), isEmpty);
+      expect(await const ServePorts(linux: _no).openFirewall([8443]), nothing);
+      expect(await const ServePorts(linux: _no).allowLowPorts(), isFalse);
+    });
+
+    test('hosting asks the firewall once for the whole session (the front door and the check\'s door), a renewal '
+        'asks nothing, Stop closes them once; declined says why', () async {
+      final port = await freePort(), check = await freePort();
+      final asked = <String>[];
+      doors.answers[(port, true)] = DoorResult.open(InternetAddress('::1'), port, DoorProtocol.direct);
+      final acme = FakeAcme(doors, certificate!);
+      final fake = FakeNet(doors, acme, checkDoor: check, ports: ports({'--query-port': 1}, asked));
+      final h = hosting(fake, connection: ServeConnection.ipv6, port: port);
+      await h.start((_) {});
+      final adds = asked.where((a) => a.contains('--add-port')).toList();
+      expect(adds, ['firewall-cmd --add-port=$port/tcp --add-port=$check/tcp']);
+      // A renewed certificate: the check comes in again, with nothing asked of the firewall (nobody may be there).
+      acme.issuedAt = DateTime.now().toUtc().subtract(const Duration(days: 4));
+      await h.check();
+      acme.issuedAt = null;
+      await h.check();
+      expect(acme.asked.length, greaterThan(1));
+      expect(asked.where((a) => a.contains('--add-port')), adds);
+      expect(asked.where((a) => a.contains('--remove-port')), isEmpty);
+      await h.stop();
+      expect(asked.where((a) => a.contains('--remove-port')), [
+        'firewall-cmd --remove-port=$port/tcp --remove-port=$check/tcp',
+      ]);
+
+      // Declined: hosting does not carry on behind a closed door.
+      final declined = hosting(
+        FakeNet(doors, acme, checkDoor: check, ports: ports({'--query-port': 1, '--add-port': 1}, [])),
+        connection: ServeConnection.ipv6,
+        port: port,
+      );
+      await expectLater(
+        declined.start((_) {}),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', firewallRefused)),
+      );
+    }, skip: _hasOpenssl ? null : 'openssl not found');
+
+    test('the low-port permission is one pkexec call that keeps and applies the setting', () async {
+      final asked = <List<String>>[];
+      final ok = await ServePorts(
+        linux: () => true,
+        run: (exe, args) async {
+          asked.add([exe, ...args]);
+          return ProcessResult(0, 0, '', '');
+        },
+      ).allowLowPorts();
+      expect(ok, isTrue);
+      expect(asked.single, [
+        'pkexec',
+        'sh',
+        '-c',
+        "echo 'net.ipv4.ip_unprivileged_port_start = 80' > /etc/sysctl.d/50-run-my-ai-ports.conf && "
+            'sysctl -w net.ipv4.ip_unprivileged_port_start=80',
+      ]);
+      expect(
+        await ServePorts(linux: () => true, run: (_, _) => throw const ProcessException('pkexec', [])).allowLowPorts(),
+        isFalse,
+      );
+    });
+
+    test('hosting opens the ports it listens on and closes them on stop', () async {
+      final asked = <String>[];
+      final port = await freePort();
+      final h = hosting(
+        FakeNet(doors, null, ports: ports({'--query-port': 1}, asked)),
+        reach: ServeReach.network,
+        port: port,
+      );
+      await h.start((_) {});
+      expect(asked.last, 'firewall-cmd --add-port=$port/tcp');
+      await h.stop();
+      expect(asked.last, 'firewall-cmd --remove-port=$port/tcp');
+    });
+  });
+}
+
+bool _no() => false;
+
+final _hasOpenssl = () {
+  try {
+    return Process.runSync('openssl', ['version']).exitCode == 0;
+  } on ProcessException {
+    return false;
+  }
+}();

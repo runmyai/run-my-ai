@@ -8,12 +8,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../backend/backend.dart';
 import '../data/models.dart';
 import '../engine/engine_process.dart';
+import '../serve_net/gate.dart';
+import '../serve_net/hosting.dart';
 import 'benchmark.dart';
 import 'chats.dart';
 import 'profiles.dart';
 import 'providers.dart';
 
+export '../serve_net/gate.dart' show generateApiKey, validApiKey;
+
 const defaultServePort = 8080;
+
+/// The outside door asked of the router first for Internet: https' own, so the link needs no port.
+const defaultInternetPort = 443;
 
 /// The model name other programs use for [model]: its name as a plain word (lower case, dashes between words).
 String serveAlias(CatalogModel model) {
@@ -24,35 +31,55 @@ String serveAlias(CatalogModel model) {
 /// Whether [port] can be listened on.
 bool validPort(int? port) => port != null && port >= 1 && port <= 65535;
 
-/// Whether [key] can be the key other programs send: visible ASCII signs, no spaces, and no comma or quote (the engine
-/// reads a comma as the start of a second key).
-bool validApiKey(String key) => RegExp(r'^[!-~]+$').hasMatch(key) && !key.contains(',') && !key.contains('"');
-
-/// A strong random key: 32 letters, digits, '-' and '_' (192 bits).
-String generateApiKey([Random? random]) {
-  const signs = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-  final r = random ?? Random.secure();
-  return String.fromCharCodes([for (var i = 0; i < 32; i++) signs.codeUnitAt(r.nextInt(signs.length))]);
-}
-
 enum ServePhase { idle, starting, hosting }
 
-/// What is being hosted, as other programs see it.
-typedef Hosted = ({String modelId, String alias, int port, String apiKey, int contextLength});
+/// What is being hosted: as other programs see it ([port]: what they connect to), who can reach it, and the engine
+/// behind it ([enginePort], [engineKey]: it stays on 127.0.0.1 with a key of its own behind the app's front door,
+/// which checks the keys other programs send).
+typedef Hosted = ({
+  String modelId,
+  String alias,
+  int port,
+  int contextLength,
+  ServeReach reach,
+  int enginePort,
+  String engineKey,
+});
+
+Hosted _withEnginePort(Hosted h, int enginePort) => (
+  modelId: h.modelId,
+  alias: h.alias,
+  port: h.port,
+  contextLength: h.contextLength,
+  reach: h.reach,
+  enginePort: enginePort,
+  engineKey: h.engineKey,
+);
+
+/// What hosting on the network reaches the system through (tests put stand-ins in).
+final serveNetProvider = Provider<ServeNet>((ref) => const ServeNet());
 
 class ServeState {
   const ServeState({
     this.port = defaultServePort,
-    this.apiKey = '',
+    this.keys = const [],
     this.phase = ServePhase.idle,
     this.hosted,
     this.error,
     this.open = false,
+    this.reach = ServeReach.thisPc,
+    this.connection = ServeConnection.automatic,
+    this.internetPort = defaultInternetPort,
+    this.step,
+    this.links = const [],
+    this.ipv6Link = false,
+    this.netStatus,
   });
 
-  /// The port and the key the user typed or generated (remembered); hosting needs a valid key.
+  /// The port the user typed, and the keys other programs connect with (both remembered; there is always one key at
+  /// least).
   final int port;
-  final String apiKey;
+  final List<ServeKey> keys;
   final ServePhase phase;
 
   /// What is loaded for hosting or hosted, while [phase] is not idle.
@@ -63,6 +90,22 @@ class ServeState {
 
   /// The user opened the Serve page (it also shows whenever a model is loading or hosted).
   final bool open;
+
+  /// Who can connect, and for Internet the kind of address and the outside door (remembered with [port] and [keys];
+  /// [port] is This PC's and Your network's).
+  final ServeReach reach;
+  final ServeConnection connection;
+  final int internetPort;
+
+  /// What the app is doing while it gets ready to host (null: loading the model).
+  final String? step;
+
+  /// The addresses other programs connect to, while hosted; [ipv6Link]: the internet link is an IPv6 one.
+  final List<String> links;
+  final bool ipv6Link;
+
+  /// Internet: whether others can reach it ([fine]), or why not (one line).
+  final ({String text, bool fine})? netStatus;
 
   /// Another program's server: the app's chats are paused.
   bool get hosting => phase == ServePhase.hosting;
@@ -75,41 +118,212 @@ class ServeState {
 
   ServeState copyWith({
     int? port,
-    String? apiKey,
+    List<ServeKey>? keys,
     ServePhase? phase,
     Hosted? Function()? hosted,
     String? Function()? error,
     bool? open,
+    ServeReach? reach,
+    ServeConnection? connection,
+    int? internetPort,
+    String? Function()? step,
+    List<String>? links,
+    bool? ipv6Link,
+    ({String text, bool fine})? Function()? netStatus,
   }) => ServeState(
     port: port ?? this.port,
-    apiKey: apiKey ?? this.apiKey,
+    keys: keys ?? this.keys,
     phase: phase ?? this.phase,
     hosted: hosted != null ? hosted() : this.hosted,
     error: error != null ? error() : this.error,
     open: open ?? this.open,
+    reach: reach ?? this.reach,
+    connection: connection ?? this.connection,
+    internetPort: internetPort ?? this.internetPort,
+    step: step != null ? step() : this.step,
+    links: links ?? this.links,
+    ipv6Link: ipv6Link ?? this.ipv6Link,
+    netStatus: netStatus != null ? netStatus() : this.netStatus,
   );
 }
 
-/// Hosting a downloaded model for other programs on this computer, and the port and key remembered for it.
+/// Hosting a downloaded model for other programs on this computer, on the home network or on the internet, and the
+/// setup remembered for it.
 class ServeNotifier extends Notifier<ServeState> {
+  /// The keys, the queue and who is using the model, for every hosting in a row (a day's limits keep counting).
+  final gate = ServeGate();
+
+  /// The way in while hosting.
+  NetworkHosting? _hosting;
+
+  /// Counts Host and Stop, so a Host that waited sees whether it was stopped (and maybe hosted again) meanwhile.
+  var _attempts = 0;
+
+  /// Closing doors a crashed run left on the router, while it runs.
+  Future<void>? _leftovers;
+
+  /// The last hosting closing everything it opened (its ports, the router's doors, the firewall's); the next Host
+  /// waits for it, so two hostings never overlap.
+  Future<void>? _closing;
+
+  /// The user typed in the Internet port box: the port is theirs, and a free one is no longer looked for.
+  var _portChosen = false;
+
   @override
   ServeState build() {
     final saved = ref.read(storageProvider).readServeSetup();
-    final port = saved?['port'];
-    return ServeState(
+    final port = saved?['port'], internetPort = saved?['internetPort'];
+    _portChosen = saved?['internetPortChosen'] == true;
+    ref.onDispose(() => _hosting?.stop());
+    _closeLeftovers();
+    final keys = _savedKeys(saved?['keys']);
+    final setup = ServeState(
       port: port is int && validPort(port) ? port : defaultServePort,
-      apiKey: saved?['apiKey'] is String ? saved!['apiKey']! as String : '',
+      keys: keys ?? [_firstKey(saved?['apiKey'])],
+      reach: ServeReach.values.asNameMap()[saved?['reach']] ?? ServeReach.thisPc,
+      connection: ServeConnection.values.asNameMap()[saved?['connection']] ?? ServeConnection.automatic,
+      internetPort: internetPort is int && validPort(internetPort) ? internetPort : defaultInternetPort,
     );
+    // A first key just made (or the old single key moved into the list) is kept at once, so it stays the same.
+    if (keys == null) _save(setup);
+    gate.setKeys(setup.keys);
+    return setup;
+  }
+
+  /// The saved keys; null when there are none (a setup from before keys had names, or none yet).
+  static List<ServeKey>? _savedKeys(Object? saved) {
+    final keys = <ServeKey>[];
+    for (final json in saved is List ? saved : const []) {
+      final key = ServeKey.fromJson(json);
+      if (key != null && keys.every((k) => k.id != key.id)) keys.add(key);
+    }
+    return keys.isEmpty ? null : keys;
+  }
+
+  /// The first key, named Main: the single key saved before keys had names, so the programs using it keep working,
+  /// or a new one.
+  static ServeKey _firstKey(Object? oldKey) {
+    final key = ServeKey.create('Main');
+    return oldKey is String && validApiKey(oldKey) ? key.copyWith(key: oldKey) : key;
+  }
+
+  /// Closes the router doors a run that ended without closing them left (a crash); they would close by themselves
+  /// within minutes anyway.
+  Future<void> _closeLeftovers() {
+    final storage = ref.read(storageProvider);
+    final records = storage.readServeDoors();
+    if (records.isEmpty) return Future.value();
+    return _leftovers ??= () async {
+      try {
+        await NetworkHosting.closeLeftovers(ref.read(serveNetProvider), records);
+      } on Object {
+        // The router is away: its leases end them.
+      }
+      storage.writeServeDoors(const []);
+      _leftovers = null;
+    }();
+  }
+
+  void setReach(ServeReach reach) {
+    if (state.busy) return;
+    state = state.copyWith(reach: reach);
+    _save();
+    if (reach == ServeReach.internet) unawaited(findInternetPort());
+  }
+
+  void setConnection(ServeConnection connection) {
+    state = state.copyWith(connection: connection);
+    _save();
+    if (state.reach == ServeReach.internet) unawaited(findInternetPort());
+  }
+
+  /// The port the user typed for Internet.
+  void setInternetPort(int port) {
+    if (!validPort(port)) return;
+    _portChosen = true;
+    state = state.copyWith(internetPort: port);
+    _save();
+  }
+
+  /// The user is typing in the Internet port box (also while what is in it is not a port yet): a free port found
+  /// meanwhile must not be written over it.
+  void internetPortEdited() {
+    if (_portChosen) return;
+    _portChosen = true;
+    _save();
+  }
+
+  /// Fills the Internet port with an outside port no other device in the home holds, until the user types one
+  /// (theirs stays). Only where the router translates ports: IPv4 through the router. Over IPv6 and with Manual the
+  /// port is this PC's own.
+  Future<void> findInternetPort() async {
+    bool wanted() =>
+        !_portChosen &&
+        !state.busy &&
+        (state.connection == ServeConnection.automatic || state.connection == ServeConnection.ipv4);
+    if (!wanted()) return;
+    final before = state.internetPort;
+    final int free;
+    try {
+      free = await ref.read(serveNetProvider).doors().freeOutsidePort(preferred: before);
+    } on Object {
+      return;
+    }
+    if (!wanted() || state.internetPort != before || !validPort(free)) return;
+    state = state.copyWith(internetPort: free);
+    _save();
+  }
+
+  /// Adds a key with no limits, named "Key 2", "Key 3"...
+  void addKey() {
+    final names = {for (final k in state.keys) k.name};
+    var n = state.keys.length + 1;
+    while (names.contains('Key $n')) {
+      n++;
+    }
+    _setKeys([...state.keys, ServeKey.create('Key $n')]);
+  }
+
+  /// Deletes a key (not the last one): it stops working at once.
+  void deleteKey(String id) {
+    if (state.keys.length <= 1) return;
+    _setKeys([for (final k in state.keys) ?(k.id == id ? null : k)]);
+  }
+
+  /// Changes a key; it takes effect at once, also while hosting.
+  void editKey(String id, ServeKey Function(ServeKey key) change) =>
+      _setKeys([for (final k in state.keys) k.id == id ? change(k) : k]);
+
+  /// A new key in place of one: the old one stops working at once.
+  void newKey(String id) => editKey(id, (k) => k.copyWith(key: generateApiKey()));
+
+  /// The host's answer to a new device; Allow is kept with the key.
+  void decide(ApprovalView device, ApprovalChoice choice) {
+    if (choice == ApprovalChoice.allow) {
+      editKey(
+        device.keyId,
+        (k) => k.allowed.contains(device.address) ? k : k.copyWith(allowed: [...k.allowed, device.address]),
+      );
+    }
+    gate.decide(device.keyId, device.address, choice);
+  }
+
+  /// A blocked device may ask again.
+  void unblock(String keyId, String address) => gate.unblock(keyId, address);
+
+  /// [address] is no longer always allowed with the key [keyId].
+  void forgetDevice(String keyId, String address) =>
+      editKey(keyId, (k) => k.copyWith(allowed: [for (final a in k.allowed) ?(a == address ? null : a)]));
+
+  void _setKeys(List<ServeKey> keys) {
+    state = state.copyWith(keys: keys);
+    _save();
+    gate.setKeys(keys);
   }
 
   void setPort(int port) {
     if (!validPort(port)) return;
     state = state.copyWith(port: port);
-    _save();
-  }
-
-  void setApiKey(String key) {
-    state = state.copyWith(apiKey: key.trim());
     _save();
   }
 
@@ -122,52 +336,145 @@ class ServeNotifier extends Notifier<ServeState> {
     state = state.copyWith(open: false, error: () => null);
   }
 
-  void _save() => ref.read(storageProvider).writeServeSetup({'port': state.port, 'apiKey': state.apiKey});
+  void _save([ServeState? setup]) {
+    final s = setup ?? state;
+    ref.read(storageProvider).writeServeSetup({
+      'port': s.port,
+      'keys': [for (final k in s.keys) k.toJson()],
+      'reach': s.reach.name,
+      'connection': s.connection.name,
+      'internetPort': s.internetPort,
+      'internetPortChosen': _portChosen,
+    });
+  }
 
   /// Stops the engine that is running, loads [entry]'s model with [contextLength] and starts answering other programs.
   Future<void> host(CatalogEntry entry, int contextLength) async {
     final backend = ref.read(backendProvider);
     if (state.phase != ServePhase.idle || backend is! ServeControl) return;
-    if (!validApiKey(state.apiKey)) {
-      state = state.copyWith(error: () => 'Set an API key first: other apps use it to connect.');
-      return;
-    }
     if (ref.read(chatsProvider).replyingId != null || ref.read(benchmarkProvider).running) {
       state = state.copyWith(error: () => 'A reply or a benchmark is running. Wait for it or stop it first.');
       return;
     }
+    final reach = state.reach;
+    final local = reach == ServeReach.thisPc;
+    final port = reach == ServeReach.internet ? state.internetPort : state.port;
+    final refused = switch (reach) {
+      ServeReach.network when port < 1024 => 'On your network the port must be 1024 or higher. Pick another port.',
+      ServeReach.internet when port == 80 => 'Port 80 is kept for the certificate check. Pick another port.',
+      _ => null,
+    };
+    if (refused != null) {
+      state = state.copyWith(error: () => refused);
+      return;
+    }
     final run = ref.read(profilesProvider.notifier).runFor(entry.file, contextLength);
-    final hosted = (
+    var hosted = (
       modelId: entry.file.id,
       alias: serveAlias(entry.model),
-      port: state.port,
-      apiKey: state.apiKey,
+      port: port,
       contextLength: run.contextLength,
+      reach: reach,
+      enginePort: 0, // a free one, just below
+      engineKey: generateApiKey(),
     );
-    state = state.copyWith(phase: ServePhase.starting, hosted: () => hosted, error: () => null);
+    state = state.copyWith(
+      phase: ServePhase.starting,
+      hosted: () => hosted,
+      error: () => null,
+      step: () => null,
+      links: const [],
+      ipv6Link: false,
+      netStatus: () => null,
+    );
+    final attempt = ++_attempts;
+    bool stopped() => attempt != _attempts || state.phase != ServePhase.starting; // Stop was pressed meanwhile
+    // The hosting before this one has closed everything first, so its port and its doors are free.
+    await _closing;
+    if (stopped()) return;
+    final enginePort = await EngineProcess.freePort();
+    if (stopped()) return;
+    hosted = _withEnginePort(hosted, enginePort);
+    state = state.copyWith(hosted: () => hosted);
+    if (!local) await _closeLeftovers();
+    if (stopped()) return;
+    final storage = ref.read(storageProvider);
+    late final NetworkHosting hosting;
+    hosting = _hosting = NetworkHosting(
+      net: ref.read(serveNetProvider),
+      reach: reach,
+      connection: state.connection,
+      port: port,
+      gate: gate,
+      enginePort: hosted.enginePort,
+      engineKey: hosted.engineKey,
+      certificateFolder: Directory('${storage.dir.path}${Platform.pathSeparator}serve-certificate'),
+      saveDoors: storage.writeServeDoors,
+      onChange: () => _netChanged(hosting),
+    );
     try {
-      await (backend as ServeControl).startServing(
-        entry.file,
-        run,
-        port: hosted.port,
-        alias: hosted.alias,
-        apiKey: hosted.apiKey,
-        onEnded: _ended,
-      );
+      await hosting.start((step) {
+        if (identical(_hosting, hosting) && state.phase == ServePhase.starting) {
+          state = state.copyWith(step: () => step);
+        }
+      });
+    } on HostingFailure catch (f) {
+      if (identical(_hosting, hosting)) {
+        _hosting = null;
+        gate.endSession();
+        if (state.phase == ServePhase.starting) {
+          state = state.copyWith(phase: ServePhase.idle, hosted: () => null, step: () => null, error: () => f.message);
+        }
+      }
+      return;
+    }
+    if (!identical(_hosting, hosting) || stopped()) {
+      // Stopped meanwhile: Stop closed it already, unless it started only after Stop had looked.
+      if (identical(_hosting, hosting)) await _stopNet();
+      return;
+    }
+    state = state.copyWith(step: () => null);
+    _netChanged(hosting);
+    try {
+      for (var tries = 0; ; tries++) {
+        try {
+          await (backend as ServeControl).startServing(
+            entry.file,
+            run,
+            port: hosted.enginePort,
+            alias: hosted.alias,
+            apiKey: hosted.engineKey,
+            // Guests' conversations are not kept on this PC's disk.
+            saveStates: local,
+            onEnded: _ended,
+          );
+          break;
+        } on PortInUse {
+          // The engine's own port behind the front door was taken meanwhile: another one.
+          if (tries >= 2 || state.phase != ServePhase.starting) rethrow;
+          hosted = _withEnginePort(hosted, await EngineProcess.freePort());
+          hosting.enginePort = hosted.enginePort;
+          state = state.copyWith(hosted: () => _withEnginePort(state.hosted ?? hosted, hosted.enginePort));
+        }
+      }
+      hosting.modelLoading = false;
       if (state.phase == ServePhase.starting) state = state.copyWith(phase: ServePhase.hosting);
     } on EngineStopped {
       // Stop hosting while it loaded is not a failure (the phase is idle already); anything else that stopped the
       // engine is said.
       if (state.phase == ServePhase.starting) {
+        // The page first (closing the network side can take seconds), then the closing.
         state = state.copyWith(
           phase: ServePhase.idle,
           hosted: () => null,
           error: () => 'The model stopped loading: something else stopped the engine. Host it again.',
         );
+        await _stopNet();
       }
     } on EngineFailure catch (e) {
       if (state.phase == ServePhase.starting) {
         state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => _words(e));
+        await _stopNet();
       }
     }
   }
@@ -175,12 +482,34 @@ class ServeNotifier extends Notifier<ServeState> {
   Future<void> stop() async {
     final backend = ref.read(backendProvider);
     if (state.phase == ServePhase.idle || backend is! ServeControl) return;
-    state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => null);
-    await (backend as ServeControl).stopServing();
+    _attempts++;
+    state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => null, step: () => null);
+    await Future.wait([_stopNet(), (backend as ServeControl).stopServing()]);
+  }
+
+  /// Closes the doors and the front door; requests and devices still waiting are turned away.
+  Future<void> _stopNet() {
+    final hosting = _hosting;
+    _hosting = null;
+    gate.endSession();
+    if (hosting == null) return _closing ?? Future.value();
+    // Whatever goes wrong while closing, the app carries on (and the next Host is not held up by an error).
+    return _closing = hosting.stop().catchError((Object _) {});
+  }
+
+  /// The network side's links or status changed.
+  void _netChanged(NetworkHosting? hosting) {
+    if (hosting == null || !identical(_hosting, hosting) || state.phase == ServePhase.idle) return;
+    state = state.copyWith(
+      links: hosting.links,
+      ipv6Link: hosting.ipv6Link,
+      netStatus: () => hosting.status == null ? null : (text: hosting.status!, fine: hosting.statusFine),
+    );
   }
 
   void _ended(EngineFailure ended) {
     if (state.phase != ServePhase.hosting) return;
+    unawaited(_stopNet());
     state = state.copyWith(
       phase: ServePhase.idle,
       hosted: () => null,
@@ -196,6 +525,24 @@ class ServeNotifier extends Notifier<ServeState> {
 }
 
 final serveProvider = NotifierProvider<ServeNotifier, ServeState>(ServeNotifier.new);
+
+/// Who is using the hosted model and the new devices waiting for the host's answer.
+/// [blocked]: the devices blocked now, as "key id|address", with until when.
+typedef Guests = ({List<CallerView> callers, List<ApprovalView> approvals, Map<String, DateTime> blocked});
+
+/// [Guests], live: it changes whenever someone starts, waits, finishes, or a new device asks.
+class GuestsNotifier extends Notifier<Guests> {
+  @override
+  Guests build() {
+    final gate = ref.watch(serveProvider.notifier).gate;
+    Guests read() => (callers: gate.callers, approvals: gate.approvals, blocked: gate.blocked);
+    gate.onChange = () => state = read();
+    ref.onDispose(() => gate.onChange = null);
+    return read();
+  }
+}
+
+final guestsProvider = NotifierProvider<GuestsNotifier, Guests>(GuestsNotifier.new);
 
 /// What the hosted model is doing now.
 enum HostActivity { idle, reading, writing }
@@ -341,18 +688,23 @@ class HostStatsNotifier extends Notifier<HostStats> {
   @override
   HostStats build() {
     // Read only once the model is loaded (the engine does not answer while it loads).
-    final hosted = ref.watch(serveProvider.select((s) => s.hosting ? s.hosted : null));
+    // The engine's port and key only: a new key for other devices does not start the totals again.
+    final hosted = ref.watch(
+      serveProvider.select(
+        (s) => s.hosting ? (enginePort: s.hosted!.enginePort, engineKey: s.hosted!.engineKey) : null,
+      ),
+    );
     if (hosted == null) return const HostStats();
     final fetch = ref.read(hostFetchProvider);
-    Uri page(String path) => Uri(scheme: 'http', host: '127.0.0.1', port: hosted.port, path: path);
+    Uri page(String path) => Uri(scheme: 'http', host: '127.0.0.1', port: hosted.enginePort, path: path);
     var live = true, busy = false;
     Future<void> read() async {
       if (busy) return;
       busy = true;
       try {
         // Metrics first: a reply that ends between the two readings is then counted late, never twice.
-        final metrics = await fetch(page('/metrics'), hosted.apiKey);
-        final slots = await fetch(page('/slots'), hosted.apiKey);
+        final metrics = await fetch(page('/metrics'), hosted.engineKey);
+        final slots = await fetch(page('/slots'), hosted.engineKey);
         if (live) {
           state = state.next(
             slots == null ? null : parseSlots(slots),

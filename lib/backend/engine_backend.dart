@@ -500,6 +500,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required int port,
     required String alias,
     required String apiKey,
+    bool saveStates = true,
     void Function(EngineFailure ended)? onEnded,
   }) async {
     // (Waits for every engine still ending, which may hold the port; a Stop meanwhile calls this start off.)
@@ -516,7 +517,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final id = file.id;
     _engineState.value = EngineState(EnginePhase.loading, modelId: id, run: run);
     try {
-      final engine = await _start(_local(file), run, serve: (port: port, alias: alias, apiKey: apiKey));
+      final engine = await _start(
+        _local(file),
+        run,
+        serve: (port: port, alias: alias, apiKey: apiKey, saveStates: saveStates),
+      );
       if (stops != _stops) {
         await engine.stop();
         throw const EngineStopped();
@@ -1122,7 +1127,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   Future<EngineProcess> _start(
     _LocalModel local,
     EngineRun run, {
-    ({int port, String alias, String apiKey})? serve,
+    ({int port, String alias, String apiKey, bool saveStates})? serve,
   }) async {
     final prefs = _storage.readPrefs();
     final folder = _engineFolder;
@@ -1144,7 +1149,14 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final vision = visionFile != null && await acceptsFlag(_onDemand) ? visionFile : null;
     if (stops != _stops) throw const EngineStopped();
     final port = serve?.port ?? await EngineProcess.freePort();
-    final hosting = serve == null ? null : serveSetup(alias: serve.alias, apiKey: serve.apiKey, environment: flags.environment);
+    final hosting = serve == null
+        ? null
+        : serveSetup(
+            alias: serve.alias,
+            apiKey: serve.apiKey,
+            environment: flags.environment,
+            saveStates: serve.saveStates,
+          );
     final EngineProcess engine;
     try {
       engine = await EngineProcess.start(
@@ -1162,12 +1174,15 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
             ),
             vision,
           ),
-          '--cache-disk',
-          states,
-          '--cache-disk-gb',
-          '${prefs.stateLimitGiB}',
-          '--cache-disk-checkpoints',
-          '$_snapshots',
+          // Conversations saved on disk, except other people's when hosting on the network.
+          if (serve?.saveStates ?? true) ...[
+            '--cache-disk',
+            states,
+            '--cache-disk-gb',
+            '${prefs.stateLimitGiB}',
+            '--cache-disk-checkpoints',
+            '$_snapshots',
+          ],
           '--host',
           '127.0.0.1',
           '--port',
@@ -1210,13 +1225,20 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   };
 
   /// What hosting adds to the engine's start: the model name other programs use, the counters the hosting screen reads
-  /// (GET /metrics), and the key in the engine's environment (LLAMA_API_KEY), not on its command line, so other
-  /// programs on this computer cannot read it from the process list.
+  /// (GET /metrics), one request at a time (-np 1: the front door's queue decides whose turn it is), and the key in
+  /// the engine's environment (LLAMA_API_KEY), not on its command line, so other programs on this computer cannot
+  /// read it from the process list. [saveStates] false (other devices connect): no chat state is kept in RAM either
+  /// (--cache-ram 0), so exactly one chat's state is in memory; the engine would otherwise keep the chats of the
+  /// users before, up to 8 GiB, out of the RAM the model runs in.
   static ({List<String> arguments, Map<String, String> environment}) serveSetup({
     required String alias,
     required String apiKey,
     Map<String, String> environment = const {},
-  }) => (arguments: ['--alias', alias, '--metrics'], environment: {...environment, 'LLAMA_API_KEY': apiKey});
+    bool saveStates = true,
+  }) => (
+    arguments: ['--alias', alias, '--metrics', '-np', '1', if (!saveStates) ...['--cache-ram', '0']],
+    environment: {...environment, 'LLAMA_API_KEY': apiKey},
+  );
 }
 
 class _Changed extends ChangeNotifier {
