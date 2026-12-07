@@ -41,6 +41,7 @@ class _Backend implements Backend, EngineControl, BranchControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     asked.add((conversation: chatId, texts: [for (final m in messages) m.text]));
@@ -60,6 +61,7 @@ class _Backend implements Backend, EngineControl, BranchControl {
     required EngineRun run,
     required List<ChatMessage> messages,
     bool thinking = false,
+    String? effort,
   }) async {
     if (!loaded) return false;
     readAheads.add((from: from, to: to, texts: [for (final m in messages) m.text]));

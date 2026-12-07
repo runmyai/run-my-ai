@@ -289,9 +289,16 @@ class AppIconButton extends StatelessWidget {
     this.tooltipWait = const Duration(milliseconds: 400),
     this.focusNode,
     this.ringAlways = false,
+    this.filled,
+    this.filledIcon,
   });
 
   final IconData icon;
+
+  /// How much of the icon is filled from the bottom (0 to 1), with [filledIcon] over the outline [icon]: a bulb that
+  /// shows a level. Null: [icon] as it is.
+  final double? filled;
+  final IconData? filledIcon;
   final String tooltip;
   final VoidCallback? onTap;
   final double size;
@@ -385,10 +392,34 @@ class AppIconButton extends StatelessWidget {
               border: border == null ? null : Border.all(color: border),
               borderRadius: BorderRadius.circular(round ? math.min(size, height ?? size) / 2 : (radius ?? 8)),
             ),
-            child: Icon(icon, size: iconSize, color: iconColor),
+            child: filled == null || filledIcon == null
+                ? Icon(icon, size: iconSize, color: iconColor)
+                : Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(icon, size: iconSize, color: iconColor),
+                      ClipRect(
+                        clipper: _BottomPart(filled!.clamp(0.0, 1.0)),
+                        child: Icon(filledIcon, size: iconSize, color: iconColor),
+                      ),
+                    ],
+                  ),
           );
         },
       ),
     );
   }
+}
+
+/// The bottom [part] of a widget (0 to 1 of its height).
+class _BottomPart extends CustomClipper<Rect> {
+  const _BottomPart(this.part);
+
+  final double part;
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(0, size.height * (1 - part), size.width, size.height);
+
+  @override
+  bool shouldReclip(_BottomPart old) => old.part != part;
 }

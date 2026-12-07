@@ -46,6 +46,7 @@ class DummyBackend implements Backend {
       output: 'Text',
       maxContext: '262k tokens',
       thinking: ModelThinking.optional,
+      thinkingLevels: ['low', 'medium', 'xhigh'],
       files: [
         ModelFile(id: 'qwen3.8-flash-next/ISTA-IQ3_S', quantization: 'ISTA IQ3_S', sizeBytes: 55 * _gb),
         ModelFile(id: 'qwen3.8-flash-next/UD-Q4_K_XL', quantization: 'UD-Q4_K_XL', sizeBytes: 72 * _gb),
@@ -196,6 +197,7 @@ class DummyBackend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) => _write(messages).map(ReplyText.new);
 

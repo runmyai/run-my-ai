@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../thinking_toggle.dart' show thinkingLabel;
 import '../../backend/backend.dart';
 import '../../data/models.dart';
 import '../../state/benchmark.dart';
@@ -99,7 +100,7 @@ class _Details extends StatelessWidget {
       ('Country', model.country),
       ('Released', model.released),
       ('Type', model.type),
-      ('Thinking', _thinkingLine(model.thinking)),
+      ('Thinking', _thinkingLine(model)),
       ('Input', model.input),
       ('Output', model.output),
       ('Max context', model.maxContext),
@@ -124,7 +125,9 @@ class _Details extends StatelessWidget {
   }
 }
 
-String _thinkingLine(ModelThinking thinking) => switch (thinking) {
+String _thinkingLine(CatalogModel model) => switch (model.thinking) {
+  ModelThinking.optional when model.thinkingLevels.isNotEmpty =>
+    'Off, ${model.thinkingLevels.map(thinkingLabel).join(', ')}',
   ModelThinking.optional => 'Can be toggled on or off',
   ModelThinking.always => 'Always on',
   ModelThinking.none => 'None',

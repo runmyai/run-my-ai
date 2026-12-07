@@ -391,10 +391,12 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       }
 
       chatId = 'benchmark-${DateTime.now().microsecondsSinceEpoch}';
+      // As picked for this model in the chat.
+      final picked = ref.read(prefsProvider).thinkingFor(ref.read(catalogFilesProvider)[file.id]?.model);
       final thinkingOn = switch (thinking) {
         null || ModelThinking.none => null,
         ModelThinking.always => true,
-        ModelThinking.optional => ref.read(prefsProvider).thinking,
+        ModelThinking.optional => picked.on,
       };
       final history = <ChatMessage>[];
       Future<String> say(String text, {required bool warmup, required int maxTokens, void Function(ReplyEvent)? onEvent}) {
@@ -420,6 +422,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               messages: [...history],
               run: run,
               thinking: thinkingOn ?? false,
+              effort: picked.effort,
               maxTokens: maxTokens,
             )
             .listen(

@@ -51,6 +51,7 @@ class _Backend extends DummyBackend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) => held?.stream ?? Stream.value(const ReplyText('ok'));
 }

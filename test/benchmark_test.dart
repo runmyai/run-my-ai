@@ -74,6 +74,7 @@ class _Backend implements Backend, EngineControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) async* {
     prompts.add(messages.length);
@@ -249,6 +250,7 @@ class _HoldAtBackend extends _Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     hold = ++_started >= holdAt;
@@ -265,6 +267,7 @@ class _CountersBackend extends _Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) async* {
     final turn = (messages.length + 1) ~/ 2;

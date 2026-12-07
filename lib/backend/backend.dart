@@ -133,6 +133,7 @@ abstract class Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   });
 
@@ -254,6 +255,7 @@ abstract class BranchControl {
     required EngineRun run,
     required List<ChatMessage> messages,
     bool thinking = false,
+    String? effort,
   });
 
   /// Stops the read-ahead of conversation [conversationId], if one is going, and erases that conversation's saved

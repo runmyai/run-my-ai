@@ -721,6 +721,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required EngineRun run,
     required List<ChatMessage> messages,
     bool thinking = false,
+    String? effort,
   }) async {
     final local = _local(model);
     final engine = _engine;
@@ -732,7 +733,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _forks.remove(to);
     _forked.add(to);
     _inheritLeftOut(from, to);
-    _readAheads[to] = (turn, _readAhead(engine, turn, local, from, messages, thinking));
+    _readAheads[to] = (turn, _readAhead(engine, turn, local, from, messages, thinking, effort));
     return true;
   }
 
@@ -743,6 +744,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     String from,
     List<ChatMessage> messages,
     bool thinking,
+    String? effort,
   ) async {
     final to = turn.chatId;
     try {
@@ -761,7 +763,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           'n_predict': 0,
           'cache_prompt': true,
           'cache_disk_save': false,
-          if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
+          if (local.thinkingSwitch) 'chat_template_kwargs': thinkingArgs(thinking, effort),
         }));
         await (await request.close()).drain<void>();
       } finally {
@@ -861,12 +863,13 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     late final StreamController<ReplyEvent> out;
     final turn = _Turn(chatId);
     out = StreamController<ReplyEvent>(
-      onListen: () => unawaited(_write(out, turn, _local(model), messages, thinking, run, maxTokens)),
+      onListen: () => unawaited(_write(out, turn, _local(model), messages, thinking, effort, run, maxTokens)),
       onCancel: turn.cancel,
     );
     return out.stream;
@@ -878,6 +881,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _LocalModel local,
     List<ChatMessage> messages,
     bool thinking,
+    String? effort,
     EngineRun run,
     int? maxTokens,
   ) async {
@@ -892,7 +896,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       if (turn.cancelled) return;
       final fitted = await _fit(engine, turn.chatId, local, messages);
       if (turn.cancelled) return;
-      await _stream(out, turn, engine, local, fitted, thinking, maxTokens, run);
+      await _stream(out, turn, engine, local, fitted, thinking, effort, maxTokens, run);
     } on EngineFailure catch (failure) {
       if (!turn.cancelled) out.addError(failure);
     } on Exception {
@@ -923,6 +927,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _LocalModel local,
     List<ChatMessage> messages,
     bool thinking,
+    String? effort,
     int? maxTokens,
     EngineRun run,
   ) async {
@@ -947,7 +952,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         // (A benchmark's conversation is not kept: it would only use up the saved states' room.)
         if (!run.keepState) 'cache_disk_save': false,
         'max_tokens': ?maxTokens,
-        if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
+        if (local.thinkingSwitch) 'chat_template_kwargs': thinkingArgs(thinking, effort),
       }));
       final response = await request.close();
       final lines = response.transform(const Utf8Decoder(allowMalformed: true)).transform(const LineSplitter());
@@ -1230,6 +1235,12 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// the engine's environment (LLAMA_API_KEY), not on its command line, so other programs on this computer cannot
   /// read it from the process list. [saveStates] false (other devices connect): no chat state is kept in RAM either
   /// (--cache-ram 0), so exactly one chat's state is in memory; the engine would otherwise keep the chats of the
+  /// A reply's thinking for the chat template: on or off, and at [effort] (one of the model's levels) when on.
+  static Map<String, Object> thinkingArgs(bool thinking, String? effort) => {
+    'enable_thinking': thinking,
+    if (thinking && effort != null) 'reasoning_effort': effort,
+  };
+
   /// users before, up to 8 GiB, out of the RAM the model runs in.
   static ({List<String> arguments, Map<String, String> environment}) serveSetup({
     required String alias,

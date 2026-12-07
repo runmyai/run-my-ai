@@ -38,6 +38,7 @@ class _FlakyBackend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) async* {
     lastAsked = messages;
