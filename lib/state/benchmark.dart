@@ -21,7 +21,6 @@ import '../engine/tuning.dart' show topReadSpeed;
 import '../engine/engine_process.dart';
 import 'about.dart';
 import 'chats.dart';
-import 'prefs.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'serve.dart';
@@ -391,11 +390,15 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       }
 
       chatId = 'benchmark-${DateTime.now().microsecondsSinceEpoch}';
+      // The same for every run, whatever the chat uses: off where the model can turn it off, else on at its
+      // highest level (the speed of writing hardly depends on it).
+      final levels = ref.read(catalogFilesProvider)[file.id]?.model.thinkingLevels ?? const <String>[];
       final thinkingOn = switch (thinking) {
         null || ModelThinking.none => null,
         ModelThinking.always => true,
-        ModelThinking.optional => ref.read(prefsProvider).thinking,
+        ModelThinking.optional => false,
       };
+      final effort = thinkingOn == true && levels.isNotEmpty ? levels.last : null;
       final history = <ChatMessage>[];
       Future<String> say(String text, {required bool warmup, required int maxTokens, void Function(ReplyEvent)? onEvent}) {
         history.add(ChatMessage(Role.user, text));
@@ -420,6 +423,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               messages: [...history],
               run: run,
               thinking: thinkingOn ?? false,
+              effort: effort,
               maxTokens: maxTokens,
             )
             .listen(

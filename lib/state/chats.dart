@@ -71,6 +71,7 @@ class ReplyFailure {
     required this.log,
     required this.model,
     required this.thinking,
+    this.effort,
     required this.run,
   });
 
@@ -83,6 +84,7 @@ class ReplyFailure {
   /// What the reply was asked of, to write it again.
   final ModelFile model;
   final bool thinking;
+  final String? effort;
   final EngineRun run;
 }
 
@@ -423,7 +425,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       {required bool isNew, required DateTime now, ChatMessage? sent, String? forkFrom, bool copyState = true}) {
     final store = ref.read(chatStoreProvider);
     final history = chat.messages.sublist(0, chat.messages.length - 1);
-    final thinking = ref.read(prefsProvider).thinking;
+    final thinking = _thinkingOf(model);
     final info = state.byId(chat.id) ?? chat.info;
     final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
     if (isNew) {
@@ -446,8 +448,12 @@ class ChatsNotifier extends Notifier<ChatsState> {
       failure: () => null,
       speed: () => null,
     );
-    _writeReply(chat, _forModel(history), model, thinking, run);
+    _writeReply(chat, _forModel(history), model, thinking.on, thinking.effort, run);
   }
+
+  /// What [model]'s next reply asks of its thinking, as picked for that model.
+  ({bool on, String? effort}) _thinkingOf(ModelFile model) =>
+      ref.read(prefsProvider).thinkingFor(ref.read(catalogFilesProvider)[model.id]?.model);
 
   /// Where each of [messages] sits among the versions of its place.
   static List<ReplyPlace> _placesOf(List<ChatMessage> messages) =>
@@ -510,7 +516,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       model: model,
       run: run,
       messages: _forModel(chat.messages.sublist(0, index)),
-      thinking: ref.read(prefsProvider).thinking,
+      thinking: _thinkingOf(model).on,
+      effort: _thinkingOf(model).effort,
     ));
   }
 
@@ -563,7 +570,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _begin(next, model, isNew: false, now: now, forkFrom: chat.conversationId);
   }
 
-  void _writeReply(Chat chat, List<ChatMessage> history, ModelFile model, bool thinking, EngineRun run) {
+  void _writeReply(Chat chat, List<ChatMessage> history, ModelFile model, bool thinking, String? effort, EngineRun run) {
     _basis = ReplyStats(
       modelName: ref.read(catalogFilesProvider)[model.id]?.model.name,
       profileName: ref.read(profilesProvider.notifier).active(model).name,
@@ -571,7 +578,14 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
     _reply = ref
         .read(backendProvider)
-        .reply(chatId: chat.conversationId, model: model, messages: history, thinking: thinking, run: run)
+        .reply(
+          chatId: chat.conversationId,
+          model: model,
+          messages: history,
+          thinking: thinking,
+          effort: effort,
+          run: run,
+        )
         .listen(
           _onReply,
           onError: (Object error) {
@@ -584,6 +598,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
                 log: failure.log,
                 model: model,
                 thinking: thinking,
+                effort: effort,
                 run: run,
               ),
             );
@@ -618,7 +633,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         failure: () => null,
         speed: () => null);
     ref.read(queueProvider.notifier).release(chat.id, only: QueueHold.failed);
-    _writeReply(chat, _forModel(kept), failure.model, failure.thinking, failure.run);
+    _writeReply(chat, _forModel(kept), failure.model, failure.thinking, failure.effort, failure.run);
   }
 
   /// Stops the reply being written; the words so far are kept.

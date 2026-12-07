@@ -77,6 +77,7 @@ class _Backend implements Backend, ServeControl, EngineControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     asked.add(messages.last.text);

@@ -30,6 +30,7 @@ class _Backend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     asked.add([for (final m in messages) m.text]);

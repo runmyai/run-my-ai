@@ -31,6 +31,7 @@ class PrefsData {
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
+    this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
   });
@@ -52,7 +53,8 @@ class PrefsData {
   final String? soundName;
   final String? soundFile;
 
-  /// A model that can choose thinks before it answers.
+  /// The one on / off thinking setting older versions kept for every model: a model without its own choice in
+  /// [thinkingChoices] starts from it.
   final bool thinking;
 
   /// The folder the engine is in; null: where it is by default.
@@ -76,6 +78,9 @@ class PrefsData {
 
   /// The graphics card memory left free on each card, by the card's key (lib/engine/tuning.dart, [cardKeys]).
   final Map<String, double> vramHeadroom;
+
+  /// Each model's thinking, by model id, as last picked: 'off', 'on', or one of its levels.
+  final Map<String, String> thinkingChoices;
 
   /// Finished replies counted toward the star card (up to the count it shows after), and whether it was closed for good.
   final int starReplies;
@@ -154,6 +159,10 @@ class Storage {
         for (final MapEntry(:key, :value) in (json['vramHeadroom'] as Map? ?? const {}).entries)
           if (value is num) '$key': value.toDouble(),
       },
+      thinkingChoices: {
+        for (final MapEntry(:key, :value) in (json['thinkingChoices'] as Map? ?? const {}).entries)
+          if (value is String) '$key': value,
+      },
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
     );
@@ -174,6 +183,7 @@ class Storage {
     'shareBenchmarks': data.shareBenchmarks,
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,
     if (data.vramHeadroom.isNotEmpty) 'vramHeadroom': data.vramHeadroom,
+    if (data.thinkingChoices.isNotEmpty) 'thinkingChoices': data.thinkingChoices,
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
   });

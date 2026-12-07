@@ -102,6 +102,7 @@ class _Backend implements Backend, EngineControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     calls.add('reply');

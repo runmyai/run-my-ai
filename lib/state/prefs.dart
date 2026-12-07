@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/models.dart';
 import '../data/storage.dart';
 import '../dev/dev_build.dart';
 import '../engine/commands.dart';
@@ -26,6 +27,7 @@ class Prefs {
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
+    this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
   });
@@ -54,8 +56,32 @@ class Prefs {
   final String? soundName;
   final String? soundFile;
 
-  /// A model that can choose thinks before it answers. A change applies from the next reply.
+  /// The one on / off thinking setting older versions kept for every model: a model without its own choice in
+  /// [thinkingChoices] starts from it.
   final bool thinking;
+
+  /// Each model's thinking, by model id, as last picked: 'off', 'on', or one of its levels. A change applies from
+  /// the next reply.
+  final Map<String, String> thinkingChoices;
+
+  /// [model]'s thinking now: 'off', 'on' (a model without levels), or one of its levels. A model that can switch it
+  /// starts off, or as the one setting of older versions had it (on: its highest level).
+  String thinkingChoice(CatalogModel model) => switch (model.thinking) {
+    ModelThinking.none => 'off',
+    ModelThinking.always => 'on',
+    ModelThinking.optional => switch (thinkingChoices[model.id]) {
+      final c? when c == 'off' || (model.thinkingLevels.isEmpty ? c == 'on' : model.thinkingLevels.contains(c)) => c,
+      _ when thinking => model.thinkingLevels.isEmpty ? 'on' : model.thinkingLevels.last,
+      _ => 'off',
+    },
+  };
+
+  /// What a reply of [model] asks: whether it thinks, and at which level (null: the model's own default).
+  ({bool on, String? effort}) thinkingFor(CatalogModel? model) {
+    if (model == null) return (on: thinking, effort: null);
+    final choice = thinkingChoice(model);
+    return (on: choice != 'off', effort: model.thinkingLevels.contains(choice) ? choice : null);
+  }
 
   /// The folder the engine is in; null: where it is by default.
   final String? engineFolder;
@@ -104,6 +130,7 @@ class Prefs {
     double? stateLimitGiB,
     bool? shareBenchmarks,
     Map<String, double>? vramHeadroom,
+    Map<String, String>? thinkingChoices,
     int? starReplies,
     bool? starCardClosed,
   }) => Prefs(
@@ -123,6 +150,7 @@ class Prefs {
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
+    thinkingChoices: thinkingChoices ?? this.thinkingChoices,
     starReplies: starReplies ?? this.starReplies,
     starCardClosed: starCardClosed ?? this.starCardClosed,
   );
@@ -162,6 +190,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       shareBenchmarks: saved.shareBenchmarks,
       vramHeadroomGiB: saved.vramHeadroomGiB,
       vramHeadroom: saved.vramHeadroom,
+      thinkingChoices: saved.thinkingChoices,
       starReplies: saved.starReplies,
       starCardClosed: saved.starCardClosed,
     );
@@ -204,7 +233,9 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void closeStarCard() => _save(state.copyWith(starCardClosed: true));
 
-  void toggleThinking() => _save(state.copyWith(thinking: !state.thinking));
+  /// [modelId]'s thinking from now on: 'off', 'on', or one of its levels.
+  void setThinking(String modelId, String choice) =>
+      _save(state.copyWith(thinkingChoices: {...state.thinkingChoices, modelId: choice}));
 
   /// The folder the engine is in; empty: where it is by default.
   void setEngineFolder(String folder) {
@@ -247,6 +278,7 @@ class PrefsNotifier extends Notifier<Prefs> {
             shareBenchmarks: prefs.shareBenchmarks,
             vramHeadroomGiB: prefs.vramHeadroomGiB,
             vramHeadroom: prefs.vramHeadroom,
+            thinkingChoices: prefs.thinkingChoices,
             starReplies: prefs.starReplies,
             starCardClosed: prefs.starCardClosed,
           ),

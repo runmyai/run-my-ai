@@ -1995,7 +1995,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             padding: const EdgeInsets.only(left: _attachRoom),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: ThinkingToggle(canChoose: model.model.thinking == ModelThinking.optional),
+              child: ThinkingToggle(model: model.model),
             ),
           ),
         Padding(
