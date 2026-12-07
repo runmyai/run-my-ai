@@ -355,18 +355,33 @@ class _SetupState extends ConsumerState<_Setup> {
                 style: TextStyle(fontSize: 13, color: c.danger),
               ),
             ),
-          if (reach == ServeReach.internet && connection == ServeConnection.manual && portProblem == null)
+          // How the chosen connection works, with this port and this PC's address in it.
+          if (reach == ServeReach.internet && portProblem == null)
             Padding(
               padding: const EdgeInsets.only(left: 130, bottom: 12),
               child: FutureBuilder(
                 future: _home,
-                builder: (context, home) => home.connectionState != ConnectionState.done
-                    ? const SizedBox.shrink()
-                    : Text(
-                        forwardNote(port!, home.data ?? const []),
-                        key: const Key('serve-forward'),
-                        style: TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary),
-                      ),
+                // Shown at once; Manual names this PC's home address as soon as it has been read.
+                builder: (context, home) {
+                  final note = connectionNote(connection, port!, home.data ?? const []);
+                  final style = TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary);
+                  return Column(
+                    key: Key('serve-connection-note-${connection.name}'),
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 6,
+                    children: [
+                      Text(note.intro, key: const Key('serve-connection-intro'), style: style),
+                      for (final point in note.points)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('•  ', style: style),
+                            Expanded(child: Text(point, style: style)),
+                          ],
+                        ),
+                    ],
+                  );
+                },
               ),
             ),
           const SizedBox(height: 8),

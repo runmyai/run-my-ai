@@ -677,12 +677,21 @@ void main() {
     }, skip: noOpenssl());
 
     test('the setup\'s note names the ports and this PC\'s home address', () {
+      final home = [InternetAddress('192.168.1.20'), InternetAddress('10.0.0.7')];
       expect(
-        forwardNote(8443, [InternetAddress('192.168.1.20'), InternetAddress('10.0.0.7')]),
-        'In your router, forward port 8443 and port 80 to this PC (192.168.1.20). Port 80 is for the certificate '
-        'check. To know your internet address, the app asks runmyai.org when hosting starts and every 30 minutes after.',
+        connectionNote(ServeConnection.manual, 8443, home).intro,
+        "How it works: in your router's settings, you forward port 8443 and port 80 to this PC (192.168.1.20). The "
+        "app doesn't ask the router anything.",
       );
-      expect(forwardNote(443, const []), startsWith('In your router, forward port 443 and port 80 to this PC. '));
+      expect(connectionNote(ServeConnection.manual, 443, const []).intro, contains('port 80 to this PC. The app'));
+      // Every choice says how it works and names its port; Automatic falls back to IPv6, IPv4 does not.
+      for (final c in ServeConnection.values) {
+        final note = connectionNote(c, 8443, home);
+        expect(note.intro, allOf(startsWith('How it works: '), contains('8443')), reason: c.name);
+        expect(note.points, isNotEmpty, reason: c.name);
+      }
+      expect(connectionNote(ServeConnection.automatic, 8443, home).intro, contains('it tries IPv6 instead'));
+      expect(connectionNote(ServeConnection.ipv4, 8443, home).intro, contains('IPv4 only'));
       expect(
         lowDoorsAsk(ipv6: false, manual: true),
         'Hosting with ports forwarded in your router needs port 80, which Linux keeps for administrators. Your system '
