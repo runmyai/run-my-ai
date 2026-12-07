@@ -121,8 +121,8 @@ void main() {
     );
     expect(find.text('XHigh'), findsOneWidget);
     for (final (level, filled, label) in [
-      ('low', 1 / 3, 'Low'),
-      ('medium', 2 / 3, 'Medium'),
+      ('low', 0.1 + 0.9 / 3, 'Low'), // the base and a third of the rest
+      ('medium', 0.1 + 0.9 * 2 / 3, 'Medium'),
       ('xhigh', 1.0, 'XHigh'),
     ]) {
       if (find.byKey(Key('thinking-$level')).evaluate().isEmpty) {

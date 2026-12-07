@@ -17,7 +17,7 @@ String thinkingLabel(String choice) => switch (choice) {
 };
 
 /// The bulb: whether [model] thinks before it answers, and how much. A model with levels fills it a part per level
-/// (Low a third of three, XHigh all of it) and picks them from a menu; a model with only on / off switches with a
+/// (the base, then a third of the rest per level of three: XHigh all of it) and picks them from a menu; a model with only on / off switches with a
 /// click; a model that always thinks shows it lit, and says so. Each model keeps its own choice; a change applies
 /// from the next reply.
 class ThinkingToggle extends ConsumerWidget {
@@ -31,7 +31,8 @@ class ThinkingToggle extends ConsumerWidget {
     final levels = model.thinkingLevels;
     final canChoose = model.thinking == ModelThinking.optional;
     final on = choice != 'off';
-    final fill = levels.contains(choice) ? (levels.indexOf(choice) + 1) / levels.length : null;
+    // The bottom tenth (the base) fills at the lowest level already; the rest a part per level.
+    final fill = levels.contains(choice) ? 0.1 + 0.9 * (levels.indexOf(choice) + 1) / levels.length : null;
     final tooltip = !canChoose
         ? 'This model thinks before it answers.'
         : levels.isNotEmpty
