@@ -126,6 +126,33 @@ void main() {
   });
 
   group('Your network', () {
+    test('the line under the links: what to check when a device cannot connect; with no link, why: no network, or '
+        'only a VPN; it follows the network at each check', () async {
+      final fake = FakeNet(doors, null)..home = [];
+      final h = hosting(fake, reach: ServeReach.network, port: await freePort());
+      await h.start((_) {});
+      expect(h.links, isEmpty);
+      expect((h.status, h.statusFine), (noNetwork, false));
+      fake.vpnOnly = true;
+      await h.check();
+      expect((h.status, h.statusFine), (onlyVpnNetwork, false));
+      // Connected to a Wi-Fi that hands out a public address inside it.
+      fake
+        ..vpnOnly = false
+        ..home = [InternetAddress('49.205.113.9')];
+      final before = changes;
+      await h.check();
+      expect(h.links, ['http://49.205.113.9:${h.port}/v1']);
+      expect((h.status, h.statusFine), (networkHint, true));
+      expect(changes, greaterThan(before), reason: 'the screen hears of it');
+      // IPv6 only: the link has the address in brackets and says it needs IPv6.
+      fake.home = [InternetAddress('2001:db8::5')];
+      await h.check();
+      expect(h.links, ['http://[2001:db8::5]:${h.port}/v1']);
+      expect(h.ipv6Link, isTrue);
+      await h.stop();
+    });
+
     test('passes requests to the engine with its own key; a new key works at once; stop frees the port', () async {
       final port = await freePort();
       final fake = FakeNet(doors, null)..home = [InternetAddress('192.168.1.20'), InternetAddress('10.0.0.7')];
@@ -167,20 +194,46 @@ void main() {
       );
     });
 
-    test('home addresses: private IPv4 only, no VPN or virtual devices', () {
+    test('home addresses: any range on a real network device (hostel and campus Wi-Fi hand out public ones); no '
+        'loopback, link-local, VPN or virtual devices', () {
       bool home(String device, String a) => isHomeAddress(device, InternetAddress(a));
       expect(home('wlp2s0', '192.168.1.20'), isTrue);
       expect(home('eth0', '10.1.2.3'), isTrue);
       expect(home('eth0', '172.20.0.5'), isTrue);
-      expect(home('eth0', '172.32.0.5'), isFalse);
-      expect(home('eth0', '203.0.113.9'), isFalse);
-      expect(home('eth0', '169.254.3.4'), isFalse);
+      expect(home('eth0', '172.32.0.5'), isTrue, reason: 'outside the private ranges, still the network it is on');
+      expect(home('wlan0', '49.205.113.9'), isTrue, reason: 'a public address handed out inside a hostel Wi-Fi');
+      expect(home('wlan0', '100.70.1.2'), isTrue);
+      expect(home('eth0', '169.254.3.4'), isFalse, reason: 'no address from the network (no DHCP answer)');
       expect(home('lo', '127.0.0.1'), isFalse);
+      expect(home('eth0', '0.0.0.0'), isFalse);
       expect(home('wg0', '10.2.0.2'), isFalse);
       expect(home('tun0', '10.8.0.2'), isFalse);
+      expect(home('tailscale0', '100.101.1.2'), isFalse);
       expect(home('docker0', '172.17.0.1'), isFalse);
       expect(home('virbr0', '192.168.122.1'), isFalse);
-      expect(home('eth0', 'fd00::1'), isFalse);
+      expect(home('eth0', 'fd00::1'), isTrue);
+      expect(home('eth0', '2001:db8::5'), isTrue);
+      expect(home('eth0', 'fe80::1'), isFalse);
+      expect(home('lo', '::1'), isFalse);
+    });
+
+    test('the networks this PC is on itself, from the routing table: the routes without a gateway', () {
+      // As Linux prints /proc/net/route: the numbers are the kernel's words in this CPU's byte order (little-endian
+      // here), so 10.114.73.0/24 reads 00 49 72 0A and its mask 00 FF FF FF.
+      const table =
+          'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n'
+          'wlan0\t00000000\t7149720A\t0003\t0\t0\t600\t00000000\t0\t0\t0\n' // default route: left out
+          'wlan0\t0049720A\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n' // 10.114.73.0/24
+          'wlan0\t0070CD31\t00000000\t0001\t0\t0\t600\t00FCFFFF\t0\t0\t0\n' // 49.205.112.0/22
+          'eth0\t000010AC\t00000000\t0000\t0\t0\t0\t0000FFFF\t0\t0\t0\n'; // down: left out
+      final nets = directNetworksV4(table);
+      expect(nets.length, 2);
+      bool on(String a) => nets.any((n) => inNetwork(InternetAddress(a), n));
+      expect(on('10.114.73.200'), isTrue);
+      expect(on('10.114.74.1'), isFalse);
+      expect(on('49.205.115.9'), isTrue, reason: 'a public-looking address in the hostel network');
+      expect(on('49.205.116.1'), isFalse);
+      expect(on('172.16.0.1'), isFalse, reason: 'that device is down');
     });
   });
 

@@ -119,6 +119,41 @@ Future<({Route route, InternetAddress? source})?> _routeGet(String target) async
   }
 }
 
+/// A network as an address and how many of its leading bits name the network.
+typedef Network = ({List<int> net, int bits});
+
+/// The IPv4 networks this PC is on itself (reached without a router), from /proc/net/route: the routes without a
+/// gateway, the default route left out.
+List<Network> directNetworksV4(String procNetRoute) => [
+  for (final line in procNetRoute.split('\n').skip(1))
+    if (line.trim().split(RegExp(r'\s+')) case final f when f.length >= 8)
+      if ((_word(f[1]), _word(f[7]), int.tryParse(f[3], radix: 16)) case (final dest?, final mask?, final flags?))
+        // Up, without a gateway, not a reject route, and not the default route.
+        if (flags & 0x1 != 0 && flags & 0x2 == 0 && flags & 0x200 == 0 && mask.any((b) => b != 0))
+          (net: dest, bits: mask.fold(0, (n, byte) => n + _ones(byte))),
+];
+
+/// Whether [address] is in [network].
+bool inNetwork(InternetAddress address, Network network) => _inPrefix(address.rawAddress, network.net, network.bits);
+
+/// The IPv4 networks this PC is on itself: from the routing table on Linux; elsewhere the /24 around each of its
+/// IPv4 addresses.
+/// shortcut: Windows and macOS assume a /24 (Dart does not give the prefix length); read it from the system's own
+/// adapter list (Windows GetAdaptersAddresses, macOS getifaddrs) in the Windows / macOS round.
+Future<List<Network>> ownNetworksV4() async {
+  if (Platform.isLinux) {
+    try {
+      return directNetworksV4(File('/proc/net/route').readAsStringSync());
+    } on FileSystemException {
+      // read below the way other systems do
+    }
+  }
+  return [
+    for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4))
+      for (final a in i.addresses) (net: [...a.rawAddress.take(3), 0], bits: 24),
+  ];
+}
+
 /// The route Linux's main table takes to [target], from /proc/net/route: the longest matching prefix, then the lowest
 /// metric. Its numbers are the kernel's raw words printed in hex, so they are read back in this CPU's byte order.
 Route? routeV4(String procNetRoute, InternetAddress target) {

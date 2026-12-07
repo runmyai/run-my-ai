@@ -37,6 +37,7 @@ class ServeNet {
     this.keepAwake = keepPcAwake,
     this.readNetwork = readHomeNetwork,
     this.localAddresses = homeAddresses,
+    this.vpnOnly = onlyVpnConnected,
     this.checkEvery = const Duration(minutes: 4),
     this.checkDoor = 80,
     this.ports = const ServePorts(),
@@ -51,6 +52,9 @@ class ServeNet {
   final Future<Future<void> Function()> Function() keepAwake;
   final Future<HomeNetwork> Function() readNetwork;
   final Future<List<InternetAddress>> Function() localAddresses;
+
+  /// Whether the PC's only network connections now are VPNs.
+  final Future<bool> Function() vpnOnly;
 
   /// How often the doors are asked for again and the internet address is looked at while hosting on the internet.
   final Duration checkEvery;
@@ -312,18 +316,53 @@ String _when(DateTime t, [DateTime? now]) {
 /// Whether [address] on network device [device] is one other devices at home reach this PC on: a private IPv4 address
 /// (10/8, 172.16/12, 192.168/16), not on a VPN or a virtual device (containers, virtual machines).
 bool isHomeAddress(String device, InternetAddress address) {
-  if (address.type != InternetAddressType.IPv4 || isVpnDevice(device)) return false;
-  if (RegExp(r'^(docker|br-|virbr|veth|vmnet|vboxnet|vEthernet)').hasMatch(device)) return false;
+  if (isVpnDevice(device) || _virtualDevice.hasMatch(device)) return false;
   final b = address.rawAddress;
-  return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+  if (address.type == InternetAddressType.IPv6) {
+    // Global and unique-local addresses; not loopback, not link-local (they need the device in the link).
+    return !address.isLoopback && !address.isLinkLocal && !address.isMulticast && b.any((x) => x != 0);
+  }
+  // Any range: besides 10 / 172.16 / 192.168, some Wi-Fi (hostels, campuses, some providers) hands out 100.64 or
+  // public addresses inside the network. Not "no address", loopback, link-local (no DHCP answer) or multicast.
+  return !(b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254) || b[0] >= 224);
 }
 
-/// This PC's addresses on the home network.
-Future<List<InternetAddress>> homeAddresses() async => [
-  for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4))
-    for (final a in i.addresses)
-      if (isHomeAddress(i.name, a)) a,
-];
+final _virtualDevice = RegExp(r'^(lo|docker|br-|virbr|veth|vmnet|vboxnet|vEthernet)');
+
+/// This PC's addresses on the networks it is connected to: IPv4 ones; IPv6 ones only when it has no IPv4 address
+/// (the IPv4 link is the one every device can use).
+Future<List<InternetAddress>> homeAddresses() async {
+  final found = [
+    for (final i in await NetworkInterface.list())
+      for (final a in i.addresses)
+        if (isHomeAddress(i.name, a)) a,
+  ];
+  final v4 = found.where((a) => a.type == InternetAddressType.IPv4).toList();
+  return v4.isNotEmpty ? v4 : found;
+}
+
+/// Whether the PC's only network connections now are VPNs (a VPN device has an address, a real network device has
+/// none).
+Future<bool> onlyVpnConnected() async {
+  var vpn = false;
+  for (final i in await NetworkInterface.list()) {
+    if (isVpnDevice(i.name) && i.addresses.isNotEmpty) vpn = true;
+    if (i.addresses.any((a) => isHomeAddress(i.name, a))) return false;
+  }
+  return vpn;
+}
+
+/// Your network: how the hosted screen explains the link, and what it says when there is none.
+const networkHint =
+    "If another device can't connect: it has to be on the same Wi-Fi or network as this PC. Guest, hostel, office "
+    'and café Wi-Fi often stop devices from reaching each other; only whoever runs that Wi-Fi can allow it. A VPN on '
+    'either device can block it too.';
+const noNetwork =
+    "This PC isn't connected to a network right now, so other devices can't reach it. Connect it to Wi-Fi or a "
+    'cable: the address shows here within a few minutes.';
+const onlyVpnNetwork =
+    "This PC is connected only through a VPN, so devices around it can't reach it. Connect it to Wi-Fi or a cable "
+    '(or turn the VPN off): the address shows here within a few minutes.';
 
 /// Why the hosting steps ended, in words for the Serve page.
 class HostingFailure implements Exception {
@@ -471,7 +510,7 @@ class NetworkHosting {
         ], privateOnly: true);
         _alive();
         await _openFirewall([port]);
-        links = await _networkLinks();
+        await _setNetworkLinks();
         _letSleep = await net.keepAwake(); // a sleeping PC answers nobody on the network either
         _alive();
         _timer = Timer.periodic(net.checkEvery, (_) => check());
@@ -518,10 +557,9 @@ class NetworkHosting {
     if (_stopped) return;
     try {
       if (reach == ServeReach.network) {
-        // The home network may have given this PC another address meanwhile.
-        final now = await _networkLinks();
+        // The home network may have given this PC another address meanwhile, or it joined another network.
+        await _setNetworkLinks();
         if (_stopped) return;
-        links = now;
         await _door?.readOwnBlocks();
         return;
       }
@@ -865,10 +903,25 @@ class NetworkHosting {
     _setLinks();
   }
 
-  /// "Your network": a link per address other devices reach this PC on.
-  Future<List<String>> _networkLinks() async => [
-    for (final a in await net.localAddresses()) 'http://${a.address}:$port/v1',
-  ];
+  /// "Your network": a link per address other devices reach this PC on, and the line under them: what to check when
+  /// a device can't connect, or why there is no link.
+  Future<void> _setNetworkLinks() async {
+    final addresses = await net.localAddresses();
+    final vpn = addresses.isEmpty && await net.vpnOnly();
+    if (_stopped) return;
+    links = [
+      for (final a in addresses) 'http://${a.type == InternetAddressType.IPv6 ? '[${a.address}]' : a.address}:$port/v1',
+    ];
+    ipv6Link = addresses.isNotEmpty && addresses.first.type == InternetAddressType.IPv6;
+    final line = addresses.isNotEmpty
+        ? networkHint
+        : vpn
+        ? onlyVpnNetwork
+        : noNetwork;
+    status = line;
+    _fine = addresses.isNotEmpty ? line : null;
+    onChange?.call();
+  }
 
   void _setLinks() {
     final host = _ipv6 ? '[${_address!.address}]' : _address!.address;

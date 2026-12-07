@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'gate.dart';
 import 'media_links.dart';
-import 'router_doors.dart' show isPublicAddress;
+import 'router_doors.dart' show Network, inNetwork, isPublicAddress, ownNetworksV4;
 import 'socket_over.dart';
 import 'thinking.dart';
 
@@ -83,8 +83,9 @@ class FrontDoor {
   final ServeGate gate;
   final bool _local, _privateOnly;
 
-  /// With [_privateOnly]: this PC's own IPv6 blocks (/64), as [callerOf] names them.
+  /// With [_privateOnly]: this PC's own IPv6 blocks (/64), as [callerOf] names them, and the IPv4 networks it is on.
   var _ownBlocks = <String>{};
+  var _ownNets = <Network>[];
   final Duration _handshakeWait;
   final _ports = <int>[];
   final _closers = <Future<void> Function()>[];
@@ -208,15 +209,17 @@ class FrontDoor {
   /// understands it ([fitThinking]). Null: passed on as sent.
   ThinkingSupport? thinking;
 
-  /// Reads this PC's own IPv6 blocks again (the network may have given it other addresses): devices on the same
-  /// network may use IPv6 addresses that look public, they share this PC's block.
+  /// Reads this PC's own networks again (it may have joined another one): devices on the same network may have
+  /// addresses that look public - IPv6 ones share this PC's block, and some Wi-Fi (hostels, campuses, some providers)
+  /// hands out public IPv4 addresses inside the network too.
   Future<void> readOwnBlocks() async {
     try {
       _ownBlocks = {
         for (final i in await NetworkInterface.list(type: InternetAddressType.IPv6)) ...i.addresses.map(callerOf),
       };
+      _ownNets = await ownNetworksV4();
     } on Object {
-      // Not readable now: the blocks known so far stay.
+      // Not readable now: the networks known so far stay.
     }
   }
 
@@ -240,7 +243,7 @@ class FrontDoor {
   void Function()? _admit(InternetAddress remote) {
     // On the home network the door is plain http: a PC whose own internet address can be reached from outside (IPv6
     // often can) must not answer the internet on it.
-    if (_privateOnly && !onPrivateNetwork(remote, _ownBlocks)) return null;
+    if (_privateOnly && !onPrivateNetwork(remote, _ownBlocks, _ownNets)) return null;
     final who = callerOf(remote);
     if (_open >= maxOpen || (!_local && (_openPer[who] ?? 0) >= maxOpenPerCaller)) return null;
     _open++;
@@ -697,10 +700,10 @@ class FrontDoor {
   }
 
   /// Whether a caller at [remote] is on a private network with this PC: a private address (a home network, a VPN's
-  /// network, this PC itself), or one in this PC's own IPv6 blocks ([ownBlocks], as [callerOf] names them). Anything
-  /// else comes from the internet.
-  static bool onPrivateNetwork(InternetAddress remote, Set<String> ownBlocks) =>
-      !isPublicAddress(remote) || ownBlocks.contains(callerOf(remote));
+  /// network, this PC itself), one in this PC's own IPv6 blocks ([ownBlocks], as [callerOf] names them), or one in an
+  /// IPv4 network this PC is on itself ([ownNets]). Anything else comes from the internet.
+  static bool onPrivateNetwork(InternetAddress remote, Set<String> ownBlocks, [List<Network> ownNets = const []]) =>
+      !isPublicAddress(remote) || ownBlocks.contains(callerOf(remote)) || ownNets.any((n) => inNetwork(remote, n));
 
   /// A caller as the list and the wrong-key waits know it: its IPv4 address, or for IPv6 its /64 block (an IPv6
   /// device usually owns a whole block of addresses, so it counts as one).

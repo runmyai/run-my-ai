@@ -574,12 +574,6 @@ class _Status extends ConsumerWidget {
               children: [
                 for (final (i, link) in serve.links.indexed)
                   copyRow(i == 0 ? 'endpoint' : 'endpoint-$i', i == 0 ? 'Address' : '', link),
-                if (serve.links.isEmpty && hosted.reach == ServeReach.network)
-                  Text(
-                    'No home-network address found. Is this PC connected to a network?',
-                    key: const Key('hosting-no-address'),
-                    style: TextStyle(fontSize: 14, color: c.danger),
-                  ),
                 if (serve.ipv6Link)
                   Padding(
                     padding: const EdgeInsets.only(left: 110, bottom: 4),
