@@ -491,7 +491,7 @@ void main() {
       expect(r.tokenMillis, [30, 10]);
       expect(r.slowestToken, 30);
       expect((r.stopReason, r.replyText), ('stop', 'one two'));
-      expect(r.thinking, isNotNull);
+      expect(r.thinking, isFalse, reason: 'a model that can turn thinking off runs without it, whatever the chat uses');
       // 40 ms of the reply and 50 ms of the prompt, and the first token is the prompt plus the first token's own time.
       expect(r.firstTokenMillis, 80);
       final phases = r.series!.phases.map((p) => p.name).toList();
