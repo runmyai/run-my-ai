@@ -18,6 +18,7 @@ class CatalogModel {
     required this.maxContext,
     required this.files,
     this.thinking = ModelThinking.none,
+    this.thinkingLevels = const [],
     this.visionFile,
   });
 
@@ -38,6 +39,10 @@ class CatalogModel {
   final String maxContext;
   final List<ModelFile> files;
   final ModelThinking thinking;
+
+  /// The levels of thinking effort the model has, lowest first, by the names its chat template takes
+  /// (`reasoning_effort`); empty when thinking is only on or off.
+  final List<String> thinkingLevels;
 
   /// The file that lets the model see images (its vision projector), looked for by this name next to the model's files;
   /// null for a model that reads text only.

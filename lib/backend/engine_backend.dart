@@ -225,6 +225,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         output: 'Text',
         maxContext: '262k tokens',
         thinking: ModelThinking.optional,
+        thinkingLevels: ['low', 'medium', 'xhigh'],
         files: [_qwenFile],
         visionFile: _qwenVisionFile,
       ),
