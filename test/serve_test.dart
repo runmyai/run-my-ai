@@ -1099,10 +1099,42 @@ void main() {
       expect(find.textContaining('Devices on your network can use it'), findsOneWidget);
       expect(find.text('http://192.168.1.20:$port/v1'), findsOneWidget);
       expect(find.text('http://127.0.0.1:$port/v1'), findsNothing);
-      final before = scope.read(serveProvider).keys.single;
+      // Everything an app needs, under the names apps use.
+      for (final label in ['API type', 'Base URL / API Host', 'API key', 'Model ID / Model', 'Max context length']) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      expect(find.byKey(const Key('hosting-host-only')), findsOneWidget);
+      expect(find.text('65,536 tokens'), findsOneWidget);
+      final key = scope.read(serveProvider).keys.single;
+      expect(tester.widget<Text>(find.byKey(const Key('hosting-show-key'))).data, endsWith(key.key.substring(28)));
+      expect(find.byKey(const Key('hosting-key-pick')), findsNothing, reason: 'one key: no picker');
+      // Copy all: the whole set, the key in it.
+      String? copied;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
+          return null;
+        },
+      );
+      await tester.ensureVisible(find.byKey(const Key('hosting-copy-all')));
+      await tap(tester, 'hosting-copy-all');
+      expect(
+        copied,
+        'API type: OpenAI-compatible\nBase URL: http://192.168.1.20:$port/v1\nAPI key: ${key.key}\n'
+        'Model: ling-3.0-flash\nMax context length: 65,536 tokens',
+      );
+      expect(find.text('Copied'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('Copy all'), findsOneWidget);
+      // Two keys: a picker chooses which one is shown and copied.
+      scope.read(serveProvider.notifier).addKey();
+      await tester.pump();
+      expect(find.byKey(const Key('hosting-key-pick')), findsOneWidget);
+      final before = scope.read(serveProvider).keys.first;
       await tester.ensureVisible(find.byKey(Key('serve-new-key-${before.id}')));
       await tap(tester, 'serve-new-key-${before.id}');
-      expect(scope.read(serveProvider).keys.single.key, isNot(before.key));
+      expect(scope.read(serveProvider).keys.first.key, isNot(before.key));
       expect(backend.saved.single, isFalse);
       await tester.ensureVisible(find.byKey(const Key('hosting-stop')));
       await tester.runAsync(() async {

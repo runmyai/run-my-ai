@@ -117,11 +117,11 @@ void main() {
   test('the hosted screen says how callers pick it', () {
     expect(
       thinkingNote(qwen),
-      'Thinking: requests pick it with reasoning_effort: none (off), low, medium, xhigh. Without it: xhigh. Other '
-      'names are matched to the nearest: minimal to low, high and max to xhigh.',
+      'Requests pick it with reasoning_effort: none (off), low, medium, xhigh. Without it: xhigh. Other names are '
+      'matched to the nearest: minimal to low, high and max to xhigh.',
     );
-    expect(thinkingNote(ling), 'Thinking: on unless a request turns it off (reasoning_effort "none").');
-    expect(thinkingNote(flint), 'Thinking: always on (this model has no setting for it).');
+    expect(thinkingNote(ling), 'On unless a request turns it off (reasoning_effort "none").');
+    expect(thinkingNote(flint), 'Always on (this model has no setting for it).');
     expect(thinkingNote((kind: ModelThinking.none, levels: [])), isNull);
   });
 }

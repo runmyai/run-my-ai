@@ -132,16 +132,36 @@ const internetNote = [
   'Stop hosting closes the connection at once.',
 ];
 
-/// The hosted screen's line on how callers choose the model's thinking.
+/// The hosted screen's Thinking row: how callers choose the model's thinking.
 String? thinkingNote(ThinkingSupport model) => switch (model) {
   (kind: ModelThinking.none, levels: _) => null,
-  (kind: ModelThinking.always, levels: _) => 'Thinking: always on (this model has no setting for it).',
-  (kind: ModelThinking.optional, levels: []) => 'Thinking: on unless a request turns it off (reasoning_effort "none").',
+  (kind: ModelThinking.always, levels: _) => 'Always on (this model has no setting for it).',
+  (kind: ModelThinking.optional, levels: []) => 'On unless a request turns it off (reasoning_effort "none").',
   (kind: ModelThinking.optional, :final levels) =>
-    'Thinking: requests pick it with reasoning_effort: none (off), ${levels.join(', ')}. Without it: '
-        '${levels.last}. Other names are matched to the nearest: minimal to ${levels.first}, high and max to '
-        '${levels.last}.',
+    'Requests pick it with reasoning_effort: none (off), ${levels.join(', ')}. Without it: ${levels.last}. Other '
+        'names are matched to the nearest: minimal to ${levels.first}, high and max to ${levels.last}.',
 };
+
+/// The kinds of API the hosted model answers, as the hosted screen names them.
+const apiTypes = 'OpenAI-compatible (Chat Completions, Responses) and Anthropic-compatible (Messages)';
+
+/// What "Copy all" on the hosted screen puts on the clipboard: everything another app needs to connect.
+String connectionText({
+  required List<String> links,
+  required String? key,
+  required String model,
+  required int contextLength,
+}) => [
+  'API type: OpenAI-compatible',
+  for (final (i, link) in links.indexed)
+    i == 0 ? 'Base URL: $link' : 'Base URL (another of this PC\'s networks): $link',
+  if (key != null) 'API key: $key',
+  'Model: $model',
+  'Max context length: ${contextTokens(contextLength)}',
+].join('\n');
+
+/// A context length as the hosted screen and Copy all write it: 65536 as "65,536 tokens".
+String contextTokens(int n) => '${n.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',')} tokens';
 
 /// Shown under an IPv6 link.
 const ipv6Only = 'Works only from devices that have IPv6';
