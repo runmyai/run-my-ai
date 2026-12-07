@@ -273,13 +273,15 @@ class PortInUse extends EngineFailure {
 abstract class ServeControl {
   /// Stops whatever engine is running, then loads [file] the way [run] says and answers other programs on this
   /// computer's own address, at [port], under the model name [alias] and only with the key [apiKey]. Returns when the model is loaded. Throws [PortInUse] or an [EngineFailure]. [onEnded]: the engine ended
-  /// later on its own (or another start replaced it), with the failure that says so.
+  /// later on its own (or another start replaced it), with the failure that says so. [saveStates] false: the
+  /// conversations it answers are not saved on disk (other people's, on the network).
   Future<void> startServing(
     ModelFile file,
     EngineRun run, {
     required int port,
     required String alias,
     required String apiKey,
+    bool saveStates = true,
     void Function(EngineFailure ended)? onEnded,
   });
 

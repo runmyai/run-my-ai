@@ -230,7 +230,11 @@ void main() {
   });
 
   group('closing the window', () {
-    test('asks while a reply or a benchmark is running, not otherwise', () {
+    test('asks while a reply or a benchmark is running or a model is hosted, not otherwise', () {
+      expect(
+        closeQuestion(replying: false, benchmarking: false, hosting: true),
+        'A model is being hosted. Closing stops it. Close anyway?',
+      );
       expect(closeQuestion(replying: true, benchmarking: false), 'A reply is still running. Close anyway?');
       expect(closeQuestion(replying: false, benchmarking: true), 'A benchmark is still running. Close anyway?');
       expect(closeQuestion(replying: false, benchmarking: false), isNull);

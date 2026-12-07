@@ -108,7 +108,9 @@ class WindowData {
 ///   folds.json         the chat list's folded groups, by section
 ///   first_run.json     which first-start screens and hints have been seen
 ///   chat_lines.json    the lines under the message box: the first day of use, the links clicked, the usual reply speeds
-///   serve.json         the Serve panel's port and API key
+///   serve.json         the Serve panel's setup: who can connect, the ports and the API key
+///   serve_doors.json   the doors held on the router while hosting on the internet
+///   serve-certificate  the certificate for hosting on the internet, and its Let's Encrypt account key
 ///   power_limits.json  the highest power limit each graphics card has been given (the Benchmark page's bars)
 ///   chat-index.db      the index of the chats (the list and the search), made from the chat files
 ///   benchmarks.db      the Benchmark page's history of runs
@@ -270,10 +272,24 @@ class Storage {
 
   void writePowerLimits(Map<String, double> limits) => _writeJson(File(_path('power_limits.json')), limits);
 
-  /// What Serve was last set to ({port, apiKey}), as written by [writeServeSetup]; null: never set.
+  /// What Serve was last set to (port, keys, who can connect...), as written by [writeServeSetup]; null: never set.
   Map<String, Object?>? readServeSetup() => _readJson(File(_path('serve.json')));
 
-  void writeServeSetup(Map<String, Object?> setup) => _writeJson(File(_path('serve.json')), setup);
+  /// The file holds the API keys: only this user may read it.
+  void writeServeSetup(Map<String, Object?> setup) => _writeJson(File(_path('serve.json')), setup, private: true);
+
+  /// The doors held on the router while hosting on the internet (records of RouterDoors.saved); left behind only when
+  /// the app ended without closing them.
+  List<Object?> readServeDoors() => switch (_readJson(File(_path('serve_doors.json')))?['doors']) {
+    final List<Object?> doors => doors,
+    _ => const [],
+  };
+
+  void writeServeDoors(List<Map<String, Object?>> doors) {
+    final f = File(_path('serve_doors.json'));
+    if (doors.isNotEmpty) return _writeJson(f, {'doors': doors});
+    if (f.existsSync()) f.deleteSync();
+  }
 
   /// The messages waiting to be sent, by chat.
   /// The messages waiting in each chat, as saved: each a text, or a map with its text and attachments.
@@ -297,8 +313,17 @@ class Storage {
   }
 
   /// Writes a temporary file first and renames it, so a crash never leaves a half-written file.
-  void _writeJson(File f, Object json) {
+  void _writeJson(File f, Object json, {bool private = false}) {
     final tmp = File('${f.path}.tmp');
+    if (private && !Platform.isWindows) {
+      // Made empty and closed to other users first, so what is written is never readable by them.
+      tmp.writeAsBytesSync(const []);
+      try {
+        Process.runSync('chmod', ['600', tmp.path]);
+      } on ProcessException {
+        // no chmod here: the file keeps the system's usual rights
+      }
+    }
     tmp.writeAsStringSync(jsonEncode(json), flush: true);
     tmp.renameSync(f.path);
   }

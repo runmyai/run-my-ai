@@ -9,17 +9,19 @@ import '../state/benchmark.dart';
 import '../state/chats.dart';
 import '../state/library.dart';
 import '../state/providers.dart';
+import '../state/serve.dart';
 import '../theme.dart';
 import 'buttons.dart';
 
 /// What to ask before the window closes; null when nothing is running and it may close at once.
-String? closeQuestion({required bool replying, required bool benchmarking}) {
+String? closeQuestion({required bool replying, required bool benchmarking, bool hosting = false}) {
   if (benchmarking) return 'A benchmark is still running. Close anyway?';
   if (replying) return 'A reply is still running. Close anyway?';
+  if (hosting) return 'A model is being hosted. Closing stops it. Close anyway?';
   return null;
 }
 
-/// Closing the window while a reply or a benchmark is running asks first. The window's own close is held back
+/// Closing the window while a reply or a benchmark is running, or a model is hosted, asks first. The window's own close is held back
 /// (setUpWindow); this closes it once the user agrees, or at once when nothing is running. The engine closes with
 /// the app either way.
 class CloseGuard extends ConsumerStatefulWidget {
@@ -54,10 +56,14 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
     final question = closeQuestion(
       replying: ref.read(chatsProvider).replyingId != null,
       benchmarking: ref.read(benchmarkProvider).running,
+      hosting: ref.exists(serveProvider) && ref.read(serveProvider).hosted != null,
     );
     if (question != null) {
       _asking = true;
-      final close = await showDialog<bool>(context: context, builder: (_) => _CloseBox(question: question));
+      final close = await showDialog<bool>(
+        context: context,
+        builder: (_) => _CloseBox(question: question),
+      );
       _asking = false;
       if (close != true || !mounted) return;
     }
@@ -67,6 +73,14 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
     // a download writes what it has and records how far each part got, so Resume fetches nothing twice
     if (ref.exists(libraryProvider)) {
       await ref.read(libraryProvider.notifier).pauseAll().timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
+    // Hosting ends properly: the router's doors and the firewall's are closed again (they would stay open otherwise).
+    if (ref.exists(serveProvider)) {
+      try {
+        await ref.read(serveProvider.notifier).stop().timeout(const Duration(seconds: 3), onTimeout: () {});
+      } on Object {
+        // Whatever went wrong closing things down, the window still closes.
+      }
     }
     if (Platform.isWindows) {
       // On Windows destroy() only posts a quit message: the window is then torn down after the message loop has ended,
