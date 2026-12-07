@@ -1040,7 +1040,18 @@ void main() {
         await settle();
       });
       await tester.pump();
-      expect(find.byKey(const Key('serve-forward')), findsNothing, reason: 'only with Manual');
+      // Each choice explains itself, with the port in the box.
+      expect(find.byKey(const Key('serve-connection-note-automatic')), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const Key('serve-connection-intro'))).data,
+        contains('forward port 8443 to this PC'),
+      );
+      for (final c in [ServeConnection.ipv4, ServeConnection.ipv6]) {
+        await tap(tester, 'serve-connection-${c.name}');
+        await tester.pump();
+        expect(find.byKey(Key('serve-connection-note-${c.name}')), findsOneWidget, reason: c.name);
+        expect(find.byKey(const Key('serve-connection-note-automatic')), findsNothing, reason: 'only the chosen one');
+      }
       final labels = [
         for (final c in ServeConnection.values)
           tester.widget<OptionPill>(find.byKey(Key('serve-connection-${c.name}'))).label,
@@ -1049,15 +1060,17 @@ void main() {
 
       await tap(tester, 'serve-connection-manual');
       await tester.pump();
+      expect(find.byKey(const Key('serve-connection-note-manual')), findsOneWidget);
       expect(
-        tester.widget<Text>(find.byKey(const Key('serve-forward'))).data,
-        'In your router, forward port 8443 and port 80 to this PC (192.168.1.20). Port 80 is for the certificate '
-        'check. To know your internet address, the app asks runmyai.org when hosting starts and every 30 minutes after.',
+        tester.widget<Text>(find.byKey(const Key('serve-connection-intro'))).data,
+        "How it works: in your router's settings, you forward port 8443 and port 80 to this PC (192.168.1.20). The "
+        "app doesn't ask the router anything.",
       );
+      expect(find.textContaining('runmyai.org only answers with the address'), findsOneWidget);
       await tester.enterText(find.byKey(const Key('serve-port')), '9443');
       await tester.pump();
       expect(
-        tester.widget<Text>(find.byKey(const Key('serve-forward'))).data,
+        tester.widget<Text>(find.byKey(const Key('serve-connection-intro'))).data,
         contains('forward port 9443 and port 80'),
       );
 

@@ -178,10 +178,62 @@ String certificateMessage(CertificateOutcome outcome) => switch (outcome.problem
 /// Manual: this PC as the router's settings know it, by its home-network address when it has one.
 String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this PC (${home.first.address})';
 
-/// Manual: what to set up in the router, shown with the choice.
-String forwardNote(int port, List<InternetAddress> home) =>
-    'In your router, forward port $port and port 80 to ${_thisPc(home)}. Port 80 is for the certificate check. To '
-    'know your internet address, the app asks runmyai.org when hosting starts and every 30 minutes after.';
+/// How the chosen Connection works and what can get in its way, shown under it: a first line, then the points.
+/// [port]: the port in the box; [home]: this PC's home-network addresses (Manual names the first).
+({String intro, List<String> points}) connectionNote(ServeConnection connection, int port, List<InternetAddress> home) {
+  const linuxPassword =
+      'Linux password: ports below 1024 (like 443) and port 80 need permission once. Your system asks for your '
+      'password, and after that every program on this PC may use ports from 80 up.';
+  return switch (connection) {
+    ServeConnection.automatic || ServeConnection.ipv4 => (
+      intro:
+          'How it works: when you click Host, the app asks your router to forward port $port to this PC, using UPnP, '
+          'NAT-PMP or PCP (most home routers have one of them).'
+          '${connection == ServeConnection.automatic ? " If that doesn't work, it tries IPv6 instead." : " IPv4 only: if the router doesn't open it, hosting stops and says why."}',
+      points: [
+        'The port: $port on the outside. The app fills in a port no other device in your home uses; you can type '
+            'another one.',
+        "The certificate: Let's Encrypt checks your address on port 80. The router opens port 80 for those few "
+            'seconds and closes it again. This repeats every few days, when the certificate is renewed.',
+        'While hosting: the app asks the router again every 4 minutes, so it notices a new internet address, or a '
+            'router that restarted and forgot the forward.',
+        'When you stop: the forward is closed. If the app crashes, the router drops it by itself within 10 minutes '
+            '(a few routers keep it until they restart).',
+        "When it can't work: your router has UPnP switched off (use Manual), your internet provider shares one "
+            'address among many homes, or a VPN is on. The app tells you which.',
+      ],
+    ),
+    ServeConnection.ipv6 => (
+      intro:
+          "How it works: over IPv6 there's no address sharing, so this PC has its own internet address and listens on "
+          'port $port itself. The app asks your router to let incoming connections in on that port (many routers '
+          'block them by default).',
+      points: [
+        "Who can open the link: only devices that have IPv6. Most phones on mobile data do; many home Wi-Fi networks "
+            "don't.",
+        linuxPassword,
+        'Address changes: a PC changes its IPv6 address now and then. When it does, the link changes, and the app '
+            'shows the new one.',
+      ],
+    ),
+    ServeConnection.manual => (
+      intro:
+          "How it works: in your router's settings, you forward port $port and port 80 to ${_thisPc(home)}. The app "
+          "doesn't ask the router anything.",
+      points: [
+        'Keep both forwards for as long as you host. Port 80 is used every few days to renew the certificate.',
+        'Give this PC a fixed address in the router (often called "DHCP reservation"). Otherwise the router may give '
+            'this address to another device one day, and the forwards would lead there.',
+        'Your address in the link: the app asks runmyai.org for your internet address when hosting starts, and every '
+            '30 minutes after. runmyai.org only answers with the address and keeps nothing. So if your address '
+            'changes, the new link can take up to 30 minutes to show.',
+        linuxPassword,
+        "After Stop: the forwards stay in your router until you remove them. Nothing on this PC answers on them "
+            "while you're not hosting.",
+      ],
+    ),
+  };
+}
 
 /// Why the certificate could not be had when the ports are forwarded by hand: a check that does not get through
 /// points at the forwards.
