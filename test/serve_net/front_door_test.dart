@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/serve_net/front_door.dart';
 import 'package:runmyai/serve_net/gate.dart';
+import 'package:runmyai/serve_net/router_doors.dart' show Network;
 
 const engineKey = 'engine-key-123';
 const userKey = 'user-key-456';
@@ -726,6 +727,14 @@ void main() {
     for (final a in ['8.8.8.8', '203.0.113.9', '2409:40f2:124:3c6::1', '2606:4700::1111']) {
       expect(ok(a), isFalse, reason: a);
     }
+    // A Wi-Fi that hands out public addresses inside it (a hostel's 49.205.112.0/22): its devices are let in, the
+    // internet still is not.
+    final hostel = <Network>[
+      (net: [49, 205, 112, 0], bits: 22),
+    ];
+    expect(FrontDoor.onPrivateNetwork(InternetAddress('49.205.115.9'), own, hostel), isTrue);
+    expect(FrontDoor.onPrivateNetwork(InternetAddress('49.205.116.1'), own, hostel), isFalse);
+    expect(FrontDoor.onPrivateNetwork(InternetAddress('8.8.8.8'), own, hostel), isFalse);
   });
 
   test('a caller is its IPv4 address, or its IPv6 /64 block', () {

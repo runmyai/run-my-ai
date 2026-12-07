@@ -179,6 +179,9 @@ class FakeNet {
   var home = <InternetAddress>[InternetAddress('192.168.1.20')];
   var vpn = false;
 
+  /// Your network: the PC's only connections are VPNs.
+  var vpnOnly = false;
+
   /// Manual: what the address lookup answers, how often it was asked, and how often it is asked while hosting.
   InternetAddress? public = InternetAddress('198.51.100.7');
   var lookups = 0;
@@ -197,6 +200,7 @@ class FakeNet {
     readNetwork: () async =>
         (gateway: null, gateway6: null, address: doors.outside, addresses6: [doors.address6], vpn: vpn),
     localAddresses: () async => home,
+    vpnOnly: () async => vpnOnly,
     checkEvery: const Duration(hours: 1),
     checkDoor: checkDoor,
     ports: ports,
