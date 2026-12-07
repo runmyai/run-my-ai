@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/data/models.dart';
 import 'package:runmyai/serve_net/front_door.dart';
 import 'package:runmyai/serve_net/gate.dart';
 
@@ -682,6 +683,17 @@ void main() {
     } finally {
       await strict.stop();
     }
+  });
+
+  test("the caller's choice of thinking reaches the engine the way the model takes it", () async {
+    door.thinking = (kind: ModelThinking.optional, levels: ['low', 'medium', 'xhigh']);
+    expect((await call(port(), body: '{"reasoning_effort":"high"}')).$1, 200);
+    expect(jsonDecode(engine.seen.last['body']! as String), {
+      'chat_template_kwargs': {'reasoning_effort': 'xhigh'},
+    });
+    final (status, answer, _) = await call(port(), body: '{"reasoning_effort":"extreme"}');
+    expect(status, 400);
+    expect(jsonDecode(answer)['error']['code'], 'invalid_reasoning_effort');
   });
 
   test('a switched-off key says so', () async {

@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../data/models.dart' show ModelThinking;
 import '../system/keep_awake.dart';
 import '../system/serve_ports.dart';
 import 'acme.dart';
 import 'front_door.dart';
 import 'gate.dart';
 import 'router_doors.dart';
+import 'thinking.dart';
 
 /// Who can reach a hosted model: programs on this PC only, devices on the home network, or anyone on the internet who
 /// has the link and the key.
@@ -125,6 +127,17 @@ const internetNote = [
       'take turns.',
   'Stop hosting closes the connection at once.',
 ];
+
+/// The hosted screen's line on how callers choose the model's thinking.
+String? thinkingNote(ThinkingSupport model) => switch (model) {
+  (kind: ModelThinking.none, levels: _) => null,
+  (kind: ModelThinking.always, levels: _) => 'Thinking: always on (this model has no setting for it).',
+  (kind: ModelThinking.optional, levels: []) => 'Thinking: on unless a request turns it off (reasoning_effort "none").',
+  (kind: ModelThinking.optional, :final levels) =>
+    'Thinking: requests pick it with reasoning_effort: none (off), ${levels.join(', ')}. Without it: '
+        '${levels.last}. Other names are matched to the nearest: minimal to ${levels.first}, high and max to '
+        '${levels.last}.',
+};
 
 /// Shown under an IPv6 link.
 const ipv6Only = 'Works only from devices that have IPv6';
@@ -426,6 +439,14 @@ class NetworkHosting {
   }
 
   var _loading = true;
+
+  /// What the hosted model can do with its thinking; every front door started meanwhile takes it over.
+  set modelThinking(ThinkingSupport? thinking) {
+    _thinking = thinking;
+    _door?.thinking = thinking;
+  }
+
+  ThinkingSupport? _thinking;
 
   /// The engine moved to [port] (its first port was taken).
   set enginePort(int port) {
@@ -825,7 +846,9 @@ class NetworkHosting {
           listen: [(address: any, port: _inside)],
           tls: _certificate!.securityContext(),
         );
-        _door!.loading = _loading;
+        _door!
+          ..loading = _loading
+          ..thinking = _thinking;
         break;
       } on SocketException catch (e) {
         if (_same || tries >= 3 || !_inUse(e)) throw _listenFailure(e, _inside);
@@ -864,7 +887,9 @@ class NetworkHosting {
         local: local,
         privateOnly: privateOnly,
       );
-      _door!.loading = _loading;
+      _door!
+        ..loading = _loading
+        ..thinking = _thinking;
     } on SocketException catch (e) {
       if (_inUse(e) || _denied(e) || listen.length == 1) throw _listenFailure(e, port);
       return _startDoor(listen.take(1).toList(), local: local, privateOnly: privateOnly);

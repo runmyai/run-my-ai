@@ -411,7 +411,7 @@ class ServeNotifier extends Notifier<ServeState> {
       certificateFolder: Directory('${storage.dir.path}${Platform.pathSeparator}serve-certificate'),
       saveDoors: storage.writeServeDoors,
       onChange: () => _netChanged(hosting),
-    );
+    )..modelThinking = (kind: entry.model.thinking, levels: entry.model.thinkingLevels);
     try {
       await hosting.start((step) {
         if (identical(_hosting, hosting) && state.phase == ServePhase.starting) {

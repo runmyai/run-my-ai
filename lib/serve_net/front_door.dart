@@ -7,6 +7,7 @@ import 'gate.dart';
 import 'media_links.dart';
 import 'router_doors.dart' show isPublicAddress;
 import 'socket_over.dart';
+import 'thinking.dart';
 
 /// An address and a port to listen on.
 typedef Listen = ({InternetAddress address, int port});
@@ -202,6 +203,10 @@ class FrontDoor {
 
   /// The model is still loading: calls that need it are told so (and when to try again) instead of finding nothing.
   bool loading = false;
+
+  /// What the hosted model can do with its thinking: a caller's choice of thinking is passed on the way it
+  /// understands it ([fitThinking]). Null: passed on as sent.
+  ThinkingSupport? thinking;
 
   /// Reads this PC's own IPv6 blocks again (the network may have given it other addresses): devices on the same
   /// network may use IPv6 addresses that look public, they share this PC's block.
@@ -553,6 +558,13 @@ class FrontDoor {
         if (left.isCompleted) return;
         if (media.refusal case final refusal?) return await _error(socket, refusal, cors);
         body = media.body;
+      }
+      final model = thinking;
+      if (post && model != null && body.isNotEmpty) {
+        final fitted = await fitThinking(body, model);
+        if (left.isCompleted) return;
+        if (fitted.refusal case final refusal?) return await _error(socket, refusal, cors);
+        body = fitted.body ?? body;
       }
       if (post && !_quick.contains(req.uri.path)) {
         final t = ticket = gate.enter(key, who);

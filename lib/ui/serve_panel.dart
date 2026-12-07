@@ -425,7 +425,9 @@ class _Status extends ConsumerWidget {
         }();
       }
     });
-    final name = ref.watch(catalogFilesProvider)[hosted.modelId]?.model.name ?? hosted.alias;
+    final model = ref.watch(catalogFilesProvider)[hosted.modelId]?.model;
+    final name = model?.name ?? hosted.alias;
+    final thinking = model == null ? null : thinkingNote((kind: model.thinking, levels: model.thinkingLevels));
 
     Widget card(String title, Widget child) => Container(
       width: double.infinity,
@@ -584,6 +586,15 @@ class _Status extends ConsumerWidget {
                     child: Text(ipv6Only, style: TextStyle(fontSize: 13, color: c.textMuted)),
                   ),
                 copyRow('model', 'Model name', hosted.alias),
+                if (thinking != null)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 110, bottom: 4),
+                    child: Text(
+                      thinking,
+                      key: const Key('hosting-thinking'),
+                      style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
+                    ),
+                  ),
                 if (serve.netStatus != null) ...[
                   const SizedBox(height: 8),
                   SelectableText(
