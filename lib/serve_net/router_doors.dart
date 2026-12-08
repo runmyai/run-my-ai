@@ -884,6 +884,18 @@ class RouterDoors {
             ssdpAddress,
             ssdpPort,
           );
+          // Also asked of the router itself: its answer to that comes from where the question went, so a firewall on
+          // this PC that drops answers to the group's question (ufw, firewalld's public zone) lets this one in.
+          if (gateway != null) {
+            socket.send(
+              utf8.encode(
+                'M-SEARCH * HTTP/1.1\r\nHOST: ${gateway.address}:$ssdpPort\r\nMAN: "ssdp:discover"\r\n'
+                'ST: $target\r\n\r\n',
+              ),
+              gateway,
+              ssdpPort,
+            );
+          }
         }
         await Future.any([done.future, Future<void>.delayed(round == 0 ? wait : wait * 5)]);
       }

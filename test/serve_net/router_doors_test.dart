@@ -634,6 +634,27 @@ fd000000000000000000000000000001 02 40 00 00     eth0
     });
   });
 
+  test('the SSDP search is also sent to the router itself, whose answer to that a firewall lets in', () async {
+    final gateway = InternetAddress('127.0.0.2');
+    final router = await RawDatagramSocket.bind(gateway, 0);
+    addTearDown(router.close);
+    final searches = <String>[];
+    router.listen((e) {
+      final d = e == RawSocketEvent.read ? router.receive() : null;
+      if (d != null) searches.add(utf8.decode(d.data));
+    });
+    final d = RouterDoors(
+      network: _net(gateway: gateway, address: _local),
+      ssdpAddress: _local,
+      ssdpPort: router.port,
+      natPort: _sink.port,
+      wait: _wait,
+    );
+    await d.open(outsidePort: 443, insidePort: 8443, ipv6: false);
+    expect(searches, isNotEmpty);
+    expect(searches.first, startsWith('M-SEARCH * HTTP/1.1\r\nHOST: 127.0.0.2:${router.port}\r\n'));
+  });
+
   group('PCP and NAT-PMP', () {
     late FakeNat nat;
     setUp(() async => nat = await FakeNat.start());

@@ -212,6 +212,10 @@ class FakeNet {
   /// How far this PC's clock is ahead of the real time (a PC that slept for days, or a wrong clock).
   var ahead = Duration.zero;
 
+  /// What the outside try answers (null: the site can't be asked), and the ports it was asked for.
+  OutsideTry? Function(int port) outside = (_) => null;
+  final outsideTries = <int>[];
+
   ServeNet get net => ServeNet(
     doors: () => doors,
     fetch:
@@ -235,5 +239,9 @@ class FakeNet {
     },
     lookUpEvery: lookUpEvery,
     clock: () => DateTime.now().add(ahead),
+    outside: (port) async {
+      outsideTries.add(port);
+      return outside(port);
+    },
   );
 }

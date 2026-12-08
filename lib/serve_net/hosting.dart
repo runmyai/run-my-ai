@@ -44,6 +44,8 @@ class ServeNet {
     this.publicAddress = lookUpPublicAddress,
     this.lookUpEvery = const Duration(minutes: 30),
     this.clock = DateTime.now,
+    this.outside = tryFromOutside,
+    this.outsideEvery = const Duration(minutes: 30),
   });
 
   final RouterDoors Function() doors;
@@ -75,17 +77,48 @@ class ServeNet {
 
   /// The time now (tests move it on, as a PC that slept for days).
   final DateTime Function() clock;
+
+  /// Internet over IPv4: a server outside tries the link at its port ([tryFromOutside]); null when it can't be asked.
+  final Future<OutsideTry?> Function(int port) outside;
+
+  /// How often [outside] is asked while the link works (each time is a request to a server); while it does not, at
+  /// every check.
+  final Duration outsideEvery;
 }
+
+/// What a server outside saw when it tried this PC's link: the address it tried (the one the request came from),
+/// whether it answered (null: it could not tell), and why not.
+typedef OutsideTry = ({InternetAddress address, bool? reachable, String? reason});
 
 /// This PC's IPv4 internet address as a server on the internet sees it, or null when it can't be had: runmyai.org
 /// answers one small request with the address it came from (nothing is kept there). A PC behind a router that does not
 /// answer cannot know that address itself.
 Future<InternetAddress?> lookUpPublicAddress() async {
+  final text = await _askSite('/api/ip', limit: 64);
+  return text == null ? null : InternetAddress.tryParse(text.trim());
+}
+
+/// runmyai.org tries this PC's link from the internet: it connects to the address the request came from (asked over
+/// IPv4, so that is the IPv4 address the router's forwards belong to) at [port] over https and asks for /health.
+/// Nothing is kept there. Null when the site couldn't be asked or answered something else.
+Future<OutsideTry?> tryFromOutside(int port) async {
+  final text = await _askSite('/api/reach?port=$port', limit: 1024, wait: const Duration(seconds: 15));
+  try {
+    final json = jsonDecode(text ?? '') as Map<String, dynamic>;
+    final address = InternetAddress.tryParse(json['address'] as String? ?? '');
+    if (address == null) return null;
+    return (address: address, reachable: json['reachable'] as bool?, reason: json['reason'] as String?);
+  } on Object {
+    return null;
+  }
+}
+
+/// The answer of runmyai.org at [path], asked over IPv4 (a PC with IPv6 would otherwise be seen by that); null when
+/// it can't be had, is not 200, or is longer than [limit] bytes.
+Future<String?> _askSite(String path, {required int limit, Duration wait = const Duration(seconds: 8)}) async {
   const host = 'runmyai.org';
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
   try {
-    // Asked over IPv4, so the answer is the IPv4 address the router's forwards belong to (a PC with IPv6 would
-    // otherwise be seen by that).
     try {
       final v4 = await InternetAddress.lookup(host, type: InternetAddressType.IPv4);
       // (The looked-up address keeps the site's name, which the https connection is checked against.)
@@ -93,16 +126,15 @@ Future<InternetAddress?> lookUpPublicAddress() async {
     } on SocketException {
       // no IPv4 name answer: asked the usual way
     }
-    final request = await client.getUrl(Uri.https(host, '/api/ip'));
-    final response = await request.close().timeout(const Duration(seconds: 8));
+    final request = await client.getUrl(Uri.parse('https://$host$path'));
+    final response = await request.close().timeout(wait);
     if (response.statusCode != 200) return null;
-    // An address is a few dozen signs: no more is read.
     final bytes = <int>[];
-    await for (final piece in response.timeout(const Duration(seconds: 8))) {
+    await for (final piece in response.timeout(wait)) {
       bytes.addAll(piece);
-      if (bytes.length > 64) return null;
+      if (bytes.length > limit) return null;
     }
-    return InternetAddress.tryParse(utf8.decode(bytes, allowMalformed: true).trim());
+    return utf8.decode(bytes, allowMalformed: true);
   } on Object {
     return null;
   } finally {
@@ -381,6 +413,25 @@ const linkNoIpv6 =
     "The link doesn't work right now: this PC has no IPv6 internet address any more. The app checks again by itself "
     'every few minutes.';
 
+/// Internet over IPv4: runmyai.org tried the link at [port] from outside and got no proper answer ([reason], as its
+/// page names it).
+String notReachable(int port, String? reason, {required bool manual}) {
+  final why = switch (reason) {
+    'timeout' =>
+      manual
+          ? 'nothing answered on port $port. Check that your router forwards port $port to this PC.'
+          : 'nothing answered on port $port. Your router or your internet provider may block it.',
+    'refused' => "the connection on port $port was refused: your router doesn't pass it on to this PC.",
+    'certificate' ||
+    'tls' ||
+    'not-http' ||
+    'closed' => 'something answered on port $port, but not this PC (another device or program may be answering there).',
+    _ => 'port $port could not be reached${reason == null ? '' : ' ($reason)'}.',
+  };
+  return "The link can't be reached from the internet right now: Run My AI's site tried it from outside and $why "
+      'The app checks again by itself every few minutes.';
+}
+
 /// Manual: the address lookup failed [times] times in a row.
 String lookUpFailing(int times) =>
     "This PC's internet address couldn't be looked up $times times in a row, so the app can't tell whether the link "
@@ -566,6 +617,10 @@ class NetworkHosting {
   var _lookUpFails = 0;
   static const _lookUpFailsShown = 3;
 
+  /// IPv4: when runmyai.org last tried the link from outside and could tell, and what it found wrong (null: fine).
+  DateTime? _outsideAt;
+  String? _outsideProblem;
+
   /// The ports let in through the PC's firewall for this session, and what closes them again.
   final _firewallOpen = <int>{};
   final _firewallClose = <Future<void> Function()>[];
@@ -577,7 +632,18 @@ class NetworkHosting {
   // Internet: the address in the link, whether it is IPv6, whether the inside port is the outside one (IPv6, or a PC
   // with a public address of its own: no router translates), whether a router is involved at all, and whether the
   // user forwards the ports by hand (Manual).
-  InternetAddress? _address;
+  InternetAddress? _linkAddress;
+  InternetAddress? get _address => _linkAddress;
+
+  /// The addresses linked files are never fetched from besides the usual ones (tests).
+  List<InternetAddress> get notFetchable => _door?.notFetchable ?? const [];
+
+  // A linked file is never fetched from the home's own outside address: that would reach the router from inside.
+  set _address(InternetAddress? address) {
+    _linkAddress = address;
+    _door?.notFetchable = [?address];
+  }
+
   var _ipv6 = false, _same = false, _direct = false, _manual = false;
 
   /// Manual: this PC's home-network addresses (for the messages), and the time since the address was last looked up.
@@ -658,6 +724,8 @@ class NetworkHosting {
       _alive();
       _timer = Timer.periodic(net.checkEvery, (_) => check());
       _armLease();
+      // The certificate check proved port 80 only: the link's own port is tried from outside now.
+      unawaited(_firstTry());
     } on Object catch (e) {
       await stop();
       if (e is HostingFailure) rethrow;
@@ -757,6 +825,13 @@ class NetworkHosting {
         }
         problem = _pending ?? problem;
       }
+      if (moved) _outsideAt = null;
+      if (problem == null) {
+        final due = _outsideAt == null || _outsideProblem != null || !at.isBefore(_outsideAt!.add(net.outsideEvery));
+        if (due) await _tryFromOutside(current);
+        _alive();
+        problem = _outsideProblem;
+      }
       status = problem ?? _fine;
     } on HostingFailure catch (f) {
       if (!_stopped) status = f.message;
@@ -768,6 +843,24 @@ class NetworkHosting {
         onChange?.call();
       }
     }
+  }
+
+  /// IPv4: asks runmyai.org to try the link from outside. An answer about another address than the link's, or one that
+  /// cannot tell, changes nothing. (Over IPv6 the site cannot be asked from the link's address.)
+  Future<void> _tryFromOutside(InternetAddress current) async {
+    if (_ipv6) return;
+    final seen = await net.outside(port);
+    if (_stopped) return;
+    if (seen == null || seen.reachable == null || seen.address.address != current.address) return;
+    _outsideAt = net.clock();
+    _outsideProblem = seen.reachable! ? null : notReachable(port, seen.reason, manual: _manual);
+  }
+
+  Future<void> _firstTry() async {
+    await _tryFromOutside(_address!);
+    if (_stopped || _outsideProblem == null || !statusFine) return;
+    status = _outsideProblem;
+    onChange?.call();
   }
 
   /// Internet: what keeps the link from working on this PC's own side now, or null: no network at all, a VPN carrying
@@ -1072,7 +1165,8 @@ class NetworkHosting {
         );
         _door!
           ..loading = _loading
-          ..thinking = _thinking;
+          ..thinking = _thinking
+          ..notFetchable = [?_address];
         break;
       } on SocketException catch (e) {
         if (_same || tries >= 3 || !_inUse(e)) throw _listenFailure(e, _inside);
