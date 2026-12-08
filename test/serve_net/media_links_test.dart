@@ -30,13 +30,18 @@ void main() {
     expect(ok('64:ff9b::c0a8:101'), isFalse, reason: '192.168.1.1');
     expect(ok('2002:c0a8:101::1'), isFalse, reason: '6to4');
     expect(ok('2001:0:4136:e378:8000:63bf:3fff:fdd2'), isFalse, reason: 'Teredo');
+    // Addresses named as never to fetch from (the home's own outside address), also through the translator.
+    final home = [ip('198.51.100.7')];
+    expect(isFetchable(ip('198.51.100.7'), own, home), isFalse);
+    expect(isFetchable(ip('64:ff9b::c633:6407'), own, home), isFalse, reason: '198.51.100.7');
+    expect(isFetchable(ip('198.51.100.8'), own, home), isTrue);
   });
 
   group('links in a request', () {
     final png = Uint8List.fromList([137, 80, 78, 71, 1, 2, 3]);
     final b64 = base64.encode(png);
     final asked = <String>[];
-    Future<Media> fake(Uri link) async {
+    Future<Media> fake(Uri link, {bool Function(int bytes)? hold}) async {
       asked.add('$link');
       if (link.host == 'private.example') {
         throw const MediaProblem('This host fetches files from the public internet only.');
@@ -47,8 +52,10 @@ void main() {
     setUp(asked.clear);
 
     Future<(Object?, String?)> inlined(Object request, {bool Function(int)? hold}) async {
-      final r = await inlineMediaLinks(utf8.encode(jsonEncode(request)), fetch: fake, hold: hold);
-      return (jsonDecode(utf8.decode(r.body)), r.refusal?.message);
+      final json = jsonDecode(jsonEncode(request));
+      final r = await inlineMediaLinks(json, fetch: fake, hold: hold);
+      if (r.refusal != null) expect(r.changed, isFalse);
+      return (json, r.refusal?.message);
     }
 
     Map<String, Object?> chat(List<Object?> content) => {
@@ -127,7 +134,7 @@ void main() {
       expect(asked, isNot(contains(contains('not-fetched'))));
     });
 
-    test('a request without links, with the file itself, or that is not JSON stays byte for byte', () async {
+    test('a request without links, or with the file itself, stays as it is', () async {
       for (final text in [
         jsonEncode(
           chat([
@@ -146,12 +153,12 @@ void main() {
           ]),
         ),
         '{"messages":[{"role":"user","content":"hi http://example.com"}],  "source": {"type":"base64","data":"x"}}',
-        'not json',
       ]) {
-        final body = utf8.encode(text);
-        final r = await inlineMediaLinks(body, fetch: fake);
-        expect(identical(r.body, body), isTrue, reason: text);
+        final json = jsonDecode(text);
+        final r = await inlineMediaLinks(json, fetch: fake);
+        expect(r.changed, isFalse, reason: text);
         expect(r.refusal, isNull);
+        expect(jsonEncode(json), jsonEncode(jsonDecode(text)), reason: text);
       }
       expect(asked, isEmpty);
     });
@@ -182,7 +189,7 @@ void main() {
       expect(asked, isEmpty);
       // Too much held in memory already: said as busy, to try again.
       final r = await inlineMediaLinks(
-        utf8.encode(
+        jsonDecode(
           jsonEncode(
             chat([
               {
@@ -198,7 +205,105 @@ void main() {
       expect(r.refusal!.status, 503);
     });
 
-    test('a large request (read on another thread) gets its link fetched all the same', () async {
+    test('only the parts the engine loads a file for are fetched: not a tool call\'s input, not a document, not a '
+        'link next to the file itself', () async {
+      final request = {
+        'messages': [
+          {
+            'role': 'assistant',
+            'content': [
+              {
+                'type': 'tool_use',
+                'id': 't',
+                'name': 'look',
+                'input': {
+                  'type': 'image_url',
+                  'image_url': {'url': 'http://example.com/tool.png'},
+                },
+              },
+            ],
+          },
+          {
+            'role': 'user',
+            'content': [
+              {
+                'type': 'document',
+                'source': {'type': 'url', 'url': 'http://example.com/doc.pdf'},
+              },
+              {
+                'type': 'image',
+                'source': {'type': 'base64', 'media_type': 'image/png', 'data': b64, 'url': 'http://example.com/x.png'},
+              },
+              {
+                'type': 'input_audio',
+                'input_audio': {'data': b64, 'url': 'http://example.com/a.wav'},
+              },
+              {
+                'type': 'text',
+                'text': 'x',
+                'image_url': {'url': 'http://example.com/t.png'},
+              },
+            ],
+          },
+        ],
+        'metadata': {
+          'image_url': 'http://example.com/m.png',
+          'source': {'url': 'http://example.com/s.png'},
+        },
+      };
+      final (out, refusal) = await inlined(request);
+      expect(refusal, isNull);
+      expect(asked, isEmpty);
+      expect(out, request);
+      // An image a tool gave back is loaded by the engine: fetched.
+      final (withResult, _) = await inlined(
+        chat([
+          {
+            'type': 'tool_result',
+            'tool_use_id': 't',
+            'content': [
+              {
+                'type': 'image',
+                'source': {'type': 'url', 'url': 'http://example.com/r.png'},
+              },
+            ],
+          },
+        ]),
+      );
+      expect(asked, ['http://example.com/r.png']);
+      expect('$withResult', contains(b64));
+    });
+
+    test('a fetched file counts as it arrives: when it is too much the download stops there', () async {
+      var pieces = 0;
+      Future<Media> trickle(Uri link, {bool Function(int bytes)? hold}) async {
+        for (var i = 0; i < 100; i++) {
+          if (!hold!(1000)) throw const MediaProblem('stopped');
+          pieces++;
+        }
+        return (bytes: Uint8List(100000), type: 'image/png');
+      }
+
+      var held = 0;
+      final r = await inlineMediaLinks(
+        jsonDecode(
+          jsonEncode(
+            chat([
+              {
+                'type': 'image_url',
+                'image_url': {'url': 'http://example.com/a.png'},
+              },
+            ]),
+          ),
+        ),
+        fetch: trickle,
+        hold: (bytes) => (held += bytes) <= 5000,
+      );
+      expect(r.refusal!.status, 503);
+      expect(pieces, 5);
+    });
+
+    test('a large request gets its link fetched all the same', () async {
       final big = 'A' * (300 << 10);
       final (out, refusal) = await inlined({
         ...chat([
@@ -282,6 +387,16 @@ void main() {
         expect(hits, ['/moved'], reason: 'the redirect was not followed inside');
       },
     );
+
+    test('more than may be held stops the download at once', () async {
+      var got = 0;
+      final clock = Stopwatch()..start();
+      await expectLater(
+        fetchPublicMedia(at('/endless'), allowed: onlySite, hold: (bytes) => (got += bytes) < 3),
+        refusedWith('Too many requests'),
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)), reason: 'the whole file takes 5 s');
+    });
 
     test('too large, too slow, not there: each says so', () async {
       await expectLater(fetchPublicMedia(at('/big'), allowed: onlySite, maxBytes: 4000), refusedWith('larger than'));

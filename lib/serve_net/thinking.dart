@@ -1,6 +1,3 @@
-import 'dart:convert';
-import 'dart:isolate';
-
 import '../data/models.dart' show ModelThinking;
 import 'gate.dart' show Refusal;
 
@@ -24,7 +21,7 @@ String? effortLevel(String asked, List<String> levels) {
   };
 }
 
-/// The request [body] with the caller's choice of thinking said the way the hosted model understands it, so every
+/// The request [json] with the caller's choice of thinking said the way the hosted model understands it, so every
 /// usual client works: OpenAI's `reasoning_effort` (chat) and `reasoning.effort` (Responses), Anthropic's
 /// `thinking: {"type": "disabled"}`, and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`).
 ///
@@ -34,22 +31,9 @@ String? effortLevel(String asked, List<String> levels) {
 ///   a model without levels. An effort name no API uses: a 400 that lists the ones there are.
 ///
 /// The result goes to the engine as `chat_template_kwargs` (read the same way on every API path), the caller's own
-/// fields taken out. Null body: unchanged (nothing about thinking in it, or not JSON).
-Future<({List<int>? body, Refusal? refusal})> fitThinking(List<int> body, ThinkingSupport model) async =>
-    body.length < _readHere ? _fit(body, model) : Isolate.run(() => _fit(body, model));
-
-const _readHere = 256 << 10;
-
-({List<int>? body, Refusal? refusal}) _fit(List<int> body, ThinkingSupport model) {
-  const unchanged = (body: null, refusal: null);
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(utf8.decode(body));
-  } on FormatException {
-    return unchanged;
-  }
-  if (decoded is! Map<String, dynamic>) return unchanged;
-  final json = decoded;
+/// fields taken out. [json] is changed in place; `changed` is false when there was nothing about thinking in it.
+({bool changed, Refusal? refusal}) fitThinking(Map<String, dynamic> json, ThinkingSupport model) {
+  const unchanged = (changed: false, refusal: null);
   final kwargs = json['chat_template_kwargs'] is Map ? Map<String, dynamic>.of(json['chat_template_kwargs']) : null;
   final reasoning = json['reasoning'] is Map ? Map<String, dynamic>.of(json['reasoning']) : null;
   final thinking = json['thinking'] is Map ? json['thinking'] as Map : null;
@@ -69,7 +53,7 @@ const _readHere = 256 << 10;
     if (level == null && !_knownEfforts.contains(effort.trim().toLowerCase())) {
       final names = ['none', ...model.levels, ..._knownEfforts.where((n) => !model.levels.contains(n))];
       return (
-        body: null,
+        changed: false,
         refusal: (
           status: 400,
           message: 'Unknown reasoning effort "$effort". Use one of: ${names.join(', ')}.',
@@ -93,5 +77,5 @@ const _readHere = 256 << 10;
   if (off && model.kind == ModelThinking.optional) out['enable_thinking'] = false;
   if (level != null) out['reasoning_effort'] = level;
   out.isEmpty ? json.remove('chat_template_kwargs') : json['chat_template_kwargs'] = out;
-  return (body: utf8.encode(jsonEncode(json)), refusal: null);
+  return (changed: true, refusal: null);
 }

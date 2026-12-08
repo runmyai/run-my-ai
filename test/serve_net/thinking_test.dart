@@ -13,8 +13,9 @@ const ThinkingSupport flint = (kind: ModelThinking.always, levels: []);
 
 void main() {
   Future<(Map<String, dynamic>?, String?)> fit(Map<String, Object?> body, ThinkingSupport model) async {
-    final r = await fitThinking(utf8.encode(jsonEncode(body)), model);
-    return (r.body == null ? null : jsonDecode(utf8.decode(r.body!)) as Map<String, dynamic>, r.refusal?.message);
+    final json = jsonDecode(jsonEncode(body)) as Map<String, dynamic>;
+    final r = fitThinking(json, model);
+    return (r.changed ? json : null, r.refusal?.message);
   }
 
   test('every API\'s way of asking reaches the model as its own level', () async {
@@ -105,9 +106,8 @@ void main() {
     );
   });
 
-  test('nothing about thinking, not JSON, or a large request: handled without fuss', () async {
-    expect((await fitThinking(utf8.encode('{"messages":[]}'), qwen)).body, isNull);
-    expect((await fitThinking(utf8.encode('not json'), qwen)).body, isNull);
+  test('nothing about thinking, or a large request: handled without fuss', () async {
+    expect((await fit({'messages': []}, qwen)).$1, isNull);
     final big = 'x' * (300 << 10);
     final (out, _) = await fit({'pad': big, 'reasoning_effort': 'high'}, qwen);
     expect(out!['chat_template_kwargs'], {'reasoning_effort': 'xhigh'});
