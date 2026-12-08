@@ -11,12 +11,23 @@ enum AdminAnswer { allowed, declined, notAsked }
 /// when needed (the system's own prompt). Linux only for now: Windows' firewall rule needs admin too and comes with
 /// the Windows round; other systems need nothing.
 class ServePorts {
-  const ServePorts({this.run = Process.run, this.linux = _isLinux});
+  const ServePorts({this.run = Process.run, this.linux = _isLinux, this.read = _readFile});
 
   final RunProgram run;
   final bool Function() linux;
 
+  /// A system file's text; null when it is not there or can't be read.
+  final String? Function(String path) read;
+
   static bool _isLinux() => Platform.isLinux;
+
+  static String? _readFile(String path) {
+    try {
+      return File(path).readAsStringSync();
+    } on FileSystemException {
+      return null;
+    }
+  }
 
   /// The setting kept so normal programs may listen on ports from 80 up (it covers IPv6 too).
   static const sysctlFile = '/etc/sysctl.d/50-run-my-ai-ports.conf';
@@ -46,12 +57,18 @@ class ServePorts {
   /// the ports are let in already. [FirewallDoors.refused]: they are blocked and opening them was declined or failed;
   /// [FirewallDoors.notAsked] too: the system ended it without asking for the password. [asking] is told the ports
   /// just before firewalld is asked to open them (that is when the system may ask for the password).
-  /// ufw is passed over: even reading its state needs admin rights.
+  /// Without firewalld running, ufw is asked the same way ([_openUfw]).
   Future<FirewallDoors> openFirewall(List<int> ports, {void Function(List<int> ports)? asking}) async {
-    const nothing = (close: null, refused: false, notAsked: false);
-    if (!linux()) return nothing;
+    if (!linux()) return _nothing;
+    final ProcessResult state;
     try {
-      if ((await run('firewall-cmd', ['--state'])).exitCode != 0) return nothing;
+      state = await run('firewall-cmd', ['--state']);
+    } on ProcessException {
+      return _openUfw(ports, asking); // no firewalld
+    }
+    if (state.exitCode != 0) return _openUfw(ports, asking);
+    const nothing = _nothing;
+    try {
       // What was opened, as the arguments that close it again.
       final opened = <List<String>>[];
       Future<void> close() async {
@@ -90,6 +107,59 @@ class ServePorts {
       return nothing; // no firewalld
     }
   }
+
+  static const FirewallDoors _nothing = (close: null, refused: false, notAsked: false);
+
+  /// ufw (Ubuntu's firewall), when it is on and drops what no rule lets in. Its rules can be read only with admin
+  /// rights, so one admin request (pkexec: the system's password prompt) looks which of [ports] it lets in already and
+  /// lets in the others, marked "Run My AI"; [FirewallDoors.close] removes only those, in a second request (Ubuntu
+  /// asks for the password at each one). A rule already there is left exactly as it is: adding it again would
+  /// change its note.
+  Future<FirewallDoors> _openUfw(List<int> ports, void Function(List<int> ports)? asking) async {
+    final on = RegExp(r'^\s*ENABLED\s*=\s*"?yes', multiLine: true).hasMatch(read('/etc/ufw/ufw.conf') ?? '');
+    final letsAllIn = RegExp(
+      r'^\s*DEFAULT_INPUT_POLICY\s*=\s*"?ACCEPT',
+      multiLine: true,
+    ).hasMatch(read('/etc/default/ufw') ?? '');
+    if (!on || letsAllIn) return _nothing;
+    asking?.call(ports);
+    final ProcessResult r;
+    try {
+      r = await run('pkexec', ['sh', '-c', _ufwOpen, 'sh', for (final port in ports) '$port']);
+    } on ProcessException {
+      return (close: null, refused: true, notAsked: true); // no pkexec
+    }
+    final added = [
+      for (final line in '${r.stdout}'.split('\n'))
+        if (RegExp(r'^added (\d+)$').firstMatch(line.trim()) case final m?) m[1]!,
+    ];
+    Future<void> close() async {
+      try {
+        await run('pkexec', ['sh', '-c', 'for p; do ufw delete allow "\$p/tcp" >/dev/null; done', 'sh', ...added]);
+      } on ProcessException {
+        // gone meanwhile: nothing to close
+      }
+    }
+
+    if (r.exitCode != 0) {
+      if (added.isNotEmpty) await close();
+      // pkexec: 126 the prompt was dismissed; 127 not allowed without asking (no password agent, or not permitted).
+      return (close: null, refused: true, notAsked: r.exitCode == 127);
+    }
+    return added.isEmpty ? _nothing : (close: close, refused: false, notAsked: false);
+  }
+
+  /// Run as root with the ports as its arguments: lets in each port no rule lets in from anywhere yet, and says
+  /// which it added.
+  static const _ufwOpen = r"""
+for p; do
+  if ufw status | grep -Eq "^$p(/tcp)?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+Anywhere([[:space:]]|$)"; then
+    continue
+  fi
+  ufw allow "$p/tcp" comment 'Run My AI' >/dev/null || exit 3
+  echo "added $p"
+done
+""";
 
   /// The firewalld zones other devices reach this PC through: the zones its network connections are in, without the
   /// ones that let everything in anyway and the ones of virtual networks on this PC (containers, virtual machines,
