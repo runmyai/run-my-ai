@@ -246,6 +246,12 @@ void main() {
       expect(pickEngineBuild(os: 'linux', arch: 'x64', gpus: [_nv(8192), _other(0)], cuda12: false).mixed, isFalse);
       // a built-in GPU alone still counts
       expect(_pick([_amd(512)]), 'rocm');
+      // the NVIDIA card without its driver (a container without NVIDIA's runtime, the open driver): Vulkan is what can
+      // use it, not the built-in chip's ROCm
+      expect(_pick([_other(0), _amd(512)]), 'vulkan');
+      expect(pickEngineBuild(os: 'linux', arch: 'x64', gpus: [_other(0), _amd(512)], cuda12: false).mixed, isFalse);
+      // a separate AMD card of 2 GiB or more still wins over an NVIDIA card without its driver
+      expect(_pick([_other(0), _amd(8176)]), 'rocm');
     });
   });
 
