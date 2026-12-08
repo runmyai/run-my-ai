@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -21,6 +22,35 @@ String? closeQuestion({required bool replying, required bool benchmarking, bool 
   return null;
 }
 
+/// Closes the app in the background: [hide] first (the user sees the app closed at once), then every clean-up step in
+/// turn, then [end]. A step that fails or hangs past [limit] is left behind, so the process always ends.
+Future<void> closeInBackground({
+  required Future<void> Function() hide,
+  required List<Future<void> Function()> steps,
+  required Future<void> Function() end,
+  Duration limit = const Duration(seconds: 60),
+}) async {
+  await hide();
+  for (final step in steps) {
+    try {
+      await step().timeout(limit);
+    } on Object {
+      // Whatever went wrong closing things down, the app still closes.
+    }
+  }
+  await end();
+}
+
+/// Tells the window's native side the app is closing, so another start of the app during the clean-up waits for this
+/// one to end and then opens afresh, instead of showing the closing window again (linux/runner, windows/runner).
+Future<void> _markClosing() async {
+  try {
+    await const MethodChannel('runmyai/instance').invokeMethod<void>('closing');
+  } on Object {
+    // No native side for it (macOS): a start during the clean-up then simply brings nothing forward.
+  }
+}
+
 /// Closing the window while a reply or a benchmark is running, or a model is hosted, asks first. The window's own close is held back
 /// (setUpWindow); this closes it once the user agrees, or at once when nothing is running. The engine closes with
 /// the app either way.
@@ -34,7 +64,7 @@ class CloseGuard extends ConsumerStatefulWidget {
 }
 
 class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
-  var _asking = false;
+  var _closing = false;
 
   @override
   void initState() {
@@ -52,45 +82,55 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
   void onWindowClose() => unawaited(_close());
 
   Future<void> _close() async {
-    if (_asking) return;
+    if (_closing) return;
+    _closing = true;
     final question = closeQuestion(
       replying: ref.read(chatsProvider).replyingId != null,
       benchmarking: ref.read(benchmarkProvider).running,
       hosting: ref.exists(serveProvider) && ref.read(serveProvider).hosted != null,
     );
     if (question != null) {
-      _asking = true;
       final close = await showDialog<bool>(
         context: context,
         builder: (_) => _CloseBox(question: question),
       );
-      _asking = false;
-      if (close != true || !mounted) return;
-    }
-    // The reply so far is kept, and every save is done before the window goes.
-    if (ref.read(chatsProvider).replyingId != null) ref.read(chatsProvider.notifier).stop();
-    await ref.read(chatStoreProvider).flush();
-    // a download writes what it has and records how far each part got, so Resume fetches nothing twice
-    if (ref.exists(libraryProvider)) {
-      await ref.read(libraryProvider.notifier).pauseAll().timeout(const Duration(seconds: 3), onTimeout: () {});
-    }
-    // Hosting ends properly: the router's doors and the firewall's are closed again (they would stay open otherwise).
-    if (ref.exists(serveProvider)) {
-      try {
-        await ref.read(serveProvider.notifier).stop().timeout(const Duration(seconds: 3), onTimeout: () {});
-      } on Object {
-        // Whatever went wrong closing things down, the window still closes.
+      if (close != true || !mounted) {
+        _closing = false;
+        return;
       }
     }
-    if (Platform.isWindows) {
-      // On Windows destroy() only posts a quit message: the window is then torn down after the message loop has ended,
-      // while the engine goes, and Flutter crashes in that teardown (Windows Error Reporting then holds the closing window
-      // on screen for about 15 seconds). Closing it lets the window go the normal way, with the engine still running.
-      await windowManager.setPreventClose(false);
-      await windowManager.close();
-    } else {
-      await windowManager.destroy();
-    }
+    await closeInBackground(
+      hide: () async {
+        await _markClosing();
+        await windowManager.hide();
+      },
+      steps: [
+        // The reply so far is kept, and every save is done before the app ends.
+        () async {
+          if (ref.read(chatsProvider).replyingId != null) ref.read(chatsProvider.notifier).stop();
+          await ref.read(chatStoreProvider).flush();
+        },
+        // a download writes what it has and records how far each part got, so Resume fetches nothing twice
+        () async {
+          if (ref.exists(libraryProvider)) await ref.read(libraryProvider.notifier).pauseAll();
+        },
+        // Hosting ends properly: the router's doors and the firewall's are closed again (they would stay open otherwise).
+        () async {
+          if (ref.exists(serveProvider)) await ref.read(serveProvider.notifier).stop();
+        },
+      ],
+      end: () async {
+        if (Platform.isWindows) {
+          // On Windows destroy() only posts a quit message: the window is then torn down after the message loop has
+          // ended, while the engine goes, and Flutter crashes in that teardown (Windows Error Reporting then holds the
+          // process for about 15 seconds). Closing it lets the window go the normal way, with the engine still running.
+          await windowManager.setPreventClose(false);
+          await windowManager.close();
+        } else {
+          await windowManager.destroy();
+        }
+      },
+    );
   }
 
   @override
