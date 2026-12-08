@@ -57,7 +57,11 @@ String engineBuildLabel(String build) => switch (build) {
   required bool cuda12,
 }) {
   final big = gpus.where((g) => g.mib >= 2048).toList();
-  final counted = big.isEmpty ? gpus : big;
+  // Without a card of 2 GiB, a small built-in AMD chip (the memory set aside for it) counts only when nothing else is
+  // there: beside an NVIDIA card whose driver is missing (a container without NVIDIA's runtime, or the open driver),
+  // the NVIDIA card is the one to build for.
+  final besideBuiltIn = gpus.where((g) => !(g.brand == GpuBrand.amd && g.mib < 2048)).toList();
+  final counted = big.isNotEmpty ? big : (besideBuiltIn.isNotEmpty ? besideBuiltIn : gpus);
   final memory = <GpuBrand, int>{};
   for (final g in counted) {
     memory[g.brand] = (memory[g.brand] ?? 0) + g.mib;
