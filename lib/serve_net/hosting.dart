@@ -43,6 +43,7 @@ class ServeNet {
     this.ports = const ServePorts(),
     this.publicAddress = lookUpPublicAddress,
     this.lookUpEvery = const Duration(minutes: 30),
+    this.clock = DateTime.now,
   });
 
   final RouterDoors Function() doors;
@@ -71,6 +72,9 @@ class ServeNet {
 
   /// Manual: how often [publicAddress] is asked again while hosting (each time is a request to a server).
   final Duration lookUpEvery;
+
+  /// The time now (tests move it on, as a PC that slept for days).
+  final DateTime Function() clock;
 }
 
 /// This PC's IPv4 internet address as a server on the internet sees it, or null when it can't be had: runmyai.org
@@ -170,16 +174,32 @@ const reachable = 'Reachable from the internet';
 
 const _tips = "You can ask your internet provider for a public IP address. 'Your network' still works.";
 
+/// "port 80", or "ports 443 and 80": the outside port [door] and the certificate check's.
+String _withCheckPort(int door) => door == 80 ? 'port 80' : 'ports $door and 80';
+
+/// The two ways to get the ports to this PC when the router is not asked, the safer one first.
+String _forwardOrUpnp(int door) =>
+    "Forward ${_withCheckPort(door)} to this PC in your router's settings yourself and pick 'Manual' under "
+    "Connection, or turn on 'UPnP' in your router's settings.";
+
 /// Why a door on the router could not be opened. [door]: the outside door asked for; door 80 is the certificate
 /// check's.
 String doorMessage(DoorProblem problem, int door) => switch (problem) {
   DoorProblem.sharedAddress =>
     'Your internet provider shares one internet address among many homes, so nothing outside can reach this PC. '
         "Hosting on the internet isn't possible on this connection. $_tips",
+  DoorProblem.doubleNat =>
+    "Your router is behind another router (its own internet address is a private one), so nothing outside can reach "
+        "this PC through it. Put the first box (often your internet provider's modem) in bridge mode, or forward "
+        "${_withCheckPort(door)} on both routers yourself (the first to the second, the second to this PC) and pick "
+        "'Manual' under Connection.",
+  DoorProblem.noInternet =>
+    "Your router answered, but it isn't connected to the internet itself right now, so nothing outside can reach this "
+        "PC. Check the router's internet connection (its lights or its settings page).",
   DoorProblem.noRouterAnswer =>
-    "Your router didn't answer when the app asked it to open a port to this PC. You can turn on 'UPnP' in your "
-        "router's settings, or ask your internet provider for a public IP address. 'Your network' still works.",
-  DoorProblem.routerRefused => "Your router didn't allow it. Turn on 'UPnP' in your router's settings, then try again.",
+    "Your router didn't answer when the app asked it to open a port to this PC. ${_forwardOrUpnp(door)} 'Your "
+        "network' still works.",
+  DoorProblem.routerRefused => "Your router didn't allow it. ${_forwardOrUpnp(door)}",
   // A door forwarded by hand in the router's settings shows here too: the router says it is taken.
   DoorProblem.doorTaken when door == 80 =>
     'Port 80 on your router is already taken, and the certificate check needs it. Another device in your home holds '
@@ -193,7 +213,7 @@ String doorMessage(DoorProblem problem, int door) => switch (problem) {
   DoorProblem.noIpv6 => "This PC has no IPv6 internet address, so hosting over IPv6 isn't possible on this connection.",
   DoorProblem.ipv6Blocked =>
     "Your router doesn't let connections from the internet reach this PC over IPv6. Allow incoming IPv6 connections "
-        "(or turn on 'UPnP') in your router's settings, then try again.",
+        "to this PC on ${_withCheckPort(door)} in your router's settings yourself, or turn on 'UPnP' there.",
 };
 
 /// Why the certificate could not be had.
@@ -205,10 +225,10 @@ String certificateMessage(CertificateOutcome outcome) => switch (outcome.problem
     "Another device or program in your home answers on port 80, so the certificate check can't pass. If you forward "
         "port 80 to something in your router, the check can't use it.",
   CertificateProblem.rateLimited =>
-    "Let's Encrypt has made too many certificates for this address lately. Try again "
+    "Let's Encrypt has made too many certificates for this address lately. It allows a new one "
         '${outcome.retryAt == null ? 'later' : _when(outcome.retryAt!)}.',
   CertificateProblem.noConnection => "Let's Encrypt couldn't be reached. Check the internet connection.",
-  CertificateProblem.timedOut => "Let's Encrypt's check took too long. Try again.",
+  CertificateProblem.timedOut => "Let's Encrypt's check took too long.",
   _ => "The certificate couldn't be made. ${outcome.message}",
 };
 
@@ -278,7 +298,7 @@ String forwardedCertificateMessage(CertificateOutcome outcome, int port, List<In
     switch (outcome.problem) {
       CertificateProblem.doorClosed || CertificateProblem.doorNoAnswer =>
         "Let's Encrypt couldn't reach this PC from the internet. Check that your router forwards ports $port and 80 "
-            'to ${_thisPc(home)}, then try again.',
+            'to ${_thisPc(home)}.',
       CertificateProblem.wrongAnswer =>
         'Port 80 on your router leads to another device or program. Forward port 80 to ${_thisPc(home)} for the '
             'certificate check.',
@@ -291,7 +311,27 @@ const lookUpFailed = "This PC's internet address couldn't be looked up. Check th
 const firewallRefused =
     "This PC's firewall blocks the port, and opening it wasn't allowed. Host again and allow it when your system asks.";
 
+/// "port 8443", "ports 8443 and 80", "ports 1, 2 and 3".
+String _portWords(List<int> ports) =>
+    ports.length == 1 ? 'port ${ports.single}' : 'ports ${ports.take(ports.length - 1).join(', ')} and ${ports.last}';
+
+/// Said just before the firewall is asked to let [ports] in (the system may show its password prompt).
+String firewallAsk(List<int> ports) =>
+    "Opening ${_portWords(ports)} in this PC's firewall: your system may ask for your password…";
+
+/// The firewall blocks [ports], and the system ended the request to open them without asking for the password.
+String firewallNotAsked(List<int> ports) =>
+    "This PC's firewall blocks ${_portWords(ports)}, and your system ended the request to open "
+    "${ports.length == 1 ? 'it' : 'them'} without asking for your password (no password prompt can be shown here, or "
+    'this account may not change the firewall). Open ${_portWords(ports)} in your firewall settings yourself, then '
+    'host again.';
+
 String portInUse(int port) => 'Another program on this PC already uses port $port. Pick another port.';
+
+/// Port 80 on this PC is held by another program, and the certificate check needs it when this PC listens itself.
+const checkDoorInUse =
+    'Another program on this PC already uses port 80, which the certificate check needs when this PC listens itself. '
+    'Stop that program (often a web server) to host on the internet.';
 
 /// Linux lets only administrators listen on doors below 1024, and hosting without a router in between needs door 80
 /// (and the chosen port) on the PC itself: said before the system asks for the permission, and when it was not given.
@@ -302,6 +342,13 @@ String lowDoorsAsk({required bool ipv6, bool manual = false}) =>
 String lowDoorsMessage({required bool ipv6, bool manual = false}) =>
     "${_withoutRouter(ipv6, manual)} needs permission to use port 80 (and any port below 1024), and it wasn't given. Host "
     'again and allow it when your system asks.';
+
+/// The system ended the request for port 80 without asking for the password.
+String lowDoorsNotAsked({required bool ipv6, bool manual = false}) =>
+    '${_withoutRouter(ipv6, manual)} needs permission to use port 80 (and any port below 1024), and your system ended '
+    'the request without asking for your password (no password prompt can be shown here, or this account may not do '
+    "it). Allow it yourself in a terminal with 'sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80', then host "
+    'again.';
 
 String _withoutRouter(bool ipv6, bool manual) => manual
     ? 'Hosting with ports forwarded in your router'
@@ -315,6 +362,29 @@ String addressChanged(String link) => 'Your internet address changed. New link: 
 String addressChangedNotReady(String why) =>
     "Your internet address changed, so the link above doesn't work right now. The new one couldn't be set up yet: "
     '$why The app keeps trying by itself.';
+
+/// The certificate's end date has passed (the PC slept for days, say): a new one is being had, or could not be had
+/// yet ([why]).
+String certificateRanOut([String? why]) => why == null
+    ? "The link doesn't work right now: its certificate ran out. Getting a new one…"
+    : "The link doesn't work right now: its certificate ran out, and a new one couldn't be had yet: $why The app "
+          'keeps trying by itself.';
+
+/// Internet: why the link does not work now on this PC's side (the app checks again by itself).
+const linkOffline =
+    "The link doesn't work right now: this PC isn't connected to a network. It works again once the PC is back on "
+    'Wi-Fi or a cable; the app checks by itself every few minutes.';
+const linkVpn =
+    "The link doesn't work right now: a VPN carries this PC's internet traffic, so connections from outside can't "
+    'reach it. Turn the VPN off; the app checks again by itself every few minutes.';
+const linkNoIpv6 =
+    "The link doesn't work right now: this PC has no IPv6 internet address any more. The app checks again by itself "
+    'every few minutes.';
+
+/// Manual: the address lookup failed [times] times in a row.
+String lookUpFailing(int times) =>
+    "This PC's internet address couldn't be looked up $times times in a row, so the app can't tell whether the link "
+    'still works. Check the internet connection; the app keeps trying by itself.';
 
 /// The certificate is due for a new one and it could not be had yet (the old one still works for now).
 String renewalNotReady(String why) =>
@@ -452,7 +522,16 @@ class NetworkHosting {
   RouterDoors? _doors;
   Future<void> Function()? _letSleep;
   Timer? _timer;
+
+  /// Asks the router again sooner than [ServeNet.checkEvery] when it granted its doors for less than that.
+  Timer? _leaseTimer;
   var _stopped = false;
+
+  /// Completed by [stop]: a certificate run still waiting is given up.
+  final _stopping = Completer<void>();
+
+  /// The connection to Let's Encrypt of a certificate run under way: [stop] closes it.
+  HttpClient? _acmeHttp;
 
   /// [stop] has finished: whatever a late step of this session still closes must leave the next session's records
   /// alone.
@@ -470,6 +549,22 @@ class NetworkHosting {
   DateTime? _retryAt;
   var _retryWait = _firstRetry;
   static const _firstRetry = Duration(minutes: 10), _longestRetry = Duration(hours: 6);
+
+  /// The address the last failed try was for: a try for another one starts the waits again.
+  String? _triedFor;
+
+  /// The certificate's end date has passed and a new one is not there yet.
+  var _ranOut = false;
+
+  /// When this session last got a new certificate, by this PC's clock. A certificate that looks used up within
+  /// [_fetchGap] of that means the clock is wrong (not the certificate): no new one then, unless the address changed,
+  /// so a wrong clock does not fetch one at every check.
+  DateTime? _fetchedAt;
+  static const _fetchGap = Duration(hours: 12);
+
+  /// Manual: address lookups that failed in a row, and how many say so on the page.
+  var _lookUpFails = 0;
+  static const _lookUpFailsShown = 3;
 
   /// The ports let in through the PC's firewall for this session, and what closes them again.
   final _firewallOpen = <int>{};
@@ -529,7 +624,7 @@ class NetworkHosting {
           (address: InternetAddress.anyIPv6, port: port),
         ], privateOnly: true);
         _alive();
-        await _openFirewall([port]);
+        await _openFirewall([port], step);
         await _setNetworkLinks();
         _letSleep = await net.keepAwake(); // a sleeping PC answers nobody on the network either
         _alive();
@@ -562,6 +657,7 @@ class NetworkHosting {
       _letSleep = await net.keepAwake();
       _alive();
       _timer = Timer.periodic(net.checkEvery, (_) => check());
+      _armLease();
     } on Object catch (e) {
       await stop();
       if (e is HostingFailure) rethrow;
@@ -584,6 +680,13 @@ class NetworkHosting {
         return;
       }
       if (reach != ServeReach.internet) return;
+      // This PC's own side first: no router door or certificate helps while it has no network.
+      final down = await _networkProblem();
+      _alive();
+      if (down != null) {
+        status = down;
+        return;
+      }
       String? problem;
       if (!_direct) {
         final failed = (await _doors!.renew()).where((r) => !r.ok).firstOrNull;
@@ -594,14 +697,30 @@ class NetworkHosting {
       final now = await _currentAddress();
       _alive();
       if (now != null) _seen = now;
+      if (_manual && _lookUpFails >= _lookUpFailsShown) problem = lookUpFailing(_lookUpFails);
       final current = _seen ?? _address!;
       final moved = current.address != _address!.address;
-      if (moved && !_ipv6 && !_direct && !isPublicAddress(current)) {
-        problem = doorMessage(DoorProblem.sharedAddress, port);
-      } else if (moved || _certificate!.needsRenewal()) {
+      final at = net.clock();
+      final recent = _fetchedAt != null && at.difference(_fetchedAt!) < _fetchGap;
+      final ranOut = !recent && !at.isBefore(_certificate!.notAfter);
+      final unreachable = moved && !_ipv6 && !_direct ? outsideProblem(current) : null;
+      if (unreachable != null) {
+        problem = doorMessage(unreachable, port);
+      } else if (moved || ranOut || (!recent && _certificate!.needsRenewal(at))) {
+        // Another address than the last failed try's starts the waits again; a certificate found run out is renewed
+        // at once.
+        if (current.address != _triedFor || (ranOut && !_ranOut)) {
+          _retryAt = null;
+          _retryWait = _firstRetry;
+        }
+        _ranOut = ranOut;
         // The link and the certificate stay those of the address that works until the new ones are really there: a
         // try that fails is tried again later, and the page never calls a dead link fine.
-        if (_retryAt == null || !DateTime.now().isBefore(_retryAt!)) {
+        if (_retryAt == null || !at.isBefore(_retryAt!)) {
+          if (ranOut && !moved) {
+            status = certificateRanOut();
+            onChange?.call();
+          }
           try {
             if (moved && _ipv6) {
               // The router's IPv6 door leads to the old address: it is asked again for the new one.
@@ -621,12 +740,19 @@ class NetworkHosting {
             _pending = null;
             _retryAt = null;
             _retryWait = _firstRetry;
+            _triedFor = null;
+            _ranOut = false;
           } on HostingFailure catch (f) {
             _alive();
-            final wait = DateTime.now().add(_retryWait);
+            final wait = net.clock().add(_retryWait);
             _retryAt = f.retryAt != null && f.retryAt!.isAfter(wait) ? f.retryAt : wait;
             _retryWait = _retryWait * 2 > _longestRetry ? _longestRetry : _retryWait * 2;
-            _pending = moved ? addressChangedNotReady(f.message) : renewalNotReady(f.message);
+            _triedFor = current.address;
+            _pending = moved
+                ? addressChangedNotReady(f.message)
+                : ranOut
+                ? certificateRanOut(f.message)
+                : renewalNotReady(f.message);
           }
         }
         problem = _pending ?? problem;
@@ -637,14 +763,38 @@ class NetworkHosting {
     } on Object catch (e) {
       if (!_stopped) status = 'Checking the connection failed ($e).';
     } finally {
-      if (!_stopped) onChange?.call();
+      if (!_stopped) {
+        _armLease();
+        onChange?.call();
+      }
     }
+  }
+
+  /// Internet: what keeps the link from working on this PC's own side now, or null: no network at all, a VPN carrying
+  /// the traffic, or (IPv6) no IPv6 internet address any more.
+  Future<String?> _networkProblem() async {
+    if ((await net.localAddresses()).isEmpty) return await net.vpnOnly() ? linkVpn : linkOffline;
+    final network = await net.readNetwork();
+    if (network.vpn) return linkVpn;
+    if (_ipv6 && network.addresses6.isEmpty) return linkNoIpv6;
+    return null;
+  }
+
+  /// A router that granted its doors for less than the regular check is asked again at half of what it granted.
+  void _armLease() {
+    _leaseTimer?.cancel();
+    final lease = _doors?.shortestLease;
+    if (_stopped || lease == null || lease ~/ 2 >= net.checkEvery) return;
+    _leaseTimer = Timer(lease ~/ 2, () => check());
   }
 
   /// Closes every door, stops listening and lets the PC sleep again.
   Future<void> stop() async {
     _stopped = true;
     _timer?.cancel();
+    _leaseTimer?.cancel();
+    if (!_stopping.isCompleted) _stopping.complete();
+    _acmeHttp?.close(force: true);
     _doors?.refuseMore();
     // A check that is running sees the stop at its next step; it is waited for (not for long), so nothing it had
     // started lands after the close.
@@ -683,18 +833,24 @@ class NetworkHosting {
     // The router and the firewall together: a slow router must not keep the firewall's ports open (the app may be
     // closing, with little time left).
     await Future.wait([step(() => _doors?.close()), for (final close in firewall) step(close)]);
-    if (_doors != null && !_done) await step(() async => saveDoors(const []));
+    // A door the router did not confirm closing stays in the records, so the next start closes it.
+    if (_doors case final doors? when !_done) await step(() async => saveDoors(doors.saved));
   }
 
   /// Lets [ports] in through the PC's own firewall for this session, when it would block them: asked in one go, so
-  /// the system asks for the admin password once. Declined: hosting cannot be reached, and says so.
-  Future<void> _openFirewall(List<int> ports) async {
+  /// the system asks for the admin password once ([step] says so first). Declined: hosting cannot be reached, and
+  /// says so.
+  Future<void> _openFirewall(List<int> ports, [void Function(String)? step]) async {
     final wanted = [
       for (final port in ports)
         if (!_firewallOpen.contains(port)) port,
     ];
     if (wanted.isEmpty) return;
-    final doors = await net.ports.openFirewall(wanted);
+    final doors = await net.ports.openFirewall(
+      wanted,
+      asking: step == null ? null : (blocked) => step(firewallAsk(blocked)),
+    );
+    if (doors.notAsked) throw HostingFailure(firewallNotAsked(wanted));
     if (doors.refused) throw const HostingFailure(firewallRefused);
     _firewallOpen.addAll(wanted);
     if (doors.close != null) _firewallClose.add(doors.close!);
@@ -790,7 +946,7 @@ class NetworkHosting {
     // Everything the session needs from the PC's firewall, asked once: the front door and the check's door (the
     // check comes again every few days for a renewed certificate, with nobody there to answer a password prompt).
     _checkPort = _same ? net.checkDoor : await _freePort();
-    await _openFirewall([_inside, _checkPort]);
+    await _openFirewall([_inside, _checkPort], step);
     _alive();
     _certificate = await _certificateFor(step);
     await _startHttps();
@@ -803,7 +959,11 @@ class NetworkHosting {
       // is tried again at the next check. Null: as before.
       if (_sinceLookUp.elapsed < net.lookUpEvery) return null;
       final now = await _lookUp();
-      if (now == null || !isPublicAddress(now)) return null;
+      if (now == null || !isPublicAddress(now)) {
+        _lookUpFails++;
+        return null;
+      }
+      _lookUpFails = 0;
       _sinceLookUp.reset();
       return now;
     }
@@ -818,7 +978,7 @@ class NetworkHosting {
   /// A saved certificate for the address that is not half used up, else a new one from Let's Encrypt.
   Future<SavedCertificate> _certificateFor(void Function(String) step) async {
     final saved = SavedCertificate.load(certificateFolder);
-    if (saved != null && saved.addresses.join() == _address!.address && !saved.needsRenewal()) {
+    if (saved != null && saved.addresses.join() == _address!.address && !saved.needsRenewal(net.clock())) {
       try {
         saved.securityContext();
         status = _fine = 'Ready. Last checked from the internet ${_when(saved.checked)}.';
@@ -840,14 +1000,14 @@ class NetworkHosting {
       listener = await ChallengeListener.start(_checkPort, ipv6: _ipv6);
     } on SocketException catch (e) {
       // Behind a router the check's port on this PC is any free one: taken meanwhile, another is used.
-      if (_same || !_inUse(e)) throw _listenFailure(e, _checkPort);
+      if (_same || !_inUse(e)) throw _listenFailure(e, _checkPort, checkDoor: _same);
       _checkPort = await _freePort();
       await _openFirewall([_checkPort]);
       listener = await ChallengeListener.start(_checkPort, ipv6: _ipv6);
     }
     _listener = listener;
     var opened80 = false;
-    final client = _acmeClient();
+    final client = _acmeHttp = _acmeClient() ?? (HttpClient()..connectionTimeout = const Duration(seconds: 20));
     try {
       _alive();
       if (!_direct) {
@@ -857,22 +1017,28 @@ class NetworkHosting {
         opened80 = true;
         _saveDoors();
       }
-      final outcome = await net.fetch(
-        folder: certificateFolder,
-        addresses: [address.address],
-        present: (token, answer) async => listener.setChallenge(token, answer),
-        cleanup: (token) async => listener.clearChallenge(token),
-        directoryUrl: Platform.environment['RUNMYAI_ACME_DIRECTORY'] ?? letsEncryptProduction,
-        httpClient: client,
-      );
+      // Stop gives the run up at once (and closes its connection, which ends it).
+      final outcome = await Future.any([
+        net.fetch(
+          folder: certificateFolder,
+          addresses: [address.address],
+          present: (token, answer) async => listener.setChallenge(token, answer),
+          cleanup: (token) async => listener.clearChallenge(token),
+          directoryUrl: Platform.environment['RUNMYAI_ACME_DIRECTORY'] ?? letsEncryptProduction,
+          httpClient: client,
+        ),
+        _stopping.future.then<CertificateOutcome>((_) => throw const HostingFailure('Hosting was stopped.')),
+      ]);
       _alive();
+      if (outcome.certificate != null) _fetchedAt = net.clock();
       return outcome.certificate ??
           (throw HostingFailure(
             _manual ? forwardedCertificateMessage(outcome, port, _home) : certificateMessage(outcome),
             retryAt: outcome.retryAt,
           ));
     } finally {
-      client?.close(force: true);
+      client.close(force: true);
+      if (identical(_acmeHttp, client)) _acmeHttp = null;
       if (identical(_listener, listener)) _listener = null;
       await listener.stop();
       if (opened80 && !_stopped) {
@@ -983,24 +1149,32 @@ class NetworkHosting {
         try {
           await (await ServerSocket.bind(any, port, v6Only: ipv6)).close();
         } on SocketException catch (e) {
-          if (!_denied(e)) throw _listenFailure(e, port, ipv6: ipv6);
+          if (!_denied(e)) throw _listenFailure(e, port, ipv6: ipv6, checkDoor: port == net.checkDoor);
           denied = true;
         }
       }
       if (!denied) return;
       if (asked) throw HostingFailure(lowDoorsMessage(ipv6: ipv6, manual: _manual));
       step(lowDoorsAsk(ipv6: ipv6, manual: _manual));
-      if (!await net.ports.allowLowPorts()) throw HostingFailure(lowDoorsMessage(ipv6: ipv6, manual: _manual));
+      switch (await net.ports.allowLowPorts()) {
+        case AdminAnswer.allowed:
+          break;
+        case AdminAnswer.notAsked:
+          throw HostingFailure(lowDoorsNotAsked(ipv6: ipv6, manual: _manual));
+        case AdminAnswer.declined:
+          throw HostingFailure(lowDoorsMessage(ipv6: ipv6, manual: _manual));
+      }
       _alive();
     }
   }
 
-  HostingFailure _listenFailure(SocketException e, int port, {bool? ipv6}) {
+  /// [checkDoor]: [port] is the certificate check's door on this PC (port 80), which the user cannot change.
+  HostingFailure _listenFailure(SocketException e, int port, {bool? ipv6, bool checkDoor = false}) {
     if (_denied(e) && reach != ServeReach.internet) {
       return HostingFailure('Only administrators can use port $port on this PC. Pick a port of 1024 or higher.');
     }
     if (_denied(e)) return HostingFailure(lowDoorsMessage(ipv6: ipv6 ?? _ipv6, manual: _manual));
-    if (_inUse(e)) return HostingFailure(portInUse(port));
+    if (_inUse(e)) return HostingFailure(checkDoor ? checkDoorInUse : portInUse(port));
     return HostingFailure('Port $port could not be opened on this PC (${e.osError?.message ?? e.message}).');
   }
 

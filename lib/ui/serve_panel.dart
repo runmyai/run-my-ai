@@ -164,6 +164,7 @@ class _SetupState extends ConsumerState<_Setup> {
   Widget build(BuildContext context) {
     final c = context.colors;
     final error = ref.watch(serveProvider.select((s) => s.error));
+    final notice = ref.watch(serveProvider.select((s) => s.notice));
     final reach = ref.watch(serveProvider.select((s) => s.reach));
     final connection = ref.watch(serveProvider.select((s) => s.connection));
     // The box follows the port of the choice (and a free outside door found for Internet).
@@ -239,6 +240,14 @@ class _SetupState extends ConsumerState<_Setup> {
           style: _bodyStyle(c),
         ),
         const SizedBox(height: 24),
+        if (notice != null) ...[
+          SelectableText(
+            notice,
+            key: const Key('serve-notice'),
+            style: TextStyle(fontSize: 14, height: 1.5, color: c.danger),
+          ),
+          const SizedBox(height: 16),
+        ],
         if (error != null) ...[
           SelectableText(
             error,
@@ -336,7 +345,16 @@ class _SetupState extends ConsumerState<_Setup> {
                 onChanged: (text) {
                   final n = int.tryParse(text.trim());
                   final serve = ref.read(serveProvider.notifier);
-                  if (reach == ServeReach.internet) serve.internetPortEdited();
+                  if (reach == ServeReach.internet && text.trim().isEmpty) {
+                    // Emptied: the port is found by itself again, and shown once found.
+                    serve.internetPortAuto().then((_) {
+                      if (mounted && _port.text.trim().isEmpty) {
+                        setState(() => _port.text = '${ref.read(serveProvider).internetPort}');
+                      }
+                    });
+                  } else if (reach == ServeReach.internet) {
+                    serve.internetPortEdited();
+                  }
                   if (validPort(n)) reach == ServeReach.internet ? serve.setInternetPort(n!) : serve.setPort(n!);
                   setState(() {});
                 },
@@ -999,12 +1017,19 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                 row('Requests per hour', limit('per-hour', _perHour, (k, v) => k.copyWith(perHour: () => v))),
                 row('Tokens per day', limit('tokens', _tokens, (k, v) => k.copyWith(tokensPerDay: () => v))),
                 row('Waiting at once', limit('waiting', _waiting, (k, v) => k.copyWith(waiting: () => v))),
-                row('Longest reply (tokens)', limit('longest', _longest, (k, v) => k.copyWith(longestReply: () => v))),
+                row(
+                  'Max output tokens',
+                  Tooltip(
+                    message: 'Per reply, and the model\'s thinking counts too.',
+                    child: limit('longest', _longest, (k, v) => k.copyWith(longestReply: () => v)),
+                  ),
+                ),
                 Padding(
                   padding: const EdgeInsets.only(left: 170, bottom: 4),
                   child: Text(
                     'Empty means no limit. Tokens per day counts prompt and reply tokens. A request over a limit is '
-                    'turned away with a note saying when to try again.',
+                    'turned away with a note saying when to try again. Max output tokens is per reply and counts the '
+                    "model's thinking too: a request that asks for more, or for no limit, gets this many.",
                     style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
                   ),
                 ),

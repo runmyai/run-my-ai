@@ -282,8 +282,24 @@ class Storage {
 
   void writePowerLimits(Map<String, double> limits) => _writeJson(File(_path('power_limits.json')), limits);
 
-  /// What Serve was last set to (port, keys, who can connect...), as written by [writeServeSetup]; null: never set.
-  Map<String, Object?>? readServeSetup() => _readJson(File(_path('serve.json')));
+  /// [readServeSetup] found serve.json damaged: it was kept as serve.json.bad, and the setup starts afresh.
+  var serveSetupReset = false;
+
+  /// What Serve was last set to (port, keys, who can connect...), as written by [writeServeSetup]; null: never set, or
+  /// the file could not be read (then it is kept as serve.json.bad and [serveSetupReset] is set).
+  Map<String, Object?>? readServeSetup() {
+    final f = File(_path('serve.json'));
+    final json = _readJson(f);
+    if (json == null && f.existsSync()) {
+      serveSetupReset = true;
+      try {
+        f.renameSync('${f.path}.bad');
+      } on FileSystemException {
+        // it stays; the fresh setup is written over it
+      }
+    }
+    return json;
+  }
 
   /// The file holds the API keys: only this user may read it.
   void writeServeSetup(Map<String, Object?> setup) => _writeJson(File(_path('serve.json')), setup, private: true);
@@ -313,11 +329,15 @@ class Storage {
 
   void writeQueues(Map<String, List<Object>> queues) => _writeJson(File(_path('queues.json')), queues);
 
+  /// A JSON object file; null when there is none or it does not read (not JSON, not an object, not UTF-8, no access).
   Map<String, Object?>? _readJson(File f) {
     if (!f.existsSync()) return null;
     try {
-      return (jsonDecode(f.readAsStringSync()) as Map).cast<String, Object?>();
-    } on FormatException {
+      return switch (jsonDecode(f.readAsStringSync())) {
+        final Map<String, Object?> json => json,
+        _ => null,
+      };
+    } on Object {
       return null;
     }
   }

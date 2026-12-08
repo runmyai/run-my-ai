@@ -23,6 +23,15 @@ class FakeDoors implements RouterDoors {
   List<Object?>? closedSaved;
   int free = 443;
 
+  /// The port the last free-port search started from.
+  int? searchedFrom;
+
+  /// The time the router granted the doors for (PCP / NAT-PMP); null: none such held.
+  Duration? lease;
+
+  /// The router does not answer when the doors are closed: they stay held.
+  var closeFails = false;
+
   @override
   Future<DoorResult> open({required int outsidePort, required int insidePort, required bool ipv6}) async {
     log.add('open $outsidePort${ipv6 ? ' v6' : ''}');
@@ -55,8 +64,11 @@ class FakeDoors implements RouterDoors {
   @override
   Future<void> close() async {
     log.add('close');
-    held.clear();
+    if (!closeFails) held.clear();
   }
+
+  @override
+  Duration? get shortestLease => held.isEmpty ? null : lease;
 
   @override
   Future<void> closeOne({required int outsidePort, required bool ipv6}) async {
@@ -77,7 +89,10 @@ class FakeDoors implements RouterDoors {
   Future<InternetAddress?> outsideAddress() async => outside;
 
   @override
-  Future<int> freeOutsidePort({int preferred = 443}) async => free;
+  Future<int> freeOutsidePort({int preferred = 443}) async {
+    searchedFrom = preferred;
+    return free;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -109,6 +124,9 @@ class FakeAcme {
   CertificateOutcome? failWith;
   Completer<void>? hold;
 
+  /// The connection to Let's Encrypt hosting gave the last run.
+  HttpClient? client;
+
   /// When the next certificate starts (an old one: it needs renewing at once).
   DateTime? issuedAt;
 
@@ -124,6 +142,7 @@ class FakeAcme {
     HttpClient? httpClient,
   }) async {
     asked.add(addresses);
+    client = httpClient;
     expect(directoryUrl, letsEncryptProduction);
     if (hold case final Completer<void> h) await h.future;
     final door80 = doors.held[(80, false)] ?? doors.held[(80, true)] ?? direct;
@@ -179,6 +198,9 @@ class FakeNet {
   var home = <InternetAddress>[InternetAddress('192.168.1.20')];
   var vpn = false;
 
+  /// This PC has an IPv6 internet address.
+  var has6 = true;
+
   /// Your network: the PC's only connections are VPNs.
   var vpnOnly = false;
 
@@ -186,6 +208,9 @@ class FakeNet {
   InternetAddress? public = InternetAddress('198.51.100.7');
   var lookups = 0;
   var lookUpEvery = const Duration(minutes: 30);
+
+  /// How far this PC's clock is ahead of the real time (a PC that slept for days, or a wrong clock).
+  var ahead = Duration.zero;
 
   ServeNet get net => ServeNet(
     doors: () => doors,
@@ -198,7 +223,7 @@ class FakeNet {
       return () async => awake--;
     },
     readNetwork: () async =>
-        (gateway: null, gateway6: null, address: doors.outside, addresses6: [doors.address6], vpn: vpn),
+        (gateway: null, gateway6: null, address: doors.outside, addresses6: [if (has6) doors.address6], vpn: vpn),
     localAddresses: () async => home,
     vpnOnly: () async => vpnOnly,
     checkEvery: const Duration(hours: 1),
@@ -209,5 +234,6 @@ class FakeNet {
       return public;
     },
     lookUpEvery: lookUpEvery,
+    clock: () => DateTime.now().add(ahead),
   );
 }
