@@ -2,11 +2,19 @@
 
 #include <flutter_linux/flutter_linux.h>
 
+#include <cstring>
+
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWindow* window;
+  FlMethodChannel* instance_channel;
+  // Set by the app once its window is closed and it is cleaning up before it ends.
+  gboolean closing;
+  // Another start came while closing: the app starts again once this one has ended.
+  gboolean restart;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -16,11 +24,64 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
+// Gives up the app's name on the session bus and waits for the bus to confirm: a new start from now on becomes the
+// running app instead of handing itself to this one.
+static void release_name(GApplication* application) {
+  GDBusConnection* bus = g_application_get_dbus_connection(application);
+  if (bus == nullptr) return;
+  GVariant* result = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "ReleaseName",
+      g_variant_new("(s)", g_application_get_application_id(application)),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr);
+  if (result != nullptr) g_variant_unref(result);
+}
+
+// "closing" from the app: its window is hidden and it is cleaning up before it ends. "release": the app is about to
+// start a new copy of itself (after an update, or a folder move) and end, so the new copy must not hand itself to this
+// one.
+static void instance_method_cb(FlMethodChannel* channel, FlMethodCall* call,
+                               gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* name = fl_method_call_get_name(call);
+  if (strcmp(name, "closing") == 0) {
+    self->closing = TRUE;
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(name, "release") == 0) {
+    self->closing = TRUE;
+    release_name(G_APPLICATION(self));
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else {
+    fl_method_call_respond_not_implemented(call, nullptr);
+  }
+}
+
+// The window is going, so the app is ending. The channel goes first, while the engine it talks through still runs.
+static void window_destroy_cb(MyApplication* self) {
+  self->window = nullptr;
+  self->closing = TRUE;
+  g_clear_object(&self->instance_channel);
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  // A second start of the app (same data folder) activates this one instead of opening another window.
+  if (self->closing) {
+    g_debug("started again while closing: starts afresh once closed");
+    self->restart = TRUE;
+    return;
+  }
+  if (self->window != nullptr) {
+    g_debug("activated by another start of the app");
+    gtk_window_present(self->window);
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  self->window = window;
+  g_signal_connect_swapped(window, "destroy", G_CALLBACK(window_destroy_cb),
+                           self);
 
   // No system title bar: the app draws its own top row (lib/ui/title_bar.dart). An empty title bar that
   // is never shown keeps GTK drawing the window's shadow and resize edges, on every desktop.
@@ -65,6 +126,13 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->instance_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "runmyai/instance", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->instance_channel, instance_method_cb, self, nullptr);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -100,9 +168,10 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  MyApplication* self = MY_APPLICATION(application);
+  // Started again while closing: give up the app's name now, so the new start (main.cc) becomes the running app
+  // instead of handing itself to this ending one.
+  if (self->restart) release_name(application);
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
@@ -111,6 +180,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->instance_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 
@@ -125,6 +195,10 @@ static void my_application_class_init(MyApplicationClass* klass) {
 
 static void my_application_init(MyApplication* self) {}
 
+gboolean my_application_restart_requested(MyApplication* self) {
+  return self->restart;
+}
+
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems
   // like GTK and desktop environments map this running application to its
@@ -132,7 +206,21 @@ MyApplication* my_application_new() {
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
 
+  // One running app per data folder: a second start activates the first. The default data folder keeps the plain id
+  // (the data folder's own path is made from it); a data folder set by RUNMYAI_DATA_DIR gets an id of its own, so a
+  // copy of the app with its own data runs beside the usual one.
+  const gchar* data_dir = g_getenv("RUNMYAI_DATA_DIR");
+  g_autofree gchar* id = nullptr;
+  if (data_dir != nullptr) {
+    g_autofree gchar* path = g_canonicalize_filename(data_dir, nullptr);
+    g_autofree gchar* sum =
+        g_compute_checksum_for_string(G_CHECKSUM_SHA256, path, -1);
+    id = g_strdup_printf("%s.d%.16s", APPLICATION_ID, sum);
+  } else {
+    id = g_strdup(APPLICATION_ID);
+  }
+
   return MY_APPLICATION(g_object_new(my_application_get_type(),
-                                     "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     "application-id", id, "flags",
+                                     static_cast<GApplicationFlags>(0), nullptr));
 }
