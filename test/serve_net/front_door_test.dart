@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +62,20 @@ class FakeEngine {
             res.headers.contentType = ContentType.json;
             res.write(jsonReply);
           }
+          return res.close();
+        case 'big':
+          // A reply larger than the connection holds: written at once, taken only as fast as the door reads.
+          res.headers.contentType = ContentType('application', 'octet-stream');
+          res.add(Uint8List(int.parse(req.uri.queryParameters['mb']!) << 20));
+          return res.close();
+        case 'die':
+          // The engine ends before it answers anything.
+          (await res.detachSocket(writeHeaders: false)).destroy();
+          return;
+        case 'fail':
+          res.statusCode = 400;
+          res.headers.contentType = ContentType.json;
+          res.write('{"error":{"code":400,"message":"bad request here","type":"invalid_request_error"}}');
           return res.close();
         case 'silent':
           // Takes the connection over (as a real server notices a closed connection), sends one piece if asked, then
@@ -169,10 +184,24 @@ void main() {
     expect(res.statusCode, 401);
   });
 
-  test('x-api-key alone is accepted', () async {
-    final (status, _, _) = await call(port(), bearer: null, headers: {'x-api-key': userKey});
-    expect(status, 200);
-  });
+  test(
+    'x-api-key or api-key alone is accepted, and never reaches the engine; sent twice it counts as no key',
+    () async {
+      for (final name in ['x-api-key', 'api-key']) {
+        final (status, _, _) = await call(port(), bearer: null, headers: {name: userKey});
+        expect(status, 200, reason: name);
+        expect(engine.headers.last.value(name), isNull, reason: name);
+      }
+      final c = HttpClient();
+      final req = await c.getUrl(Uri.parse('http://127.0.0.1:${port()}/v1/models'));
+      req.headers.add('api-key', userKey);
+      req.headers.add('api-key', userKey);
+      final res = await req.close();
+      await res.drain<void>();
+      c.close(force: true);
+      expect(res.statusCode, 401);
+    },
+  );
 
   test('a wrong or missing key gets 401, then 429 while it waits, then is checked again; the right key always '
       'passes', () async {
@@ -250,6 +279,7 @@ void main() {
     // Without the browser naming its headers, the key's header is still named (never a bare *).
     final (_, _, plain) = await call(port(), method: 'OPTIONS', bearer: null, headers: {'origin': 'https://a.example'});
     expect(plain.value('access-control-allow-headers'), contains('Authorization'));
+    expect(plain.value('access-control-allow-headers'), contains(', api-key'));
     expect(plain.value('access-control-allow-private-network'), isNull);
     expect(engine.seen, isEmpty, reason: 'nothing without a key reaches the engine');
     // The door's own refusals can be read by the page too.
@@ -312,7 +342,7 @@ void main() {
       '/v1/chat/completions/control',
       '/v1/slots',
       '/v1/models/x',
-      '/v1/models/',
+      '/v1/models//',
     ]) {
       for (final method in ['GET', 'POST', 'DELETE']) {
         final (status, body, _) = await call(port(), path: path, method: method);
@@ -375,7 +405,7 @@ void main() {
       engineKey: engineKey,
       gate: gate,
       listen: [(address: loopback, port: 0)],
-      fetchMedia: (link) async => (bytes: Uint8List.fromList([1, 2, 3]), type: 'image/png'),
+      fetchMedia: (link, {hold}) async => (bytes: Uint8List.fromList([1, 2, 3]), type: 'image/png'),
     );
     addTearDown(fetching.stop);
     expect(
@@ -393,6 +423,7 @@ void main() {
     final c = HttpClient();
     final req = await c.postUrl(Uri.parse('http://127.0.0.1:${port()}/v1/completions?as=stream'));
     req.headers.set('authorization', 'Bearer $userKey');
+    req.write('{}');
     final res = await req.close();
     expect(res.headers.contentType?.mimeType, 'text/event-stream');
     final clock = Stopwatch()..start();
@@ -413,7 +444,7 @@ void main() {
       socket.write(
         'POST /v1/completions?as=silent&first=${first ? 1 : 0} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\n',
       );
-      socket.write('Content-Length: 0\r\n\r\n');
+      socket.write('Content-Length: 2\r\n\r\n{}');
       final got = StringBuffer();
       final sub = socket.listen((bytes) => got.write(utf8.decode(bytes)));
       if (first) {
@@ -583,7 +614,7 @@ void main() {
   }
 
   /// A raw request kept open: the engine holds `?as=silent` until this caller leaves.
-  Future<Socket> hold(String path, {String body = ''}) async {
+  Future<Socket> hold(String path, {String body = '{}'}) async {
     final socket = await Socket.connect(loopback, port());
     socket.write('POST $path HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\n');
     socket.write('Content-Length: ${body.length}\r\n\r\n$body');
@@ -610,7 +641,7 @@ void main() {
     expect(engine.seen.map((e) => e['uri']), ['/v1/completions?as=silent', '/v1/models'], reason: 'it waits its turn');
     first.destroy();
     expect((await third).$1, 200);
-    expect(engine.seen.map((e) => e['body']), ['', '', '{"third":1}'], reason: 'the one that left never ran');
+    expect(engine.seen.map((e) => e['body']), ['{}', '', '{"third":1}'], reason: 'the one that left never ran');
     expect(gate.callers.single.requestsToday, 3);
   });
 
@@ -740,6 +771,346 @@ void main() {
   test('a caller is its IPv4 address, or its IPv6 /64 block', () {
     expect(FrontDoor.callerOf(InternetAddress('192.168.1.7')), '192.168.1.7');
     expect(FrontDoor.callerOf(InternetAddress('2001:db8:1:2:aaaa:bbbb:cccc:dddd')), '2001:db8:1:2::/64');
+  });
+
+  /// Everything the door sends on [socket] until it closes the connection (a write the door no longer took aside).
+  Future<String> answerOn(Socket socket, {Duration wait = const Duration(seconds: 5)}) async {
+    final got = <int>[];
+    final done = Completer<void>();
+    socket.listen(
+      got.addAll,
+      onDone: () => done.isCompleted ? null : done.complete(),
+      onError: (_) => done.isCompleted ? null : done.complete(),
+    );
+    await done.future.timeout(wait);
+    return latin1.decode(got);
+  }
+
+  test("the API's pages are found also without /v1, with it twice, or with one slash at the end", () async {
+    final asked = [
+      ('/chat/completions', 'POST'),
+      ('/v1/v1/chat/completions', 'POST'),
+      ('/v1/chat/completions/', 'POST'),
+      ('/models', 'GET'),
+      ('/v1/models/', 'GET'),
+      ('/embeddings/', 'POST'),
+    ];
+    for (final (path, method) in asked) {
+      expect(
+        (await call(port(), path: path, method: method, body: '{"messages":[]}')).$1,
+        200,
+        reason: path,
+      );
+    }
+    expect(engine.seen.map((s) => s['uri']), [
+      for (var i = 0; i < 3; i++) '/v1/chat/completions',
+      '/v1/models',
+      '/v1/models',
+      '/v1/embeddings',
+    ]);
+    for (final path in ['/props', '/v1/v1/v1/models', '/v1/models//', '/slots/', '/v1/v1/../props', '/v1/']) {
+      expect(
+        (await call(port(), path: path, method: 'GET')).$1,
+        404,
+        reason: path,
+      );
+    }
+    expect(engine.seen, hasLength(asked.length));
+  });
+
+  test("Anthropic's pages get errors in its form; answers that cannot succeed soon tell SDKs not to retry", () async {
+    final (s1, b1, h1) = await call(port(), path: '/v1/messages', bearer: 'nope');
+    expect(s1, 401);
+    expect(jsonDecode(b1), {
+      'type': 'error',
+      'error': {'type': 'authentication_error', 'message': 'Invalid API key'},
+    });
+    expect(h1.value('x-should-retry'), 'false');
+    // A short wait: retrying soon helps.
+    final (s2, b2, h2) = await call(port(), path: '/v1/messages/count_tokens', bearer: null);
+    expect(s2, 429);
+    expect(jsonDecode(b2)['error']['type'], 'rate_limit_error');
+    expect(h2.value('x-should-retry'), isNull);
+    // Elsewhere the OpenAI form.
+    final (s3, b3, h3) = await call(port(), path: '/v1/chat/completions', body: '[1]');
+    expect(s3, 400);
+    expect(jsonDecode(b3)['error']['type'], 'invalid_request_error');
+    expect(h3.value('x-should-retry'), 'false');
+    // Busy: SDKs may retry.
+    door.loading = true;
+    final (s4, b4, h4) = await call(port(), path: '/v1/messages', body: '{}');
+    expect(s4, 503);
+    expect(jsonDecode(b4)['error']['type'], 'overloaded_error');
+    expect(h4.value('x-should-retry'), isNull);
+    door.loading = false;
+    // A limit per hour: not soon.
+    gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey, perHour: 1)]);
+    expect((await call(port(), path: '/v1/messages', body: '{}')).$1, 200);
+    final (s5, b5, h5) = await call(port(), path: '/v1/messages', body: '{}');
+    expect(s5, 429);
+    expect(jsonDecode(b5)['error']['type'], 'rate_limit_error');
+    expect(h5.value('x-should-retry'), 'false');
+  });
+
+  test('from other devices a body is JSON: a form, plain text or an array is refused; a transcript upload passes as '
+      'a form', () async {
+    const form = '--b\r\nContent-Disposition: form-data; name="prompt"\r\n\r\nhi\r\n--b--\r\n';
+    for (final (type, body) in [
+      ('multipart/form-data; boundary=b', form),
+      ('text/plain', 'hello'),
+      ('application/json', '[1,2]'),
+      ('application/json', ''),
+    ]) {
+      final (status, answer, _) = await call(
+        port(),
+        path: '/v1/chat/completions',
+        headers: {'content-type': type},
+        body: body,
+      );
+      expect(status, 400, reason: type);
+      expect(jsonDecode(answer)['error']['message'], 'The request body must be JSON.');
+    }
+    expect(engine.seen, isEmpty);
+    final (status, _, _) = await call(
+      port(),
+      path: '/v1/audio/transcriptions',
+      headers: {'content-type': 'multipart/form-data; boundary=b'},
+      body: form,
+    );
+    expect(status, 200);
+    expect(engine.seen.last['body'], form);
+    expect(engine.headers.last.contentType?.mimeType, 'multipart/form-data');
+    // A JSON body reaches the engine said to be JSON, whatever the caller called it.
+    expect((await call(port(), path: '/v1/embeddings', headers: {'content-type': 'text/plain'})).$1, 200);
+    expect(engine.headers.last.contentType?.mimeType, 'application/json');
+  });
+
+  test('a number too large to write back is a 400 when the request had to be changed; unchanged it passes', () async {
+    const body = '{"prompt":"a","temperature":1e999}';
+    gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey, longestReply: 100)]);
+    final (status, answer, _) = await call(port(), path: '/v1/completions', body: body);
+    expect(status, 400);
+    expect(jsonDecode(answer)['error']['message'], 'The request contains a number too large to read.');
+    expect(engine.seen, isEmpty);
+    gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey)]);
+    expect(
+      (await call(port(), path: '/v1/completions', body: body)).$1,
+      200,
+      reason: 'the model is free again',
+    );
+    expect(engine.seen.single['body'], body);
+  });
+
+  test('a request that needs no change reaches the engine byte for byte', () async {
+    door.thinking = (kind: ModelThinking.optional, levels: ['low', 'medium', 'xhigh']);
+    gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey, longestReply: 100)]);
+    const body = '{ "max_tokens" : 50,"messages":[],  "temperature": 1.0 }';
+    expect((await call(port(), path: '/v1/chat/completions', body: body)).$1, 200);
+    expect(engine.seen.single['body'], body);
+  });
+
+  test('the engine ending before it answers is a 502; a caller that leaves while the engine reads its prompt is '
+      'charged for the prompt', () async {
+    final (status, body, _) = await call(port(), path: '/v1/completions?as=die', body: '{}');
+    expect(status, 502);
+    expect(jsonDecode(body)['error'], {'message': 'The model stopped before it answered', 'type': 'server_error'});
+    expect(gate.tokensToday('main'), 0);
+    final prompt = '{"prompt":"${'a' * 400}"}';
+    final leaving = await hold('/v1/completions?as=silent', body: prompt);
+    await until(() => engine.seen.length == 2);
+    leaving.destroy();
+    await engine.engineDropped.future.timeout(const Duration(seconds: 5));
+    await until(() => gate.tokensToday('main') == prompt.length ~/ 4);
+  });
+
+  test('the model is free for the next request as soon as it has written; a slow reader still gets all of it, and '
+      'past what is kept for it the engine waits for the reader', () async {
+    for (final (mb, freeAtOnce) in [(32, true), (128, false)]) {
+      engine.seen.clear();
+      final slow = await Socket.connect(loopback, port());
+      slow.write(
+        'POST /v1/completions?as=big&mb=$mb HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\n'
+        'Content-Length: 2\r\n\r\n{}',
+      );
+      await slow.flush();
+      await until(() => engine.seen.isNotEmpty);
+      // It reads nothing yet.
+      final next = call(port(), body: '{"next":1}');
+      if (freeAtOnce) {
+        expect((await next.timeout(const Duration(seconds: 5))).$1, 200);
+      } else {
+        await Future<void>.delayed(const Duration(seconds: 1));
+        expect(engine.seen, hasLength(1), reason: 'the reply is larger than what is kept: the model is not free yet');
+        // What is kept: up to the limit, and what was already on its way from the engine when its reading paused.
+        expect(door.replyBytesHeld, lessThan(FrontDoor.maxReplyBuffer + (8 << 20)));
+      }
+      final got = await answerOn(slow, wait: const Duration(seconds: 30));
+      expect(got.length, greaterThan(mb << 20), reason: 'the whole reply arrived');
+      expect(got, endsWith('0\r\n\r\n'));
+      expect((await next).$1, 200);
+      slow.destroy();
+      await until(() => door.replyBytesHeld == 0);
+    }
+  });
+
+  test('one device holds at most half the memory for bodies; a blocked device is turned away before its body is '
+      'read', () async {
+    Future<Socket> upload(int bytes) async {
+      final socket = await Socket.connect(loopback, port());
+      socket.write(
+        'POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\nContent-Length: ${100 << 20}\r\n\r\n',
+      );
+      socket.done.ignore(); // the door may refuse and close while this still writes
+      for (var sent = 0; sent < bytes; sent += 1 << 20) {
+        socket.add(Uint8List(min(1 << 20, bytes - sent)));
+      }
+      await socket.flush().catchError((_) => socket);
+      return socket;
+    }
+
+    // Two large uploads still coming in, from one device: 198 MiB held for it.
+    final held = [await upload(99 << 20), await upload(99 << 20)];
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    // A third one just past half of what may be held (and nothing more sent, so the answer is not lost).
+    final third = await upload(FrontDoor.maxHeld ~/ 2 - (198 << 20) + 100);
+    expect(await answerOn(third), startsWith('HTTP/1.1 503 '));
+    third.destroy();
+    // Another device is not held up by it.
+    final other = await Socket.connect(loopback, port(), sourceAddress: InternetAddress('127.0.0.2'));
+    other.write(
+      'POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\nContent-Length: 7\r\n\r\n{"a":2}',
+    );
+    expect(await answerOn(other), startsWith('HTTP/1.1 200 '));
+    for (final socket in held) {
+      socket.destroy();
+    }
+
+    final asking = ServeGate()
+      ..setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey, newDevices: NewDevices.ask)]);
+    for (var i = 0; i < ServeGate.refusalsToBlock; i++) {
+      asking.decide('main', '127.0.0.1', ApprovalChoice.refuse);
+    }
+    final strict = await FrontDoor.start(
+      enginePort: engine.server.port,
+      engineKey: engineKey,
+      gate: asking,
+      listen: [(address: loopback, port: 0)],
+    );
+    addTearDown(strict.stop);
+    final blocked = await Socket.connect(loopback, strict.ports.first);
+    // The body is announced and never sent: the answer comes all the same.
+    blocked.write(
+      'POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\nContent-Length: 1000\r\n\r\n',
+    );
+    final answer = await answerOn(blocked, wait: const Duration(seconds: 3));
+    expect(answer, startsWith('HTTP/1.1 403 '));
+    expect(answer, contains('Blocked by the host'));
+  });
+
+  test("an HTTP/1.0 caller gets its reply without chunks, ended by the connection's end", () async {
+    final socket = await Socket.connect(loopback, port());
+    socket.write(
+      'POST /v1/completions?as=stream HTTP/1.0\r\nHost: x\r\nAuthorization: Bearer $userKey\r\n'
+      'Content-Length: 2\r\n\r\n{}',
+    );
+    final got = await answerOn(socket);
+    expect(got, startsWith('HTTP/1.1 200 '));
+    expect(got.toLowerCase(), isNot(contains('transfer-encoding')));
+    expect(got, endsWith('\r\n\r\ndata: 0\n\ndata: 1\n\ndata: 2\n\ndata: [DONE]\n\n'));
+  });
+
+  group('a streamed request that waits its turn', () {
+    late FrontDoor waiting;
+    int at() => waiting.ports.first;
+    const line = ': waiting for its turn\n\n';
+
+    setUp(() async {
+      waiting = await FrontDoor.start(
+        enginePort: engine.server.port,
+        engineKey: engineKey,
+        gate: gate,
+        listen: [(address: loopback, port: 0)],
+        noteAfter: const Duration(milliseconds: 200),
+        noteEvery: const Duration(milliseconds: 300),
+      );
+    });
+
+    tearDown(() => waiting.stop());
+
+    /// The model held by a request whose caller stays until it leaves.
+    Future<Socket> busy() async {
+      final socket = await Socket.connect(loopback, at());
+      socket.write(
+        'POST /v1/completions?as=silent HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $userKey\r\n'
+        'Content-Length: 2\r\n\r\n{}',
+      );
+      socket.listen((_) {}, onError: (_) {});
+      await until(() => gate.callers.any((c) => c.running));
+      return socket;
+    }
+
+    /// A streamed request: its reply's start, and what arrives in it.
+    Future<(HttpClientResponse, StringBuffer, Future<void>)> streamed(String path) async {
+      final c = HttpClient();
+      addTearDown(() => c.close(force: true));
+      final req = await c.postUrl(Uri.parse('http://127.0.0.1:${at()}$path'));
+      req.headers.set('authorization', 'Bearer $userKey');
+      req.write('{"stream":true}');
+      final res = await req.close().timeout(const Duration(seconds: 3));
+      final text = StringBuffer();
+      return (res, text, utf8.decoder.bind(res).forEach(text.write));
+    }
+
+    Future<void> idle() => until(() => gate.callers.every((c) => !c.running && c.waiting == 0));
+
+    test('gets its reply started and a line now and then while it waits, then the reply in the same stream', () async {
+      final first = await busy();
+      final (res, text, ended) = await streamed('/v1/chat/completions');
+      expect(res.statusCode, 200);
+      expect(res.headers.contentType?.mimeType, 'text/event-stream');
+      expect(res.headers.value('cache-control'), 'no-cache');
+      await until(() => line.allMatches(text.toString()).length >= 2);
+      expect(engine.seen, hasLength(1), reason: 'still waiting');
+      first.destroy();
+      await ended.timeout(const Duration(seconds: 5));
+      expect(text.toString(), startsWith(line));
+      expect(text.toString().replaceAll(line, ''), streamReply);
+      expect(gate.tokensToday('main'), 28);
+    });
+
+    test("what goes wrong after its start is said inside the stream, in its API's own form", () async {
+      const off = 'This key is switched off by the host.';
+      for (final (path, want) in [
+        ('/v1/chat/completions', 'data: {"error":{"message":"$off","type":"invalid_request_error"}}\n\n'),
+        (
+          '/v1/messages',
+          'event: error\ndata: {"type":"error","error":{"type":"authentication_error","message":"$off"}}\n\n',
+        ),
+        ('/v1/responses', 'event: error\ndata: {"type":"error","code":"invalid_request_error","message":"$off"}\n\n'),
+      ]) {
+        gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey)]);
+        final first = await busy();
+        final (res, text, ended) = await streamed(path);
+        await until(() => text.toString().contains(line));
+        gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey, on: false)]);
+        await ended.timeout(const Duration(seconds: 5));
+        expect(res.statusCode, 200);
+        expect(text.toString().replaceAll(line, ''), want, reason: path);
+        first.destroy();
+        await idle();
+      }
+      // The engine's own refusal, once it is the request's turn.
+      gate.setKeys([const ServeKey(id: 'main', name: 'Main', key: userKey)]);
+      final first = await busy();
+      final (_, text, ended) = await streamed('/v1/chat/completions?as=fail');
+      await until(() => text.toString().contains(line));
+      first.destroy();
+      await ended.timeout(const Duration(seconds: 5));
+      expect(
+        text.toString().replaceAll(line, ''),
+        'data: {"error":{"message":"bad request here","type":"invalid_request_error"}}\n\n',
+      );
+    });
   });
 
   group('the wait after wrong keys', () {

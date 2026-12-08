@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'gate.dart';
@@ -61,6 +63,16 @@ const _forOthers = {
   '/v1/responses/input_tokens',
   '/v1/messages/count_tokens',
 };
+
+/// The pages whose replies may be streamed (server-sent events).
+const _streamed = {'/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages'};
+
+/// The pages of Anthropic's API: the door's own errors there take its form.
+const _anthropicPages = {'/v1/messages', '/v1/messages/count_tokens'};
+
+/// How the door's own answers to one request are written: the CORS headers, in Anthropic's error form, with hints for
+/// SDKs whether to retry, and for an HTTP/1.0 caller (no chunked replies).
+typedef _Style = ({Map<String, String> cors, bool anthropic, bool hints, bool http10});
 
 /// The ways of asking the API uses; anything else is turned away.
 const _methods = {'GET', 'HEAD', 'POST', 'DELETE'};
@@ -126,8 +138,17 @@ class FrontDoor {
   /// How long a request's body has to arrive, before the second per 32 KiB it said it would send.
   static const bodyWait = Duration(seconds: 30);
 
-  int _active = 0, _held = 0, _open = 0;
-  final _activePer = <String, int>{}, _openPer = <String, int>{};
+  /// The most of one reply kept in memory for a caller who reads slower than the model writes, and of all replies
+  /// together: the model is read at full speed and freed for the next request as soon as it is done, and past these
+  /// the engine is read only as fast as the caller takes the reply.
+  static const maxReplyBuffer = 64 << 20, maxReplyHeld = 256 << 20;
+
+  /// How long a streamed request waits its turn before the door starts its reply with a line that it is still
+  /// waiting, and how often that line comes then (apps with a short time limit would give up otherwise).
+  static const waitNoteAfter = Duration(seconds: 5), waitNoteEvery = Duration(seconds: 15);
+
+  int _active = 0, _held = 0, _open = 0, _replyHeld = 0;
+  final _activePer = <String, int>{}, _openPer = <String, int>{}, _heldPer = <String, int>{};
 
   /// Starts listening on every address in [listen] (an IPv6 address listens for IPv6 only, so IPv4 and IPv6 can share a
   /// port). Fails, with nothing left listening, when any of them cannot be listened on. [idle]: how long a connection
@@ -135,7 +156,8 @@ class FrontDoor {
   /// as on a home network or a VPN, or one in this PC's own IPv6 block), never one from the internet; [handshake]:
   /// how long a new https connection has for its handshake; [writeLimit] and [bodyLimit]: [writeWait] and
   /// [bodyWait], shorter in tests; [linger]: how long a closed https connection may still take to send its last
-  /// bytes; [fetchMedia]: what fetches a linked image, sound or video (tests).
+  /// bytes; [fetchMedia]: what fetches a linked image, sound or video (tests; else [fetchPublicMedia], which also
+  /// leaves out [notFetchable]); [noteAfter] and [noteEvery]: [waitNoteAfter] and [waitNoteEvery], shorter in tests.
   static Future<FrontDoor> start({
     required int enginePort,
     required String engineKey,
@@ -148,15 +170,19 @@ class FrontDoor {
     Duration handshake = handshakeWait,
     Duration writeLimit = writeWait,
     Duration bodyLimit = bodyWait,
-    FetchMedia fetchMedia = fetchPublicMedia,
+    FetchMedia? fetchMedia,
     Duration linger = const Duration(seconds: 10),
+    Duration noteAfter = waitNoteAfter,
+    Duration noteEvery = waitNoteEvery,
   }) async {
     final door = FrontDoor._(enginePort, engineKey, gate, local, privateOnly, handshake)
       .._tls = tls
       .._writeWait = writeLimit
       .._bodyWait = bodyLimit
       .._fetchMedia = fetchMedia
-      .._lingerWait = linger;
+      .._lingerWait = linger
+      .._noteAfter = noteAfter
+      .._noteEvery = noteEvery;
     if (privateOnly) await door.readOwnBlocks();
     try {
       for (final (:address, :port) in listen) {
@@ -188,10 +214,18 @@ class FrontDoor {
   }
 
   var _writeWait = writeWait, _bodyWait = bodyWait, _lingerWait = const Duration(seconds: 10);
-  FetchMedia _fetchMedia = fetchPublicMedia;
+  var _noteAfter = waitNoteAfter, _noteEvery = waitNoteEvery;
+  FetchMedia? _fetchMedia;
+
+  /// Addresses a linked file is never fetched from, besides the ones that are never fetched from anyway (private
+  /// ones, this PC's own): the home's own outside address, which leads back to the router from inside.
+  List<InternetAddress> notFetchable = const [];
 
   /// Connections open now (tests).
   int get openConnections => _open;
+
+  /// Bytes of replies kept in memory for callers who read slower than the model writes (tests).
+  int get replyBytesHeld => _replyHeld;
 
   /// The ports listened on, in the order of [start]'s `listen` (a port asked as 0 shows the one the system picked).
   List<int> get ports => List.unmodifiable(_ports);
@@ -356,27 +390,45 @@ class FrontDoor {
 
   Future<void> _handle(HttpRequest req) async {
     final who = callerOf(req.connectionInfo?.remoteAddress);
-    final cors = _cors(req);
+    // The page as the engine names it: on this PC the path as it came, from other devices one of the API's pages.
+    final page = _local ? req.uri.path : _pageFor(req.uri.path);
+    final style = (
+      cors: _cors(req),
+      anthropic: !_local && _anthropicPages.contains(page),
+      hints: !_local,
+      http10: !_local && req.protocolVersion == '1.0',
+    );
     if (_active >= maxRequests || (!_local && (_activePer[who] ?? 0) >= maxPerCaller)) {
-      return _refuse(req, _busy, cors);
+      return _refuse(req, _busy, style);
     }
     _active++;
     _activePer[who] = (_activePer[who] ?? 0) + 1;
-    var held = 0;
+    // What this request holds in memory, counted in the door's total and its caller's share; nothing more is
+    // counted once it is over (a fetch still running then holds nothing for it).
+    var held = 0, over = false;
+    bool take(int bytes) {
+      final mine = (_heldPer[who] ?? 0) + bytes;
+      if (over || _held + bytes > maxHeld || (!_local && mine > maxHeld ~/ 2)) return false;
+      _held += bytes;
+      _heldPer[who] = mine;
+      held += bytes;
+      return true;
+    }
+
     try {
       final path = req.uri.path; // already without '.' and '..' parts
       // Asked without a key by programs that check the server is up (the engine answers it without one too): answered
       // here, so nothing without a key reaches the engine.
       if ((path == '/health' || path == '/v1/health') && (req.method == 'GET' || req.method == 'HEAD')) {
         return await _answer(req, loading ? HttpStatus.serviceUnavailable : HttpStatus.ok, {
-          ...cors,
+          ...style.cors,
           'content-type': 'application/json; charset=utf-8',
         }, loading ? _errorJson('Loading model', 'unavailable_error', null) : '{"status":"ok"}');
       }
-      if (!_allowed(req.uri)) return await _refuse(req, _notFound, cors);
+      if (page == null || !_allowed(req.uri)) return await _refuse(req, _notFound, style);
       // A browser's question before a call from a web page: it comes without a key and is answered here.
-      if (req.method == 'OPTIONS') return await _preflight(req, cors);
-      if (!_methods.contains(req.method)) return await _refuse(req, _notAllowed, cors);
+      if (req.method == 'OPTIONS') return await _preflight(req, style.cors);
+      if (!_methods.contains(req.method)) return await _refuse(req, _notAllowed, style);
       final key = gate.keyFor(_sentKey(req));
       if (key == null) {
         // Only wrong keys wait: a right key always passes, so wrong ones sent from the same address (another
@@ -390,48 +442,62 @@ class FrontDoor {
             type: 'rate_limit_error',
             code: null,
             retryAfter: left,
-          ), cors);
+          ), style);
         }
         wrongKeys++;
         _waits.failed(who, now);
-        return await _refuse(req, ServeGate.invalidKey, cors);
+        return await _refuse(req, ServeGate.invalidKey, style);
       }
-      if (!key.on) return await _refuse(req, ServeGate.switchedOff, cors);
-      if (req.headers.contentLength > maxBody) return await _refuse(req, _tooLarge, cors);
+      if (!key.on) return await _refuse(req, ServeGate.switchedOff, style);
+      // A device the host blocked is turned away before its body is read.
+      if (gate.blocks(key, who)) return await _refuse(req, ServeGate.blockedByHost, style);
+      if (req.headers.contentLength > maxBody) return await _refuse(req, _tooLarge, style);
       // The body is read whole first (within a time limit): it waits in memory while the request waits its turn.
-      final List<int> body;
+      final _Body body;
       try {
-        body = await _readBody(req, (n) => held += n);
+        body = _Body(await _readBody(req, take));
       } on _Refused catch (r) {
-        return await _refuse(req, r.refusal, cors);
+        return await _refuse(req, r.refusal, style);
+      }
+      // From other devices a request is JSON (the door reads and adjusts it): the engine would turn a form into JSON
+      // itself, past the key's limits. A sound file for a transcript comes as a form, as that API sends it.
+      if (!_local && req.method == 'POST' && page != '/v1/audio/transcriptions' && await body.object() == null) {
+        return await _refuse(req, _notJson, style);
       }
       // From here the answer is written on the connection itself: Dart's HttpResponse neither sends a piece before
       // the end nor notices a caller that left; the socket shows the caller leaving at once, also while the request
       // waits its turn or the engine is still silent (reading a long prompt).
       final socket = await req.response.detachSocket(writeHeaders: false);
-      await _serve(req, socket, key, who, body, cors, (n) {
-        if (_held + n > maxHeld) return false;
-        _held += n;
-        held += n;
-        return true;
-      });
+      await _serve(req, socket, key, who, page, body, style, take);
     } catch (_) {
       // The caller left or the connection broke; there is nobody to tell.
-      await _refuse(req, _broken, cors);
+      await _refuse(req, _broken, style);
     } finally {
+      over = true;
       _held -= held;
+      final mine = (_heldPer[who] ?? 0) - held;
+      mine > 0 ? _heldPer[who] = mine : _heldPer.remove(who);
       _active--;
       final n = (_activePer[who] ?? 1) - 1;
       n > 0 ? _activePer[who] = n : _activePer.remove(who);
     }
   }
 
-  /// Whether the path may be asked for: on this PC anything of the engine, from other devices the API's pages.
-  /// Never a path with a hidden separator or a step up in it.
-  bool _allowed(Uri uri) {
-    if (!_local && !_forOthers.contains(uri.path)) return false;
-    return !uri.pathSegments.any((s) => s.contains('/') || s.contains(r'\') || s.contains('..'));
+  /// The page other devices ask for by [path], named as the engine names it: also without `/v1` (as some apps build
+  /// it), with `/v1` twice, or with one slash at the end. Null: none of the API's pages.
+  static String? _pageFor(String path) {
+    var p = path.length > 1 && path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+    if (p.startsWith('/v1/v1/')) {
+      p = p.substring(3);
+    } else if (!p.startsWith('/v1/')) {
+      p = '/v1$p';
+    }
+    return _forOthers.contains(p) ? p : null;
   }
+
+  /// Never a path with a hidden separator or a step up in it.
+  static bool _allowed(Uri uri) =>
+      !uri.pathSegments.any((s) => s.contains('/') || s.contains(r'\') || s.contains('..'));
 
   static const Refusal _busy = (
     status: HttpStatus.serviceUnavailable,
@@ -483,11 +549,40 @@ class FrontDoor {
     retryAfter: Duration(seconds: 15),
   );
 
-  /// Reads a request's whole body, counting it in what all waiting requests hold ([hold] is told each piece). It has
-  /// [bodyWait], plus a second for every 32 KiB it said it would send (four times [bodyWait] when it did not say): a
-  /// caller sending a byte now and then cannot keep its place for long. Throws [_Refused] when it is too large, too slow, or
-  /// too much is held already.
-  Future<List<int>> _readBody(HttpRequest req, void Function(int bytes) hold) {
+  static const Refusal _notJson = (
+    status: HttpStatus.badRequest,
+    message: 'The request body must be JSON.',
+    type: 'invalid_request_error',
+    code: null,
+    retryAfter: null,
+  );
+  static const Refusal _numberTooLarge = (
+    status: HttpStatus.badRequest,
+    message: 'The request contains a number too large to read.',
+    type: 'invalid_request_error',
+    code: null,
+    retryAfter: null,
+  );
+  static const Refusal _unreachable = (
+    status: HttpStatus.badGateway,
+    message: 'The model is not reachable',
+    type: 'server_error',
+    code: null,
+    retryAfter: null,
+  );
+  static const Refusal _engineStopped = (
+    status: HttpStatus.badGateway,
+    message: 'The model stopped before it answered',
+    type: 'server_error',
+    code: null,
+    retryAfter: null,
+  );
+
+  /// Reads a request's whole body, counting it in what all waiting requests hold ([take] is asked for each piece and
+  /// says false when that is too much). It has [bodyWait], plus a second for every 32 KiB it said it would send (four
+  /// times [bodyWait] when it did not say): a caller sending a byte now and then cannot keep its place for long.
+  /// Throws [_Refused] when it is too large, too slow, or too much is held already.
+  Future<List<int>> _readBody(HttpRequest req, bool Function(int bytes) take) {
     final done = Completer<List<int>>();
     final body = BytesBuilder(copy: false);
     final declared = req.headers.contentLength;
@@ -506,9 +601,7 @@ class FrontDoor {
     pieces = req.listen(
       (piece) {
         if (body.length + piece.length > maxBody) return fail(_tooLarge);
-        if (_held + piece.length > maxHeld) return fail(_busy);
-        _held += piece.length;
-        hold(piece.length);
+        if (!take(piece.length)) return fail(_busy);
         body.add(piece);
       },
       onError: (Object e, StackTrace st) {
@@ -525,15 +618,17 @@ class FrontDoor {
   }
 
   /// Waits for the host's answer about a new device and for the request's turn, then passes it to the engine. A
-  /// caller that leaves meanwhile is taken out of the queue.
+  /// caller that leaves meanwhile is taken out of the queue. A streamed request that waits long gets its reply's
+  /// start and a line now and then that it is still waiting; whatever goes wrong after that is said inside the stream.
   Future<void> _serve(
     HttpRequest req,
     Socket socket,
     ServeKey key,
     String who,
-    List<int> body,
-    Map<String, String> cors,
-    bool Function(int bytes) hold,
+    String page,
+    _Body body,
+    _Style style,
+    bool Function(int bytes) take,
   ) async {
     final left = Completer<void>();
     socket.listen(
@@ -544,159 +639,333 @@ class FrontDoor {
       },
     );
     Future<Refusal?> unlessLeft(Future<Refusal?> wait) => Future.any([wait, left.future.then((_) => null)]);
+    final out = _Out(socket, _writeWait, (n) => _replyHeld += n);
+    var headSent = false;
+    Future<void> fail(Refusal r) => headSent ? _streamError(socket, out, r, page, style) : _error(socket, r, style);
     Ticket? ticket;
+    Timer? note;
     var tokens = 0;
     try {
       gate.seen(who, key); // listed from the moment it connects, also while it waits for the host or for its turn
       final refused = await unlessLeft(gate.approve(key, who));
       if (left.isCompleted) return;
-      if (refused != null) return await _error(socket, refused, cors);
-      if (loading) return await _error(socket, _stillLoading, cors);
+      if (refused != null) return await fail(refused);
+      if (loading) return await fail(_stillLoading);
       final post = req.method == 'POST';
       // A linked image, sound or video is fetched here, from the public internet only, and put into the request:
       // left to the engine, this PC would open any address another device names, also ones only this PC and its
       // home network can reach.
-      if (post && !_local && body.isNotEmpty) {
-        final media = await inlineMediaLinks(body, fetch: _fetchMedia, hold: hold);
+      if (post && !_local) {
+        final fetch = _fetchMedia ?? (link, {hold}) => fetchPublicMedia(link, hold: hold, refused: notFetchable);
+        final media = await inlineMediaLinks(
+          await body.object(),
+          fetch: fetch,
+          hold: (bytes) {
+            if (!take(bytes)) return false;
+            body.grown += bytes;
+            return true;
+          },
+        );
         if (left.isCompleted) return;
-        if (media.refusal case final refusal?) return await _error(socket, refusal, cors);
-        body = media.body;
+        if (media.refusal case final refusal?) return await fail(refusal);
+        if (media.changed) body.changed = true;
       }
       final model = thinking;
-      if (post && model != null && body.isNotEmpty) {
-        final fitted = await fitThinking(body, model);
-        if (left.isCompleted) return;
-        if (fitted.refusal case final refusal?) return await _error(socket, refusal, cors);
-        body = fitted.body ?? body;
+      final asked = post && (model != null || !_local) ? await body.object() : null;
+      if (model != null && asked != null) {
+        final fitted = fitThinking(asked, model);
+        if (fitted.refusal case final refusal?) return await fail(refusal);
+        if (fitted.changed) body.changed = true;
       }
-      if (post && !_quick.contains(req.uri.path)) {
+      if (post && !_quick.contains(page)) {
         final t = ticket = gate.enter(key, who);
+        if (!_local && _streamed.contains(page) && asked?['stream'] == true) {
+          // Still waiting after a few seconds: the reply starts now, with a line now and then until its turn.
+          void waiting() => out.add(_frame(utf8.encode(': waiting for its turn\n\n'), !style.http10));
+          note = Timer(_noteAfter, () {
+            headSent = true;
+            out.add(
+              utf8.encode(
+                'HTTP/1.1 200 OK\r\n${style.cors.entries.map((h) => '${h.key}: ${h.value}\r\n').join()}'
+                'content-type: text/event-stream\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\n'
+                '${style.http10 ? '' : 'transfer-encoding: chunked\r\n'}connection: close\r\n\r\n',
+              ),
+            );
+            waiting();
+            note = Timer.periodic(_noteEvery, (_) => waiting());
+          });
+        }
         final refusal = await unlessLeft(t.turn);
-        if (left.isCompleted) return;
-        if (refusal != null) return await _error(socket, refusal, cors);
+        note?.cancel();
+        // A caller that stopped taking even the waiting lines is gone.
+        if (left.isCompleted || out.failure != null) return;
+        if (refusal != null) return await fail(refusal);
         // The key's longest reply as it is now (the host may have changed it while the request waited).
         final cap = gate.keys.where((k) => k.id == key.id).firstOrNull?.longestReply;
-        if (cap != null) body = await capReplyOf(body, cap, req.uri.path) ?? body;
+        final capped = cap == null ? null : await body.object();
+        if (capped != null && capReply(capped, cap!, page)) body.changed = true;
         if (left.isCompleted) return;
       }
+      final bytes = await body.encoded();
+      if (left.isCompleted) return;
+      if (bytes == null) return await fail(_numberTooLarge);
       passed++;
-      tokens = await _pass(req, socket, body, left.future, cors);
+      tokens = await _pass(
+        req,
+        socket,
+        out,
+        page,
+        bytes,
+        left.future,
+        style,
+        headSent: headSent,
+        // The model is free for the next request as soon as it is done, however slowly this caller takes its reply.
+        engineDone: (n) {
+          final t = ticket;
+          if (t != null) gate.finish(t, n);
+        },
+      );
     } finally {
+      note?.cancel();
       if (ticket != null) gate.finish(ticket, tokens);
       socket.destroy();
     }
   }
 
-  /// Passes [req] with [body] to the engine and streams its answer back piece by piece on [socket], so streamed
-  /// replies (SSE) arrive as they are written. A caller that leaves ([left]), or takes nothing of the answer for
-  /// [writeWait], ends the engine's request, which makes the engine stop working on it. Gives the prompt and reply
-  /// tokens the engine reported.
-  Future<int> _pass(HttpRequest req, Socket socket, List<int> body, Future<void> left, Map<String, String> cors) async {
-    final HttpClientRequest out;
+  /// Passes [req] with [body] to the engine as [page] and streams its answer back on [socket] through [out], so
+  /// streamed replies (SSE) arrive as they are written. The engine is read as fast as it writes, up to
+  /// [maxReplyBuffer] ahead of the caller ([maxReplyHeld] for all replies together), and [engineDone] is told the
+  /// prompt and reply tokens it reported as soon as its reply has ended. A caller that leaves ([left]) before then
+  /// ends the engine's request, which makes the engine stop working on it; one that takes nothing of its answer for
+  /// [writeWait] is dropped. [headSent]: the reply's start is out already (a streamed request that waited); the
+  /// engine's reply goes on in it, an error from the engine as an error inside the stream. Gives the tokens.
+  Future<int> _pass(
+    HttpRequest req,
+    Socket socket,
+    _Out out,
+    String page,
+    List<int> body,
+    Future<void> left,
+    _Style style, {
+    required bool headSent,
+    required void Function(int tokens) engineDone,
+  }) async {
+    Future<void> fail(Refusal r) => headSent ? _streamError(socket, out, r, page, style) : _error(socket, r, style);
+    var tokens = 0, ended = false;
+    void end(int n) {
+      if (ended) return;
+      ended = true;
+      tokens = n;
+      engineDone(n);
+    }
+
+    final HttpClientRequest request;
     try {
-      out = await _client.openUrl(
+      request = await _client.openUrl(
         req.method,
         Uri(
           scheme: 'http',
           host: '127.0.0.1',
           port: _enginePort,
-          path: req.uri.path,
+          path: page,
           query: req.uri.hasQuery ? req.uri.query : null,
         ),
       );
     } on IOException {
-      await _error(socket, (
-        status: HttpStatus.badGateway,
-        message: 'The model is not reachable',
-        type: 'server_error',
-        code: null,
-        retryAfter: null,
-      ), cors);
+      end(0);
+      await fail(_unreachable);
       return 0;
     }
     // One connection to the engine per request, never used again: what is left of a reply that was cut short can
     // then never reach the next caller.
-    out.persistentConnection = false;
-    out.headers.removeAll(HttpHeaders.acceptEncodingHeader); // the client's own, if any, is passed on below
+    request.persistentConnection = false;
+    request.headers.removeAll(HttpHeaders.acceptEncodingHeader); // the client's own, if any, is passed on below
+    // From other devices the body is a JSON object (checked), and is said to be one, so the engine reads nothing else.
+    final jsonOnly = !_local && req.method == 'POST' && page != '/v1/audio/transcriptions';
     final dropped = {
       ..._hopByHop,
       ..._connectionNamed(req.headers),
       'host',
       'authorization',
       'x-api-key',
+      'api-key',
       'expect', // the body is here already, the engine need not be asked whether to send it
       // A conversation's name lets the engine carry a reply on after its caller left and lets anyone who knows the
       // name read or stop it: only for programs on this PC.
       if (!_local) 'x-conversation-id',
+      if (jsonOnly) 'content-type',
+      // The start of the reply is out already and says nothing of an encoding.
+      if (headSent) 'accept-encoding',
     };
     req.headers.forEach((name, values) {
       if (!dropped.contains(name)) {
         for (final v in values) {
-          out.headers.add(name, v);
+          request.headers.add(name, v);
         }
       }
     });
-    out.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_engineKey');
-    out.contentLength = body.length;
-    out.add(body);
+    request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_engineKey');
+    if (jsonOnly) request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    request.contentLength = body.length;
+    request.add(body);
 
-    var done = false;
     HttpClientResponse? back;
     ReplyTokens? count;
-    var engineDropped = false;
+    StreamSubscription<List<int>>? reading;
+    var callerLeft = false, engineDropped = false;
     void dropEngine() {
       if (engineDropped) return;
       engineDropped = true;
-      out.abort(); // ends a request whose reply has not started
+      request.abort(); // ends a request whose reply has not started
       back?.detachSocket().then((s) => s.destroy(), onError: (_) {}); // and one whose reply has
     }
 
     unawaited(
       left.then((_) {
-        if (!done) dropEngine();
+        callerLeft = true;
+        if (!ended) dropEngine();
       }),
     );
     try {
-      back = await out.close();
-      final noBody =
-          req.method == 'HEAD' || back.statusCode == HttpStatus.noContent || back.statusCode == HttpStatus.notModified;
-      final chunked = back.contentLength < 0 && !noBody;
-      final head = StringBuffer('HTTP/1.1 ${back.statusCode} ${back.reasonPhrase}\r\n');
-      final droppedBack = {..._hopByHop, ..._connectionNamed(back.headers)};
-      back.headers.forEach((name, values) {
-        if (!droppedBack.contains(name)) {
-          for (final v in values) {
-            head.write('$name: $v\r\n');
-          }
-        }
-      });
-      if (chunked) head.write('transfer-encoding: chunked\r\n');
-      head.write('connection: close\r\n\r\n');
-      socket.write(head);
-      final reply = count = ReplyTokens(back.headers.value(HttpHeaders.contentTypeHeader), promptBytes: body.length);
-      await for (final piece in back) {
-        if (piece.isEmpty) continue;
-        reply.add(piece);
-        if (chunked) socket.write('${piece.length.toRadixString(16)}\r\n');
-        socket.add(piece);
-        if (chunked) socket.write('\r\n');
-        // A caller that takes nothing for too long is dropped: the model answers nobody else meanwhile.
-        await socket.flush().timeout(_writeWait);
+      back = await request.close();
+    } on Object {
+      dropEngine();
+      if (callerLeft) {
+        // Gone while the engine read the prompt: that work was done all the same.
+        end(body.length ~/ 4);
+      } else {
+        end(0);
+        await fail(_engineStopped);
       }
-      if (chunked) socket.write('0\r\n\r\n');
-      await socket.flush().timeout(_writeWait);
-      done = true;
+      return tokens;
+    }
+    final ok = back.statusCode >= 200 && back.statusCode < 300;
+    try {
+      final bool chunked;
+      if (headSent) {
+        chunked = !style.http10;
+        if (!ok) {
+          // The engine refused: its error, in the stream's own form.
+          final said = BytesBuilder(copy: false);
+          await for (final piece in back.timeout(_writeWait)) {
+            if (said.length < 64 << 10) said.add(piece);
+          }
+          end(0);
+          await _streamError(socket, out, _engineSaid(back.statusCode, said.takeBytes()), page, style);
+          return 0;
+        }
+      } else {
+        final noBody =
+            req.method == 'HEAD' ||
+            back.statusCode == HttpStatus.noContent ||
+            back.statusCode == HttpStatus.notModified;
+        // An HTTP/1.0 caller cannot read a chunked reply: its end is the connection's end.
+        chunked = back.contentLength < 0 && !noBody && !style.http10;
+        final head = StringBuffer('HTTP/1.1 ${back.statusCode} ${back.reasonPhrase}\r\n');
+        final droppedBack = {..._hopByHop, ..._connectionNamed(back.headers)};
+        back.headers.forEach((name, values) {
+          if (!droppedBack.contains(name)) {
+            for (final v in values) {
+              head.write('$name: $v\r\n');
+            }
+          }
+        });
+        if (chunked) head.write('transfer-encoding: chunked\r\n');
+        head.write('connection: close\r\n\r\n');
+        out.add(utf8.encode(head.toString()));
+      }
+      final reply = count = ReplyTokens(back.headers.value(HttpHeaders.contentTypeHeader), promptBytes: body.length);
+      final read = Completer<void>();
+      // Reading the engine waits only while this reply has much in memory, or all replies together have.
+      bool full() => out.queued > 0 && (out.queued >= maxReplyBuffer || _replyHeld >= maxReplyHeld);
+      out.onLess = () {
+        final r = reading;
+        if (r != null && r.isPaused && !full()) r.resume();
+      };
+      final r = reading = back.listen(
+        (piece) {
+          if (piece.isEmpty) return;
+          reply.add(piece);
+          out.add(_frame(piece, chunked));
+          final r = reading;
+          if (r != null && !r.isPaused && full()) r.pause();
+        },
+        onError: (Object e, StackTrace st) {
+          if (!read.isCompleted) read.completeError(e, st);
+        },
+        onDone: () {
+          if (!read.isCompleted) read.complete();
+        },
+        cancelOnError: true,
+      );
+      await Future.any([read.future, out.gone, left]);
+      if (out.failure != null || (callerLeft && !read.isCompleted)) throw StateError('the caller is gone');
+      reading = null;
+      unawaited(r.cancel());
+      end(ok ? reply.total : 0);
+      if (chunked) out.add(_lastChunk);
+      await out.sent();
       await socket.close().timeout(_writeWait);
-    } catch (_) {
+    } on Object {
       // The engine broke off, or the caller left or stopped reading: the caller sees the reply cut short.
       dropEngine();
+      unawaited(reading?.cancel());
+      // A request the engine refused used no tokens.
+      end(ok ? count?.total ?? 0 : 0);
       socket.destroy();
-    } finally {
-      done = true;
     }
-    // A request the engine refused used no tokens.
-    final status = back?.statusCode ?? 0;
-    return status >= 200 && status < 300 ? count?.total ?? 0 : 0;
+    return tokens;
+  }
+
+  static final _lastChunk = ascii.encode('0\r\n\r\n');
+
+  /// [bytes] as one piece of a chunked reply, or as they are.
+  static List<int> _frame(List<int> bytes, bool chunked) => chunked
+      ? (BytesBuilder(copy: false)
+              ..add(ascii.encode('${bytes.length.toRadixString(16)}\r\n'))
+              ..add(bytes)
+              ..add(const [13, 10]))
+            .takeBytes()
+      : bytes;
+
+  /// What the engine said when it refused a request, from its error ([body]: the start of its answer).
+  static Refusal _engineSaid(int status, List<int> body) {
+    var message = 'The model could not answer (status $status).';
+    var type = status >= 500 ? 'server_error' : 'invalid_request_error';
+    String? code;
+    try {
+      final error = (jsonDecode(utf8.decode(body, allowMalformed: true)) as Map)['error'];
+      if (error is Map) {
+        if (error['message'] case final String m) message = m;
+        if (error['type'] case final String t) type = t;
+        if (error['code'] case final String c) code = c;
+      }
+    } on Object {
+      // Not the engine's usual error: the status says it.
+    }
+    return (status: status, message: message, type: type, code: code, retryAfter: null);
+  }
+
+  /// [r] inside a streamed reply whose start is out already, in [page]'s own form, and the reply ended.
+  Future<void> _streamError(Socket socket, _Out out, Refusal r, String page, _Style style) async {
+    final event = switch (page) {
+      '/v1/messages' =>
+        'event: error\ndata: ${jsonEncode({
+          'type': 'error',
+          'error': {'type': _anthropicType(r.status), 'message': r.message},
+        })}\n\n',
+      '/v1/responses' =>
+        'event: error\ndata: ${jsonEncode({'type': 'error', 'code': r.code ?? r.type, 'message': r.message})}\n\n',
+      _ => 'data: ${_errorJson(r.message, r.type, r.code)}\n\n',
+    };
+    out.add(_frame(utf8.encode(event), !style.http10));
+    if (!style.http10) out.add(_lastChunk);
+    try {
+      await out.sent();
+      await socket.close().timeout(_writeWait);
+    } on Object {
+      // The caller is gone or takes nothing.
+    }
   }
 
   /// Whether a caller at [remote] is on a private network with this PC: a private address (a home network, a VPN's
@@ -714,7 +983,7 @@ class FrontDoor {
     return '${InternetAddress.fromRawAddress(block).address}/64';
   }
 
-  /// The key sent as `Authorization: Bearer <key>`, or as `x-api-key` (some programs send that).
+  /// The key sent as `Authorization: Bearer <key>`, or as `x-api-key` or `api-key` (some programs send those).
   /// A header sent twice counts as no key.
   static String _sentKey(HttpRequest req) {
     String? one(String name) => switch (req.headers[name]) {
@@ -725,7 +994,8 @@ class FrontDoor {
     if (auth != null && auth.length > 7 && auth.substring(0, 7).toLowerCase() == 'bearer ') {
       return auth.substring(7).trim();
     }
-    return one('x-api-key') ?? '';
+    if (req.headers['x-api-key'] != null) return one('x-api-key') ?? '';
+    return one('api-key') ?? '';
   }
 
   /// Further headers that `Connection` names as belonging to this connection only.
@@ -749,18 +1019,15 @@ class FrontDoor {
     ...cors,
     'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
     'access-control-allow-headers':
-        req.headers.value('access-control-request-headers') ?? 'Authorization, Content-Type, x-api-key',
+        req.headers.value('access-control-request-headers') ?? 'Authorization, Content-Type, x-api-key, api-key',
     'access-control-max-age': '600',
     if (req.headers.value('access-control-request-private-network') == 'true')
       'access-control-allow-private-network': 'true',
   }, '');
 
-  /// Turns [req] away with [r], in the short JSON form OpenAI-style clients read.
-  Future<void> _refuse(HttpRequest req, Refusal r, Map<String, String> cors) => _answer(req, r.status, {
-    ...cors,
-    'content-type': 'application/json; charset=utf-8',
-    if (r.retryAfter != null) 'retry-after': '${(r.retryAfter!.inMilliseconds / 1000).ceil()}',
-  }, _errorJson(r.message, r.type, r.code));
+  /// Turns [req] away with [r], in the short JSON form clients read (Anthropic's on its pages).
+  Future<void> _refuse(HttpRequest req, Refusal r, _Style style) =>
+      _answer(req, r.status, _errorHeaders(r, style), _errorBody(r, style));
 
   /// The door's own answer to [req], written on the connection itself and the connection closed after it: a caller
   /// that does not take it within a short time is dropped all the same, so an answer nobody reads holds nothing.
@@ -777,21 +1044,48 @@ class FrontDoor {
   }
 
   /// [_refuse] once the connection was taken over.
-  static Future<void> _error(Socket socket, Refusal r, Map<String, String> cors) async {
+  static Future<void> _error(Socket socket, Refusal r, _Style style) async {
     try {
-      await _write(socket, r.status, {
-        ...cors,
-        'content-type': 'application/json; charset=utf-8',
-        if (r.retryAfter != null) 'retry-after': '${(r.retryAfter!.inMilliseconds / 1000).ceil()}',
-      }, utf8.encode(_errorJson(r.message, r.type, r.code)));
+      await _write(socket, r.status, _errorHeaders(r, style), utf8.encode(_errorBody(r, style)));
     } on Object {
       // The caller is gone or takes nothing.
     }
   }
 
+  static Map<String, String> _errorHeaders(Refusal r, _Style style) => {
+    ...style.cors,
+    'content-type': 'application/json; charset=utf-8',
+    if (r.retryAfter != null) 'retry-after': '${(r.retryAfter!.inMilliseconds / 1000).ceil()}',
+    // SDKs retry by themselves: not when the same request cannot succeed soon.
+    if (style.hints &&
+        (const {400, 401, 403, 404, 405, 413}.contains(r.status) ||
+            (r.status == 429 && (r.retryAfter ?? Duration.zero) > const Duration(seconds: 60))))
+      'x-should-retry': 'false',
+  };
+
+  static String _errorBody(Refusal r, _Style style) => style.anthropic
+      ? jsonEncode({
+          'type': 'error',
+          'error': {'type': _anthropicType(r.status), 'message': r.message},
+        })
+      : _errorJson(r.message, r.type, r.code);
+
   static String _errorJson(String message, String type, String? code) => jsonEncode({
     'error': {'message': message, 'type': type, 'code': ?code},
   });
+
+  /// Anthropic's name for an error with [status].
+  static String _anthropicType(int status) => switch (status) {
+    400 => 'invalid_request_error',
+    401 => 'authentication_error',
+    403 => 'permission_error',
+    404 => 'not_found_error',
+    408 => 'timeout_error',
+    413 => 'request_too_large',
+    429 => 'rate_limit_error',
+    503 => 'overloaded_error',
+    _ => 'api_error',
+  };
 
   static const _reasons = {
     200: 'OK',
@@ -832,6 +1126,127 @@ class FrontDoor {
 class _Refused implements Exception {
   const _Refused(this.refusal);
   final Refusal refusal;
+}
+
+/// A request's body: read once, decoded once when a step needs its JSON, and written out again only when a step
+/// changed it (else the bytes pass as they came). A large one is decoded and encoded on another thread, so the app's
+/// window does not stall meanwhile.
+class _Body {
+  _Body(this.bytes);
+
+  final List<int> bytes;
+  Map<String, dynamic>? _json;
+  var _decoded = false;
+
+  /// A step changed the JSON; [grown]: the bytes it added (fetched files).
+  var changed = false;
+  var grown = 0;
+
+  static const _readHere = 256 << 10;
+
+  /// The body as a JSON object; null when it is something else.
+  Future<Map<String, dynamic>?> object() async {
+    if (!_decoded) {
+      _decoded = true;
+      final b = bytes;
+      final json = b.length < _readHere ? _decode(b) : await Isolate.run(() => _decode(b));
+      _json = json is Map<String, dynamic> ? json : null;
+    }
+    return _json;
+  }
+
+  /// What to pass on; null when the changed JSON cannot be written (a number too large, read as infinity).
+  Future<List<int>?> encoded() async {
+    if (!changed) return bytes;
+    final json = _json;
+    return bytes.length + grown < _readHere ? _encode(json) : Isolate.run(() => _encode(json));
+  }
+
+  static Object? _decode(List<int> bytes) {
+    try {
+      return jsonDecode(utf8.decode(bytes));
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static List<int>? _encode(Object? json) {
+    try {
+      return utf8.encode(jsonEncode(json));
+    } on JsonUnsupportedObjectError {
+      return null;
+    }
+  }
+}
+
+/// What is still to be sent to one caller: sent in order, at the caller's pace, a slice at a time. A caller that
+/// takes nothing of a slice for the time it is given has stopped reading: [gone] completes and the rest is let go.
+class _Out {
+  _Out(this._socket, this._wait, this._count);
+
+  final Socket _socket;
+  final Duration _wait;
+
+  /// Told the bytes added (and, negative, sent or let go), for the door's total.
+  final void Function(int bytes) _count;
+  final _queue = Queue<List<int>>();
+  final _gone = Completer<void>();
+  Future<void>? _pump;
+
+  /// Bytes not yet taken by the caller.
+  int queued = 0;
+
+  /// Why the caller is taken to be gone.
+  Object? failure;
+
+  /// Called whenever a slice was taken.
+  void Function()? onLess;
+
+  static const _slice = 64 << 10;
+
+  Future<void> get gone => _gone.future;
+
+  void add(List<int> bytes) {
+    if (failure != null || bytes.isEmpty) return;
+    _queue.add(bytes);
+    queued += bytes.length;
+    _count(bytes.length);
+    _pump ??= _run();
+  }
+
+  /// Completes when everything added has been taken; throws when the caller stopped taking.
+  Future<void> sent() async {
+    while (_pump != null) {
+      await _pump;
+    }
+    if (failure case final failure?) throw failure;
+  }
+
+  Future<void> _run() async {
+    try {
+      while (_queue.isNotEmpty) {
+        final slice = BytesBuilder(copy: false)..add(_queue.removeFirst());
+        while (_queue.isNotEmpty && slice.length + _queue.first.length <= _slice) {
+          slice.add(_queue.removeFirst());
+        }
+        final n = slice.length;
+        _socket.add(slice.takeBytes());
+        // Per slice: a caller that reads slowly still takes each one in time.
+        await _socket.flush().timeout(_wait);
+        queued -= n;
+        _count(-n);
+        onLess?.call();
+      }
+    } on Object catch (e) {
+      failure = e;
+      _queue.clear();
+      _count(-queued);
+      queued = 0;
+      if (!_gone.isCompleted) _gone.complete();
+    } finally {
+      _pump = null;
+    }
+  }
 }
 
 /// How long each caller must wait after a wrong key before its next wrong key is even looked at: 1 s after the first,

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -279,6 +278,12 @@ class ServeGate {
       if (!await a.decided.future) return _validity(key.id, key.key) ?? notApproved;
     }
     return _validity(key.id, key.key);
+  }
+
+  /// Whether [address] is blocked for [key] now (see [blocked]): its requests are turned away before they are read.
+  bool blocks(ServeKey key, String address) {
+    final until = _refused['${key.id}|$address'];
+    return _mustAsk(key, address) && until != null && _now().isBefore(until);
   }
 
   static const Refusal blockedByHost = (
@@ -608,17 +613,9 @@ String _count(int n) => n.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)')
 /// API's is turned into them).
 const _lengthFields = ['n_predict', 'max_completion_tokens', 'max_tokens', 'max_output_tokens'];
 
-/// [body] with its reply length brought down to [cap] tokens where it asks for more, for none, or for no limit; with
-/// no length asked on a path that writes a reply, [cap] is added. Null: unchanged (nothing to change, or not a JSON
-/// object: the engine refuses that itself).
-List<int>? capReply(List<int> body, int cap, String path) {
-  final Object? json;
-  try {
-    json = jsonDecode(utf8.decode(body));
-  } on FormatException {
-    return null;
-  }
-  if (json is! Map<String, dynamic>) return null;
+/// Brings [json]'s reply length down to [cap] tokens where it asks for more, for none, or for no limit; with no
+/// length asked on a path that writes a reply, [cap] is added. Gives whether it changed anything.
+bool capReply(Map<String, dynamic> json, int cap, String path) {
   var changed = false;
   var asked = false;
   for (final field in _lengthFields) {
@@ -645,15 +642,8 @@ List<int>? capReply(List<int> body, int cap, String path) {
     json[path.endsWith('/responses') ? 'max_output_tokens' : 'max_tokens'] = cap;
     changed = true;
   }
-  return changed ? utf8.encode(jsonEncode(json)) : null;
+  return changed;
 }
-
-/// [capReply] for a body of any size: a large one (a prompt with images) is read on another thread, so the app's
-/// window does not stall meanwhile.
-Future<List<int>?> capReplyOf(List<int> body, int cap, String path) async =>
-    body.length < _readHere ? capReply(body, cap, path) : Isolate.run(() => capReply(body, cap, path));
-
-const _readHere = 256 << 10;
 
 /// Counts a reply's prompt and reply tokens from what the engine reports in it, without changing it: `timings` (or
 /// `usage`) in a JSON reply, or in a streamed reply's events (the last one carries the totals). A request with several

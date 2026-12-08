@@ -459,8 +459,8 @@ void main() {
 
   group('the longest reply', () {
     Map<String, dynamic>? capped(Map<String, Object?> body, [String path = '/v1/chat/completions']) {
-      final out = capReply(utf8.encode(jsonEncode(body)), 100, path);
-      return out == null ? null : jsonDecode(utf8.decode(out)) as Map<String, dynamic>;
+      final json = jsonDecode(jsonEncode(body)) as Map<String, dynamic>;
+      return capReply(json, 100, path) ? json : null;
     }
 
     test('more than the limit, none, or no limit asked: brought down to it', () {
@@ -480,11 +480,9 @@ void main() {
       expect(capped({'input': 'a'}, '/v1/embeddings'), isNull);
     });
 
-    test('within the limit, or not a JSON object: unchanged', () {
+    test('within the limit: unchanged', () {
       expect(capped({'max_tokens': 100}), isNull);
       expect(capped({'max_tokens': 0}), isNull);
-      expect(capReply(utf8.encode('[1,2]'), 100, '/v1/chat/completions'), isNull);
-      expect(capReply(utf8.encode('{"max_tokens": 9'), 100, '/v1/chat/completions'), isNull);
     });
   });
 }
