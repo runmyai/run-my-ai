@@ -22,6 +22,17 @@ Future<String> _openssl(Directory dir, List<String> args) async {
   return '${r.stdout}${r.stderr}';
 }
 
+int _indexOf(List<int> haystack, List<int> needle) {
+  for (var i = 0; i + needle.length <= haystack.length; i++) {
+    var j = 0;
+    while (j < needle.length && haystack[i + j] == needle[j]) {
+      j++;
+    }
+    if (j == needle.length) return i;
+  }
+  return -1;
+}
+
 List<int> _unb64(String s) => base64Url.decode(base64Url.normalize(s));
 
 BigInt _big(List<int> b) => b.fold(BigInt.zero, (v, x) => (v << 8) | BigInt.from(x));
@@ -45,6 +56,9 @@ class _FakeAcme {
   var accountsMade = 0;
   var badNoncesToSend = 0, badNoncesSent = 0;
   Map<String, dynamic>? challengeError;
+
+  /// The kind of check that is answered; the other one is offered too, but must not be taken.
+  String checkType = 'http-01';
   (int, Map<String, String>, Map<String, dynamic>)? orderRefusal;
   List<dynamic> identifiers = const [];
   final authzStatus = <String>[];
@@ -205,13 +219,19 @@ class _FakeAcme {
     'identifier': identifiers[i],
     'challenges': [
       {
-        'type': 'http-01',
+        'type': checkType,
         'url': '$base/chall/$i',
         'token': tokens[i],
         'status': authzStatus[i],
         if (authzStatus[i] == 'invalid') 'error': challengeError,
       },
-      {'type': 'tls-alpn-01', 'url': '$base/other/$i', 'token': 'x', 'status': 'pending'},
+      {
+        'type': checkType == 'http-01' ? 'tls-alpn-01' : 'http-01',
+        'url': '$base/other/$i',
+        'token': 'x',
+        'status': 'pending',
+      },
+      {'type': 'dns-01', 'url': '$base/other/$i', 'token': 'y', 'status': 'pending'},
     ],
   };
 }
@@ -223,14 +243,16 @@ void main() {
   final served = <String, String>{};
   final cleaned = <String>[];
 
-  Future<CertificateOutcome> fetch(List<String> addresses) => fetchCertificate(
-    folder: certs,
-    addresses: addresses,
-    directoryUrl: '${acme.base}/dir',
-    pollEvery: Duration.zero,
-    present: (token, keyAuthorization) async => served[token] = keyAuthorization,
-    cleanup: (token) async => cleaned.add(token),
-  );
+  Future<CertificateOutcome> fetch(List<String> addresses, {CertificateCheck check = CertificateCheck.http01}) =>
+      fetchCertificate(
+        folder: certs,
+        addresses: addresses,
+        check: check,
+        directoryUrl: '${acme.base}/dir',
+        pollEvery: Duration.zero,
+        present: (token, keyAuthorization) async => served[token] = keyAuthorization,
+        cleanup: (token) async => cleaned.add(token),
+      );
 
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('acme_test');
@@ -307,6 +329,56 @@ void main() {
     expect(acme.accountsMade, 1);
     expect(acme.problems, isEmpty);
   }, skip: _hasOpenssl ? false : 'openssl not found');
+
+  test('tls-alpn-01: that check is the one taken and answered, with the same key authorization', () async {
+    acme.checkType = 'tls-alpn-01';
+    final outcome = await fetch(['127.0.0.1'], check: CertificateCheck.tlsAlpn01);
+    expect(outcome.message, '');
+    expect(outcome.certificate, isNotNull);
+    expect(served.keys, acme.tokens);
+    expect(cleaned, acme.tokens);
+    expect(acme.problems, isEmpty);
+  }, skip: _hasOpenssl ? false : 'no openssl');
+
+  test('the tls-alpn-01 certificate: self-signed P-256, the address as its iPAddress name, and the critical '
+      'acmeIdentifier extension holding the SHA-256 of the key authorization', () async {
+    for (final address in ['203.0.113.9', '2001:db8::5']) {
+      final c = tlsAlpnCertificate(InternetAddress(address), 'tok.thumb');
+      File('${dir.path}/alpn.pem').writeAsStringSync(c.chain);
+      final text = await _openssl(dir, ['x509', '-in', 'alpn.pem', '-noout', '-text']);
+      expect(text, contains('IP Address:${address == '203.0.113.9' ? address : '2001:DB8:0:0:0:0:0:5'}'));
+      expect(text, contains('1.3.6.1.5.5.7.1.31: critical'));
+      expect(text, contains('ASN1 OID: prime256v1'));
+      expect(text, contains('ecdsa-with-SHA256'));
+      // Self-signed: it verifies against itself (openssl knows no acmeIdentifier, so it is told to let it be).
+      expect(
+        await _openssl(dir, ['verify', '-ignore_critical', '-check_ss_sig', '-CAfile', 'alpn.pem', 'alpn.pem']),
+        contains('OK'),
+      );
+      // The extension's value byte by byte: OID, critical, OCTET STRING holding an OCTET STRING of the 32-byte hash.
+      final der = base64.decode(c.chain.split('\n').where((l) => !l.startsWith('-----')).join());
+      final want = [
+        ...[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f, 0x01, 0x01, 0xff, 0x04, 0x22, 0x04, 0x20],
+        ...sha256.convert(utf8.encode('tok.thumb')).bytes,
+      ];
+      expect(_indexOf(der, want), isNonNegative);
+      // Short-lived: a day at most.
+      final dates = await _openssl(dir, ['x509', '-in', 'alpn.pem', '-noout', '-startdate', '-enddate']);
+      DateTime at(String name) {
+        final m = RegExp('$name=(.*)').firstMatch(dates)![1]!.trim().split(RegExp(r'\s+'));
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        final hms = m[2].split(':').map(int.parse).toList();
+        return DateTime.utc(int.parse(m[3]), months.indexOf(m[0]) + 1, int.parse(m[1]), hms[0], hms[1], hms[2]);
+      }
+
+      final now = DateTime.now().toUtc();
+      expect(at('notBefore').isBefore(now), isTrue);
+      expect(at('notAfter').difference(now), lessThanOrEqualTo(const Duration(days: 1)));
+      expect(at('notAfter').isAfter(now), isTrue);
+      // Its private key loads with it.
+      tlsAlpnContext(InternetAddress(address), 'tok.thumb');
+    }
+  }, skip: _hasOpenssl ? false : 'no openssl');
 
   test('a rejected nonce is retried once with the fresh one', () async {
     acme.badNoncesToSend = 1;

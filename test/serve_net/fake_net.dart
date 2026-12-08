@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/serve_net/acme.dart';
 import 'package:runmyai/serve_net/hosting.dart';
@@ -113,15 +114,25 @@ Future<({String chain, String key})?> makeTestCertificate(Directory dir) async {
   return (chain: File('${dir.path}/cert.pem').readAsStringSync(), key: File('${dir.path}/key.pem').readAsStringSync());
 }
 
-/// Let's Encrypt: checks that the token is served behind the router's door 80 (when one is open), then "issues"
-/// [certificate] for the addresses asked, or ends with [failWith].
+/// Let's Encrypt: checks that the token is served behind the router's door 80 (when one is open), or for tls-alpn-01
+/// that the certificate with the token's hash is served behind door [tlsDoor] (when a router door or [directTls] leads
+/// there), then "issues" [certificate] for the addresses asked, or ends with [failFor] the check, else [failWith].
 class FakeAcme {
   FakeAcme(this.doors, this.certificate);
 
   final FakeDoors doors;
   final ({String chain, String key}) certificate;
   final asked = <List<String>>[];
+
+  /// The way each run was asked to check.
+  final checks = <CertificateCheck>[];
   CertificateOutcome? failWith;
+  final failFor = <CertificateCheck, CertificateOutcome>{};
+
+  /// The outside door the tls-alpn-01 check comes in on (443 in real life), and the port on this PC it reaches when no
+  /// router door leads there (the PC listens on it itself).
+  int tlsDoor = 443;
+  int? directTls;
   Completer<void>? hold;
 
   /// The connection to Let's Encrypt hosting gave the last run.
@@ -138,15 +149,45 @@ class FakeAcme {
     required List<String> addresses,
     required Future<void> Function(String token, String keyAuthorization) present,
     required Future<void> Function(String token) cleanup,
+    CertificateCheck check = CertificateCheck.http01,
     String directoryUrl = letsEncryptProduction,
     HttpClient? httpClient,
   }) async {
     asked.add(addresses);
+    checks.add(check);
     client = httpClient;
     expect(directoryUrl, letsEncryptProduction);
     if (hold case final Completer<void> h) await h.future;
     final door80 = doors.held[(80, false)] ?? doors.held[(80, true)] ?? direct;
-    if (door80 != null) {
+    final ipv6 = addresses.first.contains(':');
+    final door443 = doors.held[(tlsDoor, ipv6)] ?? directTls;
+    if (check == CertificateCheck.tlsAlpn01 && door443 != null) {
+      await present('tok', 'tok.answer');
+      try {
+        X509Certificate? seen;
+        final socket = await SecureSocket.connect(
+          ipv6 ? '::1' : '127.0.0.1',
+          door443,
+          supportedProtocols: ['acme-tls/1'],
+          onBadCertificate: (c) {
+            seen = c;
+            return true;
+          },
+        );
+        expect(socket.selectedProtocol, 'acme-tls/1');
+        socket.destroy();
+        expect(
+          _containsBytes(seen!.der, [
+            ...[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f, 0x01, 0x01, 0xff, 0x04, 0x22, 0x04, 0x20],
+            ...sha256.convert(utf8.encode('tok.answer')).bytes,
+          ]),
+          isTrue,
+          reason: 'the tls-alpn-01 certificate carries the hash of the key authorization',
+        );
+      } finally {
+        await cleanup('tok');
+      }
+    } else if (check == CertificateCheck.http01 && door80 != null) {
       await present('tok', 'tok.answer');
       final client = HttpClient();
       try {
@@ -160,7 +201,7 @@ class FakeAcme {
       }
       await cleanup('tok');
     }
-    if (failWith case final CertificateOutcome f) return f;
+    if ((failFor[check] ?? failWith) case final CertificateOutcome f) return f;
     folder.createSync(recursive: true);
     final from = issuedAt ?? DateTime.now().toUtc();
     final cert = SavedCertificate(folder.path, from, from.add(const Duration(days: 6)), addresses);
@@ -177,6 +218,17 @@ class FakeAcme {
   }
 }
 
+bool _containsBytes(List<int> haystack, List<int> needle) {
+  for (var i = 0; i + needle.length <= haystack.length; i++) {
+    var j = 0;
+    while (j < needle.length && haystack[i + j] == needle[j]) {
+      j++;
+    }
+    if (j == needle.length) return true;
+  }
+  return false;
+}
+
 /// A free port on this PC.
 Future<int> freePort() async {
   final s = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
@@ -188,11 +240,17 @@ Future<int> freePort() async {
 /// Everything hosting reaches the system through, as stand-ins; [awake] counts the PC kept awake (+1) and let sleep
 /// (-1).
 class FakeNet {
-  FakeNet(this.doors, this.acme, {this.checkDoor = 80, this.ports = const ServePorts(linux: _never)});
+  FakeNet(
+    this.doors,
+    this.acme, {
+    this.checkDoor = 80,
+    this.tlsDoor = 443,
+    this.ports = const ServePorts(linux: _never),
+  });
 
   final FakeDoors doors;
   final FakeAcme? acme;
-  final int checkDoor;
+  final int checkDoor, tlsDoor;
   final ServePorts ports;
   var awake = 0;
   var home = <InternetAddress>[InternetAddress('192.168.1.20')];
@@ -220,8 +278,15 @@ class FakeNet {
     doors: () => doors,
     fetch:
         acme?.call ??
-        (({required folder, required addresses, required present, required cleanup, directoryUrl = '', httpClient}) =>
-            throw StateError('no certificate here')),
+        (({
+          required folder,
+          required addresses,
+          required present,
+          required cleanup,
+          check = CertificateCheck.http01,
+          directoryUrl = '',
+          httpClient,
+        }) => throw StateError('no certificate here')),
     keepAwake: () async {
       awake++;
       return () async => awake--;
@@ -232,6 +297,7 @@ class FakeNet {
     vpnOnly: () async => vpnOnly,
     checkEvery: const Duration(hours: 1),
     checkDoor: checkDoor,
+    tlsDoor: tlsDoor,
     ports: ports,
     publicAddress: () async {
       lookups++;

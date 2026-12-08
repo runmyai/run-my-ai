@@ -357,21 +357,24 @@ void main() {
       expect(doorMessage(DoorProblem.sharedAddress, 443), contains('shares one internet address'));
     });
 
-    test('door 80 held by another device: someone else hosts already', () async {
-      doors.answers[(80, false)] = const DoorResult.failed(DoorProblem.doorTaken);
-      final h = hosting(FakeNet(doors, FakeAcme(doors, certificate ?? (chain: '', key: ''))));
-      await expectLater(
-        h.start((_) {}),
-        throwsA(
-          isA<HostingFailure>().having(
-            (f) => f.message,
-            'message',
-            contains('Port 80 on your router is already taken'),
+    test(
+      'door 80 held by another device: someone else hosts already (on a port other than 443, which is said)',
+      () async {
+        doors.answers[(80, false)] = const DoorResult.failed(DoorProblem.doorTaken);
+        final h = hosting(FakeNet(doors, FakeAcme(doors, certificate ?? (chain: '', key: ''))), port: 8443);
+        await expectLater(
+          h.start((_) {}),
+          throwsA(
+            isA<HostingFailure>().having(
+              (f) => f.message,
+              'message',
+              allOf(startsWith('Port 80 on your router is already taken'), endsWith(' $try443')),
+            ),
           ),
-        ),
-      );
-      expect(doors.held, isEmpty);
-    });
+        );
+        expect(doors.held, isEmpty);
+      },
+    );
 
     test('every certificate problem is said in plain words', () async {
       final cases = {
@@ -379,10 +382,14 @@ void main() {
           "Let's Encrypt couldn't reach this PC from the internet, so it can't be reached by others either. Your "
           'internet provider, your router or the phone sharing its connection may block incoming connections. You can ask',
         ),
-        const CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x'): contains('may block incoming'),
+        const CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x'): allOf(
+          contains('may block incoming'),
+          endsWith(" 'Your network' still works. $try443"),
+        ),
         const CertificateOutcome.failed(CertificateProblem.wrongAnswer, 'x'): equals(
           "Another device or program in your home answers on port 80, so the certificate check can't pass. If you "
-          "forward port 80 to something in your router, the check can't use it.",
+          "forward port 80 to something in your router, the check can't use it. If you pick port 443, Let's Encrypt "
+          'can check this PC on that port instead.',
         ),
         CertificateOutcome.failed(
           CertificateProblem.rateLimited,
@@ -408,13 +415,20 @@ void main() {
         doors = FakeDoors();
         final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))..failWith = outcome;
         final fake = FakeNet(doors, acme);
+        // A port other than 443: only port 80's check (the 443 one is in the tests of the second way).
         await expectLater(
-          hosting(fake).start((_) {}),
+          hosting(fake, port: 8443).start((_) {}),
           throwsA(isA<HostingFailure>().having((f) => f.message, 'message', matcher)),
         );
+        expect(acme.checks, [CertificateCheck.http01]);
         expect(doors.held, isEmpty, reason: '${outcome.problem}: door 80 and the main door are closed again');
         expect(fake.awake, 0);
       }
+      // What is not about reaching port 80 says nothing of 443.
+      expect(
+        certificateMessage(const CertificateOutcome.failed(CertificateProblem.timedOut, 'x')),
+        isNot(contains('443')),
+      );
     });
 
     test('Automatic tries IPv6 when IPv4 fails, on the same port inside and out', () async {
@@ -824,7 +838,7 @@ void main() {
       doors.answers[(port, false)] = DoorResult.open(InternetAddress('198.51.100.4'), 0, DoorProtocol.direct);
       await expectLater(
         hosting(FakeNet(doors, null, checkDoor: taken.port), port: port).start((_) {}),
-        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', checkDoorInUse)),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', '$checkDoorInUse $try443')),
       );
       expect(
         checkDoorInUse,
@@ -875,6 +889,234 @@ void main() {
       ];
       await NetworkHosting.closeLeftovers(FakeNet(doors, null).net, records);
       expect(doors.closedSaved, records);
+    });
+  });
+
+  group("Let's Encrypt's second check, on port 443 (tls-alpn-01)", () {
+    String? noOpenssl() => _hasOpenssl ? null : 'openssl not found';
+
+    /// The certificate kept from a run before is not used again: each start asks for a new one.
+    void forgetCertificate() {
+      final saved = Directory('${dir.path}/serve-certificate');
+      if (saved.existsSync()) saved.deleteSync(recursive: true);
+    }
+
+    test('the router refuses door 80: the check comes in on the link\'s own door 443 (no other door opened), and the '
+        'link works', () async {
+      doors.answers[(80, false)] = const DoorResult.failed(DoorProblem.routerRefused);
+      final acme = FakeAcme(doors, certificate!);
+      final h = hosting(FakeNet(doors, acme));
+      await h.start((_) {});
+      expect(acme.checks, [CertificateCheck.tlsAlpn01], reason: 'port 80 never reached Let\'s Encrypt');
+      expect(doors.log, ['open 443', 'open 80']);
+      expect(h.status, reachable);
+      final inside = doors.held[(443, false)]!;
+      expect(await get(Uri.parse('https://127.0.0.1:$inside/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.stop();
+      expect(doors.held, isEmpty);
+    }, skip: noOpenssl());
+
+    test('port 80 not reached or answered by something else: port 443 next; renewals try the way that worked first, '
+        'through the running front door, and fall back to port 80 when 443 stops working', () async {
+      for (final problem in [
+        CertificateProblem.doorClosed,
+        CertificateProblem.doorNoAnswer,
+        CertificateProblem.wrongAnswer,
+      ]) {
+        doors = FakeDoors();
+        forgetCertificate();
+        final acme = FakeAcme(doors, certificate!)
+          ..failFor[CertificateCheck.http01] = CertificateOutcome.failed(problem, 'x');
+        final fake = FakeNet(doors, acme);
+        final h = hosting(fake);
+        await h.start((_) {});
+        expect(acme.checks, [CertificateCheck.http01, CertificateCheck.tlsAlpn01], reason: problem.name);
+        expect(h.status, reachable);
+        if (problem != CertificateProblem.doorClosed) {
+          await h.stop();
+          continue;
+        }
+        final inside = doors.held[(443, false)]!;
+        Future<void> works() async => expect(
+          await get(Uri.parse('https://127.0.0.1:$inside/v1/models'), 'user-key', trust: certificate!.chain),
+          (200, 'engine saw Bearer engine-key'),
+        );
+        await works();
+
+        // A renewal: port 443 first, answered by the front door itself (the router is not asked for door 80).
+        doors.log.clear();
+        fake.ahead = const Duration(days: 4);
+        acme.issuedAt = DateTime.now().toUtc().add(fake.ahead);
+        await h.check();
+        expect(acme.checks.skip(2).toList(), [CertificateCheck.tlsAlpn01]);
+        expect(doors.log, ['renew']);
+        expect(h.status, reachable);
+        await works();
+
+        // Port 443 stops getting through, port 80 works again: the next renewal falls back, and keeps to port 80.
+        acme.failFor
+          ..clear()
+          ..[CertificateCheck.tlsAlpn01] = const CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x');
+        fake.ahead = const Duration(days: 8);
+        acme.issuedAt = DateTime.now().toUtc().add(fake.ahead);
+        await h.check();
+        expect(acme.checks.skip(3).toList(), [CertificateCheck.tlsAlpn01, CertificateCheck.http01]);
+        expect(h.status, reachable);
+        fake.ahead = const Duration(days: 12);
+        acme.issuedAt = DateTime.now().toUtc().add(fake.ahead);
+        await h.check();
+        expect(acme.checks.skip(5).toList(), [CertificateCheck.http01]);
+        await works();
+        await h.stop();
+      }
+    }, skip: noOpenssl());
+
+    test('both blocked: one plain message, nothing left open; a problem that is not about reaching port 80 is said '
+        'as it is (no second try)', () async {
+      Future<(String, String)> failure({
+        CertificateOutcome? both,
+        Map<CertificateCheck, CertificateOutcome> per = const {},
+        bool refuse80 = false,
+      }) async {
+        doors = FakeDoors();
+        forgetCertificate();
+        if (refuse80) doors.answers[(80, false)] = const DoorResult.failed(DoorProblem.doorTaken);
+        final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))..failWith = both;
+        acme.failFor.addAll(per);
+        final fake = FakeNet(doors, acme);
+        try {
+          await hosting(fake).start((_) {});
+        } on HostingFailure catch (f) {
+          expect(doors.held, isEmpty);
+          expect(fake.awake, 0);
+          return (f.message, acme.checks.map((c) => c.name).join(' '));
+        }
+        fail('hosting started');
+      }
+
+      const noAnswer = CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x');
+      expect(await failure(both: noAnswer), (checksFailed(), 'http01 tlsAlpn01'));
+      expect(await failure(both: noAnswer, refuse80: true), (checksFailed(), 'tlsAlpn01'));
+      expect(
+        checksFailed(),
+        "Let's Encrypt could reach this PC neither on port 80 nor on port 443, so hosting on the internet straight "
+        "from this connection isn't possible. Your internet provider, your router or the phone sharing its connection "
+        "may block incoming connections. 'Your network' still works.",
+      );
+      // Port 443's own trouble after port 80's: said as it is.
+      final limited = CertificateOutcome.failed(
+        CertificateProblem.rateLimited,
+        'x',
+        retryAt: DateTime.now().add(const Duration(hours: 2)),
+      );
+      final (afterNoAnswer, _) = await failure(
+        per: {CertificateCheck.http01: noAnswer, CertificateCheck.tlsAlpn01: limited},
+      );
+      expect(afterNoAnswer, certificateMessage(limited));
+      // Not about reaching port 80: no second try.
+      expect(await failure(both: limited), (certificateMessage(limited), 'http01'));
+      expect(await failure(both: const CertificateOutcome.failed(CertificateProblem.timedOut, 'x')), (
+        "Let's Encrypt's check took too long.",
+        'http01',
+      ));
+      // Lines the app retries itself never say "try again".
+      for (final m in [checksFailed(), checksFailed(local80: true), checksFailed(manual: true), try443]) {
+        expect(m.toLowerCase(), isNot(contains('try again')));
+      }
+    });
+
+    test('a PC that listens itself with port 80 held by another program: the check comes in on 443 instead; with '
+        '443 not reached either, both are said', () async {
+      final taken = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+      addTearDown(taken.close);
+      final port = await freePort();
+      doors.answers[(port, false)] = DoorResult.open(InternetAddress('198.51.100.4'), 0, DoorProtocol.direct);
+      final acme = FakeAcme(doors, certificate!)
+        ..tlsDoor = port
+        ..directTls = port;
+      final h = hosting(
+        FakeNet(doors, acme, checkDoor: taken.port, tlsDoor: port),
+        port: port,
+      );
+      await h.start((_) {});
+      expect(acme.checks, [CertificateCheck.tlsAlpn01], reason: 'port 80 never reached Let\'s Encrypt');
+      expect(h.links, ['https://198.51.100.4:$port/v1']);
+      expect(await get(Uri.parse('https://127.0.0.1:$port/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.stop();
+
+      forgetCertificate();
+      acme.failWith = const CertificateOutcome.failed(CertificateProblem.doorClosed, 'x');
+      await expectLater(
+        hosting(
+          FakeNet(doors, acme, checkDoor: taken.port, tlsDoor: port),
+          port: port,
+        ).start((_) {}),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', checksFailed(local80: true))),
+      );
+      expect(
+        checksFailed(local80: true),
+        "Another program on this PC already uses port 80, and Let's Encrypt couldn't reach this PC on port 443 either, "
+        "so the certificate check can't pass. Stop that program (often a web server) to host on the internet.",
+      );
+      await (await ServerSocket.bind(InternetAddress.anyIPv4, port)).close();
+    }, skip: noOpenssl());
+
+    test('IPv6: the router lets door 443 in but not door 80; the check comes in on 443', () async {
+      final port = await freePort();
+      doors.answers[(80, true)] = const DoorResult.failed(DoorProblem.ipv6Blocked);
+      final acme = FakeAcme(doors, certificate!)..tlsDoor = port;
+      final h = hosting(
+        FakeNet(doors, acme, checkDoor: await freePort(), tlsDoor: port),
+        connection: ServeConnection.ipv6,
+        port: port,
+      );
+      await h.start((_) {});
+      expect(acme.checks, [CertificateCheck.tlsAlpn01]);
+      expect(acme.asked.single, ['2001:db8::5']);
+      expect(await get(Uri.parse('https://[::1]:$port/v1/models'), 'user-key', trust: certificate!.chain), (
+        200,
+        'engine saw Bearer engine-key',
+      ));
+      await h.stop();
+    }, skip: noOpenssl());
+
+    test('Manual: both checks not getting through points at the forwards', () async {
+      final port = await freePort();
+      final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))
+        ..failWith = const CertificateOutcome.failed(CertificateProblem.doorNoAnswer, 'x')
+        ..tlsDoor = port
+        ..directTls = port;
+      final fake = FakeNet(doors, acme, checkDoor: await freePort(), tlsDoor: port);
+      await expectLater(
+        hosting(fake, connection: ServeConnection.manual, port: port).start((_) {}),
+        throwsA(isA<HostingFailure>().having((f) => f.message, 'message', checksFailed(manual: true, home: fake.home))),
+      );
+      expect(acme.checks, [CertificateCheck.http01, CertificateCheck.tlsAlpn01]);
+      expect(
+        checksFailed(manual: true, home: fake.home),
+        "Let's Encrypt could reach this PC neither on port 80 nor on port 443. Check that your router forwards ports "
+        '443 and 80 to this PC (192.168.1.20).',
+      );
+      expect(doors.log, isEmpty);
+    });
+
+    test('a port other than 443: only port 80 is tried, and the message says what 443 would allow', () async {
+      final acme = FakeAcme(doors, certificate ?? (chain: '', key: ''))
+        ..failWith = const CertificateOutcome.failed(CertificateProblem.doorClosed, 'x');
+      await expectLater(
+        hosting(FakeNet(doors, acme), port: 8443).start((_) {}),
+        throwsA(
+          isA<HostingFailure>().having((f) => f.message, 'message', '${certificateMessage(acme.failWith!)} $try443'),
+        ),
+      );
+      expect(acme.checks, [CertificateCheck.http01]);
+      expect(try443, "If you pick port 443, Let's Encrypt can check this PC on that port instead.");
     });
   });
 
@@ -979,13 +1221,13 @@ void main() {
       expect(
         await failure(CertificateProblem.doorClosed),
         "Let's Encrypt couldn't reach this PC from the internet. Check that your router forwards ports $port and 80 to "
-        'this PC (192.168.1.20).',
+        'this PC (192.168.1.20). $try443',
       );
-      expect(await failure(CertificateProblem.doorNoAnswer, home: const []), endsWith('and 80 to this PC.'));
+      expect(await failure(CertificateProblem.doorNoAnswer, home: const []), endsWith('and 80 to this PC. $try443'));
       expect(
         await failure(CertificateProblem.wrongAnswer),
         'Port 80 on your router leads to another device or program. Forward port 80 to this PC (192.168.1.20) for the '
-        'certificate check.',
+        'certificate check. $try443',
       );
       expect(
         await failure(CertificateProblem.noConnection),

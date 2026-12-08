@@ -25,6 +25,7 @@ typedef FetchCertificate = Future<CertificateOutcome> Function({
   required List<String> addresses,
   required Future<void> Function(String token, String keyAuthorization) present,
   required Future<void> Function(String token) cleanup,
+  CertificateCheck check,
   String directoryUrl,
   HttpClient? httpClient,
 });
@@ -40,6 +41,7 @@ class ServeNet {
     this.vpnOnly = onlyVpnConnected,
     this.checkEvery = const Duration(minutes: 4),
     this.checkDoor = 80,
+    this.tlsDoor = 443,
     this.ports = const ServePorts(),
     this.publicAddress = lookUpPublicAddress,
     this.lookUpEvery = const Duration(minutes: 30),
@@ -65,6 +67,11 @@ class ServeNet {
   /// The door Let's Encrypt's check comes in on (http-01: always 80); listened on on the PC itself when no router
   /// translates. Tests use a free high one.
   final int checkDoor;
+
+  /// The outside door Let's Encrypt's other check (tls-alpn-01) comes in on: always 443. It is used only when the
+  /// link's own outside port is this one, and only when the check on [checkDoor] cannot reach this PC. Tests use a
+  /// free high one.
+  final int tlsDoor;
 
   /// Admin-level permissions: ports below 1024, the firewall.
   final ServePorts ports;
@@ -264,6 +271,30 @@ String certificateMessage(CertificateOutcome outcome) => switch (outcome.problem
   _ => "The certificate couldn't be made. ${outcome.message}",
 };
 
+/// Added where the certificate check could not use port 80 and the link's port is not 443: with 443, Let's Encrypt
+/// has a second way to check.
+const try443 = "If you pick port 443, Let's Encrypt can check this PC on that port instead.";
+
+/// Neither of Let's Encrypt's checks got through: port 80 could not be used and port 443 was not reached either.
+/// [local80]: another program on this PC holds port 80; [manual]: the ports are forwarded by hand ([home] names this
+/// PC).
+String checksFailed({bool local80 = false, bool manual = false, List<InternetAddress> home = const []}) {
+  const portsSay = "Let's Encrypt could reach this PC neither on port 80 nor on port 443";
+  const held = "Another program on this PC already uses port 80, and Let's Encrypt couldn't reach this PC on port 443";
+  if (manual) {
+    return local80
+        ? '$held. Check that your router forwards port 443 to ${_thisPc(home)}, or stop that program (often a web '
+              'server).'
+        : '$portsSay. Check that your router forwards ports 443 and 80 to ${_thisPc(home)}.';
+  }
+  return local80
+      ? "$held either, so the certificate check can't pass. Stop that program (often a web server) to host on the "
+            'internet.'
+      : "$portsSay, so hosting on the internet straight from this connection isn't possible. Your internet provider, "
+            "your router or the phone sharing its connection may block incoming connections. 'Your network' still "
+            'works.';
+}
+
 /// Manual: this PC as the router's settings know it, by its home-network address when it has one.
 String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this PC (${home.first.address})';
 
@@ -283,7 +314,8 @@ String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this P
         'The port: $port on the outside. The app fills in a port no other device in your home uses; you can type '
             'another one.',
         "The certificate: Let's Encrypt checks your address on port 80. The router opens port 80 for those few "
-            'seconds and closes it again. This repeats every few days, when the certificate is renewed.',
+            'seconds and closes it again. This repeats every few days, when the certificate is renewed. If port 80 '
+            "can't be used and your port is 443, Let's Encrypt checks on port 443 instead.",
         'While hosting: the app asks the router again every 4 minutes, so it notices a new internet address, or a '
             'router that restarted and forgot the forward.',
         'When you stop: the forward is closed. If the app crashes, the router drops it by itself within 10 minutes '
@@ -310,7 +342,8 @@ String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this P
           "How it works: in your router's settings, you forward port $port and port 80 to ${_thisPc(home)}. The app "
           "doesn't ask the router anything.",
       points: [
-        'Keep both forwards for as long as you host. Port 80 is used every few days to renew the certificate.',
+        'Keep both forwards for as long as you host. Port 80 is used every few days to renew the certificate. '
+            "With port 443, Let's Encrypt can check on that port instead, so the port 80 forward may be left out.",
         'Give this PC a fixed address in the router (often called "DHCP reservation"). Otherwise the router may give '
             'this address to another device one day, and the forwards would lead there.',
         'Your address in the link: the app asks runmyai.org for your internet address when hosting starts, and every '
@@ -651,6 +684,9 @@ class NetworkHosting {
   final _sinceLookUp = Stopwatch();
   int _inside = 0;
   SavedCertificate? _certificate;
+
+  /// The way Let's Encrypt's check got through last in this session: tried first at the next certificate.
+  var _worked = CertificateCheck.http01;
 
   /// The model is loading (true) or answers now (false); every front door started meanwhile takes it over.
   set modelLoading(bool loading) {
@@ -1086,12 +1122,40 @@ class NetworkHosting {
     return certificate;
   }
 
-  /// A new certificate for [address] from Let's Encrypt: door 80 is opened for its check and closed again.
+  /// A new certificate for [address] from Let's Encrypt. Its check comes in on port 80 (http-01) or, when the link's
+  /// outside port is 443, on that port (tls-alpn-01): the way that worked last in this session first, the other when
+  /// the first could not reach this PC.
   Future<SavedCertificate> _fetchCertificate(InternetAddress address) async {
+    final checks = port != net.tlsDoor
+        ? [CertificateCheck.http01]
+        : [_worked, ...CertificateCheck.values.where((c) => c != _worked)];
+    var local80 = false;
+    for (final check in checks) {
+      try {
+        final certificate = check == CertificateCheck.http01 ? await _viaPort80(address) : await _viaPort443(address);
+        _worked = check;
+        return certificate;
+      } on _Unreached catch (u) {
+        local80 |= u.local80;
+        if (check != checks.last) continue;
+        if (checks.length == 1) throw HostingFailure('${u.message} $try443', retryAt: u.retryAt);
+        throw HostingFailure(
+          checksFailed(local80: local80, manual: _manual, home: _home),
+          retryAt: u.retryAt,
+        );
+      }
+    }
+    throw StateError('no certificate check'); // not reached: the last check returns or throws
+  }
+
+  /// http-01: door 80 is opened for the check (to a listener on [_checkPort]) and closed again.
+  Future<SavedCertificate> _viaPort80(InternetAddress address) async {
     ChallengeListener listener;
     try {
       listener = await ChallengeListener.start(_checkPort, ipv6: _ipv6);
     } on SocketException catch (e) {
+      // This PC listens on port 80 itself and another program holds it: Let's Encrypt cannot reach it there.
+      if (_same && _inUse(e)) throw const _Unreached(checkDoorInUse, local80: true);
       // Behind a router the check's port on this PC is any free one: taken meanwhile, another is used.
       if (_same || !_inUse(e)) throw _listenFailure(e, _checkPort, checkDoor: _same);
       _checkPort = await _freePort();
@@ -1100,38 +1164,24 @@ class NetworkHosting {
     }
     _listener = listener;
     var opened80 = false;
-    final client = _acmeHttp = _acmeClient() ?? (HttpClient()..connectionTimeout = const Duration(seconds: 20));
     try {
       _alive();
       if (!_direct) {
         final r = await _doors!.open(outsidePort: 80, insidePort: listener.port, ipv6: _ipv6);
         _alive();
-        if (!r.ok) throw HostingFailure(doorMessage(r.problem!, 80));
+        if (!r.ok) throw _Unreached(doorMessage(r.problem!, 80));
         opened80 = true;
         _saveDoors();
       }
-      // Stop gives the run up at once (and closes its connection, which ends it).
-      final outcome = await Future.any([
-        net.fetch(
-          folder: certificateFolder,
-          addresses: [address.address],
-          present: (token, answer) async => listener.setChallenge(token, answer),
-          cleanup: (token) async => listener.clearChallenge(token),
-          directoryUrl: Platform.environment['RUNMYAI_ACME_DIRECTORY'] ?? letsEncryptProduction,
-          httpClient: client,
+      return _issued(
+        await _run(
+          address,
+          CertificateCheck.http01,
+          (token, answer) => listener.setChallenge(token, answer),
+          listener.clearChallenge,
         ),
-        _stopping.future.then<CertificateOutcome>((_) => throw const HostingFailure('Hosting was stopped.')),
-      ]);
-      _alive();
-      if (outcome.certificate != null) _fetchedAt = net.clock();
-      return outcome.certificate ??
-          (throw HostingFailure(
-            _manual ? forwardedCertificateMessage(outcome, port, _home) : certificateMessage(outcome),
-            retryAt: outcome.retryAt,
-          ));
+      );
     } finally {
-      client.close(force: true);
-      if (identical(_acmeHttp, client)) _acmeHttp = null;
       if (identical(_listener, listener)) _listener = null;
       await listener.stop();
       if (opened80 && !_stopped) {
@@ -1139,6 +1189,90 @@ class NetworkHosting {
         _saveDoors();
       }
     }
+  }
+
+  /// tls-alpn-01: the check comes in on the link's own door (443), so no other door is opened. While hosting, the
+  /// front door answers it; before it runs, a listener on its port does.
+  Future<SavedCertificate> _viaPort443(InternetAddress address) async {
+    final door = _door;
+    final listener = door == null ? _listener = await _tlsListener() : null;
+    void answer(SecurityContext? challenge) => door != null ? door.acmeTls = challenge : listener!.acmeTls = challenge;
+    try {
+      _alive();
+      return _issued(
+        await _run(
+          address,
+          CertificateCheck.tlsAlpn01,
+          (token, keyAuthorization) => answer(tlsAlpnContext(address, keyAuthorization)),
+          (_) => answer(null),
+        ),
+      );
+    } finally {
+      answer(null);
+      if (listener != null) {
+        if (identical(_listener, listener)) _listener = null;
+        await listener.stop();
+      }
+    }
+  }
+
+  /// The tls-alpn-01 listener on the inside port, before the front door takes it. Behind a router, an inside port
+  /// another program took meanwhile is swapped for a free one (and the router's door moved to it).
+  Future<ChallengeListener> _tlsListener() async {
+    for (var tries = 0; ; tries++) {
+      try {
+        return await ChallengeListener.startTls(_inside, ipv6: _ipv6);
+      } on SocketException catch (e) {
+        if (_same || tries >= 3 || !_inUse(e)) throw _listenFailure(e, _inside);
+        await _moveInside();
+      }
+    }
+  }
+
+  /// One certificate run with [check]; [present] and [cleanup] serve its answer. Stop gives the run up at once (and
+  /// closes its connection, which ends it).
+  Future<CertificateOutcome> _run(
+    InternetAddress address,
+    CertificateCheck check,
+    void Function(String token, String keyAuthorization) present,
+    void Function(String token) cleanup,
+  ) async {
+    final client = _acmeHttp = _acmeClient() ?? (HttpClient()..connectionTimeout = const Duration(seconds: 20));
+    try {
+      final outcome = await Future.any([
+        net.fetch(
+          folder: certificateFolder,
+          addresses: [address.address],
+          present: (token, answer) async => present(token, answer),
+          cleanup: (token) async => cleanup(token),
+          check: check,
+          directoryUrl: Platform.environment['RUNMYAI_ACME_DIRECTORY'] ?? letsEncryptProduction,
+          httpClient: client,
+        ),
+        _stopping.future.then<CertificateOutcome>((_) => throw const HostingFailure('Hosting was stopped.')),
+      ]);
+      _alive();
+      return outcome;
+    } finally {
+      client.close(force: true);
+      if (identical(_acmeHttp, client)) _acmeHttp = null;
+    }
+  }
+
+  /// The certificate [outcome] brought, or why not: [_Unreached] when Let's Encrypt's check did not reach this PC (or
+  /// something else answered), so the other way may still work.
+  SavedCertificate _issued(CertificateOutcome outcome) {
+    if (outcome.certificate case final certificate?) {
+      _fetchedAt = net.clock();
+      return certificate;
+    }
+    final message = _manual ? forwardedCertificateMessage(outcome, port, _home) : certificateMessage(outcome);
+    throw switch (outcome.problem) {
+      CertificateProblem.doorClosed ||
+      CertificateProblem.doorNoAnswer ||
+      CertificateProblem.wrongAnswer => _Unreached(message, retryAt: outcome.retryAt),
+      _ => HostingFailure(message, retryAt: outcome.retryAt),
+    };
   }
 
   /// Testing against another ACME directory (RUNMYAI_ACME_DIRECTORY): RUNMYAI_ACME_CA names the certificate it is
@@ -1170,17 +1304,24 @@ class NetworkHosting {
         break;
       } on SocketException catch (e) {
         if (_same || tries >= 3 || !_inUse(e)) throw _listenFailure(e, _inside);
-        await _doors!.closeOne(outsidePort: port, ipv6: false);
-        _inside = await _freePort();
-        final r = await _doors!.open(outsidePort: port, insidePort: _inside, ipv6: false);
-        _alive();
-        _saveDoors();
-        if (!r.ok) throw HostingFailure(doorMessage(r.problem!, port));
+        await _moveInside();
       }
     }
     _alive();
     await _openFirewall([_inside]);
     _setLinks();
+  }
+
+  /// Behind a router: the inside port was taken by another program meanwhile, so a free one is used and the router's
+  /// door moved to it.
+  Future<void> _moveInside() async {
+    await _doors!.closeOne(outsidePort: port, ipv6: false);
+    _inside = await _freePort();
+    final r = await _doors!.open(outsidePort: port, insidePort: _inside, ipv6: false);
+    _alive();
+    _saveDoors();
+    if (!r.ok) throw HostingFailure(doorMessage(r.problem!, port));
+    await _openFirewall([_inside]);
   }
 
   /// "Your network": a link per address other devices reach this PC on, and the line under them: what to check when
@@ -1243,6 +1384,11 @@ class NetworkHosting {
         try {
           await (await ServerSocket.bind(any, port, v6Only: ipv6)).close();
         } on SocketException catch (e) {
+          if (port == net.checkDoor && _inUse(e)) {
+            // With the link on 443 the certificate can be checked there instead ([_fetchCertificate]).
+            if (this.port == net.tlsDoor) continue;
+            throw HostingFailure('$checkDoorInUse $try443');
+          }
           if (!_denied(e)) throw _listenFailure(e, port, ipv6: ipv6, checkDoor: port == net.checkDoor);
           denied = true;
         }
@@ -1279,6 +1425,14 @@ class NetworkHosting {
     await socket.close();
     return port;
   }
+}
+
+/// Let's Encrypt's check could not get through this way (port 80 or 443 not reachable, or not this PC's): the other
+/// way may. [local80]: another program on this PC holds port 80.
+class _Unreached extends HostingFailure {
+  const _Unreached(super.message, {super.retryAt, this.local80 = false});
+
+  final bool local80;
 }
 
 // Linux, Windows and macOS error numbers; Dart's own words when this app holds the port already.

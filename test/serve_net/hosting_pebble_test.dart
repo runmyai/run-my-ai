@@ -3,6 +3,9 @@
 // when PEBBLE_BIN names the binary; RUNMYAI_ACME_DIRECTORY and RUNMYAI_ACME_CA must point hosting at it:
 //   PEBBLE_BIN=.../pebble RUNMYAI_ACME_DIRECTORY=https://127.0.0.1:14000/dir \
 //   RUNMYAI_ACME_CA=.../cfg/test_certs_pebble.minica.pem flutter test test/serve_net/hosting_pebble_test.dart
+// Pebble's config (cfg/pebble-local.json next to the binary) has its checks connect to 127.0.0.1 on 5002 (http-01)
+// and 5001 (tls-alpn-01), in place of doors 80 and 443. One Pebble at a time: with acme_test.dart's Pebble test in the
+// same run, use --concurrency=1.
 import 'dart:convert';
 import 'dart:io';
 
@@ -139,6 +142,7 @@ void main() {
       final before = File(saved2.chainPath).readAsStringSync();
       await h.check();
       expect(File(saved2.chainPath).readAsStringSync(), before);
+      expect(h.status, isNot(contains('443')), reason: 'port 80 worked: the other way was never needed');
 
       await h.stop();
       hosting = null;
@@ -147,6 +151,139 @@ void main() {
       await expectLater(Socket.connect('127.0.0.1', 5002), throwsA(isA<SocketException>()));
       // ignore: avoid_print
       print('Pebble: hosted on $port, renewed for the new address on the same door; statuses: ${statuses.toSet()}');
+    } finally {
+      await hosting?.stop();
+      await engine.close(force: true);
+      Process.killPid(process.pid);
+      await process.exitCode;
+      dir.deleteSync(recursive: true);
+    }
+  }, skip: pebble.isEmpty || directory.isEmpty ? 'PEBBLE_BIN / RUNMYAI_ACME_DIRECTORY not set' : false);
+
+  test('port 80 not reached: the certificate is checked on 443 (tls-alpn-01) by a listener on the link\'s port; a '
+      'changed address then gets its new certificate the same way, through the running front door', () async {
+    HttpOverrides.global = null;
+    final config = '${File(pebble).parent.path}/cfg/pebble-local.json';
+    // Pebble's tls-alpn-01 check connects to this port: it stands for door 443, and it is the link's port.
+    final tlsPort = (jsonDecode(File(config).readAsStringSync()) as Map)['pebble']['tlsPort'] as int;
+    final process = await Process.start(
+      pebble,
+      ['-config', config],
+      environment: {'PEBBLE_VA_NOSLEEP': '1', 'PEBBLE_WFE_NONCEREJECT': '0'},
+    );
+    final log = StringBuffer();
+    process.stdout.transform(utf8.decoder).listen(log.write);
+    process.stderr.transform(utf8.decoder).listen(log.write);
+    final dir = Directory.systemTemp.createTempSync('runmyai-pebble-alpn-');
+    final engine = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    engine.listen((r) {
+      r.response.write('engine saw ${r.headers.value('authorization')}');
+      r.response.close();
+    });
+    NetworkHosting? hosting;
+    try {
+      final probe = HttpClient(
+        context: SecurityContext(withTrustedRoots: false)
+          ..setTrustedCertificates(Platform.environment['RUNMYAI_ACME_CA']!),
+      );
+      for (var i = 0; ; i++) {
+        try {
+          await (await probe.getUrl(Uri.parse(directory))).close();
+          break;
+        } on Object {
+          if (i > 100) fail('Pebble did not start: $log');
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      probe.close(force: true);
+
+      var address = InternetAddress('127.0.0.1');
+      final doors = FakeDoors();
+      doors.answers[(tlsPort, false)] = DoorResult.open(address, tlsPort, DoorProtocol.direct);
+      final fetched = <CertificateCheck>[];
+      late final NetworkHosting h;
+      h = hosting = NetworkHosting(
+        net: ServeNet(
+          doors: () => doors,
+          fetch:
+              ({
+                required folder,
+                required addresses,
+                required present,
+                required cleanup,
+                check = CertificateCheck.http01,
+                directoryUrl = letsEncryptProduction,
+                httpClient,
+              }) {
+                fetched.add(check);
+                return fetchCertificate(
+                  folder: folder,
+                  addresses: addresses,
+                  present: present,
+                  cleanup: cleanup,
+                  check: check,
+                  directoryUrl: directoryUrl,
+                  httpClient: httpClient,
+                );
+              },
+          keepAwake: () async => () async {},
+          readNetwork: () async =>
+              (gateway: null, gateway6: null, address: address, addresses6: const <InternetAddress>[], vpn: false),
+          localAddresses: () async => [address],
+          // The http-01 listener is on a port Pebble does not check (its 5002 has nothing behind it): port 80 is
+          // "not reachable from the internet", as Pebble itself finds.
+          checkDoor: await _freePort(),
+          tlsDoor: tlsPort,
+          ports: const ServePorts(linux: _no),
+          outside: (_) async => null,
+        ),
+        reach: ServeReach.internet,
+        connection: ServeConnection.ipv4,
+        port: tlsPort,
+        gate: ServeGate()..setKeys([const ServeKey(id: 'main', name: 'Main', key: 'user-key')]),
+        enginePort: engine.port,
+        engineKey: 'engine-key',
+        certificateFolder: Directory('${dir.path}/serve-certificate'),
+        saveDoors: (_) {},
+      )..modelLoading = false;
+      await h.start((_) {});
+      expect(fetched, [CertificateCheck.http01, CertificateCheck.tlsAlpn01], reason: '$log');
+      expect(h.status, reachable);
+      expect(h.links, ['https://127.0.0.1:$tlsPort/v1']);
+
+      Future<(String, String)> served(String host) async {
+        final socket = await SecureSocket.connect(host, tlsPort, onBadCertificate: (_) => true);
+        final cert = socket.peerCertificate!;
+        socket.write(
+          'GET /v1/models HTTP/1.1\r\nhost: x\r\nauthorization: Bearer user-key\r\nconnection: close\r\n\r\n',
+        );
+        final answer = await utf8.decoder.bind(socket).join();
+        socket.destroy();
+        return (cert.pem, answer);
+      }
+
+      final (pem1, answer1) = await served('127.0.0.1');
+      expect(answer1, contains('engine saw Bearer engine-key'));
+      expect(
+        File(SavedCertificate.load(Directory('${dir.path}/serve-certificate'))!.chainPath).readAsStringSync(),
+        contains(pem1.trim().split('\n')[1]),
+      );
+
+      // The address changes: the way that worked comes first, answered by the front door while it serves.
+      address = InternetAddress('127.0.0.2');
+      await h.check();
+      expect(fetched.skip(2).toList(), [CertificateCheck.tlsAlpn01], reason: '${h.status}\n$log');
+      expect(h.status, addressChanged(h.links.first));
+      final (pem2, answer2) = await served('127.0.0.2');
+      expect(pem2, isNot(pem1));
+      expect(answer2, contains('engine saw Bearer engine-key'));
+      expect(SavedCertificate.load(Directory('${dir.path}/serve-certificate'))!.addresses, ['127.0.0.2']);
+
+      await h.stop();
+      hosting = null;
+      await expectLater(Socket.connect('127.0.0.1', tlsPort), throwsA(isA<SocketException>()));
+      // ignore: avoid_print
+      print('Pebble tls-alpn-01: hosted on $tlsPort after port 80 failed, renewed through the door: $fetched');
     } finally {
       await hosting?.stop();
       await engine.close(force: true);
