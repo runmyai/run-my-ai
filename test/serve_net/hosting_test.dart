@@ -1067,8 +1067,10 @@ void main() {
       List<String> asked, {
       String zone = 'FedoraWorkstation',
       String active = '',
+      Map<String, String> files = const {},
     }) => ServePorts(
       linux: () => true,
+      read: (path) => files[path],
       run: (exe, args) async {
         final line = '$exe ${args.join(' ')}';
         asked.add(line);
@@ -1227,6 +1229,100 @@ void main() {
         final ports = ServePorts(linux: () => true, run: (_, _) async => ProcessResult(0, code, '', ''));
         expect(await ports.allowLowPorts(), answer, reason: '$code');
       }
+    });
+
+    group('ufw (without firewalld)', () {
+      const on = {'/etc/ufw/ufw.conf': 'ENABLED=yes\n', '/etc/default/ufw': 'DEFAULT_INPUT_POLICY="DROP"\n'};
+
+      // pkexec's answer [rc], and the ports the script says it added.
+      ServePorts ufw(List<String> asked, {int rc = 0, String added = '', Map<String, String> files = on}) => ServePorts(
+        linux: () => true,
+        read: (path) => files[path],
+        run: (exe, args) async {
+          if (exe == 'firewall-cmd') throw const ProcessException('firewall-cmd', []);
+          asked.add('$exe ${args.first} ${args.skip(4).join(' ')}');
+          return ProcessResult(0, args[2].contains('delete') ? 0 : rc, args[2].contains('delete') ? '' : added, '');
+        },
+      );
+
+      test('one admin request lets in only the ports no rule lets in yet; Stop removes only those', () async {
+        final asked = <String>[];
+        final shown = <List<int>>[];
+        final doors = await ufw(asked, added: 'added 8443\n').openFirewall([8443, 80], asking: shown.add);
+        expect(shown, [
+          [8443, 80],
+        ], reason: 'said before the password prompt');
+        expect(asked, ['pkexec sh 8443 80']);
+        expect(doors.refused, isFalse);
+        await doors.close!();
+        expect(asked.last, 'pkexec sh 8443');
+      });
+
+      test('nothing is asked when ufw is off or lets everything in; nothing to close when every port was let in '
+          'already', () async {
+        final asked = <String>[];
+        const nothing = (close: null, refused: false, notAsked: false);
+        expect(await ufw(asked, files: const {'/etc/ufw/ufw.conf': 'ENABLED=no\n'}).openFirewall([8443]), nothing);
+        expect(await ufw(asked, files: const {}).openFirewall([8443]), nothing);
+        expect(
+          await ufw(
+            asked,
+            files: const {'/etc/ufw/ufw.conf': 'ENABLED=yes', '/etc/default/ufw': 'DEFAULT_INPUT_POLICY="ACCEPT"'},
+          ).openFirewall([8443]),
+          nothing,
+        );
+        expect(asked, isEmpty);
+        expect(await ufw(asked).openFirewall([8443]), nothing);
+        expect(asked, ['pkexec sh 8443']);
+      });
+
+      test('declined, ended without asking, and a rule that could not be added are said; what was added is taken '
+          'out again', () async {
+        final asked = <String>[];
+        expect(await ufw(asked, rc: 126).openFirewall([8443]), (close: null, refused: true, notAsked: false));
+        expect(await ufw(asked, rc: 127).openFirewall([8443]), (close: null, refused: true, notAsked: true));
+        expect(await ufw(asked, rc: 3, added: 'added 8443\n').openFirewall([8443, 80]), (
+          close: null,
+          refused: true,
+          notAsked: false,
+        ));
+        expect(asked.last, 'pkexec sh 8443');
+      });
+
+      test('the script finds a rule already there, adds the rest and leaves the rule as it was', () async {
+        // The script itself, with a stand-in `ufw` on the PATH that answers `status` with a set of rules.
+        final dir = Directory.systemTemp.createTempSync('runmyai-ufw-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final log = File('${dir.path}/log');
+        File('${dir.path}/ufw')
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'if [ "\$1" = status ]; then printf "Status: active\\n\\nTo  Action  From\\n'
+            '8080/tcp                   ALLOW       Anywhere                   # mine\\n'
+            '9090/tcp                   ALLOW       192.168.1.0/24\\n'
+            '8443/tcp (v6)              ALLOW       Anywhere (v6)\\n"; exit 0; fi\n'
+            'echo "\$@" >> ${log.path}\n',
+          )
+          ..setLastModifiedSync(DateTime.now());
+        await Process.run('chmod', ['+x', '${dir.path}/ufw']);
+        String? script;
+        await ServePorts(
+          linux: () => true,
+          read: (path) => on[path],
+          run: (exe, args) async {
+            if (exe == 'firewall-cmd') throw const ProcessException('firewall-cmd', []);
+            script = args[2];
+            return ProcessResult(0, 0, '', '');
+          },
+        ).openFirewall([8080]);
+        final r = await Process.run(
+          'sh',
+          ['-c', script!, 'sh', '8080', '9090', '8443'],
+          environment: {'PATH': '${dir.path}:/usr/bin:/bin'},
+        );
+        expect((r.exitCode, '${r.stdout}'), (0, 'added 9090\nadded 8443\n'));
+        expect(log.readAsLinesSync(), ["allow 9090/tcp comment Run My AI", "allow 8443/tcp comment Run My AI"]);
+      }, skip: Platform.isWindows);
     });
 
     test('a firewall request the system ended without asking for the password is said as such', () async {
