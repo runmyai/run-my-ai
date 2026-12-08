@@ -15,7 +15,9 @@ class FlutterWindow : public Win32Window {
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   // |activate_message| is the message another start of the app sends to bring
   // this one forward (0 = none).
-  FlutterWindow(const flutter::DartProject& project, UINT activate_message);
+  // |instance_mutex| is the app's one-instance mutex, closed early on "release".
+  FlutterWindow(const flutter::DartProject& project, UINT activate_message,
+                HANDLE* instance_mutex);
   virtual ~FlutterWindow();
 
   // Whether the app was started again while it was closing, so it must start
@@ -41,7 +43,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       instance_channel_;
   UINT activate_message_;
+  HANDLE* instance_mutex_;
   bool closing_ = false;
+  bool released_ = false;
   bool restart_ = false;
 };
 

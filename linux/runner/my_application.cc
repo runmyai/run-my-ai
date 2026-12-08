@@ -24,12 +24,31 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
-// "closing" from the app: its window is hidden and it is cleaning up before it ends.
+// Gives up the app's name on the session bus and waits for the bus to confirm: a new start from now on becomes the
+// running app instead of handing itself to this one.
+static void release_name(GApplication* application) {
+  GDBusConnection* bus = g_application_get_dbus_connection(application);
+  if (bus == nullptr) return;
+  g_autoptr(GVariant) result = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "ReleaseName",
+      g_variant_new("(s)", g_application_get_application_id(application)),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr);
+}
+
+// "closing" from the app: its window is hidden and it is cleaning up before it ends. "release": the app is about to
+// start a new copy of itself (after an update, or a folder move) and end, so the new copy must not hand itself to this
+// one.
 static void instance_method_cb(FlMethodChannel* channel, FlMethodCall* call,
                                gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
-  if (strcmp(fl_method_call_get_name(call), "closing") == 0) {
+  const gchar* name = fl_method_call_get_name(call);
+  if (strcmp(name, "closing") == 0) {
     self->closing = TRUE;
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(name, "release") == 0) {
+    self->closing = TRUE;
+    release_name(G_APPLICATION(self));
     fl_method_call_respond_success(call, nullptr, nullptr);
   } else {
     fl_method_call_respond_not_implemented(call, nullptr);
@@ -149,16 +168,9 @@ static void my_application_startup(GApplication* application) {
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
-  // Started again while closing: give up the app's name on the session bus now and wait for the bus to confirm, so the
-  // new start (main.cc) becomes the running app instead of handing itself to this ending one.
-  GDBusConnection* bus = g_application_get_dbus_connection(application);
-  if (self->restart && bus != nullptr) {
-    g_autoptr(GVariant) result = g_dbus_connection_call_sync(
-        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "ReleaseName",
-        g_variant_new("(s)", g_application_get_application_id(application)),
-        nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr);
-  }
+  // Started again while closing: give up the app's name now, so the new start (main.cc) becomes the running app
+  // instead of handing itself to this ending one.
+  if (self->restart) release_name(application);
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }

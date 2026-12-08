@@ -7,8 +7,10 @@
 #include "flutter/generated_plugin_registrant.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
-                             UINT activate_message)
-    : project_(project), activate_message_(activate_message) {}
+                             UINT activate_message, HANDLE* instance_mutex)
+    : project_(project),
+      activate_message_(activate_message),
+      instance_mutex_(instance_mutex) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -39,6 +41,17 @@ bool FlutterWindow::OnCreate() {
                  result) {
         if (call.method_name() == "closing") {
           closing_ = true;
+          result->Success();
+        } else if (call.method_name() == "release") {
+          // The app is about to start a new copy of itself (after an update,
+          // or a folder move) and end: the new copy must become the running
+          // app instead of handing itself to this one.
+          closing_ = true;
+          released_ = true;
+          if (instance_mutex_ != nullptr && *instance_mutex_ != nullptr) {
+            ::CloseHandle(*instance_mutex_);
+            *instance_mutex_ = nullptr;
+          }
           result->Success();
         } else {
           result->NotImplemented();
@@ -76,7 +89,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   // Another start of the app (same data folder) asks this one to come forward.
-  if (activate_message_ != 0 && message == activate_message_) {
+  if (activate_message_ != 0 && message == activate_message_ && !released_) {
     if (closing_) {
       restart_ = true;
     } else {
