@@ -29,11 +29,12 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 static void release_name(GApplication* application) {
   GDBusConnection* bus = g_application_get_dbus_connection(application);
   if (bus == nullptr) return;
-  g_autoptr(GVariant) result = g_dbus_connection_call_sync(
+  GVariant* result = g_dbus_connection_call_sync(
       bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
       "org.freedesktop.DBus", "ReleaseName",
       g_variant_new("(s)", g_application_get_application_id(application)),
       nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr);
+  if (result != nullptr) g_variant_unref(result);
 }
 
 // "closing" from the app: its window is hidden and it is cleaning up before it ends. "release": the app is about to
