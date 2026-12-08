@@ -402,6 +402,143 @@ class _SetupState extends ConsumerState<_Setup> {
   }
 }
 
+/// Everything another app needs to connect, under the names apps use for it (several names where apps differ),
+/// each with a copy button, and Copy all for the whole set. The key shown is one of the keys, picked here when there
+/// are several.
+class _ConnectDetails extends ConsumerStatefulWidget {
+  const _ConnectDetails({
+    required this.links,
+    required this.ipv6,
+    required this.model,
+    required this.contextLength,
+    required this.thinking,
+  });
+
+  final List<String> links;
+  final bool ipv6;
+  final String model;
+  final int contextLength;
+  final String? thinking;
+
+  @override
+  ConsumerState<_ConnectDetails> createState() => _ConnectDetailsState();
+}
+
+class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
+  /// The key shown, by id; null: the first one switched on.
+  String? _keyId;
+  var _copied = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final keys = ref.watch(serveProvider.select((s) => s.keys));
+    final key =
+        keys.where((k) => k.id == _keyId).firstOrNull ?? keys.where((k) => k.on).firstOrNull ?? keys.firstOrNull;
+    const labelWidth = 170.0;
+    final note = TextStyle(fontSize: 13, height: 1.5, color: c.textMuted);
+
+    Widget row(String id, String label, Widget value, {String? copy}) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          SizedBox(
+            width: labelWidth,
+            child: Text(label, style: TextStyle(fontSize: 14, color: c.textSecondary)),
+          ),
+          Expanded(child: value),
+          if (copy != null) _copyButton('hosting-copy-$id', copy),
+        ],
+      ),
+    );
+    Widget text(String id, String value) => SelectableText(
+      value,
+      key: Key('hosting-show-$id'),
+      style: TextStyle(fontSize: 14, color: c.text),
+    );
+    Widget under(String value, {Key? key}) => Padding(
+      padding: const EdgeInsets.only(left: labelWidth, bottom: 4),
+      child: Text(value, key: key, style: note),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        row('api', 'API type', text('api', apiTypes)),
+        for (final (i, link) in widget.links.indexed)
+          row(
+            i == 0 ? 'endpoint' : 'endpoint-$i',
+            i == 0 ? 'Base URL / API Host' : '',
+            text(i == 0 ? 'endpoint' : 'endpoint-$i', link),
+            copy: link,
+          ),
+        if (widget.links.isNotEmpty) ...[
+          if (widget.ipv6) under(ipv6Only),
+          under('Apps that ask for the host only: leave out /v1 at the end.', key: const Key('hosting-host-only')),
+        ],
+        row(
+          'key',
+          'API key',
+          key == null
+              ? Text('No key: add one under Keys.', style: TextStyle(fontSize: 14, color: c.danger))
+              : Row(
+                  children: [
+                    if (keys.length > 1) ...[
+                      SelectBox<String>(
+                        id: 'hosting-key-pick',
+                        label: 'Key shown',
+                        value: key.id,
+                        width: 160,
+                        entries: [for (final k in keys) SelectEntry(id: k.id, value: k.id, label: k.shownName)],
+                        onChanged: (id) => setState(() => _keyId = id),
+                      ),
+                      const SizedBox(width: 12),
+                    ],
+                    Flexible(
+                      child: Text(
+                        '${_dots(key.key)}${key.on ? '' : '  (switched off)'}',
+                        key: const Key('hosting-show-key'),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 14, color: key.on ? c.text : c.textMuted),
+                      ),
+                    ),
+                  ],
+                ),
+          copy: key?.key,
+        ),
+        row('model', 'Model ID / Model', text('model', widget.model), copy: widget.model),
+        row('context', 'Max context length', text('context', contextTokens(widget.contextLength))),
+        if (widget.thinking != null) row('thinking', 'Thinking', Text(widget.thinking!, style: note)),
+        const SizedBox(height: 10),
+        AppButton(
+          key: const Key('hosting-copy-all'),
+          icon: _copied ? Icons.check : Icons.copy_outlined,
+          label: _copied ? 'Copied' : 'Copy all',
+          dense: true,
+          onTap: widget.links.isEmpty
+              ? null
+              : () {
+                  Clipboard.setData(
+                    ClipboardData(
+                      text: connectionText(
+                        links: widget.links,
+                        key: key?.key,
+                        model: widget.model,
+                        contextLength: widget.contextLength,
+                      ),
+                    ),
+                  );
+                  setState(() => _copied = true);
+                  Future<void>.delayed(const Duration(seconds: 2), () {
+                    if (mounted) setState(() => _copied = false);
+                  });
+                },
+        ),
+      ],
+    );
+  }
+}
+
 /// What is hosted (or loading), how other programs connect, what it does now, the totals, and Stop hosting.
 class _Status extends ConsumerWidget {
   const _Status();
@@ -450,27 +587,6 @@ class _Status extends ConsumerWidget {
       ),
     );
 
-    // A value another program needs, with a button that copies it.
-    Widget copyRow(String id, String label, String value) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 110,
-            child: Text(label, style: TextStyle(fontSize: 14, color: c.textSecondary)),
-          ),
-          Expanded(
-            child: SelectableText(
-              value,
-              key: Key('hosting-show-$id'),
-              style: TextStyle(fontSize: 14, color: c.text),
-            ),
-          ),
-          _copyButton('hosting-copy-$id', value),
-        ],
-      ),
-    );
-
     Widget total(String id, String label, int value) => Expanded(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -509,14 +625,13 @@ class _Status extends ConsumerWidget {
         Text(
           serve.step ??
               (loading
-                  ? 'Other apps can connect with the details below once it is loaded. Max context length '
-                        '${contextLabel(hosted.contextLength)}.'
+                  ? 'Other apps can connect with the details below once it is loaded.'
                   : '${switch (hosted.reach) {
                           ServeReach.thisPc => 'Other apps on this computer',
                           ServeReach.network => 'Devices on your network',
                           ServeReach.internet => 'Anyone you give the link and the key to',
-                        }} can use it as a custom OpenAI-compatible provider with the details below. Max context length '
-                        '${contextLabel(hosted.contextLength)}. The rest of the app comes back when you stop hosting.'),
+                        }} can use it as a custom OpenAI-compatible provider with the details below. The rest of the app comes back '
+                        'when you stop hosting.'),
           key: const Key('hosting-body'),
           style: _bodyStyle(c),
         ),
@@ -572,23 +687,13 @@ class _Status extends ConsumerWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final (i, link) in serve.links.indexed)
-                  copyRow(i == 0 ? 'endpoint' : 'endpoint-$i', i == 0 ? 'Address' : '', link),
-                if (serve.ipv6Link)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 110, bottom: 4),
-                    child: Text(ipv6Only, style: TextStyle(fontSize: 13, color: c.textMuted)),
-                  ),
-                copyRow('model', 'Model name', hosted.alias),
-                if (thinking != null)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 110, bottom: 4),
-                    child: Text(
-                      thinking,
-                      key: const Key('hosting-thinking'),
-                      style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
-                    ),
-                  ),
+                _ConnectDetails(
+                  links: serve.links,
+                  ipv6: serve.ipv6Link,
+                  model: hosted.alias,
+                  contextLength: hosted.contextLength,
+                  thinking: thinking,
+                ),
                 if (serve.netStatus != null) ...[
                   const SizedBox(height: 8),
                   SelectableText(
@@ -1042,18 +1147,19 @@ class _Guests extends ConsumerWidget {
                   )
                 : null,
             [
-            deviceLabel(g.address),
-            keys.where((k) => k.id == g.keyId).firstOrNull?.shownName ?? 'Deleted key',
-            _time(g.lastSeen),
-            '${g.requestsToday}',
-            switch (guests.blocked['${g.keyId}|${g.address}']) {
-              final until? => 'Blocked until ${_time(until)}',
-              _ when g.running => 'Running',
-              _ when g.waiting > 0 => 'Waiting${g.waiting > 1 ? ' (${g.waiting})' : ''}',
-              _ when asking.contains('${g.keyId}|${g.address}') => 'Asking you',
-              _ => '–',
-            },
-          ]),
+              deviceLabel(g.address),
+              keys.where((k) => k.id == g.keyId).firstOrNull?.shownName ?? 'Deleted key',
+              _time(g.lastSeen),
+              '${g.requestsToday}',
+              switch (guests.blocked['${g.keyId}|${g.address}']) {
+                final until? => 'Blocked until ${_time(until)}',
+                _ when g.running => 'Running',
+                _ when g.waiting > 0 => 'Waiting${g.waiting > 1 ? ' (${g.waiting})' : ''}',
+                _ when asking.contains('${g.keyId}|${g.address}') => 'Asking you',
+                _ => '–',
+              },
+            ],
+          ),
         const SizedBox(height: 6),
         Text(
           'Today counts the requests that asked for the model since hosting started today. A device is shown by its '
