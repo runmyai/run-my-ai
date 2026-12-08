@@ -229,7 +229,8 @@ void main() {
           // A VPN that sends the whole internet through itself (WireGuard's two halves), and a route wider than /8.
           'wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n'
           'wg0\t00000080\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n'
-          'eth1\t0000000A\t00000000\t0001\t0\t0\t0\t000000FE\t0\t0\t0\n';
+          'eth1\t0000000A\t00000000\t0001\t0\t0\t0\t000000FE\t0\t0\t0\n'
+          'tun0\t0000080A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n'; // 10.8.0.0/24 on a VPN
       final nets = directNetworksV4(table);
       expect(nets.length, 2);
       bool on(String a) => nets.any((n) => inNetwork(InternetAddress(a), n));
@@ -241,6 +242,7 @@ void main() {
       expect(on('8.8.8.8'), isFalse, reason: 'a VPN route is not a network around this PC');
       expect(on('203.0.113.5'), isFalse);
       expect(on('11.1.1.1'), isFalse, reason: 'wider than /8');
+      expect(on('10.8.0.5'), isFalse, reason: "a VPN's own network is not around this PC either");
     });
   });
 
