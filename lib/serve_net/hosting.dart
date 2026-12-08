@@ -632,7 +632,18 @@ class NetworkHosting {
   // Internet: the address in the link, whether it is IPv6, whether the inside port is the outside one (IPv6, or a PC
   // with a public address of its own: no router translates), whether a router is involved at all, and whether the
   // user forwards the ports by hand (Manual).
-  InternetAddress? _address;
+  InternetAddress? _linkAddress;
+  InternetAddress? get _address => _linkAddress;
+
+  /// The addresses linked files are never fetched from besides the usual ones (tests).
+  List<InternetAddress> get notFetchable => _door?.notFetchable ?? const [];
+
+  // A linked file is never fetched from the home's own outside address: that would reach the router from inside.
+  set _address(InternetAddress? address) {
+    _linkAddress = address;
+    _door?.notFetchable = [?address];
+  }
+
   var _ipv6 = false, _same = false, _direct = false, _manual = false;
 
   /// Manual: this PC's home-network addresses (for the messages), and the time since the address was last looked up.
@@ -1154,7 +1165,8 @@ class NetworkHosting {
         );
         _door!
           ..loading = _loading
-          ..thinking = _thinking;
+          ..thinking = _thinking
+          ..notFetchable = [?_address];
         break;
       } on SocketException catch (e) {
         if (_same || tries >= 3 || !_inUse(e)) throw _listenFailure(e, _inside);

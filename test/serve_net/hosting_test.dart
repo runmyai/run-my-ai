@@ -1001,6 +1001,7 @@ void main() {
       final fake = FakeNet(doors, acme, checkDoor: checkDoor)..lookUpEvery = const Duration(milliseconds: 400);
       final h = hosting(fake, connection: ServeConnection.manual, port: port);
       await h.start((_) {});
+      expect(h.notFetchable, [InternetAddress('198.51.100.7')], reason: "the home's own outside address");
       await h.check();
       await h.check();
       expect(fake.lookups, 1, reason: 'no lookup at the checks in between');
@@ -1014,6 +1015,7 @@ void main() {
       expect(h.links, ['https://198.51.100.8:$port/v1']);
       expect(h.status, addressChanged('https://198.51.100.8:$port/v1'));
       expect(h.statusFine, isTrue);
+      expect(h.notFetchable, [InternetAddress('198.51.100.8')]);
       await h.check();
       expect(fake.lookups, 2);
 
