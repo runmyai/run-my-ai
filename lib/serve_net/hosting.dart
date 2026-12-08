@@ -314,7 +314,8 @@ String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this P
         'The port: $port on the outside. The app fills in a port no other device in your home uses; you can type '
             'another one.',
         "The certificate: Let's Encrypt checks your address on port 80. The router opens port 80 for those few "
-            'seconds and closes it again. This repeats every few days, when the certificate is renewed.',
+            'seconds and closes it again. This repeats every few days, when the certificate is renewed. If port 80 '
+            "can't be used and your port is 443, Let's Encrypt checks on port 443 instead.",
         'While hosting: the app asks the router again every 4 minutes, so it notices a new internet address, or a '
             'router that restarted and forgot the forward.',
         'When you stop: the forward is closed. If the app crashes, the router drops it by itself within 10 minutes '
@@ -341,7 +342,8 @@ String _thisPc(List<InternetAddress> home) => home.isEmpty ? 'this PC' : 'this P
           "How it works: in your router's settings, you forward port $port and port 80 to ${_thisPc(home)}. The app "
           "doesn't ask the router anything.",
       points: [
-        'Keep both forwards for as long as you host. Port 80 is used every few days to renew the certificate.',
+        'Keep both forwards for as long as you host. Port 80 is used every few days to renew the certificate. '
+            "With port 443, Let's Encrypt can check on that port instead, so the port 80 forward may be left out.",
         'Give this PC a fixed address in the router (often called "DHCP reservation"). Otherwise the router may give '
             'this address to another device one day, and the forwards would lead there.',
         'Your address in the link: the app asks runmyai.org for your internet address when hosting starts, and every '
