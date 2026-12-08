@@ -226,7 +226,7 @@ DriveKind driveKindLinux({required String mounts, required String path, required
 /// Left out: FAT, network, pseudo and read-only filesystems, removable and USB drives, and drives the user cannot
 /// write to. On the drive that holds [home] the folder is in [home] (a user cannot write that drive's top); on
 /// another drive it is at the drive's top. [mounts]: /proc/mounts; [free]: free bytes by mount point ([parseDf]);
-/// [sys]: /sys and udev's records; [writable]: whether the user can write a folder.
+/// [sys]: /sys and udev's records; [writable]: whether the mount point is a folder the user can write in.
 String chooseMainFolderLinux({
   required String mounts,
   required String home,
@@ -303,7 +303,8 @@ String defaultMainFolder() {
       home: home,
       free: parseDf(df.stdout as String),
       sys: const DiskFiles(),
-      writable: (folder) => Process.runSync('test', ['-w', folder]).exitCode == 0,
+      // a folder (in a container, files of the host's big disk are mounted one by one: /etc/hostname, /etc/hosts)
+      writable: (folder) => Process.runSync('test', ['-d', folder, '-a', '-w', folder]).exitCode == 0,
     );
   } on Exception {
     return _join(home, mainFolderName);
