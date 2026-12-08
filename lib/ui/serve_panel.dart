@@ -18,6 +18,7 @@ import '../window/app_window.dart';
 import 'benchmark/fold.dart';
 import 'buttons.dart';
 import 'select_box.dart';
+import 'settings/setting_name.dart';
 import 'title_bar.dart';
 
 /// The title bar's Serve button: opens the Serve page, for hosting a model for other programs.
@@ -857,20 +858,26 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
       ),
     );
 
-    Widget row(String label, Widget field) => Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 170,
-            child: Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary)),
-          ),
-          Expanded(
-            child: Align(alignment: Alignment.centerLeft, child: field),
-          ),
-        ],
-      ),
-    );
+    Widget row(String label, Widget field, {String? tip}) {
+      final name = Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary));
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 170,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: tip == null ? name : Tooltip(message: tip, waitDuration: descriptionTooltipWait, child: name),
+              ),
+            ),
+            Expanded(
+              child: Align(alignment: Alignment.centerLeft, child: field),
+            ),
+          ],
+        ),
+      );
+    }
 
     // A limit: a whole number from 1, or empty for none.
     Widget limit(String name, TextEditingController text, ServeKey Function(ServeKey k, int? value) change) => SizedBox(
@@ -1019,10 +1026,8 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                 row('Waiting at once', limit('waiting', _waiting, (k, v) => k.copyWith(waiting: () => v))),
                 row(
                   'Max output tokens',
-                  Tooltip(
-                    message: 'Per reply, and the model\'s thinking counts too.',
-                    child: limit('longest', _longest, (k, v) => k.copyWith(longestReply: () => v)),
-                  ),
+                  limit('longest', _longest, (k, v) => k.copyWith(longestReply: () => v)),
+                  tip: "Per reply, and the model's thinking counts too.",
                 ),
                 Padding(
                   padding: const EdgeInsets.only(left: 170, bottom: 4),
