@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../benchmark/hardware.dart';
 import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
-import '../system/firebase.dart';
 import 'about.dart';
 import 'app_stats.dart';
 import 'feedback.dart' show cutText;

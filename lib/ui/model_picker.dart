@@ -10,6 +10,7 @@ import '../state/providers.dart';
 import '../state/section.dart';
 import '../state/serve.dart';
 import '../theme.dart';
+import 'watch_listenable.dart';
 import 'buttons.dart';
 import 'clicky.dart';
 import 'menu_panel.dart';
@@ -96,7 +97,7 @@ class UnloadButton extends ConsumerWidget {
     }
     final replying = ref.watch(chatsProvider.select((s) => s.replyingId != null));
     return ValueListenableBuilder<EngineState>(
-      valueListenable: control.engineState,
+      valueListenable: listenableOf(control.engineState),
       builder: (context, engine, _) => engine.phase != EnginePhase.ready
           ? const SizedBox.shrink()
           : Padding(

@@ -18,6 +18,7 @@ import '../settings/privacy_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
 import '../settings/setting_name.dart';
+import '../watch_listenable.dart';
 import 'about_page.dart';
 
 /// Settings: the theme (System, Light or Dark; the developer's build also has the other theme families, reply motion and
@@ -219,7 +220,7 @@ class _VramHeadroom extends ConsumerWidget {
     final tune = backend as TuneControl;
     // (The cards are read again when a tune ends.)
     return ValueListenableBuilder<String?>(
-      valueListenable: tune.tuning,
+      valueListenable: listenableOf(tune.tuning),
       builder: (context, _, _) {
         final cards = tune.cards;
         return cards.isEmpty || tune.sharesRam ? const SizedBox.shrink() : _section(context.colors, cards);

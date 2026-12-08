@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../cli/lock.dart';
 import '../state/benchmark.dart';
 import '../state/chats.dart';
 import '../state/library.dart';
@@ -120,6 +121,7 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
         },
       ],
       end: () async {
+        DataLock.releaseApp();
         if (Platform.isWindows) {
           // On Windows destroy() only posts a quit message: the window is then torn down after the message loop has
           // ended, while the engine goes, and Flutter crashes in that teardown (Windows Error Reporting then holds the

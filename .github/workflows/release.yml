@@ -67,9 +67,9 @@ jobs:
           tag = raw if raw.startswith("v") else f"v{raw}"
           # the app compares release tags with its own appVersion: a build whose appVersion is not the tag's version
           # would offer itself as an update forever (or never), so it stops here
-          app = re.search(r"^const appVersion = '([^']+)';", pathlib.Path("lib/state/about.dart").read_text(encoding="utf-8"), re.M)
+          app = re.search(r"^const appVersion = '([^']+)';", pathlib.Path("lib/system/app_version.dart").read_text(encoding="utf-8"), re.M)
           if not app or app.group(1) != version:
-              raise SystemExit(f"lib/state/about.dart appVersion is {app.group(1) if app else 'missing'}, the release is {version}")
+              raise SystemExit(f"lib/system/app_version.dart appVersion is {app.group(1) if app else 'missing'}, the release is {version}")
           is_pre = (os.environ.get("INPUT_PRE", "false").lower() == "true") or ("-" in tag)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
@@ -145,6 +145,10 @@ jobs:
 
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
+
+      - name: Add the command line (Linux)
+        if: matrix.platform == 'linux'
+        run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"
 
       - name: Package Linux AppImage
         if: matrix.platform == 'linux'

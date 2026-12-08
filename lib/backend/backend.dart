@@ -1,8 +1,7 @@
-import 'package:flutter/foundation.dart';
-
 import '../data/models.dart';
 import '../engine/commands.dart';
 import '../engine/engine_process.dart';
+import '../system/watch.dart';
 
 /// The context length of a fresh install, in tokens.
 const defaultContextLength = 65536;
@@ -159,11 +158,11 @@ class EngineState {
 
 /// A backend with an engine that can be started and watched from the Engine page.
 abstract class EngineControl {
-  ValueListenable<EngineState> get engineState;
+  Watchable<EngineState> get engineState;
 
   /// The engine's output, the most recent lines; [logChanged] tells when there is more.
   List<String> get logLines;
-  Listenable get logChanged;
+  Changes get logChanged;
 
   /// Loads [file] the way [run] says; with [restart], even if it is already loaded.
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false});
@@ -213,7 +212,7 @@ enum ImageSupport {
 
 /// A backend whose engine can be sent images, for the models that can see them.
 abstract class VisionControl {
-  ValueListenable<VisionCapabilities> get visionCapabilities;
+  Watchable<VisionCapabilities> get visionCapabilities;
 
   /// Whether images can be sent with [file]'s model (looks at the disk and the engine's options: not for a build()).
   Future<ImageSupport> imageSupport(ModelFile file);
@@ -302,7 +301,7 @@ abstract class TuneControl {
   Future<Map<String, dynamic>?> tune(ModelFile file);
 
   /// The model file being measured right now, also when the engine measures one by itself before its first load.
-  ValueListenable<String?> get tuning;
+  Watchable<String?> get tuning;
 
   /// The graphics cards the engine can use, fastest first: separate cards of any size and make, or a built-in GPU the app
   /// uses as its card (empty: none). [key]: what the card's settings are saved under; [name]: as the engine lists it (empty

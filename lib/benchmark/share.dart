@@ -2,9 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models.dart';
@@ -13,9 +11,12 @@ import '../engine/tuning.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
 import '../system/firebase.dart';
-import '../system/folders.dart';
+import '../system/install_id.dart';
+import '../system/log.dart';
 import 'benchmark.dart';
 import 'hardware.dart' show osVersionName;
+
+export '../system/install_id.dart' show installIdIn;
 
 // A finished Benchmark run, shared (when the user allows it) so the engine can be made faster on every kind of PC:
 // the PC, the engine and its settings, the autotuner's measurements and every number the run measured. Never any chat
@@ -344,21 +345,6 @@ Map<String, Object?> readMachine(String modelsFolder) {
   return out;
 }
 
-/// The random name of this PC's install, made once and kept in the app's data folder [dir]: tied to nothing else.
-String installIdIn(Directory dir) {
-  final file = File('${dir.path}${Platform.pathSeparator}install-id');
-  try {
-    final kept = file.readAsStringSync().trim();
-    if (RegExp(r'^[0-9a-f]{32}$').hasMatch(kept)) return kept;
-  } on FileSystemException {
-    // (None yet.)
-  }
-  final random = Random.secure();
-  final id = [for (var i = 0; i < 16; i++) random.nextInt(256).toRadixString(16).padLeft(2, '0')].join();
-  file.writeAsStringSync(id);
-  return id;
-}
-
 /// Sends a finished run's document when the user shares benchmark results, in the background. A failed send is tried
 /// once more after [retryAfter], then dropped; a failure is only logged (no message).
 class BenchmarkSharer {
@@ -395,15 +381,15 @@ class BenchmarkSharer {
       try {
         name = await firestore.create('benchmarks', doc);
       } on FirestoreFailure catch (e) {
-        debugPrint('Benchmark result not shared, trying once more: $e');
+        logLine('Benchmark result not shared, trying once more: $e');
         await Future<void>.delayed(retryAfter);
         // (The user may have turned sharing off meanwhile.)
         if (!_ref.read(prefsProvider).shareBenchmarks) return;
         name = await firestore.create('benchmarks', doc);
       }
-      debugPrint('Benchmark result shared: $name');
+      logLine('Benchmark result shared: $name');
     } on Object catch (e) {
-      debugPrint('Benchmark result not shared: $e');
+      logLine('Benchmark result not shared: $e');
     }
   }
 }

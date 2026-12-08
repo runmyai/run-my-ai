@@ -3,7 +3,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +20,7 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/context_settings.dart';
 import 'package:runmyai/ui/pages/settings_page.dart';
+import 'package:runmyai/system/watch.dart';
 
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 
@@ -53,9 +53,9 @@ class _GpuBackend extends _Backend implements TuneControl {
   List<({String key, String name, String desc, int mib})> cards = const [(key: 'CUDA0', name: 'CUDA0', desc: '', mib: 12288)];
   @override
   bool sharesRam = false;
-  final tuned = ValueNotifier<String?>(null);
+  final tuned = Watch<String?>(null);
   @override
-  ValueListenable<String?> get tuning => tuned;
+  Watchable<String?> get tuning => tuned;
   @override
   Map<String, dynamic>? savedTune(ModelFile file) => null;
   @override

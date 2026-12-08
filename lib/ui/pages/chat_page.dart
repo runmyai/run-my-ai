@@ -31,7 +31,6 @@ import '../../state/queue.dart';
 import '../../state/search.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
-import '../../system/folders.dart';
 import '../../theme.dart';
 import '../attachment_widgets.dart';
 import '../buttons.dart';

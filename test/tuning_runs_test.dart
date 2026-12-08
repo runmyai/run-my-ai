@@ -5,7 +5,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
@@ -23,6 +22,7 @@ import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/pages/store_page.dart';
+import 'package:runmyai/system/watch.dart';
 
 /// A backend whose tunes end when the test says, with an engine that only remembers what it was told.
 class _Backend implements Backend, EngineControl, TuneControl {
@@ -41,12 +41,12 @@ class _Backend implements Backend, EngineControl, TuneControl {
   final slow = <String, Completer<void>>{};
   final starts = <String, int>{};
 
-  final _tuning = ValueNotifier<String?>(null);
+  final _tuning = Watch<String?>(null);
 
   @override
-  ValueListenable<String?> get tuning => _tuning;
+  Watchable<String?> get tuning => _tuning;
 
-  final _engine = ValueNotifier(const EngineState(EnginePhase.stopped));
+  final _engine = Watch(const EngineState(EnginePhase.stopped));
 
   @override
   Map<String, dynamic>? savedTune(ModelFile file) => kept[file.id];
@@ -61,7 +61,7 @@ class _Backend implements Backend, EngineControl, TuneControl {
   }
 
   @override
-  ValueListenable<EngineState> get engineState => _engine;
+  Watchable<EngineState> get engineState => _engine;
 
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async =>
@@ -104,7 +104,7 @@ class _Backend implements Backend, EngineControl, TuneControl {
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ValueNotifier(0);
+  Changes get logChanged => Signal();
   @override
   Future<void> eraseChatState(String chatId) async {}
   @override

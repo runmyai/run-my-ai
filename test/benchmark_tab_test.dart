@@ -7,7 +7,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -32,6 +31,7 @@ import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/context_settings.dart';
 import 'package:runmyai/ui/pages/engine_page.dart';
 import 'package:runmyai/ui/select_box.dart';
+import 'package:runmyai/system/watch.dart';
 
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 const _model = CatalogModel(
@@ -73,11 +73,11 @@ class _Backend implements Backend, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.stopped));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --a 1', 65536: '-c 65536 --a 1'};
   @override

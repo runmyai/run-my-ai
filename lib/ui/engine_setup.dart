@@ -11,7 +11,6 @@ import '../state/first_run.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
 import '../system/downloads.dart';
-import '../system/folders.dart';
 import '../theme.dart';
 import 'buttons.dart';
 import 'select_box.dart';

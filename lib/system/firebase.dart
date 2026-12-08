@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 // The app's feedback and shared benchmark results go to Cloud Firestore through its REST API (Firebase's own library
 // does not run on desktop Linux). The database's rules accept only new documents of fixed shapes, so the app can create
@@ -98,6 +97,3 @@ class FirestoreFailure implements Exception {
   @override
   String toString() => 'Firestore: $message';
 }
-
-/// The database (the tests give their own).
-final firestoreProvider = Provider<Firestore>((ref) => Firestore());

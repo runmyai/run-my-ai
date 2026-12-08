@@ -4,7 +4,6 @@
 // Run: flutter test test/unload_test.dart
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -22,13 +21,14 @@ import 'package:runmyai/state/serve.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/model_picker.dart';
+import 'package:runmyai/system/watch.dart';
 
 class _Backend implements Backend, EngineControl {
-  final state = ValueNotifier(const EngineState(EnginePhase.stopped));
+  final state = Watch(const EngineState(EnginePhase.stopped));
   var stops = 0;
 
   @override
-  ValueListenable<EngineState> get engineState => state;
+  Watchable<EngineState> get engineState => state;
   @override
   Future<void> stopEngine() async {
     stops++;
@@ -56,7 +56,7 @@ class _Backend implements Backend, EngineControl {
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096'};
   @override

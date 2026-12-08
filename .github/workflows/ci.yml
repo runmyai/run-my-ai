@@ -84,6 +84,10 @@ jobs:
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
 
+      - name: Add the command line (Linux)
+        if: matrix.platform == 'linux'
+        run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"
+
       - name: Package Linux AppImage
         if: matrix.platform == 'linux'
         run: ./tool/packaging/build_appimage.sh --arch "${{ matrix.arch }}" --out-dir dist

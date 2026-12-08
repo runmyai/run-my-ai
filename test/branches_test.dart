@@ -7,7 +7,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
@@ -19,6 +18,7 @@ import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/watch.dart';
 
 /// What the engine was asked, and replies that stay open until the test ends them.
 class _Backend implements Backend, EngineControl, BranchControl {
@@ -81,11 +81,11 @@ class _Backend implements Backend, EngineControl, BranchControl {
   @override
   Future<void> stopEngine() async {}
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.ready));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.ready));
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
   @override

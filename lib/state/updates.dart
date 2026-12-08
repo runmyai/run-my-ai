@@ -10,7 +10,6 @@ import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
 import '../engine/engine_download.dart';
 import '../system/downloads.dart';
-import '../system/folders.dart';
 import '../system/github.dart';
 import '../system/relaunch.dart';
 import '../system/signature.dart';

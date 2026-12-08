@@ -1,8 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
-
 /// What the Store remembers: the downloaded files and the picked one.
 class LibraryData {
   const LibraryData({this.downloaded = const {}, this.picked, this.contextLength});
@@ -85,6 +83,31 @@ class PrefsData {
   /// Finished replies counted toward the star card (up to the count it shows after), and whether it was closed for good.
   final int starReplies;
   final bool starCardClosed;
+
+  /// This with the settings the command-line program changes; every other one kept as it is.
+  PrefsData withSettings({
+    String? Function()? engineFolder,
+    bool? shareBenchmarks,
+    Map<String, double>? vramHeadroom,
+  }) => PrefsData(
+    theme: theme,
+    sidebarHidden: sidebarHidden,
+    textScale: textScale,
+    bell: bell,
+    soundName: soundName,
+    soundFile: soundFile,
+    thinking: thinking,
+    engineFolder: engineFolder != null ? engineFolder() : this.engineFolder,
+    speedHighlighted: speedHighlighted,
+    showSpeed: showSpeed,
+    stateLimitGiB: stateLimitGiB,
+    shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
+    vramHeadroomGiB: vramHeadroomGiB,
+    vramHeadroom: vramHeadroom ?? this.vramHeadroom,
+    thinkingChoices: thinkingChoices,
+    starReplies: starReplies,
+    starCardClosed: starCardClosed,
+  );
 }
 
 /// Where the window was when it was last moved or resized: its normal size and place (also kept
@@ -127,10 +150,25 @@ class Storage {
 
   final Directory dir;
 
-  /// The system's data folder for the app, or RUNMYAI_DATA_DIR when set (tests).
-  static Future<Storage> open() async {
-    final custom = Platform.environment['RUNMYAI_DATA_DIR'];
-    return Storage(custom != null ? Directory(custom) : await getApplicationSupportDirectory());
+  /// The data folder RUNMYAI_DATA_DIR names (tests, test copies of the app); null when it is not set.
+  static Directory? customDir(Map<String, String> env) {
+    final custom = env['RUNMYAI_DATA_DIR'];
+    return custom == null || custom.isEmpty ? null : Directory(custom);
+  }
+
+  /// The app's id, which names its data folder on Linux.
+  static const appId = 'com.runmyai.runmyai';
+
+  /// The app's data folder on Linux, as the window app's system library has always named it, so the app and the
+  /// command-line program find the same one: the folder named by [appId] in XDG_DATA_HOME (else ~/.local/share),
+  /// or, when only that one exists, the folder named by the program (early versions).
+  static Directory linuxDataDir(Map<String, String> env) {
+    final xdg = env['XDG_DATA_HOME'];
+    final home = xdg != null && xdg.isNotEmpty ? xdg : '${env['HOME'] ?? ''}/.local/share';
+    final byId = Directory('$home/$appId');
+    if (byId.existsSync()) return byId;
+    final legacy = Directory('$home/runmyai');
+    return legacy.existsSync() ? legacy : byId;
   }
 
   String _path(String name) => '${dir.path}${Platform.pathSeparator}$name';

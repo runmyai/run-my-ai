@@ -5,9 +5,12 @@ import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'backend/backend.dart';
 import 'backend/engine_backend.dart';
+import 'cli/lock.dart';
+import 'cli/terminal_command.dart';
 import 'data/chat_store.dart';
 import 'data/storage.dart';
 import 'dev/screenshot.dart';
@@ -20,6 +23,7 @@ import 'system/appearance.dart';
 import 'system/chime.dart';
 import 'system/folders.dart';
 import 'theme.dart';
+import 'ui/cli_running.dart';
 import 'ui/close_guard.dart';
 import 'ui/shell.dart';
 import 'ui/title_bar.dart';
@@ -28,17 +32,30 @@ import 'window/app_window.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final storage = await Storage.open();
+  final env = Platform.environment;
+  final storage = Storage(
+    Storage.customDir(env) ?? (Platform.isLinux ? Storage.linuxDataDir(env) : await getApplicationSupportDirectory()),
+  );
+  // Only one of the app and Run My AI's command line runs at a time: they share the models, the keys and the engine.
+  var windowReady = false;
+  DataLock.app = DataLock.take(storage.dir, Holder.app);
+  if (DataLock.app == null) {
+    await setUpWindow(storage);
+    windowReady = true;
+    final free = Completer<DataLock>();
+    runApp(CliRunning(storage: storage, onFree: free.complete));
+    DataLock.app = await free.future;
+  }
   final ChatStore chatStore;
   if (FolderSet.savedIn(storage.dir)) {
     (chatStore, _) = await (
       ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir).chats)),
-      setUpWindow(storage),
+      windowReady ? Future<void>.value() : setUpWindow(storage),
     ).wait;
   } else {
     // The first start chooses the main folder, which asks the system about its drives (on Windows through PowerShell,
     // seconds): the window shows meanwhile, and the asking is done in the background.
-    await setUpWindow(storage);
+    if (!windowReady) await setUpWindow(storage);
     runApp(const _Starting());
     final main = await Isolate.run(defaultMainFolder);
     chatStore = await ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir, chooseMain: () => main).chats));
@@ -61,6 +78,7 @@ Future<void> main() async {
   scheduleScreenshot();
   // In the background: the Linux app menu entry and icon (the dock shows the app's icon through it).
   if (Platform.isLinux) unawaited(addToAppMenu());
+  linkTerminalCommand();
 }
 
 /// The window's first frame while the first start chooses the main folder: the app's background only.
