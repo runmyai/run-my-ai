@@ -14,6 +14,7 @@ import 'benchmark.dart';
 import 'chats.dart';
 import 'profiles.dart';
 import 'providers.dart';
+import 'tuning_runs.dart';
 
 export '../serve_net/gate.dart' show generateApiKey, validApiKey;
 
@@ -21,6 +22,11 @@ const defaultServePort = 8080;
 
 /// The outside door asked of the router first for Internet: https' own, so the link needs no port.
 const defaultInternetPort = 443;
+
+/// Shown on the Serve setup when the saved setup could not be read.
+const serveSetupResetNotice =
+    "The hosting settings couldn't be read, so they were reset (with a new key). The old file is kept as "
+    "serve.json.bad in the app's data folder.";
 
 /// The model name other programs use for [model]: its name as a plain word (lower case, dashes between words).
 String serveAlias(CatalogModel model) {
@@ -74,6 +80,7 @@ class ServeState {
     this.links = const [],
     this.ipv6Link = false,
     this.netStatus,
+    this.notice,
   });
 
   /// The port the user typed, and the keys other programs connect with (both remembered; there is always one key at
@@ -106,6 +113,9 @@ class ServeState {
 
   /// Internet: whether others can reach it ([fine]), or why not (one line).
   final ({String text, bool fine})? netStatus;
+
+  /// A line for the setup about the saved setup itself (it could not be read and was reset).
+  final String? notice;
 
   /// Another program's server: the app's chats are paused.
   bool get hosting => phase == ServePhase.hosting;
@@ -144,6 +154,7 @@ class ServeState {
     links: links ?? this.links,
     ipv6Link: ipv6Link ?? this.ipv6Link,
     netStatus: netStatus != null ? netStatus() : this.netStatus,
+    notice: notice,
   );
 }
 
@@ -171,7 +182,8 @@ class ServeNotifier extends Notifier<ServeState> {
 
   @override
   ServeState build() {
-    final saved = ref.read(storageProvider).readServeSetup();
+    final storage = ref.read(storageProvider);
+    final saved = storage.readServeSetup();
     final port = saved?['port'], internetPort = saved?['internetPort'];
     _portChosen = saved?['internetPortChosen'] == true;
     ref.onDispose(() => _hosting?.stop());
@@ -183,6 +195,7 @@ class ServeNotifier extends Notifier<ServeState> {
       reach: ServeReach.values.asNameMap()[saved?['reach']] ?? ServeReach.thisPc,
       connection: ServeConnection.values.asNameMap()[saved?['connection']] ?? ServeConnection.automatic,
       internetPort: internetPort is int && validPort(internetPort) ? internetPort : defaultInternetPort,
+      notice: storage.serveSetupReset ? serveSetupResetNotice : null,
     );
     // A first key just made (or the old single key moved into the list) is kept at once, so it stays the same.
     if (keys == null) _save(setup);
@@ -245,6 +258,13 @@ class ServeNotifier extends Notifier<ServeState> {
     _save();
   }
 
+  /// The Internet port box was emptied: the port is found by itself again, as before anything was typed.
+  Future<void> internetPortAuto() {
+    _portChosen = false;
+    _save();
+    return findInternetPort();
+  }
+
   /// The user is typing in the Internet port box (also while what is in it is not a port yet): a free port found
   /// meanwhile must not be written over it.
   void internetPortEdited() {
@@ -255,7 +275,7 @@ class ServeNotifier extends Notifier<ServeState> {
 
   /// Fills the Internet port with an outside port no other device in the home holds, until the user types one
   /// (theirs stays). Only where the router translates ports: IPv4 through the router. Over IPv6 and with Manual the
-  /// port is this PC's own.
+  /// port is this PC's own. The search starts from 443 each time (https' own port: the link needs none then).
   Future<void> findInternetPort() async {
     bool wanted() =>
         !_portChosen &&
@@ -265,7 +285,7 @@ class ServeNotifier extends Notifier<ServeState> {
     final before = state.internetPort;
     final int free;
     try {
-      free = await ref.read(serveNetProvider).doors().freeOutsidePort(preferred: before);
+      free = await ref.read(serveNetProvider).doors().freeOutsidePort(preferred: defaultInternetPort);
     } on Object {
       return;
     }
@@ -354,6 +374,10 @@ class ServeNotifier extends Notifier<ServeState> {
     if (state.phase != ServePhase.idle || backend is! ServeControl) return;
     if (ref.read(chatsProvider).replyingId != null || ref.read(benchmarkProvider).running) {
       state = state.copyWith(error: () => 'A reply or a benchmark is running. Wait for it or stop it first.');
+      return;
+    }
+    if (ref.read(tuningRunsProvider).tuning != null) {
+      state = state.copyWith(error: () => 'The PC is being measured for a model (tuning). Host once that finishes.');
       return;
     }
     final reach = state.reach;
@@ -474,6 +498,17 @@ class ServeNotifier extends Notifier<ServeState> {
     } on EngineFailure catch (e) {
       if (state.phase == ServePhase.starting) {
         state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => _words(e));
+        await _stopNet();
+      }
+    } on Object catch (e) {
+      // Anything else that went wrong while the engine started: never left loading with the network side open.
+      if (state.phase == ServePhase.starting) {
+        state = state.copyWith(
+          phase: ServePhase.idle,
+          hosted: () => null,
+          error: () =>
+              'Hosting stopped while the model was loading, because of an unexpected error: $e. Host it again.',
+        );
         await _stopNet();
       }
     }

@@ -2,6 +2,7 @@
 // paused while a model is loading or hosted.
 // Run: flutter test test/serve_test.dart
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -31,6 +32,7 @@ import 'package:runmyai/ui/welcome.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/serve.dart';
 import 'package:runmyai/state/today.dart';
+import 'package:runmyai/state/tuning_runs.dart';
 
 import 'serve_net/fake_net.dart';
 
@@ -586,6 +588,72 @@ void main() {
     expect(state().error, isNull);
   });
 
+  test('any other error while the engine starts ends in idle with its cause, and the network side is closed', () async {
+    realHttp();
+    backend.failWith = StateError('the engine folder is gone');
+    await serve().host(entry, 65536);
+    expect(state().phase, ServePhase.idle);
+    expect(state().hosted, isNull);
+    expect(
+      state().error,
+      'Hosting stopped while the model was loading, because of an unexpected error: Bad state: the engine folder is '
+      'gone. Host it again.',
+    );
+    await settle();
+    await (await ServerSocket.bind(InternetAddress.loopbackIPv4, thisPcPort)).close();
+  });
+
+  test('hosting does not start while a model is being tuned', () async {
+    final tuning = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        chatStoreProvider.overrideWithValue(store),
+        backendProvider.overrideWithValue(backend),
+        serveNetProvider.overrideWithValue(fakeNet.net),
+        tuningRunsProvider.overrideWith(_Tuning.new),
+      ],
+    );
+    addTearDown(tuning.dispose);
+    await tuning.read(serveProvider.notifier).host(entry, 65536);
+    expect(tuning.read(serveProvider).phase, ServePhase.idle);
+    expect(tuning.read(serveProvider).error, 'The PC is being measured for a model (tuning). Host once that finishes.');
+    expect(backend.started, isEmpty);
+  });
+
+  test('a damaged serve.json never stops the app: kept as serve.json.bad, a fresh setup, and one line says so; other '
+      'settings files that do not read count as none', () async {
+    for (final damaged in [
+      utf8.encode('{"port": 9191, "ke'), // cut off
+      utf8.encode('[1, 2, 3]'), // not an object
+      [0x7b, 0x22, 0xff, 0xfe, 0x22, 0x3a, 0x31, 0x7d], // not UTF-8
+    ]) {
+      File('${dir.path}/serve.json').writeAsBytesSync(damaged);
+      final again = open();
+      addTearDown(again.dispose);
+      final setup = again.read(serveProvider);
+      expect(setup.notice, serveSetupResetNotice);
+      expect(setup.keys, hasLength(1));
+      expect(File('${dir.path}/serve.json.bad').readAsBytesSync(), damaged);
+      expect(Storage(dir).readServeSetup()!['keys'], isA<List<Object?>>(), reason: 'a fresh one is saved');
+    }
+    expect(
+      serveSetupResetNotice,
+      "The hosting settings couldn't be read, so they were reset (with a new key). The old file is kept as "
+      "serve.json.bad in the app's data folder.",
+    );
+    expect(state().notice, isNull, reason: 'a setup that reads says nothing');
+    for (final name in ['settings.json', 'window.json', 'library.json', 'drafts.json']) {
+      File('${dir.path}/$name').writeAsStringSync('[1]');
+    }
+    File('${dir.path}/folds.json').writeAsBytesSync([0xff, 0xfe]);
+    final storage = Storage(dir);
+    expect(storage.readPrefs().theme, 'system');
+    expect(storage.readWindow(), isNull);
+    expect(storage.readLibrary().downloaded, isEmpty);
+    expect(storage.readDrafts(), isEmpty);
+    expect(storage.readFolds(), isEmpty);
+  });
+
   test('a load that something else stops goes back to idle and says so', () async {
     backend.failWith = const EngineStopped();
     await serve().host(entry, 65536);
@@ -652,6 +720,23 @@ void main() {
     serve().setReach(ServeReach.internet);
     await settle();
     expect(state().internetPort, 9443);
+  });
+
+  test('the free outside door is looked for from 443 each time; an emptied port box looks for one again', () async {
+    serve().setInternetPort(8443);
+    doors.free = 443;
+    serve().setConnection(ServeConnection.ipv4);
+    await settle();
+    expect(state().internetPort, 8443, reason: 'a typed port stays');
+    await serve().internetPortAuto();
+    expect(doors.searchedFrom, 443, reason: 'not from the port before');
+    expect(state().internetPort, 443);
+    serve().setReach(ServeReach.internet);
+    final again = open();
+    addTearDown(again.dispose);
+    doors.free = 4443;
+    await again.read(serveProvider.notifier).findInternetPort();
+    expect(again.read(serveProvider).internetPort, 4443, reason: 'automatic again, also after a restart');
   });
 
   test('Internet fills the port with a free outside door, unless one was typed meanwhile', () async {
@@ -871,6 +956,9 @@ void main() {
       await tester.enterText(find.byKey(Key('serve-key-per-hour-${second.id}')), '100');
       await tester.enterText(find.byKey(Key('serve-key-longest-${second.id}')), '0800');
       await tester.pump();
+      expect(find.text('Max output tokens'), findsOneWidget);
+      expect(find.text('Longest reply (tokens)'), findsNothing);
+      expect(find.textContaining('Max output tokens is per reply and counts'), findsOneWidget);
       var ana = scope.read(serveProvider).keys[1];
       expect(
         (ana.name, ana.priority, ana.newDevices, ana.perHour, ana.longestReply),
@@ -997,6 +1085,13 @@ void main() {
       await tester.runAsync(serve.stop);
     });
 
+    testWidgets('a damaged hosting setup is said in one line on the setup', (tester) async {
+      File('${dir.path}/serve.json').writeAsStringSync('[]');
+      await openApp(tester);
+      await tap(tester, 'serve-button');
+      expect(tester.widget<SelectableText>(find.byKey(const Key('serve-notice'))).data, serveSetupResetNotice);
+    });
+
     testWidgets('who can connect: each choice with its note; Internet with its connection and a free door', (
       tester,
     ) async {
@@ -1025,6 +1120,18 @@ void main() {
       await tester.pump();
       expect(find.text('Port 80 is kept for the certificate check. Pick another port.'), findsOneWidget);
       expect(tester.widget<MainButton>(find.byKey(const Key('serve-host'))).onTap, isNull);
+
+      // Emptied: a free door is looked for again (from 443) and shown.
+      doors.free = 4443;
+      await tester.runAsync(() async {
+        await tester.enterText(find.byKey(const Key('serve-port')), '');
+        await settle();
+      });
+      await tester.pump();
+      expect(tester.widget<TextField>(find.byKey(const Key('serve-port'))).controller!.text, '4443');
+      expect(doors.searchedFrom, 443);
+      await tester.enterText(find.byKey(const Key('serve-port')), '80');
+      await tester.pump();
 
       await tester.ensureVisible(find.byKey(const Key('serve-reach-thisPc'))); // typing scrolled the page
       await tap(tester, 'serve-reach-thisPc');
@@ -1174,6 +1281,12 @@ void main() {
       expect(find.textContaining('ran out of memory'), findsOneWidget);
     });
   });
+}
+
+/// A model being tuned now.
+class _Tuning extends TuningRunsNotifier {
+  @override
+  TuningState build() => const TuningState(tuning: 'm/f');
 }
 
 class _Today extends TodayNotifier {

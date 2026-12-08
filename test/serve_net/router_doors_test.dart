@@ -204,6 +204,9 @@ class FakeNat {
   final requests = <Uint8List>[];
   bool silent = false, pcp = true;
   int result = 0;
+
+  /// The lifetime the router grants; null: what was asked.
+  int? grant;
   int? givePort;
   List<int> outside = [203, 0, 113, 9];
 
@@ -219,7 +222,7 @@ class FakeNat {
         ..setUint8(0, 2)
         ..setUint8(1, 0x81)
         ..setUint8(3, result)
-        ..setUint32(4, req.getUint32(4))
+        ..setUint32(4, grant ?? req.getUint32(4))
         ..setUint16(40, req.getUint16(40))
         ..setUint16(42, givePort ?? req.getUint16(42));
       final bytes = out.buffer.asUint8List()
@@ -236,7 +239,7 @@ class FakeNat {
       ..setUint16(2, result)
       ..setUint16(8, req.getUint16(4))
       ..setUint16(10, givePort ?? req.getUint16(6))
-      ..setUint32(12, req.getUint32(8));
+      ..setUint32(12, grant ?? req.getUint32(8));
     return out.buffer.asUint8List();
   }
 }
@@ -293,28 +296,34 @@ void main() {
     await doors.close();
   });
 
-  test(
-    'a public-looking address behind a router is not taken as direct (some networks use public ranges inside)',
-    () async {
-      final doors = RouterDoors(
-        network: (
-          // a public-looking address that is on no machine (so no packet can leave) and a loopback router
-          gateway: InternetAddress.loopbackIPv4,
-          gateway6: null,
-          address: InternetAddress('100.200.0.5'),
-          addresses6: const [],
-          vpn: false,
-        ),
-        description: Uri.parse('http://127.0.0.1:9/nothing.xml'),
-        natPort: 9,
-        wait: const Duration(milliseconds: 20),
-      );
-      final r = await doors.open(outsidePort: 443, insidePort: 47443, ipv6: false);
-      expect(r.protocol, isNot(DoorProtocol.direct));
-      expect(r.problem, DoorProblem.noRouterAnswer);
-      await doors.close();
-    },
-  );
+  test('a public address behind a gateway that answers nothing (a modem in bridge mode, a campus network) is tried as '
+      'direct: the router is asked first, and the certificate check proves it', () async {
+    final doors = RouterDoors(
+      network: (
+        // a public-looking address that is on no machine (so no packet can leave) and a loopback router
+        gateway: InternetAddress.loopbackIPv4,
+        gateway6: null,
+        address: InternetAddress('100.200.0.5'),
+        addresses6: const [],
+        vpn: false,
+      ),
+      description: Uri.parse('http://127.0.0.1:9/nothing.xml'),
+      natPort: 9,
+      wait: const Duration(milliseconds: 20),
+    );
+    final r = await doors.open(outsidePort: 443, insidePort: 47443, ipv6: false);
+    expect(r.protocol, DoorProtocol.direct);
+    expect((r.address!.address, r.port), ('100.200.0.5', 47443));
+    await doors.close();
+    // A private address behind a silent router is not.
+    final private = RouterDoors(
+      network: _net(gateway: InternetAddress.loopbackIPv4, address: InternetAddress('192.168.1.20')),
+      description: Uri.parse('http://127.0.0.1:9/nothing.xml'),
+      natPort: 9,
+      wait: const Duration(milliseconds: 20),
+    );
+    expect((await private.open(outsidePort: 443, insidePort: 47443, ipv6: false)).problem, DoorProblem.noRouterAnswer);
+  });
 
   test('VPN devices', () {
     for (final n in ['tun0', 'wg0', 'wg0-mullvad', 'utun3', 'proton0', 'nordlynx', 'tap1', 'tailscale0']) {
@@ -502,12 +511,32 @@ fd000000000000000000000000000001 02 40 00 00     eth0
       expect((await d.open(outsidePort: 443, insidePort: 8443, ipv6: false)).ok, isTrue);
     });
 
-    test('a shared outside address opens nothing', () async {
+    test('a shared outside address, a router behind another router, a router without internet: each opens nothing '
+        'and is said as what it is', () async {
       igd.outside = '100.64.12.34';
       expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.sharedAddress);
       igd.outside = '192.168.178.20'; // a second router in front
-      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.sharedAddress);
+      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.doubleNat);
+      // Not connected: every connection answers without an address (not "no router").
+      igd.outside = '';
+      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.noInternet);
+      igd.outside = '0.0.0.0';
+      final d = doors();
+      expect((await d.open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.noInternet);
       expect(igd.actions, isNot(contains('AddPortMapping')));
+      // Connected again: the same object finds the connection that has the address.
+      igd.outside = '203.0.113.7';
+      expect((await d.open(outsidePort: 443, insidePort: 8443, ipv6: false)).ok, isTrue);
+      expect(await d.outsideAddress(), InternetAddress('203.0.113.7'));
+      await d.close();
+    });
+
+    test('a door the router does not confirm closing (it is away) stays in the records', () async {
+      final d = doors();
+      await d.open(outsidePort: 443, insidePort: 8443, ipv6: false);
+      await igd.stop();
+      await d.close();
+      expect(d.saved.single, containsPair('outsidePort', 443));
     });
 
     test('refused and conflicting answers', () async {
@@ -646,9 +675,49 @@ fd000000000000000000000000000001 02 40 00 00     eth0
       expect(_u32(nat.requests.last, 4), 0);
     });
 
-    test('PCP refused, nothing else there', () async {
-      nat.result = 2;
-      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.routerRefused);
+    test(
+      'PCP refused, nothing else there; no outside address (NETWORK_FAILURE) is a router without internet',
+      () async {
+        nat.result = 2;
+        expect(
+          (await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem,
+          DoorProblem.routerRefused,
+        );
+        nat.result = 3;
+        expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.noInternet);
+      },
+    );
+
+    test('the time the router grants is kept: renewals come at half of the shortest', () async {
+      nat.grant = 120;
+      final d = doors();
+      await d.open(outsidePort: 443, insidePort: 8443, ipv6: false);
+      expect(d.shortestLease, const Duration(seconds: 120));
+      await d.close();
+      expect(d.shortestLease, isNull);
+      nat.pcp = false;
+      nat.grant = 90;
+      final n = doors();
+      await n.open(outsidePort: 443, insidePort: 8443, ipv6: false);
+      expect(n.shortestLease, const Duration(seconds: 90));
+      await n.close();
+    });
+
+    test("this PC's home address changed: the door asked from the old one is taken down with its own number, then "
+        'asked again from the new one', () async {
+      final d = doors();
+      await d.open(outsidePort: 443, insidePort: 8443, ipv6: false);
+      final first = nat.requests.single;
+      final moved = InternetAddress('127.0.0.2');
+      d.network = _net(gateway: _local, address: moved);
+      expect((await d.renew()).single.ok, isTrue);
+      final removal = nat.requests[1];
+      expect(_u32(removal, 4), 0, reason: 'lifetime 0 takes it down');
+      expect(removal.sublist(8, 24), first.sublist(8, 24), reason: 'for the old address');
+      expect(removal.sublist(24, 36), first.sublist(24, 36), reason: 'with the number it was opened with');
+      expect(nat.requests.last.sublist(8, 24), [...List.filled(10, 0), 0xff, 0xff, 127, 0, 0, 2]);
+      expect(_u32(nat.requests.last, 4), 600);
+      await d.close();
     });
 
     test('a NAT-PMP-only router: PCP answered with version 0, then NAT-PMP', () async {
@@ -663,10 +732,15 @@ fd000000000000000000000000000001 02 40 00 00     eth0
       expect([last[1], _u16(last, 4), _u16(last, 6), _u32(last, 8)], [2, 8443, 0, 0]);
     });
 
-    test('NAT-PMP: a shared address, a refusal', () async {
+    test('NAT-PMP: a router behind another router, a shared address, no internet, a refusal', () async {
       nat.pcp = false;
       nat.outside = [10, 0, 0, 2];
+      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.doubleNat);
+      nat.outside = [100, 64, 0, 2];
       expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.sharedAddress);
+      nat.result = 3; // Network Failure: no outside address
+      expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.noInternet);
+      nat.result = 0;
       nat.outside = [203, 0, 113, 9];
       nat.result = 2;
       expect((await doors().open(outsidePort: 443, insidePort: 8443, ipv6: false)).problem, DoorProblem.routerRefused);

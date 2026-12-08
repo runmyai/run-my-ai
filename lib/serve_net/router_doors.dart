@@ -16,9 +16,14 @@ const natPmpPort = 5351;
 
 /// Why a door to this PC could not be opened.
 enum DoorProblem {
-  /// The router's own outside address is not a public one: the internet provider shares one address among many homes
-  /// (100.64.0.0/10, DS-Lite), or this router sits behind a second router.
+  /// The router's own outside address is one the internet provider shares among many homes (100.64.0.0/10, DS-Lite).
   sharedAddress,
+
+  /// The router's own outside address is a private one (10/8, 172.16/12, 192.168/16): it sits behind another router.
+  doubleNat,
+
+  /// The router answered, but it has no internet connection itself (no outside address).
+  noInternet,
 
   /// No router answered PCP, NAT-PMP or UPnP.
   noRouterAnswer,
@@ -94,6 +99,17 @@ bool isPublicAddress(InternetAddress address) {
       (b[0] == 198 && (b[1] & 0xfe) == 18));
 }
 
+/// What is wrong with a router's outside address [address], or null when it can be reached from the internet: none
+/// (empty or 0.0.0.0, the router is not connected), a private one (a router behind another router), or another kind
+/// that is not public (shared by the internet provider).
+DoorProblem? outsideProblem(InternetAddress? address) {
+  if (address == null || address.rawAddress.every((b) => b == 0)) return DoorProblem.noInternet;
+  if (isPublicAddress(address)) return null;
+  final b = address.rawAddress;
+  final private = b.length == 4 && (b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) || (b[0] == 192 && b[1] == 168));
+  return private ? DoorProblem.doubleNat : DoorProblem.sharedAddress;
+}
+
 /// Whether the network device [name] is a VPN or other tunnel (OpenVPN tun/tap, WireGuard, macOS utun, IPsec, and the
 /// names VPN apps give their WireGuard devices). Not PPP: a PC dialling its own internet (PPPoE) uses ppp devices and has
 /// a public address itself.
@@ -123,14 +139,15 @@ Future<({Route route, InternetAddress? source})?> _routeGet(String target) async
 typedef Network = ({List<int> net, int bits});
 
 /// The IPv4 networks this PC is on itself (reached without a router), from /proc/net/route: the routes without a
-/// gateway, the default route left out.
+/// gateway, the default route left out. Routes on VPN devices and routes wider than /8 are left out too: a VPN that
+/// sends the whole internet through itself (WireGuard's 0.0.0.0/1 and 128.0.0.0/1) is not a network around this PC.
 List<Network> directNetworksV4(String procNetRoute) => [
   for (final line in procNetRoute.split('\n').skip(1))
-    if (line.trim().split(RegExp(r'\s+')) case final f when f.length >= 8)
+    if (line.trim().split(RegExp(r'\s+')) case final f when f.length >= 8 && !isVpnDevice(f[0]))
       if ((_word(f[1]), _word(f[7]), int.tryParse(f[3], radix: 16)) case (final dest?, final mask?, final flags?))
-        // Up, without a gateway, not a reject route, and not the default route.
-        if (flags & 0x1 != 0 && flags & 0x2 == 0 && flags & 0x200 == 0 && mask.any((b) => b != 0))
-          (net: dest, bits: mask.fold(0, (n, byte) => n + _ones(byte))),
+        if (mask.fold(0, (n, byte) => n + _ones(byte)) case final bits when bits >= 8)
+          // Up, without a gateway, and not a reject route.
+          if (flags & 0x1 != 0 && flags & 0x2 == 0 && flags & 0x200 == 0) (net: dest, bits: bits),
 ];
 
 /// Whether [address] is in [network].
@@ -304,7 +321,8 @@ class RouterDoors {
     this.wait = const Duration(milliseconds: 250),
   }) : ssdpAddress = ssdpAddress ?? InternetAddress('239.255.255.250');
 
-  final HomeNetwork? network;
+  /// The network as tests set it (it may change while doors are held); null: read from the system each time.
+  HomeNetwork? network;
   final Uri? description;
   final InternetAddress ssdpAddress;
   final int ssdpPort;
@@ -338,6 +356,17 @@ class RouterDoors {
     final net = network ?? await readHomeNetwork();
     final doors = List.of(_doors);
     await _followLocalAddress(doors);
+    // A PCP or NAT-PMP door leads to the address it was asked from. This PC has another one now: the old door is taken
+    // down first, with the number it was opened with, so asking again from the new address is not refused as taken.
+    // (The router takes a removal only from the old address; when this PC no longer has it, the old door ends with
+    // its lease.)
+    for (final door in doors) {
+      if (door.protocol != DoorProtocol.pcp && door.protocol != DoorProtocol.natPmp) continue;
+      final now = door.ipv6 ? net.addresses6.firstOrNull : net.address;
+      if (now == null || now.address == door.internal.address) continue;
+      _doors.remove(door);
+      await _remove(door);
+    }
     final results = [
       for (final door in doors)
         if (door.pinhole != null && await _updatePinhole(door))
@@ -371,11 +400,25 @@ class RouterDoors {
     _igd = null;
   }
 
-  /// Closes every door this object opened. Errors are passed over: a door the router already forgot is closed.
+  /// Closes every door this object opened. A door the router already forgot counts as closed. One the router did not
+  /// confirm closing (it is away) stays held, so [saved] still lists it and the next start can close it.
   Future<void> close() async {
     final doors = List.of(_doors);
     _doors.clear();
-    await Future.wait(doors.map(_remove));
+    final closed = await Future.wait(doors.map(_remove));
+    for (final (i, door) in doors.indexed) {
+      if (!closed[i]) _doors.add(door);
+    }
+  }
+
+  /// The shortest time a PCP or NAT-PMP router granted a door for (it may grant less than asked), or null when no
+  /// such door is held: the doors must be asked for again well before it ends.
+  Duration? get shortestLease {
+    final leases = [
+      for (final d in _doors)
+        if (d.protocol != DoorProtocol.upnp && d.protocol != DoorProtocol.direct && d.lease > 0) d.lease,
+    ];
+    return leases.isEmpty ? null : Duration(seconds: leases.reduce(min));
   }
 
   /// Closes the door this object opened on outside door [outsidePort] (for an IPv6 door: its port), keeping the others.
@@ -430,13 +473,16 @@ class RouterDoors {
   }
 
   /// The router's outside IPv4 address as it reports it now (null when it does not say), to see when it changes. It
-  /// may be a shared one: check it with [isPublicAddress].
+  /// may be one that cannot be reached, 0.0.0.0 when the router has none: check it with [outsideProblem].
   Future<InternetAddress?> outsideAddress() async {
     final net = network ?? await readHomeNetwork();
     final door = _doors.where((d) => !d.ipv6).firstOrNull;
     if (door?.protocol == DoorProtocol.pcp && door!.router != null) {
       final a = await _udp(door.internal, door.router!, _pcpRequest(door, leaseSeconds), _pcpAnswer(door.nonce));
-      return a != null && a[0] == 2 && a[3] == 0 ? _address16(a, 44) : null;
+      if (a == null || a[0] != 2) return null;
+      // 3 NETWORK_FAILURE: the router has no outside address now.
+      if (a[3] == 3) return InternetAddress.anyIPv4;
+      return a[3] == 0 ? _address16(a, 44) : null;
     }
     if (door?.protocol != DoorProtocol.upnp && net.gateway != null && net.address != null) {
       final a = await _natPmpOutside(net.address!, net.gateway!);
@@ -445,7 +491,9 @@ class RouterDoors {
     final igd = await _upnp(net);
     if (igd == null) return null;
     try {
-      return InternetAddress.tryParse(_xmlValue(await _wanOutside(igd), 'NewExternalIPAddress') ?? '');
+      final text = _xmlValue(await _wanOutside(igd), 'NewExternalIPAddress') ?? '';
+      // Empty: the router has no outside address now (it is not connected).
+      return text.isEmpty ? InternetAddress.anyIPv4 : InternetAddress.tryParse(text);
     } on Exception {
       return null;
     }
@@ -500,7 +548,14 @@ class RouterDoors {
       return DoorResult.open(address, inside, DoorProtocol.direct);
     }
     final tried = <DoorResult>[];
-    bool settled(DoorResult r) => r.ok || r.problem == DoorProblem.sharedAddress || r.problem == DoorProblem.doorTaken;
+    bool settled(DoorResult r) =>
+        r.ok ||
+        const {
+          DoorProblem.sharedAddress,
+          DoorProblem.doubleNat,
+          DoorProblem.noInternet,
+          DoorProblem.doorTaken,
+        }.contains(r.problem);
     if (gateway != null && address != null && only != DoorProtocol.upnp) {
       final door = _Door(false, outside, inside, DoorProtocol.pcp, address, router: gateway, nonce: nonce);
       // Renewing a NAT-PMP door goes straight to NAT-PMP (a one-byte version 0 stands for the router's answer).
@@ -520,6 +575,14 @@ class RouterDoors {
       if (settled(r)) return r;
       tried.add(r);
     }
+    // No router answered, but this PC holds a public address itself (a modem in bridge mode, some campus networks): it
+    // may be reachable as it is. It listens on its own port, and the certificate check proves whether it is.
+    if (only == null &&
+        address != null &&
+        isPublicAddress(address) &&
+        tried.every((r) => !r.ok && r.problem == DoorProblem.noRouterAnswer)) {
+      return DoorResult.open(address, inside, DoorProtocol.direct);
+    }
     return DoorResult.failed(
       tried.any((r) => r.problem != DoorProblem.noRouterAnswer)
           ? DoorProblem.routerRefused
@@ -534,6 +597,7 @@ class RouterDoors {
       final door = _Door(true, inside, inside, DoorProtocol.pcp, address, router: gateway, nonce: nonce);
       final a = await _udp(address, gateway, _pcpRequest(door, leaseSeconds), _pcpAnswer(nonce));
       if (a != null && a[0] == 2 && a[3] == 0) {
+        door.lease = _u32(a, 4);
         _doors.add(door);
         return DoorResult.open(address, inside, DoorProtocol.pcp);
       }
@@ -575,20 +639,23 @@ class RouterDoors {
 
   Future<DoorResult> _pcpResult(_Door door, Uint8List answer) async {
     if (answer[3] != 0) {
-      // 11 CANNOT_PROVIDE_EXTERNAL: the asked door is held by someone else.
-      return DoorResult.failed(answer[3] == 11 ? DoorProblem.doorTaken : DoorProblem.routerRefused);
+      // 11 CANNOT_PROVIDE_EXTERNAL: the asked door is held by someone else. 3 NETWORK_FAILURE: no outside address.
+      return DoorResult.failed(switch (answer[3]) {
+        11 => DoorProblem.doorTaken,
+        3 => DoorProblem.noInternet,
+        _ => DoorProblem.routerRefused,
+      });
     }
     final outside = _address16(answer, 44), port = ByteData.sublistView(answer).getUint16(42);
     // Without PCP's PREFER_FAILURE option a router hands out another door when the asked one is held.
-    final problem = port != door.outsidePort
-        ? DoorProblem.doorTaken
-        : (!isPublicAddress(outside) ? DoorProblem.sharedAddress : null);
+    final problem = port != door.outsidePort ? DoorProblem.doorTaken : outsideProblem(outside);
     if (problem != null) {
       await _remove(
         _Door(false, port, door.insidePort, DoorProtocol.pcp, door.internal, router: door.router, nonce: door.nonce),
       );
       return DoorResult.failed(problem);
     }
+    door.lease = _u32(answer, 4);
     _doors.add(door);
     return DoorResult.open(outside, port, DoorProtocol.pcp);
   }
@@ -605,7 +672,7 @@ class RouterDoors {
     );
     final outside = await _natPmpOutside(door.internal, router);
     if (outside == null) return const DoorResult.failed(DoorProblem.routerRefused);
-    if (!isPublicAddress(outside)) return const DoorResult.failed(DoorProblem.sharedAddress);
+    if (outsideProblem(outside) case final problem?) return DoorResult.failed(problem);
     final a = await _udp(
       door.internal,
       router,
@@ -618,28 +685,32 @@ class RouterDoors {
       await _remove(door);
       return const DoorResult.failed(DoorProblem.doorTaken);
     }
+    door.lease = _u32(a, 12);
     _doors.add(door);
     return DoorResult.open(outside, door.outsidePort, DoorProtocol.natPmp);
   }
 
+  /// The router's outside address by NAT-PMP; 0.0.0.0 when it has none now (3 Network Failure).
   Future<InternetAddress?> _natPmpOutside(InternetAddress from, InternetAddress router) async {
     final a = await _udp(from, router, [0, 0], (d) => d.length >= 12 && d[0] == 0 && d[1] == 128);
-    return a == null || _u16(a, 2) != 0 ? null : InternetAddress.fromRawAddress(a.sublist(8, 12));
+    if (a == null) return null;
+    if (_u16(a, 2) == 3) return InternetAddress.anyIPv4;
+    return _u16(a, 2) != 0 ? null : InternetAddress.fromRawAddress(a.sublist(8, 12));
   }
 
   Future<DoorResult> _upnpMap(_Igd igd, int outside, int inside) async {
     try {
       final address = InternetAddress.tryParse(_xmlValue(await _wanOutside(igd), 'NewExternalIPAddress') ?? '');
-      // An empty or 0.0.0.0 address: the router is not connected to the internet.
-      if (address == null || address.rawAddress.every((b) => b == 0)) {
-        return const DoorResult.failed(DoorProblem.routerRefused);
+      if (outsideProblem(address) case final problem?) {
+        // Not connected: the router is looked up afresh next time (it may list another connection once it is).
+        if (problem == DoorProblem.noInternet) _igd = null;
+        return DoorResult.failed(problem);
       }
-      if (!isPublicAddress(address)) return const DoorResult.failed(DoorProblem.sharedAddress);
       if (await _takenByOther(igd, outside)) return const DoorResult.failed(DoorProblem.doorTaken);
       final door = _Door(false, outside, inside, DoorProtocol.upnp, igd.local, igd: igd);
       await _addMapping(door);
       _doors.add(door);
-      return DoorResult.open(address, outside, DoorProtocol.upnp);
+      return DoorResult.open(address!, outside, DoorProtocol.upnp);
     } on UpnpError catch (e) {
       // 718 ConflictInMappingEntry, 729 ConflictWithOtherMechanisms.
       return DoorResult.failed(e.code == 718 || e.code == 729 ? DoorProblem.doorTaken : DoorProblem.routerRefused);
@@ -699,13 +770,15 @@ class RouterDoors {
     }
   }
 
-  Future<void> _remove(_Door door) async {
+  /// Takes [door] down; false when the router did not answer (it may still hold the door).
+  Future<bool> _remove(_Door door) async {
     try {
       switch (door.protocol) {
         case DoorProtocol.pcp:
-          await _udp(door.internal, door.router!, _pcpRequest(door, 0), _pcpAnswer(door.nonce));
+          return await _udp(door.internal, door.router!, _pcpRequest(door, 0), _pcpAnswer(door.nonce)) != null;
         case DoorProtocol.natPmp:
-          await _udp(door.internal, door.router!, _natPmpRequest(door, 0), (d) => d.length >= 16 && d[1] == 130);
+          final a = _udp(door.internal, door.router!, _natPmpRequest(door, 0), (d) => d.length >= 16 && d[1] == 130);
+          return await a != null;
         case DoorProtocol.upnp when door.pinhole != null:
           await _soap(door.igd!.firewall!, _firewallType, 'DeletePinhole', {'UniqueID': door.pinhole!});
         case DoorProtocol.upnp:
@@ -717,8 +790,11 @@ class RouterDoors {
         case DoorProtocol.direct:
           break; // nothing was asked of a router
       }
+      return true;
+    } on UpnpError {
+      return true; // the router answered: it does not hold that door (any more)
     } on Exception {
-      // gone already, or the router is away: nothing more can be done
+      return false; // the router is away
     }
   }
 
@@ -735,6 +811,9 @@ class RouterDoors {
 
   Future<_Igd?> _findIgd(HomeNetwork net) async {
     final known = description;
+    // A router whose connections all answer without an address is not connected to the internet: it is still the
+    // router (so the problem said is that one, not "no router").
+    _Igd? unconnected;
     for (final location in known != null ? [known] : await _search(net.gateway)) {
       try {
         final services = upnpServices(await _get(location), location);
@@ -750,6 +829,7 @@ class RouterDoors {
             try {
               final outside = _xmlValue(await _wanOutside(igd), 'NewExternalIPAddress') ?? '';
               if (outside.isNotEmpty && outside != '0.0.0.0') return igd;
+              unconnected ??= igd;
             } on Exception {
               continue;
             }
@@ -759,7 +839,7 @@ class RouterDoors {
         continue;
       }
     }
-    return null;
+    return unconnected;
   }
 
   /// SSDP search: the description addresses of the gateway devices that answer, the router's own first. Stops as soon
@@ -877,6 +957,8 @@ class _Door {
   /// UPnP: the router, and the id of an IPv6 pinhole.
   final _Igd? igd;
   String? pinhole;
+
+  /// Seconds the door was asked for (UPnP; 0: no end), or granted for (PCP, NAT-PMP).
   int lease = leaseSeconds;
 }
 
@@ -948,6 +1030,7 @@ InternetAddress _address16(Uint8List d, int at) {
 }
 
 int _u16(Uint8List d, int at) => ByteData.sublistView(d).getUint16(at);
+int _u32(Uint8List d, int at) => ByteData.sublistView(d).getUint32(at);
 
 bool _same(InternetAddress a, InternetAddress b) => _sameBytes(a.rawAddress, b.rawAddress);
 
