@@ -75,6 +75,7 @@ void main() {
           localAddresses: () async => [address],
           checkDoor: 5002,
           ports: const ServePorts(linux: _no),
+          outside: (_) async => null,
         ),
         reach: ServeReach.internet,
         connection: ServeConnection.ipv4,

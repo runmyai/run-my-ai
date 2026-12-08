@@ -663,6 +663,55 @@ void main() {
       );
     }, skip: noOpenssl());
 
+    test('the link is tried from outside at the start and then now and then: a link that does not answer is said, '
+        'an answer that cannot tell changes nothing, and IPv6 is never tried', () async {
+      final fake = FakeNet(doors, FakeAcme(doors, certificate!));
+      OutsideTry answer(bool? ok, [String? reason, InternetAddress? at]) =>
+          (address: at ?? doors.outside, reachable: ok, reason: reason);
+      fake.outside = (_) => answer(false, 'timeout');
+      final h = hosting(fake);
+      await h.start((_) {});
+      for (var i = 0; i < 100 && h.statusFine; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect((h.status, h.statusFine), (notReachable(443, 'timeout', manual: false), false));
+      expect(h.status, contains('Your router or your internet provider may block it'));
+      expect(fake.outsideTries, [443]);
+      // While it does not answer, it is tried at every check; fine again once it does.
+      fake.outside = (_) => answer(true);
+      await h.check();
+      expect((h.status, h.statusFine), (reachable, true));
+      // Fine: not asked again before outsideEvery (30 minutes) is over.
+      await h.check();
+      expect(fake.outsideTries.length, 2);
+      fake.ahead = const Duration(minutes: 31);
+      fake.outside = (_) => answer(null, 'cannot-test-ipv6');
+      await h.check();
+      expect((fake.outsideTries.length, h.statusFine), (3, true), reason: 'could not tell: unchanged');
+      fake.outside = (_) => answer(false, 'refused', InternetAddress('203.0.113.99'));
+      await h.check();
+      expect(h.statusFine, isTrue, reason: 'another address than the link was tried: unchanged');
+      await h.stop();
+
+      final six = await freePort(), check = await freePort();
+      doors.answers[(six, true)] = DoorResult.open(InternetAddress('2001:db8::5'), six, DoorProtocol.direct);
+      final fake6 = FakeNet(doors, FakeAcme(doors, certificate!), checkDoor: check)
+        ..outside = (_) => answer(false, 'timeout');
+      final h6 = hosting(fake6, connection: ServeConnection.ipv6, port: six);
+      await h6.start((_) {});
+      await h6.check();
+      expect(fake6.outsideTries, isEmpty);
+      expect(h6.statusFine, isTrue);
+      await h6.stop();
+    }, skip: noOpenssl());
+
+    test('what the outside try found wrong is said in words', () {
+      expect(notReachable(8443, 'timeout', manual: true), contains('Check that your router forwards port 8443'));
+      expect(notReachable(443, 'refused', manual: false), contains("doesn't pass it on to this PC"));
+      expect(notReachable(443, 'certificate', manual: false), contains('not this PC'));
+      expect(notReachable(443, 'unreachable', manual: false), contains('port 443 could not be reached (unreachable)'));
+    });
+
     test('Manual: an address lookup that fails several times in a row is said; fine again once it works', () async {
       final check = await freePort();
       final fake = FakeNet(doors, FakeAcme(doors, certificate!)..direct = check, checkDoor: check)
