@@ -236,6 +236,10 @@ class FrontDoor {
   /// The certificate new https connections get from now on (a renewed one): open connections carry on with theirs.
   set tls(SecurityContext context) => _tls = context;
 
+  /// While Let's Encrypt's tls-alpn-01 check runs: the certificate its connections get (they offer `acme-tls/1`, are
+  /// answered with it and closed after the handshake). Every other connection gets [tls] as always. Null: no check.
+  SecurityContext? acmeTls;
+
   /// The model is still loading: calls that need it are told so (and when to try again) instead of finding nothing.
   bool loading = false;
 
@@ -322,47 +326,65 @@ class FrontDoor {
     if (closed == null || tls == null) return drop();
     _handshakes.add(raw);
     var over = false;
-    final deadline = Timer(_handshakeWait, () {
+    late final Timer deadline;
+    void end([Object? _]) {
       if (over) return;
       over = true;
+      deadline.cancel();
       _handshakes.remove(raw);
       closed!();
       drop();
-    });
-    RawSecureSocket.secureServer(raw, tls).then(
-      (secure) {
-        if (over || _stopped) {
-          if (!over) closed!();
-          over = true;
-          deadline.cancel();
-          _handshakes.remove(raw);
-          unawaited(secure.close().then<void>((_) {}, onError: (_) {}));
-          return;
-        }
+    }
+
+    deadline = Timer(_handshakeWait, end);
+    void secured(RawSecureSocket secure) {
+      if (over || _stopped) {
+        if (!over) closed!();
         over = true;
         deadline.cancel();
         _handshakes.remove(raw);
-        // Ended for good: whatever the https layer still held, the connection underneath is closed with it.
-        to.add(
-          SocketOver(
-            secure,
-            linger: _lingerWait,
-            onClosed: () {
-              drop();
-              closed!();
-            },
-          ),
-        );
-      },
-      onError: (_) {
-        if (over) return;
-        over = true;
-        deadline.cancel();
-        _handshakes.remove(raw);
-        closed!();
-        drop();
-      },
-    );
+        unawaited(secure.close().then<void>((_) {}, onError: (_) {}));
+        return;
+      }
+      over = true;
+      deadline.cancel();
+      _handshakes.remove(raw);
+      // Ended for good: whatever the https layer still held, the connection underneath is closed with it.
+      to.add(
+        SocketOver(
+          secure,
+          linger: _lingerWait,
+          onClosed: () {
+            drop();
+            closed!();
+          },
+        ),
+      );
+    }
+
+    final challenge = acmeTls;
+    if (challenge == null) {
+      RawSecureSocket.secureServer(raw, tls).then(secured, onError: end);
+      return;
+    }
+    // Let's Encrypt's tls-alpn-01 check is under way: the start of the handshake says whether this connection is its.
+    readClientHello(raw, (acme, subscription, bytes) {
+      if (over) return;
+      if (acme) {
+        unawaited(answerAcmeTls(raw, challenge, subscription, bytes).whenComplete(end));
+        return;
+      }
+      try {
+        RawSecureSocket.secureServer(
+          raw,
+          tls,
+          subscription: subscription,
+          bufferedData: bytes,
+        ).then(secured, onError: end);
+      } on Object catch (e) {
+        end(e);
+      }
+    }, end);
   }
 
   /// Lets the system notice a caller that vanished without closing (a crashed PC, a dropped line) within about two
@@ -1290,11 +1312,57 @@ class KeyWaits {
 
 /// A plain-http listener that answers Let's Encrypt's http-01 check while a certificate is fetched: the outside door 80
 /// is mapped to it. It serves only `GET /.well-known/acme-challenge/<token>` for the tokens set; everything else is 404.
+/// Or, started with [startTls] before the front door runs, one that answers the tls-alpn-01 check on the port outside
+/// door 443 leads to.
 class ChallengeListener {
   ChallengeListener._();
 
   final _servers = <HttpServer>[];
   final _tokens = <String, String>{};
+  RawServerSocket? _tlsServer;
+  final _tlsOpen = <RawSocket>{};
+
+  /// [startTls]: the certificate tls-alpn-01's connections get; null: none is answered.
+  SecurityContext? acmeTls;
+
+  /// Connections [startTls] keeps at once: Let's Encrypt opens a few; past it new ones are dropped at once.
+  static const maxTlsOpen = 32;
+
+  /// Listens on [port] (0: the system picks one) for tls-alpn-01's check, IPv4 or with [ipv6] IPv6 only: a connection
+  /// that offers `acme-tls/1` while [acmeTls] is set gets that certificate and is closed after its handshake; any
+  /// other is closed at once. Each has [FrontDoor.handshakeWait] for all of it.
+  static Future<ChallengeListener> startTls(int port, {bool ipv6 = false}) async {
+    final l = ChallengeListener._();
+    final server = await RawServerSocket.bind(
+      ipv6 ? InternetAddress.anyIPv6 : InternetAddress.anyIPv4,
+      port,
+      v6Only: ipv6,
+    );
+    l._tlsServer = server;
+    server.listen(l._acceptTls, onError: (_) {});
+    return l;
+  }
+
+  void _acceptTls(RawSocket raw) {
+    var over = false;
+    late final Timer deadline;
+    void end([Object? _]) {
+      if (over) return;
+      over = true;
+      deadline.cancel();
+      _tlsOpen.remove(raw);
+      unawaited(raw.close().then<void>((_) {}, onError: (_) {}));
+    }
+
+    deadline = Timer(FrontDoor.handshakeWait, end);
+    if (_tlsOpen.length >= maxTlsOpen) return end();
+    _tlsOpen.add(raw);
+    readClientHello(raw, (acme, subscription, bytes) {
+      final challenge = acmeTls;
+      if (over || !acme || challenge == null) return end();
+      unawaited(answerAcmeTls(raw, challenge, subscription, bytes).whenComplete(end));
+    }, end);
+  }
 
   /// Listens on [port] (0: the system picks one) on every IPv4 address, or with [ipv6] on every IPv6 address only:
   /// the check comes over the kind of address the certificate is for, so nothing listens on the other.
@@ -1311,7 +1379,7 @@ class ChallengeListener {
   }
 
   /// The port listened on.
-  int get port => _servers.first.port;
+  int get port => _tlsServer?.port ?? _servers.first.port;
 
   void setChallenge(String token, String keyAuthorization) => _tokens[token] = keyAuthorization;
 
@@ -1321,6 +1389,12 @@ class ChallengeListener {
   Future<void> stop() async {
     await Future.wait([for (final s in _servers) s.close(force: true)]);
     _servers.clear();
+    await _tlsServer?.close();
+    _tlsServer = null;
+    for (final raw in _tlsOpen.toList()) {
+      unawaited(raw.close().then<void>((_) {}, onError: (_) {}));
+    }
+    _tlsOpen.clear();
   }
 
   Future<void> _handle(HttpRequest req) async {
@@ -1337,6 +1411,137 @@ class ChallengeListener {
       }
       await res.close();
     } catch (_) {}
+  }
+}
+
+/// The most read of a new TLS connection before deciding whether it is Let's Encrypt's tls-alpn-01 check: one TLS
+/// record header and the largest record a ClientHello may come in.
+const maxClientHello = 5 + 16384;
+
+/// Whether the TLS ClientHello at the start of [bytes] offers ALPN `acme-tls/1`: true or false, or null while more
+/// bytes are needed (never past [maxClientHello]). Anything that is not one whole ClientHello in its first record
+/// (another protocol, a malformed or split one) is false: the connection is then treated as an ordinary one, and
+/// the TLS layer turns down what it cannot read.
+bool? offersAcmeTls(List<int> bytes) {
+  // Record: content type 22 (handshake), version, length; then the handshake: type 1 (ClientHello), 3-byte length.
+  if (bytes.isNotEmpty && bytes[0] != 22) return false;
+  if (bytes.length < 5) return null;
+  final record = bytes[3] << 8 | bytes[4];
+  if (record > 16384 || record < 4) return false;
+  if (bytes.length < 5 + record) return null;
+  if (bytes[5] != 1) return false;
+  final end = 9 + (bytes[6] << 16 | bytes[7] << 8 | bytes[8]);
+  if (end > 5 + record) return false;
+  var at = 9 + 2 + 32; // version, random
+  int take(int width) {
+    if (at + width > end) throw const FormatException();
+    var v = 0;
+    for (var i = 0; i < width; i++) {
+      v = v << 8 | bytes[at++];
+    }
+    return v;
+  }
+
+  try {
+    // Each length is read first and then skipped (`at += take(n)` would add it to the position before the read).
+    for (final width in const [1, 2, 1]) {
+      final skip = take(width); // session id, cipher suites, compression methods
+      at += skip;
+    }
+    if (at == end) return false; // no extensions
+    final extensions = take(2);
+    final extensionsEnd = at + extensions;
+    if (extensionsEnd > end) return false;
+    while (at < extensionsEnd) {
+      final type = take(2), length = take(2), next = at + length;
+      if (next > extensionsEnd) return false;
+      if (type == 16) {
+        // ALPN: a 2-byte list length, then names with a 1-byte length each.
+        final list = take(2);
+        final listEnd = at + list;
+        if (listEnd > next) return false;
+        while (at < listEnd) {
+          final n = take(1);
+          if (at + n > listEnd) return false;
+          if (n == 10 && ascii.decode(bytes.sublist(at, at + n), allowInvalid: true) == 'acme-tls/1') return true;
+          at += n;
+        }
+        return false;
+      }
+      at = next;
+    }
+    return false;
+  } on FormatException {
+    return false;
+  }
+}
+
+/// Reads the start of a new TLS connection on [raw] (at most [maxClientHello] bytes) until [offersAcmeTls] can tell,
+/// then calls [then] once, from inside the read, with the subscription and the bytes read: both go on to the TLS layer
+/// right away ([RawSecureSocket.secureServer]'s `subscription` and `bufferedData`), so nothing is lost or read twice.
+/// [gone]: the connection closed or failed first. A time limit is the caller's (closing [raw] ends the read).
+void readClientHello(
+  RawSocket raw,
+  void Function(bool acme, StreamSubscription<RawSocketEvent> subscription, Uint8List bytes) then,
+  void Function() gone,
+) {
+  // One buffer of the largest size: each read only adds to it, and [offersAcmeTls] answers at once until the whole
+  // record is there, so a caller sending a byte at a time costs no more than one sending it all.
+  final buffer = Uint8List(maxClientHello);
+  var have = 0;
+  var decided = false;
+  void fail([Object? _]) {
+    if (decided) return;
+    decided = true;
+    gone();
+  }
+
+  late final StreamSubscription<RawSocketEvent> subscription;
+  subscription = raw.listen(
+    (event) {
+      if (decided) return;
+      if (event != RawSocketEvent.read) {
+        if (event == RawSocketEvent.readClosed || event == RawSocketEvent.closed) fail();
+        return;
+      }
+      try {
+        final piece = raw.read(maxClientHello - have);
+        if (piece != null) {
+          buffer.setRange(have, have + piece.length, piece);
+          have += piece.length;
+        }
+      } on Object {
+        return fail();
+      }
+      final acme = have >= maxClientHello ? false : offersAcmeTls(Uint8List.sublistView(buffer, 0, have));
+      if (acme == null) return;
+      decided = true;
+      then(acme, subscription, buffer.sublist(0, have));
+    },
+    onError: fail,
+    onDone: fail,
+  );
+}
+
+/// Answers Let's Encrypt's tls-alpn-01 connection on [raw] with [challenge] (`acme-tls/1` only) and closes it once
+/// the handshake is done: nothing else is served on it. Never throws.
+Future<void> answerAcmeTls(
+  RawSocket raw,
+  SecurityContext challenge,
+  StreamSubscription<RawSocketEvent> subscription,
+  Uint8List bytes,
+) async {
+  try {
+    final secure = await RawSecureSocket.secureServer(
+      raw,
+      challenge,
+      subscription: subscription,
+      bufferedData: bytes,
+      supportedProtocols: const ['acme-tls/1'],
+    );
+    await secure.close();
+  } on Object {
+    // A handshake that failed or stopped half way: the caller closes the connection.
   }
 }
 

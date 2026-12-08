@@ -4,11 +4,15 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/serve_net/acme.dart' show tlsAlpnContext;
 import 'package:runmyai/serve_net/front_door.dart';
 import 'package:runmyai/serve_net/gate.dart';
 import 'package:runmyai/serve_net/router_doors.dart' show Network;
+
+import 'fake_net.dart' show makeTestCertificate;
 
 const engineKey = 'engine-key-123';
 const userKey = 'user-key-456';
@@ -1175,6 +1179,226 @@ void main() {
       await again.close(force: true);
     });
   });
+
+  group("Let's Encrypt's tls-alpn-01 check", () {
+    test('the start of a ClientHello says whether it offers acme-tls/1: offered, not offered, cut short, garbage, too '
+        'long', () async {
+      final acme = await _clientHello(['h2', 'acme-tls/1']);
+      expect(offersAcmeTls(acme), isTrue);
+      expect(offersAcmeTls(await _clientHello(['h2', 'http/1.1'])), isFalse);
+      expect(offersAcmeTls(await _clientHello(null)), isFalse, reason: 'no ALPN at all');
+      // Cut short: more is needed, never a guess.
+      for (var n = 0; n < acme.length; n++) {
+        expect(offersAcmeTls(acme.sublist(0, n)), isNull, reason: '$n bytes');
+      }
+      // Not TLS: an ordinary connection (the TLS layer turns it down).
+      expect(offersAcmeTls(utf8.encode('GET / HTTP/1.1\r\n\r\n')), isFalse);
+      expect(offersAcmeTls([22, 3, 1, 0, 2, 1, 0]), isFalse, reason: 'a record too short for a ClientHello');
+      // Too long: a record over 16 KiB, a ClientHello longer than its record (split over records).
+      expect(offersAcmeTls([22, 3, 1, 0x50, 0x00]), isFalse);
+      final split = Uint8List.fromList(acme);
+      split[7]++;
+      expect(offersAcmeTls(split), isFalse);
+      // Lengths that point past the end, anywhere: never a crash, and never acme-tls/1 unless it is really there.
+      final random = Random(7);
+      for (var i = 0; i < 5000; i++) {
+        final bad = Uint8List.fromList(acme);
+        for (var k = 1 + random.nextInt(4); k > 0; k--) {
+          bad[5 + random.nextInt(bad.length - 5)] = random.nextInt(256);
+        }
+        expect(offersAcmeTls(bad), anyOf(isTrue, isFalse));
+      }
+      for (var i = 0; i < 2000; i++) {
+        final junk = [22, 3, 1, ...List.generate(2 + random.nextInt(300), (_) => random.nextInt(256))];
+        expect(() => offersAcmeTls(junk), returnsNormally);
+      }
+    });
+
+    test('while a check runs, the door answers an acme-tls/1 connection with the check\'s certificate and closes it; '
+        'ordinary https requests on the same door carry on as before', () async {
+      final dir = await Directory.systemTemp.createTemp('front_door_alpn');
+      final certificate = (await makeTestCertificate(dir))!;
+      await dir.delete(recursive: true);
+      final secure = await FrontDoor.start(
+        enginePort: engine.server.port,
+        engineKey: engineKey,
+        gate: oneKey(),
+        listen: [(address: loopback, port: 0)],
+        tls: SecurityContext()
+          ..useCertificateChainBytes(utf8.encode(certificate.chain))
+          ..usePrivateKeyBytes(utf8.encode(certificate.key)),
+        handshake: const Duration(milliseconds: 500),
+      );
+      final p = secure.ports.first;
+      final trusting = HttpClient(
+        context: SecurityContext(withTrustedRoots: false)..setTrustedCertificatesBytes(utf8.encode(certificate.chain)),
+      );
+      try {
+        Future<int> ordinary() async => (await call(p, scheme: 'https', client: trusting)).$1;
+        Future<(String?, List<int>)> asLetsEncrypt() async {
+          late X509Certificate seen;
+          final s = await SecureSocket.connect(
+            loopback,
+            p,
+            supportedProtocols: ['acme-tls/1'],
+            onBadCertificate: (c) {
+              seen = c;
+              return true;
+            },
+          );
+          final protocol = s.selectedProtocol;
+          // The door closes it after the handshake: nothing else is served on it.
+          await s.drain<void>().timeout(const Duration(seconds: 3));
+          s.destroy();
+          return (protocol, seen.der);
+        }
+
+        expect(await ordinary(), 200);
+        secure.acmeTls = tlsAlpnContext(loopback, 'tok.answer');
+        final (protocol, der) = await asLetsEncrypt();
+        expect(protocol, 'acme-tls/1');
+        expect(_has(der, sha256.convert(utf8.encode('tok.answer')).bytes), isTrue);
+        // Ordinary requests in between and at the same time.
+        expect(await ordinary(), 200);
+        final both = await Future.wait([ordinary(), asLetsEncrypt().then((r) => r.$1 == 'acme-tls/1' ? 200 : 0)]);
+        expect(both, [200, 200]);
+        // A connection that says nothing, and one that sends a stream of junk, are dropped; the door answers on.
+        final silent = await Socket.connect(loopback, p);
+        final dropped = Completer<void>();
+        silent.listen((_) {}, onDone: dropped.complete, onError: (_) {});
+        await dropped.future.timeout(const Duration(seconds: 3));
+        silent.destroy();
+        final junk = await Socket.connect(loopback, p);
+        final junkDropped = Completer<void>();
+        void junkGone([Object? _]) => junkDropped.isCompleted ? null : junkDropped.complete();
+        junk.listen((_) {}, onDone: junkGone, onError: junkGone);
+        junk.add([22, 3, 1, 0x40, 0x00, 1, 0xff, 0xff, 0xff]);
+        try {
+          for (var i = 0; i < 64 && !junkDropped.isCompleted; i++) {
+            junk.add(Uint8List(1024));
+            await junk.flush();
+          }
+        } on Object {
+          // dropped while writing
+        }
+        await junkDropped.future.timeout(const Duration(seconds: 3));
+        junk.destroy();
+        expect(await ordinary(), 200);
+        // The check is over: an acme-tls/1 caller gets the ordinary certificate (no acme-tls/1).
+        secure.acmeTls = null;
+        expect(
+          (await SecureSocket.connect(
+            loopback,
+            p,
+            supportedProtocols: ['acme-tls/1'],
+            onBadCertificate: (_) => true,
+          ).then((s) {
+            final protocol = s.selectedProtocol;
+            s.destroy();
+            return protocol;
+          })),
+          isNull,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(secure.openConnections, 0, reason: 'every place given back');
+      } finally {
+        trusting.close(force: true);
+        await secure.stop();
+      }
+    }, skip: _hasOpenssl() ? false : 'openssl is not installed');
+
+    test('the listener before the door runs answers acme-tls/1 only while a check is set; anything else is closed; '
+        'stop frees the port', () async {
+      final l = await ChallengeListener.startTls(0);
+      final p = l.port;
+      Future<String?> connect(List<String> protocols) async {
+        try {
+          final s = await SecureSocket.connect(
+            loopback,
+            p,
+            supportedProtocols: protocols,
+            onBadCertificate: (_) => true,
+          ).timeout(const Duration(seconds: 3));
+          final protocol = s.selectedProtocol;
+          s.destroy();
+          return protocol ?? 'none';
+        } on Object {
+          return null;
+        }
+      }
+
+      try {
+        expect(await connect(['acme-tls/1']), isNull, reason: 'no check set: closed');
+        l.acmeTls = tlsAlpnContext(loopback, 'tok.answer');
+        expect(await connect(['acme-tls/1']), 'acme-tls/1');
+        expect(await connect(['h2', 'http/1.1']), isNull, reason: 'not the check: closed');
+      } finally {
+        await l.stop();
+      }
+      await (await ServerSocket.bind(InternetAddress.anyIPv4, p)).close();
+    });
+  });
+}
+
+/// The ClientHello this platform's TLS sends when it offers [protocols]: its first record, as the door reads it.
+Future<Uint8List> _clientHello(List<String>? protocols) async {
+  final server = await ServerSocket.bind(loopback, 0);
+  final got = Completer<Uint8List>();
+  server.listen((s) {
+    final read = BytesBuilder();
+    s.listen((piece) {
+      read.add(piece);
+      final b = read.toBytes();
+      if (!got.isCompleted && b.length >= 5 && b.length >= 5 + (b[3] << 8 | b[4])) {
+        got.complete(Uint8List.fromList(b.sublist(0, 5 + (b[3] << 8 | b[4]))));
+        s.destroy();
+      }
+    }, onError: (_) {});
+  });
+  unawaited(
+    SecureSocket.connect(
+      loopback,
+      server.port,
+      supportedProtocols: protocols,
+    ).then((s) => s.destroy(), onError: (_) {}),
+  );
+  try {
+    return await got.future.timeout(const Duration(seconds: 5));
+  } finally {
+    await server.close();
+  }
+}
+
+/// Whether [der] holds the acmeIdentifier extension (critical) with [hash].
+bool _has(List<int> der, List<int> hash) {
+  final want = [
+    0x06,
+    0x08,
+    0x2b,
+    0x06,
+    0x01,
+    0x05,
+    0x05,
+    0x07,
+    0x01,
+    0x1f,
+    0x01,
+    0x01,
+    0xff,
+    0x04,
+    0x22,
+    0x04,
+    0x20,
+    ...hash,
+  ];
+  for (var i = 0; i + want.length <= der.length; i++) {
+    var j = 0;
+    while (j < want.length && der[i + j] == want[j]) {
+      j++;
+    }
+    if (j == want.length) return true;
+  }
+  return false;
 }
 
 bool _hasOpenssl() {

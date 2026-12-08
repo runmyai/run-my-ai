@@ -12,16 +12,23 @@ import 'package:pointycastle/export.dart';
 const letsEncryptProduction = 'https://acme-v02.api.letsencrypt.org/directory';
 const letsEncryptStaging = 'https://acme-staging-v02.api.letsencrypt.org/directory';
 
+/// How Let's Encrypt checks that this PC answers on the address: http-01 fetches a token over plain http on door 80;
+/// tls-alpn-01 (RFC 8737, for IP addresses RFC 8738) opens a TLS connection on door 443 that asks for `acme-tls/1`
+/// and looks at the certificate it gets ([tlsAlpnCertificate]).
+enum CertificateCheck { http01, tlsAlpn01 }
+
 /// Why a certificate could not be had, for the message the app shows.
 enum CertificateProblem {
-  /// Let's Encrypt reached the address, but nothing took the connection on door 80 (the router door is not open, or
-  /// nothing listens behind it).
+  /// Let's Encrypt reached the address, but nothing took the connection on the check's door (the router door is not
+  /// open, or nothing listens behind it).
   doorClosed,
 
-  /// Let's Encrypt got no answer on door 80 in time (a firewall, or the internet provider drops incoming connections).
+  /// Let's Encrypt got no answer on the check's door in time (a firewall, or the internet provider drops incoming
+  /// connections).
   doorNoAnswer,
 
-  /// Something answered on door 80, but not with our token (another device or program has that door).
+  /// Something answered on the check's door, but not with our token or certificate (another device or program has
+  /// that door).
   wrongAnswer,
 
   /// Let's Encrypt refuses for now: too many certificates or failed tries for this address (see
@@ -103,16 +110,18 @@ class SavedCertificate {
 }
 
 /// Gets a Let's Encrypt certificate for the IP [addresses] (IPv4 and / or IPv6) and saves it in [folder], next to the
-/// account key (made once, kept there). Let's Encrypt checks each address over http-01: it fetches
+/// account key (made once, kept there). Let's Encrypt checks each address the [check] way: http-01 fetches
 /// `http://<address>/.well-known/acme-challenge/<token>` on door 80, which must answer with the key authorization;
-/// [present] is called before each check (serve it) and [cleanup] after. IP certificates come only with the
-/// `shortlived` profile (about 6 days). [httpClient]: one of the caller's (it is not closed), e.g. one that trusts a test
-/// directory's own certificate. Never throws: a failure comes back with its reason.
+/// tls-alpn-01 connects on door 443 asking for `acme-tls/1`, which must be answered with [tlsAlpnCertificate] of the
+/// key authorization. [present] is called before each check (serve it) and [cleanup] after. IP certificates come only
+/// with the `shortlived` profile (about 6 days). [httpClient]: one of the caller's (it is not closed), e.g. one that
+/// trusts a test directory's own certificate. Never throws: a failure comes back with its reason.
 Future<CertificateOutcome> fetchCertificate({
   required Directory folder,
   required List<String> addresses,
   required Future<void> Function(String token, String keyAuthorization) present,
   required Future<void> Function(String token) cleanup,
+  CertificateCheck check = CertificateCheck.http01,
   String directoryUrl = letsEncryptProduction,
   Duration timeout = const Duration(minutes: 5),
   @visibleForTesting Duration pollEvery = const Duration(seconds: 2),
@@ -128,7 +137,7 @@ Future<CertificateOutcome> fetchCertificate({
           throw _Failure(CertificateProblem.addressRejected, '"$a" is not an IP address.'),
     ];
     if (ips.isEmpty) throw const _Failure(CertificateProblem.addressRejected, 'No address to get a certificate for.');
-    final acme = _Acme(client, await _accountKey(folder), DateTime.now().add(timeout), pollEvery);
+    final acme = _Acme(client, await _accountKey(folder), DateTime.now().add(timeout), pollEvery, check);
     await acme.start(Uri.parse(directoryUrl));
     final certificateKey = _newKey();
     final chain = await acme.issue(ips, certificateKey, present, cleanup);
@@ -166,7 +175,8 @@ _Failure _fromProblem(Object? json, HttpHeaders? headers, String fallback) {
     // Let's Encrypt's words: "Connection refused", "Timeout during connect (likely firewall problem)".
     'connection' when detail.toLowerCase().contains('refused') => CertificateProblem.doorClosed,
     'connection' => CertificateProblem.doorNoAnswer,
-    'unauthorized' || 'incorrectResponse' => CertificateProblem.wrongAnswer,
+    // 'tls': something answered on the door, but its TLS was not what the check expects.
+    'unauthorized' || 'incorrectResponse' || 'tls' => CertificateProblem.wrongAnswer,
     _ => CertificateProblem.other,
   };
   final wait = _retryAfter(headers);
@@ -209,12 +219,13 @@ class _Reply {
 
 /// One run of the ACME steps with one account key.
 class _Acme {
-  _Acme(this.client, this.key, this.deadline, this.pollEvery);
+  _Acme(this.client, this.key, this.deadline, this.pollEvery, this.check);
 
   final HttpClient client;
   final ECPrivateKey key;
   final DateTime deadline;
   final Duration pollEvery;
+  final CertificateCheck check;
   Map<String, dynamic> directory = const {};
   String? nonce;
   String? account;
@@ -275,7 +286,7 @@ class _Acme {
     return chain.body;
   }
 
-  /// Passes the http-01 check of the authorization at [url] (nothing to do when it is valid already).
+  /// Passes the [check] of the authorization at [url] (nothing to do when it is valid already).
   Future<void> _authorize(
     String url,
     Future<void> Function(String token, String keyAuthorization) present,
@@ -283,13 +294,14 @@ class _Acme {
   ) async {
     var reply = await _post(url, null);
     if (reply.map['status'] == 'valid') return;
-    Map<String, dynamic>? http01(_Reply r) => [
+    final type = check == CertificateCheck.http01 ? 'http-01' : 'tls-alpn-01';
+    Map<String, dynamic>? ours(_Reply r) => [
       for (final c in r.map['challenges'] as List)
-        if (c is Map<String, dynamic> && c['type'] == 'http-01') c,
+        if (c is Map<String, dynamic> && c['type'] == type) c,
     ].firstOrNull;
     final challenge =
-        http01(reply) ??
-        (throw const _Failure(CertificateProblem.other, "Let's Encrypt offered no http-01 check for this address."));
+        ours(reply) ??
+        (throw _Failure(CertificateProblem.other, "Let's Encrypt offered no $type check for this address."));
     final token = challenge['token'] as String;
     try {
       try {
@@ -303,7 +315,7 @@ class _Acme {
           case 'valid':
             return;
           case 'invalid' || 'deactivated' || 'expired' || 'revoked':
-            throw _fromProblem(http01(reply)?['error'], null, "Let's Encrypt could not check this address.");
+            throw _fromProblem(ours(reply)?['error'], null, "Let's Encrypt could not check this address.");
         }
         reply = await _poll(url, reply);
       }
@@ -524,6 +536,74 @@ List<int> _csr(List<InternetAddress> ips, ECPrivateKey key) {
       ..._seq([_int(s.r), _int(s.s)]),
     ]),
   ]);
+}
+
+const _oidCommonName = [0x06, 0x03, 0x55, 0x04, 0x03];
+const _oidAcmeIdentifier = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
+
+/// The certificate tls-alpn-01's check must get (RFC 8737 section 3, RFC 8738 section 6): self-signed with a new P-256
+/// key, [ip] as its iPAddress alternative name, and the critical acmeIdentifier extension holding the SHA-256 of
+/// [keyAuthorization]. Valid from an hour ago for a day: it is shown only while one check runs. The chain and key as
+/// PEM.
+({String chain, String key}) tlsAlpnCertificate(InternetAddress ip, String keyAuthorization) {
+  final key = _newKey();
+  final now = DateTime.now().toUtc();
+  String utc(DateTime t) =>
+      [t.year % 100, t.month, t.day, t.hour, t.minute, t.second].map((v) => '$v'.padLeft(2, '0')).join();
+  final name = _seq([
+    _der(0x31, [
+      ..._seq([_oidCommonName, _der(0x0c, utf8.encode('acme-tls/1'))]),
+    ]),
+  ]);
+  final serial = _bigInt([for (var i = 0; i < 16; i++) _random.nextInt(256)]) >> 1; // positive, at most 127 bits
+  final tbs = _seq([
+    _der(0xa0, _der(0x02, [2])), // version 3
+    _int(serial),
+    _seq([_oidEcdsaSha256]),
+    name,
+    _seq([
+      _der(0x17, ascii.encode('${utc(now.subtract(const Duration(hours: 1)))}Z')),
+      _der(0x17, ascii.encode('${utc(now.add(const Duration(days: 1)))}Z')),
+    ]),
+    name,
+    _seq([
+      _seq([_oidEcPublicKey, _oidP256]),
+      _der(0x03, [0, ..._point(key)]),
+    ]),
+    _der(
+      0xa3,
+      _seq([
+        _seq([
+          _oidSubjectAltName,
+          _der(0x04, _seq([_der(0x87, ip.rawAddress)])),
+        ]),
+        _seq([
+          _oidAcmeIdentifier,
+          _der(0x01, [0xff]), // critical
+          _der(0x04, _der(0x04, sha256.convert(utf8.encode(keyAuthorization)).bytes)),
+        ]),
+      ]),
+    ),
+  ]);
+  final s = _sign(key, tbs);
+  final certificate = _seq([
+    tbs,
+    _seq([_oidEcdsaSha256]),
+    _der(0x03, [
+      0,
+      ..._seq([_int(s.r), _int(s.s)]),
+    ]),
+  ]);
+  return (chain: _pem('CERTIFICATE', certificate), key: _pem('EC PRIVATE KEY', _sec1(key)));
+}
+
+/// A TLS setup serving [tlsAlpnCertificate] that agrees to `acme-tls/1` (the check fails without it).
+SecurityContext tlsAlpnContext(InternetAddress ip, String keyAuthorization) {
+  final c = tlsAlpnCertificate(ip, keyAuthorization);
+  return SecurityContext(withTrustedRoots: false)
+    ..useCertificateChainBytes(utf8.encode(c.chain))
+    ..usePrivateKeyBytes(utf8.encode(c.key))
+    ..setAlpnProtocols(const ['acme-tls/1'], true);
 }
 
 /// [key] as an SEC 1 ECPrivateKey (PEM "EC PRIVATE KEY", which BoringSSL and OpenSSL read).
