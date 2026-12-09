@@ -10,6 +10,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../attachments/attachment_budget.dart';
 import '../../attachments/clipboard_and_drop.dart';
 import '../../attachments/file_extractor.dart';
 import '../../attachments/image_processor.dart';
@@ -1633,6 +1634,41 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
   static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
 
+  /// Computes context- and VRAM-aware budgets for incoming attachments in the current draft.
+  AttachmentBudget _attachmentBudget({
+    int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    String? excludeAttachmentId,
+    int incomingCount = 1,
+    ImageQualityMode imageMode = ImageQualityMode.auto,
+    int extraTokens = 0,
+    int extraImageTokens = 0,
+  }) {
+    final contextLength = ref.read(shownContextProvider)?.value ?? ref.read(libraryProvider).contextLength;
+    final backend = ref.read(backendProvider);
+    final cards = backend is TuneControl ? (backend as TuneControl).cards : const <({String key, String name, String desc, int mib})>[];
+    final usableVramMiB = AttachmentBudget.usableVramMiBFor(
+      [for (final c in cards) (key: c.key, mib: c.mib)],
+      ref.read(prefsProvider).vramHeadroomSetting,
+    );
+    var existingTokens = extraTokens;
+    var existingImageTokens = extraImageTokens;
+    for (final a in ref.read(draftAttachmentsProvider.notifier).of(_draft)) {
+      if (a.id == excludeAttachmentId) continue;
+      existingTokens += a.estimatedTokens;
+      if (a.sendsImages) existingImageTokens += a.estimatedTokens;
+    }
+    return AttachmentBudget.compute(
+      contextLength: contextLength,
+      usableVramMiB: usableVramMiB,
+      modelMaxTokens: modelMaxTokens,
+      existingDraftTokens: existingTokens,
+      existingDraftImageTokens: existingImageTokens,
+      draftTextChars: _text.text.length,
+      incomingCount: incomingCount,
+      imageMode: imageMode,
+    );
+  }
+
   Future<void> _attachPaths(List<String> paths) async {
     if (paths.isEmpty || !mounted) return;
     if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
@@ -1647,22 +1683,41 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final added = <ChatAttachment>[];
     final errors = <String>[];
     final leftOut = <String>[];
+    final validFiles = <(File, String)>[];
     for (final p in paths) {
       final name = SupportedFormats.baseNameOf(p);
       if (!images && SupportedFormats.classify(name) == SupportedFileCategory.image) {
         leftOut.add(name);
         continue;
       }
+      final f = File(p);
+      if (f.existsSync()) validFiles.add((f, name));
+    }
+    var batchTokens = 0;
+    var batchImageTokens = 0;
+    for (var i = 0; i < validFiles.length; i++) {
+      final (f, name) = validFiles[i];
       try {
-        final f = File(p);
-        if (!f.existsSync()) continue;
+        final budget = _attachmentBudget(
+          modelMaxTokens: vision.maxTokens,
+          incomingCount: validFiles.length - i,
+          extraTokens: batchTokens,
+          extraImageTokens: batchImageTokens,
+        );
         final att = await FileAttachmentExtractor.fromFile(
           f,
           modelSupportsVision: images,
           patchAlign: vision.patchAlign,
-          modelMaxTokens: vision.maxTokens,
+          modelMaxTokens: budget.maxImageTokens,
+          maxTextChars: budget.maxTextChars,
+          maxPdfImagePages: budget.maxPdfImagePages,
+          pdfPageMaxTokens: budget.pdfPageMaxTokens,
+          maxTotalImageTokens: budget.maxTotalImageTokens,
+          maxTiles: budget.maxTiles,
         );
         added.add(att);
+        batchTokens += att.estimatedTokens;
+        if (att.sendsImages) batchImageTokens += att.estimatedTokens;
       } catch (e) {
         errors.add(e is FormatException ? e.message : 'Could not attach "$name": $e');
       }
@@ -1710,15 +1765,25 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         try {
           final vision = await _vision(model);
           if (vision.support != ImageSupport.ready) throw FormatException('${imageNote(vision.support, model)} The image was not attached.');
+          final budget = _attachmentBudget(modelMaxTokens: vision.maxTokens);
           final att = await FileAttachmentExtractor.fromBytes(
             name: media!.imageName,
             bytes: image,
             modelSupportsVision: true,
             patchAlign: vision.patchAlign,
-            modelMaxTokens: vision.maxTokens,
+            modelMaxTokens: budget.maxImageTokens,
+            maxTextChars: budget.maxTextChars,
+            maxPdfImagePages: budget.maxPdfImagePages,
+            pdfPageMaxTokens: budget.pdfPageMaxTokens,
+            maxTotalImageTokens: budget.maxTotalImageTokens,
+            maxTiles: budget.maxTiles,
           );
           if (_editing) throw const FormatException(_noFilesWhileEditing);
-          if (mounted) ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
+          if (mounted) {
+            final drafts = ref.read(draftAttachmentsProvider.notifier);
+            drafts.rememberRawBytes(att.id, image);
+            drafts.addAll(key, [att]);
+          }
         } catch (e) {
           if (mounted) {
             setState(() => _attachError = e is FormatException ? e.message : 'Could not paste image: $e');
@@ -1731,10 +1796,12 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       }
     }
 
-    // Text: a huge paste (>= 20k chars) becomes an attached text chip.
+    // Text: a huge paste (>= 20k chars) becomes an attached text chip, head+tail capped to the active context budget.
     if (pasted == null || pasted.isEmpty) return;
     if (!_editing && pasted.length >= _largePasteThreshold) {
       final key = _draft;
+      final budget = _attachmentBudget();
+      final (body, truncated) = FileAttachmentExtractor.truncateHeadTail(pasted, budget.maxTextChars);
       final att = ChatAttachment(
         id: 'att_${DateTime.now().microsecondsSinceEpoch}',
         name: 'pasted-text.txt',
@@ -1742,8 +1809,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         mimeType: 'text/plain',
         sizeBytes: pasted.length,
         formatLabel: 'TXT',
-        estimatedTokens: FileAttachmentExtractor.estimateTextTokens(pasted),
-        extractedText: pasted,
+        estimatedTokens: FileAttachmentExtractor.estimateTextTokens(body),
+        extractedText: body,
+        truncated: truncated,
       );
       ref.read(draftAttachmentsProvider.notifier).addAll(key, [att]);
       return;
@@ -1764,11 +1832,21 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     });
     try {
       final vision = await _vision(ref.read(shownModelProvider));
+      final nextMode = attachment.qualityMode.next;
+      final budget = _attachmentBudget(
+        modelMaxTokens: vision.maxTokens,
+        excludeAttachmentId: attachment.id,
+        imageMode: nextMode,
+      );
+      final rawSource = ref.read(draftAttachmentsProvider.notifier).rawBytesOf(attachment.id);
       final updated = await FileAttachmentExtractor.changeImageQuality(
         attachment,
-        mode: attachment.qualityMode.next,
+        mode: nextMode,
         patchAlign: vision.patchAlign,
-        modelMaxTokens: vision.maxTokens,
+        modelMaxTokens: budget.maxImageTokens,
+        maxTiles: budget.maxTiles,
+        maxTotalImageTokens: budget.maxTotalImageTokens,
+        rawSourceBytes: rawSource,
       );
       if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
     } catch (e) {
@@ -1786,12 +1864,21 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     });
     try {
       final vision = await _vision(ref.read(shownModelProvider));
+      final budget = _attachmentBudget(
+        modelMaxTokens: vision.maxTokens,
+        excludeAttachmentId: attachment.id,
+        imageMode: attachment.qualityMode,
+      );
       final updated = await FileAttachmentExtractor.togglePdfMode(
         attachment,
         asImages: !attachment.pdfAsImages,
         modelSupportsVision: vision.support == ImageSupport.ready,
         patchAlign: vision.patchAlign,
-        modelMaxTokens: vision.maxTokens,
+        modelMaxTokens: budget.maxImageTokens,
+        maxTextChars: budget.maxTextChars,
+        maxPdfImagePages: budget.maxPdfImagePages,
+        pdfPageMaxTokens: budget.pdfPageMaxTokens,
+        maxTotalImageTokens: budget.maxTotalImageTokens,
       );
       if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
     } catch (e) {

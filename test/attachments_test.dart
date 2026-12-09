@@ -9,6 +9,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/attachments/attachment_budget.dart';
 import 'package:runmyai/attachments/clipboard_and_drop.dart';
 import 'package:runmyai/attachments/file_extractor.dart';
 import 'package:runmyai/attachments/image_processor.dart';
@@ -937,6 +938,190 @@ void main() {
       final text = FileAttachmentExtractor.extractXlsxText(xlsx);
       expect(text, contains('| Name |  | Score |'));
       expect(text, contains('| 7 |  | 9 |'));
+    });
+  });
+
+  group('Context- and VRAM-aware attachment budgets', () {
+    test('text char and PDF page caps scale cleanly across 8k, 16k, 32k, 128k, and 256k contexts', () {
+      final b8k = AttachmentBudget.compute(contextLength: 8192, usableVramMiB: 15360);
+      final b16k = AttachmentBudget.compute(contextLength: 16384, usableVramMiB: 15360);
+      final b32k = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 15360);
+      final b128k = AttachmentBudget.compute(contextLength: 131072, usableVramMiB: 23552);
+      final b256k = AttachmentBudget.compute(contextLength: 262144, usableVramMiB: 23552);
+
+      // 8k & 16k must stay well below the context window (never overflowing with a static 120k-char cap).
+      expect(b8k.maxTextChars, lessThan(30000));
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * b8k.maxTextChars), lessThanOrEqualTo(b8k.turnTokenRoom));
+      expect(b16k.maxTextChars, greaterThan(b8k.maxTextChars));
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * b16k.maxTextChars), lessThanOrEqualTo(b16k.turnTokenRoom));
+      expect(b32k.maxTextChars, greaterThan(b16k.maxTextChars));
+      // 128k unlocks far more than the old static 120k-char / 8-page ceilings; 256k respects the 600k ceiling.
+      expect(b128k.maxTextChars, greaterThan(300000));
+      expect(b128k.maxPdfImagePages, greaterThan(8));
+      expect(b256k.maxTextChars, AttachmentBudget.maxTextCharsCeiling);
+      // PDF vision pages * per-page tokens must never exceed the turn's vision room.
+      for (final b in [b8k, b16k, b32k, b128k, b256k]) {
+        expect(b.maxPdfImagePages * b.pdfPageMaxTokens, lessThanOrEqualTo(b.maxTotalImageTokens));
+        expect(b.turnVisionTokenCap, lessThan(b.turnTokenRoom));
+      }
+    });
+
+    test('vision budgets tighten on low-VRAM GPUs and CPU-only machines', () {
+      const headroom = VramHeadroom(byCard: {'0': 1.0}, others: 1.0);
+      expect(AttachmentBudget.usableVramMiBFor(const [], headroom), isNull);
+      expect(AttachmentBudget.usableVramMiBFor(const [(key: '0', mib: 8192)], headroom), 7168);
+
+      final b8g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 7168);
+      final b12g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 11264);
+      final b16g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 15360);
+      final b24g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 23552);
+      final bCpu = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: null);
+
+      expect(b8g.maxImageTokens, lessThanOrEqualTo(1024));
+      expect(b8g.maxTiles, lessThanOrEqualTo(3));
+      expect(b8g.pdfPageMaxTokens, lessThanOrEqualTo(768));
+      expect(b12g.maxImageTokens, greaterThan(b8g.maxImageTokens));
+      expect(b16g.maxImageTokens, greaterThan(b12g.maxImageTokens));
+      expect(b24g.maxImageTokens, greaterThanOrEqualTo(b16g.maxImageTokens));
+      expect(b24g.maxTiles, greaterThanOrEqualTo(b16g.maxTiles));
+      expect(bCpu.maxImageTokens, lessThanOrEqualTo(2048));
+    });
+
+    test('multi-attachment batches and existing drafts share the turn token budget', () {
+      final batch5 = AttachmentBudget.compute(
+        contextLength: 16384,
+        usableVramMiB: 15360,
+        incomingCount: 5,
+      );
+      expect(batch5.maxTotalImageTokens * 5, lessThanOrEqualTo(batch5.turnVisionTokenCap));
+
+      final crowded = AttachmentBudget.compute(
+        contextLength: 8192,
+        usableVramMiB: 15360,
+        existingDraftTokens: 5000,
+        existingDraftImageTokens: 2000,
+      );
+      expect(crowded.remainingTokens, lessThan(2200));
+      expect(crowded.maxTextChars, lessThan(8000));
+    });
+
+    test('tiled ultra-tall image plan obeys maxTiles and maxTotalTokens ceiling', () {
+      final plan = SmartImageProcessor.computeSmartImagePlan(
+        width: 1200,
+        height: 9000,
+        mode: ImageQualityMode.auto,
+        detectedTextHeavy: true,
+        maxTiles: 3,
+        maxTotalTokens: 2048,
+      );
+      expect(plan.slices.length, inInclusiveRange(2, 3));
+      expect(plan.totalEstimatedTokens, lessThanOrEqualTo(2048));
+      for (final s in plan.slices) {
+        expect(s.maxTokens, isNotNull);
+        expect(s.estimatedTokens, lessThanOrEqualTo(s.maxTokens!));
+      }
+    });
+
+    test('head+tail truncation preserves both start and end of long text on newline boundaries', () {
+      final lines = [
+        'HEADER_START_MARKER',
+        for (var i = 0; i < 400; i++) 'log line $i: payload payload payload payload payload payload',
+        'FATAL_CRASH_TAIL_MARKER',
+      ];
+      final doc = lines.join('\n');
+      final (cut, truncated) = FileAttachmentExtractor.truncateHeadTail(doc, 2000);
+      expect(truncated, isTrue);
+      expect(cut, contains('HEADER_START_MARKER'));
+      expect(cut, contains('FATAL_CRASH_TAIL_MARKER'));
+      expect(cut, contains('[Truncated: omitted'));
+      expect(cut.length, lessThan(2300));
+    });
+
+    test('long multi-stream digital PDF preserves both opening and closing pages when truncated', () {
+      final buf = StringBuffer('%PDF-1.4\n');
+      for (var p = 0; p < 30; p++) {
+        final marker = p == 0
+            ? 'CHAPTER_ONE_OPENING_MARKER'
+            : p == 29
+            ? 'CHAPTER_THIRTY_CLOSING_MARKER'
+            : 'middle_page_${p}_content_${'x' * 180}';
+        final stream = 'BT ($marker) Tj ET';
+        buf.write('${p * 2 + 1} 0 obj << /Type /Page >> endobj\n');
+        buf.write('${p * 2 + 2} 0 obj << /Length ${stream.length} >>\nstream\n$stream\nendstream\nendobj\n');
+      }
+      final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(buf.toString())), maxChars: 1200);
+      expect(res.pageCount, 30);
+      expect(res.truncated, isTrue);
+      expect(res.likelyScanned, isFalse);
+      expect(res.text, contains('CHAPTER_ONE_OPENING_MARKER'));
+      expect(res.text, contains('CHAPTER_THIRTY_CLOSING_MARKER'));
+    });
+
+    test('large plain-text file streams head+tail off disk cleanly with multi-byte UTF-8', () async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai-stream-txt-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final logFile = File('${tmp.path}/server.log');
+      final sink = logFile.openWrite();
+      sink.writeln('BOOT_HEAD_MARKER café 日本語');
+      for (var i = 0; i < 6000; i++) {
+        sink.writeln('entry $i — 0123456789 abcdefghijklmnopqrstuvwxyz éöü');
+      }
+      sink.writeln('EXCEPTION_TAIL_MARKER stacktrace end');
+      await sink.close();
+
+      // fileLength (~360 KB) > maxTextChars (2000) * 4 -> exercises the RandomAccessFile streaming path.
+      final att = await FileAttachmentExtractor.fromFile(
+        logFile,
+        modelSupportsVision: false,
+        maxTextChars: 2000,
+      );
+      expect(att.truncated, isTrue);
+      expect(att.extractedText, contains('BOOT_HEAD_MARKER'));
+      expect(att.extractedText, contains('EXCEPTION_TAIL_MARKER'));
+      expect(att.extractedText, contains('[Truncated: omitted'));
+      expect(att.sizeBytes, logFile.lengthSync());
+    });
+
+    test('encrypted PDF without readable text is flagged and rejected with a password-protected message', () async {
+      const encPdf = '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\ntrailer << /Encrypt 2 0 R >>\n%%EOF\n';
+      final bytes = Uint8List.fromList(latin1.encode(encPdf));
+      final ext = FileAttachmentExtractor.extractPdfText(bytes);
+      expect(ext.isEncrypted, isTrue);
+
+      await expectLater(
+        () => FileAttachmentExtractor.fromBytes(
+          name: 'secret.pdf',
+          bytes: bytes,
+          modelSupportsVision: false,
+        ),
+        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('password-protected'))),
+      );
+    });
+
+    test('changeImageQuality re-encodes from rawSourceBytes so Compact -> High Text recovers full resolution', () async {
+      final rgba = _makeSyntheticTextImage(1280, 1280);
+      final done = Completer<ui.Image>();
+      ui.decodeImageFromPixels(rgba, 1280, 1280, ui.PixelFormat.rgba8888, done.complete);
+      final img = await done.future;
+      final png = (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+      img.dispose();
+
+      final compact = await SmartImageProcessor.processImageBytes(
+        id: 'clip_1',
+        name: 'pasted.png',
+        bytes: png,
+        mode: ImageQualityMode.compact,
+      );
+      expect(compact.estimatedTokens, lessThanOrEqualTo(SmartImageProcessor.compactMaxTokens));
+
+      final restored = await FileAttachmentExtractor.changeImageQuality(
+        compact,
+        mode: ImageQualityMode.highText,
+        rawSourceBytes: png,
+      );
+      expect(restored.qualityMode, ImageQualityMode.highText);
+      expect(restored.estimatedTokens, greaterThan(compact.estimatedTokens));
+      expect(restored.imageParts.first.width, greaterThan(compact.imageParts.first.width));
     });
   });
 }

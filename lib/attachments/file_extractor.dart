@@ -20,6 +20,7 @@ class PdfTextExtraction {
     required this.pageCount,
     required this.likelyScanned,
     required this.truncated,
+    this.isEncrypted = false,
   });
 
   final String text;
@@ -28,6 +29,9 @@ class PdfTextExtraction {
   /// True when extracted text density is very low (e.g. scanned/image-only PDF).
   final bool likelyScanned;
   final bool truncated;
+
+  /// True when the PDF declares an `/Encrypt` dictionary (may be password-protected).
+  final bool isEncrypted;
 }
 
 /// Converts attached files (images, PDFs, Office docs, plain text/code) into [ChatAttachment]s ready for
@@ -66,9 +70,13 @@ class FileAttachmentExtractor {
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
     int maxTextChars = defaultMaxTextChars,
     int maxPdfImagePages = defaultMaxPdfImagePages,
+    int? pdfPageMaxTokens,
+    int? maxTotalImageTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
   }) async {
     final name = SupportedFormats.baseNameOf(file.path);
-    _checkSize(name, await file.length());
+    final fileLength = await file.length();
+    _checkSize(name, fileLength);
     final head = BytesBuilder(copy: false);
     await file.openRead(0, 10240).forEach(head.add);
     final category = SupportedFormats.classify(name, headerBytes: head.takeBytes());
@@ -85,6 +93,8 @@ class FileAttachmentExtractor {
           mode: imageMode,
           patchAlign: patchAlign,
           modelMaxTokens: modelMaxTokens,
+          maxTiles: maxTiles,
+          maxTotalTokens: maxTotalImageTokens,
         );
       case SupportedFileCategory.pdf:
         return _processPdf(
@@ -99,7 +109,12 @@ class FileAttachmentExtractor {
           modelMaxTokens: modelMaxTokens,
           maxTextChars: maxTextChars,
           maxPdfImagePages: maxPdfImagePages,
+          pdfPageMaxTokens: pdfPageMaxTokens,
+          maxTotalImageTokens: maxTotalImageTokens,
         );
+      case SupportedFileCategory.plainText when fileLength > maxTextChars * 4:
+        // Stream head + tail directly off disk on the background isolate instead of allocating a multi-megabyte buffer.
+        return Isolate.run(() => largePlainTextAttachment(id, name, path, fileLength, maxTextChars));
       default:
         return Isolate.run(() => textAttachment(id, name, category, File(path).readAsBytesSync(), maxTextChars, path));
     }
@@ -117,6 +132,9 @@ class FileAttachmentExtractor {
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
     int maxTextChars = defaultMaxTextChars,
     int maxPdfImagePages = defaultMaxPdfImagePages,
+    int? pdfPageMaxTokens,
+    int? maxTotalImageTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
   }) async {
     _checkSize(name, bytes.length);
     final id = _newId();
@@ -132,6 +150,8 @@ class FileAttachmentExtractor {
           mode: imageMode,
           patchAlign: patchAlign,
           modelMaxTokens: modelMaxTokens,
+          maxTiles: maxTiles,
+          maxTotalTokens: maxTotalImageTokens,
         );
       case SupportedFileCategory.pdf:
         return _processPdf(
@@ -146,10 +166,123 @@ class FileAttachmentExtractor {
           modelMaxTokens: modelMaxTokens,
           maxTextChars: maxTextChars,
           maxPdfImagePages: maxPdfImagePages,
+          pdfPageMaxTokens: pdfPageMaxTokens,
+          maxTotalImageTokens: maxTotalImageTokens,
         );
       default:
         return Isolate.run(() => textAttachment(id, name, category, bytes, maxTextChars, sourcePath));
     }
+  }
+
+  /// Streams only the head and tail slices of a large plain-text/log file directly from disk so attaching a 20–50 MB
+  /// log never loads the entire file into memory.
+  static ChatAttachment largePlainTextAttachment(
+    String id,
+    String name,
+    String path,
+    int fileLength,
+    int maxTextChars,
+  ) {
+    final headChars = max(1, (maxTextChars * 0.65).floor());
+    final tailChars = max(1, maxTextChars - headChars);
+    // Read up to 2 bytes/char margin so multi-byte UTF-8 still fills the char budget cleanly.
+    final headByteBudget = min(fileLength, max(4096, headChars * 2));
+    final tailByteBudget = min(max(0, fileLength - headByteBudget), max(4096, tailChars * 2));
+
+    final raf = File(path).openSync(mode: FileMode.read);
+    late Uint8List headBytes;
+    late Uint8List tailBytes;
+    try {
+      headBytes = raf.readSync(headByteBudget);
+      if (tailByteBudget > 0) {
+        raf.setPositionSync(fileLength - tailByteBudget);
+        tailBytes = raf.readSync(tailByteBudget);
+      } else {
+        tailBytes = Uint8List(0);
+      }
+    } finally {
+      raf.closeSync();
+    }
+
+    if (!SupportedFormats.isLikelyTextBytes(headBytes) ||
+        (tailBytes.isNotEmpty && !SupportedFormats.isLikelyTextBytes(tailBytes))) {
+      throw FormatException('"$name" appears to contain binary data rather than readable text.');
+    }
+
+    final headClean = _trimIncompleteUtf8End(headBytes);
+    final tailClean = _trimIncompleteUtf8Start(tailBytes);
+    final headStr = const Utf8Decoder(allowMalformed: true).convert(headClean);
+    final tailStr = const Utf8Decoder(allowMalformed: true).convert(tailClean);
+    final skippedBytes = max(0, fileLength - headClean.length - tailClean.length);
+
+    final String text;
+    final bool truncated;
+    if (skippedBytes == 0 && headStr.length + tailStr.length <= maxTextChars) {
+      text = '$headStr$tailStr';
+      truncated = false;
+    } else {
+      final cutHead = _snapHeadBoundary(headStr, min(headStr.length, headChars));
+      final cutTail = _snapTailBoundary(tailStr, min(tailStr.length, tailChars));
+      final omittedBytes = max(0, fileLength - utf8.encode(cutHead).length - utf8.encode(cutTail).length);
+      final marker = '\n\n[Truncated: omitted ~${_formatBytes(omittedBytes)} from the middle of '
+          '${_formatBytes(fileLength)} (showing first ${cutHead.length} and last ${cutTail.length} characters to fit context)]\n\n';
+      text = '$cutHead$marker$cutTail';
+      truncated = true;
+    }
+
+    if (text.trim().isEmpty) {
+      throw FormatException('"$name" contains no readable text.');
+    }
+    return ChatAttachment(
+      id: id,
+      name: name,
+      kind: AttachmentKind.text,
+      mimeType: SupportedFormats.mimeTypeFor(name, SupportedFileCategory.plainText),
+      sizeBytes: fileLength,
+      formatLabel: SupportedFormats.formatLabelFor(name, SupportedFileCategory.plainText),
+      estimatedTokens: estimateTextTokens(text),
+      extractedText: text,
+      truncated: truncated,
+      sourcePath: path,
+    );
+  }
+
+  static Uint8List _trimIncompleteUtf8End(Uint8List bytes) {
+    if (bytes.isEmpty) return bytes;
+    // Check up to the last 3 bytes for an incomplete UTF-8 lead byte.
+    var end = bytes.length;
+    var cont = 0;
+    while (end > 0 && cont < 3 && (bytes[end - 1] & 0xC0) == 0x80) {
+      end--;
+      cont++;
+    }
+    if (end == 0) return bytes;
+    final lead = bytes[end - 1];
+    final expected = lead < 0x80
+        ? 1
+        : (lead & 0xE0) == 0xC0
+        ? 2
+        : (lead & 0xF0) == 0xE0
+        ? 3
+        : (lead & 0xF8) == 0xF0
+        ? 4
+        : 1;
+    final have = bytes.length - (end - 1);
+    return have < expected ? bytes.sublist(0, end - 1) : bytes;
+  }
+
+  static Uint8List _trimIncompleteUtf8Start(Uint8List bytes) {
+    var start = 0;
+    while (start < bytes.length && start < 3 && (bytes[start] & 0xC0) == 0x80) {
+      start++;
+    }
+    return start == 0 ? bytes : bytes.sublist(start);
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes >= 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    return '$bytes B';
   }
 
   /// A text, code or document file's text as an attachment (no images): plain data in and out, so it runs on a
@@ -201,6 +334,10 @@ class FileAttachmentExtractor {
     required bool modelSupportsVision,
     int patchAlign = SmartImageProcessor.defaultPatchAlign,
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    int maxTextChars = defaultMaxTextChars,
+    int maxPdfImagePages = defaultMaxPdfImagePages,
+    int? pdfPageMaxTokens,
+    int? maxTotalImageTokens,
   }) async {
     final path = pdf.sourcePath;
     if (path == null || !await File(path).exists()) {
@@ -217,24 +354,33 @@ class FileAttachmentExtractor {
       imageMode: pdf.qualityMode,
       patchAlign: patchAlign,
       modelMaxTokens: modelMaxTokens,
-      maxTextChars: defaultMaxTextChars,
-      maxPdfImagePages: defaultMaxPdfImagePages,
+      maxTextChars: maxTextChars,
+      maxPdfImagePages: maxPdfImagePages,
+      pdfPageMaxTokens: pdfPageMaxTokens,
+      maxTotalImageTokens: maxTotalImageTokens,
     );
   }
 
   /// Re-processes an image attachment when the user cycles `Auto / High Text / Compact` on its chip.
+  ///
+  /// When [rawSourceBytes] is supplied (e.g. cached in-memory bytes of a clipboard paste), quality switches always
+  /// re-encode from the original image rather than an already-downscaled buffer.
   static Future<ChatAttachment> changeImageQuality(
     ChatAttachment image, {
     required ImageQualityMode mode,
     int patchAlign = SmartImageProcessor.defaultPatchAlign,
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTotalImageTokens,
+    Uint8List? rawSourceBytes,
   }) async {
     final source = image.sourcePath;
-    final rawBytes = source != null && await File(source).exists()
-        ? await File(source).readAsBytes()
-        : image.imageParts.length == 1
-        ? image.imageParts.first.data
-        : null;
+    final rawBytes = rawSourceBytes ??
+        (source != null && await File(source).exists()
+            ? await File(source).readAsBytes()
+            : image.imageParts.length == 1
+            ? image.imageParts.first.data
+            : null);
     if (rawBytes == null) return image.copyWith(qualityMode: mode);
     return SmartImageProcessor.processImageBytes(
       id: image.id,
@@ -245,13 +391,50 @@ class FileAttachmentExtractor {
       mode: mode,
       patchAlign: patchAlign,
       modelMaxTokens: modelMaxTokens,
+      maxTiles: maxTiles,
+      maxTotalTokens: maxTotalImageTokens,
     );
   }
 
-  static (String, bool) _truncate(String input, int maxChars) {
+  /// Truncates [input] to fit within [maxChars] using **head + tail** slicing (~65% head, ~35% tail snapped to nearby
+  /// line boundaries) so long logs, PDFs, and documents preserve both opening context and trailing conclusions/errors.
+  static (String, bool) truncateHeadTail(String input, int maxChars) {
     if (input.length <= maxChars) return (input, false);
-    final cut = input.substring(0, maxChars);
-    return ('$cut\n\n[Truncated: showing first $maxChars of ${input.length} characters]', true);
+    if (maxChars < 200) {
+      final cut = input.substring(0, max(1, maxChars));
+      return ('$cut\n\n[Truncated: showing first ${cut.length} of ${input.length} characters]', true);
+    }
+    final headTarget = max(1, (maxChars * 0.65).floor());
+    final tailTarget = max(1, maxChars - headTarget);
+    final head = _snapHeadBoundary(input, headTarget);
+    final tail = _snapTailBoundary(input, tailTarget);
+    final omitted = max(0, input.length - head.length - tail.length);
+    return (
+      '$head\n\n[Truncated: omitted $omitted of ${input.length} characters '
+      '(showing first ${head.length} and last ${tail.length} to fit context)]\n\n$tail',
+      true,
+    );
+  }
+
+  static (String, bool) _truncate(String input, int maxChars) => truncateHeadTail(input, maxChars);
+
+  static String _snapHeadBoundary(String s, int target) {
+    if (target >= s.length) return s;
+    final windowStart = max(1, (target * 0.90).floor());
+    final nl = s.lastIndexOf('\n', target);
+    if (nl >= windowStart) return s.substring(0, nl);
+    return s.substring(0, target);
+  }
+
+  static String _snapTailBoundary(String s, int target) {
+    if (target >= s.length) return s;
+    final rawStart = s.length - target;
+    final windowEnd = min(s.length - 1, rawStart + max(1, (target * 0.10).floor()));
+    final nl = s.indexOf('\n', rawStart);
+    if (nl >= rawStart && nl <= windowEnd && nl + 1 < s.length) {
+      return s.substring(nl + 1);
+    }
+    return s.substring(rawStart);
   }
 
   // ---- Dual-mode PDF -------------------------------------------------------------------------------------------
@@ -270,6 +453,8 @@ class FileAttachmentExtractor {
     required int modelMaxTokens,
     required int maxTextChars,
     required int maxPdfImagePages,
+    int? pdfPageMaxTokens,
+    int? maxTotalImageTokens,
   }) async {
     final (textResult, size) = await Isolate.run(() {
       final bytes = read();
@@ -282,11 +467,18 @@ class FileAttachmentExtractor {
       try {
         rendered = await renderPdfPages(path: sourcePath, read: read, maxPages: maxPdfImagePages);
       } on Exception catch (e) {
+        if (textResult.isEncrypted) {
+          throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
+        }
         if (forceMode) throw FormatException('Could not draw the pages of "$name": $e');
       }
       if (rendered.isNotEmpty) {
         final parts = <AttachmentImagePart>[];
         var totalTokens = 0;
+        final basePageCap = min(modelMaxTokens, pdfPageMaxTokens ?? 2048);
+        final pageCap = maxTotalImageTokens != null && maxTotalImageTokens > 0
+            ? min(basePageCap, max(256, maxTotalImageTokens ~/ rendered.length))
+            : basePageCap;
         try {
           for (var i = 0; i < rendered.length; i++) {
             final processed = await SmartImageProcessor.processImage(
@@ -297,7 +489,9 @@ class FileAttachmentExtractor {
               // PDF pages always contain document text: route through high-text unless user chose compact.
               mode: imageMode == ImageQualityMode.compact ? ImageQualityMode.compact : ImageQualityMode.highText,
               patchAlign: patchAlign,
-              modelMaxTokens: min(modelMaxTokens, 2048),
+              modelMaxTokens: pageCap,
+              maxTiles: 1,
+              maxTotalTokens: pageCap,
               forceDocumentHint: true,
             );
             parts.addAll(processed.imageParts);
@@ -327,9 +521,16 @@ class FileAttachmentExtractor {
           imageParts: parts,
         );
       }
+      if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
+        throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
+      }
       if (forceMode) {
         throw const FormatException('Could not render PDF pages as images on this computer.');
       }
+    }
+
+    if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
+      throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
     }
 
     final fallbackText = textResult.text.trim().isNotEmpty
@@ -354,12 +555,20 @@ class FileAttachmentExtractor {
   }
 
   /// Pure-Dart PDF text extractor: decompresses `FlateDecode` streams via `archive`, parses `BT..ET` text operators
-  /// (`Tj`, `TJ`, `'`, `"`), counts `/Type /Page` entries, and flags scanned/image-only documents.
+  /// (`Tj`, `TJ`, `'`, `"`), counts `/Type /Page` entries, detects `/Encrypt`, and preserves head+tail text in bounded
+  /// memory for long documents.
   static PdfTextExtraction extractPdfText(Uint8List bytes, {int maxChars = defaultMaxTextChars}) {
     final latin = latin1.decode(bytes, allowInvalid: true);
     final pageCount = max(1, RegExp(r'/Type\s*/Page\b(?!s)').allMatches(latin).length);
+    final isEncrypted = RegExp(r'/Encrypt\b').hasMatch(latin);
 
-    final out = StringBuffer();
+    final headBuf = StringBuffer();
+    final tailChunks = <String>[];
+    var tailChars = 0;
+    final headLimit = max(256, maxChars);
+    final tailLimit = max(256, maxChars);
+    var overflowed = false;
+    var totalExtractedChars = 0;
     var unpacked = 0;
     final streamRe = RegExp(r'stream\r?\n');
     final endStreamToken = 'endstream';
@@ -402,18 +611,64 @@ class FileAttachmentExtractor {
 
       if (!decoded.contains('BT')) continue;
       final extracted = _extractPdfContentStreamText(decoded);
-      if (extracted.isNotEmpty) {
-        if (out.isNotEmpty) out.writeln();
-        out.write(extracted);
-        if (out.length > maxChars) break;
+      if (extracted.isEmpty) continue;
+
+      totalExtractedChars += extracted.length + (totalExtractedChars > 0 ? 1 : 0);
+      if (!overflowed) {
+        if (headBuf.isNotEmpty) headBuf.writeln();
+        headBuf.write(extracted);
+        if (headBuf.length > headLimit) {
+          overflowed = true;
+          // Seed the rolling tail with the tail of what we collected so far so short overflows keep smooth continuity.
+          final soFar = headBuf.toString();
+          final seed = soFar.length > tailLimit ? soFar.substring(soFar.length - tailLimit) : soFar;
+          tailChunks.add(seed);
+          tailChars = seed.length;
+        }
+      } else {
+        tailChunks.add('\n$extracted');
+        tailChars += extracted.length + 1;
+        while (tailChunks.length > 1 && tailChars - tailChunks.first.length >= tailLimit) {
+          tailChars -= tailChunks.removeAt(0).length;
+        }
       }
     }
 
-    final raw = out.toString().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
-    final (text, truncated) = _truncate(raw, maxChars);
-    final avgPerPage = raw.length / pageCount;
-    final likelyScanned = raw.isEmpty || avgPerPage < 40;
-    return PdfTextExtraction(text: text, pageCount: pageCount, likelyScanned: likelyScanned, truncated: truncated);
+    if (!overflowed) {
+      final raw = headBuf.toString().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+      final (text, truncated) = _truncate(raw, maxChars);
+      final avgPerPage = raw.length / pageCount;
+      final likelyScanned = raw.isEmpty || avgPerPage < 40;
+      return PdfTextExtraction(
+        text: text,
+        pageCount: pageCount,
+        likelyScanned: likelyScanned,
+        truncated: truncated,
+        isEncrypted: isEncrypted,
+      );
+    }
+
+    final headRaw = headBuf.toString().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    final tailRaw = tailChunks.join().replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+    final headTarget = max(1, (maxChars * 0.65).floor());
+    final tailTarget = max(1, maxChars - headTarget);
+    final head = _snapHeadBoundary(headRaw, min(headRaw.length, headTarget));
+    final tail = _snapTailBoundary(tailRaw, min(tailRaw.length, tailTarget));
+    final totalChars = max(totalExtractedChars, head.length + tail.length);
+    final omitted = max(0, totalChars - head.length - tail.length);
+    final text = maxChars < 200
+        ? _truncate(headRaw, maxChars).$1
+        : '$head\n\n[Truncated: omitted ~$omitted of ~$totalChars characters '
+            '(showing first ${head.length} and last ${tail.length} to fit context)]\n\n$tail';
+    final avgPerPage = totalChars / pageCount;
+    final likelyScanned = totalChars == 0 || avgPerPage < 40;
+    return PdfTextExtraction(
+      text: text,
+      pageCount: pageCount,
+      likelyScanned: likelyScanned,
+      truncated: true,
+      isEncrypted: isEncrypted,
+    );
   }
 
   static String _extractPdfContentStreamText(String stream) {
