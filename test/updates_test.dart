@@ -9,7 +9,6 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -33,6 +32,7 @@ import 'package:runmyai/system/signature.dart';
 import 'package:runmyai/system/updater.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/update_page.dart';
+import 'package:runmyai/system/watch.dart';
 
 import 'signing.dart';
 
@@ -87,10 +87,10 @@ const _model = CatalogModel(
 /// A backend whose replies never end, with an engine that only notes when it is stopped.
 class _Backend implements Backend, EngineControl {
   final calls = <String>[];
-  final _engine = ValueNotifier(const EngineState(EnginePhase.stopped));
+  final _engine = Watch(const EngineState(EnginePhase.stopped));
 
   @override
-  ValueListenable<EngineState> get engineState => _engine;
+  Watchable<EngineState> get engineState => _engine;
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {}
   @override
@@ -122,7 +122,7 @@ class _Backend implements Backend, EngineControl {
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ValueNotifier(0);
+  Changes get logChanged => Signal();
   @override
   Future<void> eraseChatState(String chatId) async {}
   @override

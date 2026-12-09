@@ -2,6 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import '../cli/lock.dart';
+import 'app_image.dart';
+
+export 'app_image.dart' show appImageEnvironment;
+
 /// Starts a new copy of the app (with the same environment) and ends this one: for a change that the running app
 /// cannot take over, such as the chats folder moving while its files are open, or a new version of the app. Started
 /// from an AppImage, the AppImage file itself is started again (it may hold a new version by now), without the paths
@@ -15,6 +20,8 @@ Future<Never> relaunchApp() async {
   } on Object {
     // No native side for it (macOS): nothing to give up.
   }
+  // The data folder's claim too, or the new copy would find it held and wait.
+  DataLock.releaseApp();
   final env = Platform.environment;
   final appImage = env['APPIMAGE'], launcher = env[launcherVariable];
   if (launcher != null && Platform.isWindows) {
@@ -36,16 +43,3 @@ Future<Never> relaunchApp() async {
 /// Set by the Windows launcher to its own path for the app it starts, so the app can replace the launcher with a new
 /// version and start it again.
 const launcherVariable = 'RUNMYAI_LAUNCHER';
-
-/// [env] without the entries of path lists (PATH, LD_LIBRARY_PATH, ...) that point into the running AppImage's
-/// folder (APPDIR), and without a variable left empty by that.
-Map<String, String> appImageEnvironment(Map<String, String> env) {
-  final appDir = env['APPDIR'];
-  if (appDir == null || appDir.isEmpty) return {...env};
-  final kept = <String, String>{};
-  for (final MapEntry(:key, :value) in env.entries) {
-    final rest = value.split(':').where((p) => !p.startsWith(appDir)).join(':');
-    if (key != 'APPDIR' && rest.isNotEmpty) kept[key] = rest;
-  }
-  return kept;
-}

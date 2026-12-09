@@ -23,6 +23,7 @@ import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/pages/engine_page.dart';
+import 'package:runmyai/system/watch.dart';
 
 const shots = String.fromEnvironment('SHOTS');
 
@@ -67,11 +68,11 @@ class _Backend implements Backend, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.stopped));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => {for (final n in [4096, 8192, 16384, 32768, 65536, 131072, 262144]) n: '-c $n --a 1'};
   @override

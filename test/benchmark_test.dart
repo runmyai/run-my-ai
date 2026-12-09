@@ -5,7 +5,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
@@ -20,6 +19,7 @@ import 'package:runmyai/engine/commands.dart';
 import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/watch.dart';
 
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 
@@ -106,14 +106,14 @@ class _Backend implements Backend, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.stopped));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
   @override
   List<String> get logLines => const [
     'llama_moe_stream: 14.20 GiB of pools = 191 slots per layer x 41 layers',
     'vx_setup: VRAM experts: 62 per layer x 41 streamed layers = 5.3 GiB',
   ];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --auto', 65536: '-c 65536 --auto'};
   @override
@@ -165,7 +165,7 @@ class _TunedBackend extends _Backend implements TuneControl {
   @override
   bool get sharesRam => false;
   @override
-  ValueListenable<String?> get tuning => ValueNotifier(null);
+  Watchable<String?> get tuning => Watch(null);
   @override
   Map<String, dynamic>? savedTune(ModelFile file) => {'threads': 8, 'read_gbps': [1.5, 3.0, 5.5, 5.4, 5.2, 5.0]};
   @override

@@ -4,6 +4,8 @@ import '../backend/backend.dart';
 import '../data/chat_store.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
+import '../system/firebase.dart';
+import '../system/folders.dart';
 
 /// Set in main() (and in tests) with ProviderScope overrides.
 final storageProvider = Provider<Storage>((ref) => throw UnimplementedError('storageProvider not set'));
@@ -23,3 +25,19 @@ final catalogFilesProvider = Provider<Map<String, CatalogEntry>>((ref) {
       for (final f in m.files) f.id: (model: m, file: f),
   };
 });
+
+/// The app's folders, saved in its data folder; Settings changes them.
+class FoldersNotifier extends Notifier<FolderSet> {
+  @override
+  FolderSet build() => FolderSet.load(ref.read(storageProvider).dir);
+
+  void set(FolderSet folders) {
+    folders.save(ref.read(storageProvider).dir);
+    state = folders;
+  }
+}
+
+final foldersProvider = NotifierProvider<FoldersNotifier, FolderSet>(FoldersNotifier.new);
+
+/// The database (the tests give their own).
+final firestoreProvider = Provider<Firestore>((ref) => Firestore());

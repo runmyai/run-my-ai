@@ -3,10 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-
 import '../benchmark/hardware.dart';
-import '../state/providers.dart';
 import 'win32_drives.dart';
 
 /// The name of the app's main folder, on the drive it is put on.
@@ -126,19 +123,6 @@ class FolderSet {
     tmp.renameSync(file.path);
   }
 }
-
-/// The app's folders, saved in its data folder; Settings changes them.
-class FoldersNotifier extends Notifier<FolderSet> {
-  @override
-  FolderSet build() => FolderSet.load(ref.read(storageProvider).dir);
-
-  void set(FolderSet folders) {
-    folders.save(ref.read(storageProvider).dir);
-    state = folders;
-  }
-}
-
-final foldersProvider = NotifierProvider<FoldersNotifier, FolderSet>(FoldersNotifier.new);
 
 // ---- Choosing the drive -----------------------------------------------------------------------------------------
 

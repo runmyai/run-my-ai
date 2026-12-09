@@ -5,7 +5,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,6 +32,7 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/serve.dart';
 import 'package:runmyai/state/today.dart';
 import 'package:runmyai/state/tuning_runs.dart';
+import 'package:runmyai/system/watch.dart';
 
 import 'serve_net/fake_net.dart';
 
@@ -66,11 +66,11 @@ class _Backend implements Backend, ServeControl, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.stopped));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ValueNotifier(0);
+  Changes get logChanged => Signal();
 
   @override
   Stream<ReplyEvent> reply({

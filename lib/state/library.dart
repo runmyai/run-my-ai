@@ -9,7 +9,6 @@ import '../data/storage.dart';
 import '../backend/backend.dart';
 import '../system/chime.dart';
 import '../system/downloads.dart';
-import '../system/folders.dart';
 import 'chats.dart';
 import 'download_events.dart';
 import 'prefs.dart';

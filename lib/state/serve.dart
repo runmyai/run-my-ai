@@ -6,10 +6,9 @@ import 'dart:math';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
-import '../data/models.dart';
-import '../engine/engine_process.dart';
 import '../serve_net/gate.dart';
 import '../serve_net/hosting.dart';
+import '../serve_net/serve_session.dart';
 import 'benchmark.dart';
 import 'chats.dart';
 import 'profiles.dart';
@@ -17,50 +16,7 @@ import 'providers.dart';
 import 'tuning_runs.dart';
 
 export '../serve_net/gate.dart' show generateApiKey, validApiKey;
-
-const defaultServePort = 8080;
-
-/// The outside door asked of the router first for Internet: https' own, so the link needs no port.
-const defaultInternetPort = 443;
-
-/// Shown on the Serve setup when the saved setup could not be read.
-const serveSetupResetNotice =
-    "The hosting settings couldn't be read, so they were reset (with a new key). The old file is kept as "
-    "serve.json.bad in the app's data folder.";
-
-/// The model name other programs use for [model]: its name as a plain word (lower case, dashes between words).
-String serveAlias(CatalogModel model) {
-  final plain = model.name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9.]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
-  return plain.isEmpty ? 'model' : plain;
-}
-
-/// Whether [port] can be listened on.
-bool validPort(int? port) => port != null && port >= 1 && port <= 65535;
-
-enum ServePhase { idle, starting, hosting }
-
-/// What is being hosted: as other programs see it ([port]: what they connect to), who can reach it, and the engine
-/// behind it ([enginePort], [engineKey]: it stays on 127.0.0.1 with a key of its own behind the app's front door,
-/// which checks the keys other programs send).
-typedef Hosted = ({
-  String modelId,
-  String alias,
-  int port,
-  int contextLength,
-  ServeReach reach,
-  int enginePort,
-  String engineKey,
-});
-
-Hosted _withEnginePort(Hosted h, int enginePort) => (
-  modelId: h.modelId,
-  alias: h.alias,
-  port: h.port,
-  contextLength: h.contextLength,
-  reach: h.reach,
-  enginePort: enginePort,
-  engineKey: h.engineKey,
-);
+export '../serve_net/serve_session.dart';
 
 /// What hosting on the network reaches the system through (tests put stand-ins in).
 final serveNetProvider = Provider<ServeNet>((ref) => const ServeNet());
@@ -156,85 +112,46 @@ class ServeState {
     netStatus: netStatus != null ? netStatus() : this.netStatus,
     notice: notice,
   );
+
+  /// This state with [p]'s hosting progress.
+  ServeState withProgress(ServeProgress p) => copyWith(
+    phase: p.phase,
+    hosted: () => p.hosted,
+    error: () => p.error,
+    step: () => p.step,
+    links: p.links,
+    ipv6Link: p.ipv6Link,
+    netStatus: () => p.netStatus,
+  );
 }
 
 /// Hosting a downloaded model for other programs on this computer, on the home network or on the internet, and the
-/// setup remembered for it.
+/// setup remembered for it (the hosting itself is [ServeSession]'s, shared with the command-line program).
 class ServeNotifier extends Notifier<ServeState> {
+  late final _session = ServeSession(storage: ref.read(storageProvider), net: ref.read(serveNetProvider));
+
   /// The keys, the queue and who is using the model, for every hosting in a row (a day's limits keep counting).
-  final gate = ServeGate();
-
-  /// The way in while hosting.
-  NetworkHosting? _hosting;
-
-  /// Counts Host and Stop, so a Host that waited sees whether it was stopped (and maybe hosted again) meanwhile.
-  var _attempts = 0;
-
-  /// Closing doors a crashed run left on the router, while it runs.
-  Future<void>? _leftovers;
-
-  /// The last hosting closing everything it opened (its ports, the router's doors, the firewall's); the next Host
-  /// waits for it, so two hostings never overlap.
-  Future<void>? _closing;
+  ServeGate get gate => _session.gate;
 
   /// The user typed in the Internet port box: the port is theirs, and a free one is no longer looked for.
   var _portChosen = false;
 
   @override
   ServeState build() {
-    final storage = ref.read(storageProvider);
-    final saved = storage.readServeSetup();
-    final port = saved?['port'], internetPort = saved?['internetPort'];
-    _portChosen = saved?['internetPortChosen'] == true;
-    ref.onDispose(() => _hosting?.stop());
-    _closeLeftovers();
-    final keys = _savedKeys(saved?['keys']);
-    final setup = ServeState(
-      port: port is int && validPort(port) ? port : defaultServePort,
-      keys: keys ?? [_firstKey(saved?['apiKey'])],
-      reach: ServeReach.values.asNameMap()[saved?['reach']] ?? ServeReach.thisPc,
-      connection: ServeConnection.values.asNameMap()[saved?['connection']] ?? ServeConnection.automatic,
-      internetPort: internetPort is int && validPort(internetPort) ? internetPort : defaultInternetPort,
-      notice: storage.serveSetupReset ? serveSetupResetNotice : null,
-    );
-    // A first key just made (or the old single key moved into the list) is kept at once, so it stays the same.
-    if (keys == null) _save(setup);
+    final (:setup, made: _, :reset) = ServeSetup.load(ref.read(storageProvider));
+    _portChosen = setup.internetPortChosen;
+    ref.onDispose(_session.dispose);
+    _session.closeLeftovers();
+    _session.onChange = () => state = state.withProgress(_session.progress);
     gate.setKeys(setup.keys);
-    return setup;
-  }
-
-  /// The saved keys; null when there are none (a setup from before keys had names, or none yet).
-  static List<ServeKey>? _savedKeys(Object? saved) {
-    final keys = <ServeKey>[];
-    for (final json in saved is List ? saved : const []) {
-      final key = ServeKey.fromJson(json);
-      if (key != null && keys.every((k) => k.id != key.id)) keys.add(key);
-    }
-    return keys.isEmpty ? null : keys;
-  }
-
-  /// The first key, named Main: the single key saved before keys had names, so the programs using it keep working,
-  /// or a new one.
-  static ServeKey _firstKey(Object? oldKey) {
-    final key = ServeKey.create('Main');
-    return oldKey is String && validApiKey(oldKey) ? key.copyWith(key: oldKey) : key;
-  }
-
-  /// Closes the router doors a run that ended without closing them left (a crash); they would close by themselves
-  /// within minutes anyway.
-  Future<void> _closeLeftovers() {
-    final storage = ref.read(storageProvider);
-    final records = storage.readServeDoors();
-    if (records.isEmpty) return Future.value();
-    return _leftovers ??= () async {
-      try {
-        await NetworkHosting.closeLeftovers(ref.read(serveNetProvider), records);
-      } on Object {
-        // The router is away: its leases end them.
-      }
-      storage.writeServeDoors(const []);
-      _leftovers = null;
-    }();
+    return ServeState(
+      port: setup.port,
+      keys: setup.keys,
+      reach: setup.reach,
+      connection: setup.connection,
+      internetPort: setup.internetPort,
+      notice: reset ? serveSetupResetNotice : null,
+    );
   }
 
   void setReach(ServeReach reach) {
@@ -295,14 +212,7 @@ class ServeNotifier extends Notifier<ServeState> {
   }
 
   /// Adds a key with no limits, named "Key 2", "Key 3"...
-  void addKey() {
-    final names = {for (final k in state.keys) k.name};
-    var n = state.keys.length + 1;
-    while (names.contains('Key $n')) {
-      n++;
-    }
-    _setKeys([...state.keys, ServeKey.create('Key $n')]);
-  }
+  void addKey() => _setKeys(ServeSetup.withNewKey(state.keys));
 
   /// Deletes a key (not the last one): it stops working at once.
   void deleteKey(String id) {
@@ -348,214 +258,60 @@ class ServeNotifier extends Notifier<ServeState> {
   }
 
   /// Opens the Serve page (an old message from the last time is dropped).
-  void openPage() => state = state.copyWith(open: true, error: state.busy ? null : () => null);
+  void openPage() {
+    if (!state.busy) _session.setError(null);
+    state = state.copyWith(open: true);
+  }
 
   /// Back to the app; not while a model is loading or hosted.
   void closePage() {
     if (state.busy) return;
-    state = state.copyWith(open: false, error: () => null);
+    _session.setError(null);
+    state = state.copyWith(open: false);
   }
 
-  void _save([ServeState? setup]) {
-    final s = setup ?? state;
-    ref.read(storageProvider).writeServeSetup({
-      'port': s.port,
-      'keys': [for (final k in s.keys) k.toJson()],
-      'reach': s.reach.name,
-      'connection': s.connection.name,
-      'internetPort': s.internetPort,
-      'internetPortChosen': _portChosen,
-    });
-  }
+  void _save() => ServeSetup(
+    port: state.port,
+    keys: state.keys,
+    reach: state.reach,
+    connection: state.connection,
+    internetPort: state.internetPort,
+    internetPortChosen: _portChosen,
+  ).save(ref.read(storageProvider));
 
   /// Stops the engine that is running, loads [entry]'s model with [contextLength] and starts answering other programs.
   Future<void> host(CatalogEntry entry, int contextLength) async {
     final backend = ref.read(backendProvider);
     if (state.phase != ServePhase.idle || backend is! ServeControl) return;
     if (ref.read(chatsProvider).replyingId != null || ref.read(benchmarkProvider).running) {
-      state = state.copyWith(error: () => 'A reply or a benchmark is running. Wait for it or stop it first.');
+      _session.setError('A reply or a benchmark is running. Wait for it or stop it first.');
       return;
     }
     if (ref.read(tuningRunsProvider).tuning != null) {
-      state = state.copyWith(error: () => 'The PC is being measured for a model (tuning). Host once that finishes.');
+      _session.setError('The PC is being measured for a model (tuning). Host once that finishes.');
       return;
     }
     final reach = state.reach;
-    final local = reach == ServeReach.thisPc;
     final port = reach == ServeReach.internet ? state.internetPort : state.port;
-    final refused = switch (reach) {
-      ServeReach.network when port < 1024 => 'On your network the port must be 1024 or higher. Pick another port.',
-      ServeReach.internet when port == 80 => 'Port 80 is kept for the certificate check. Pick another port.',
-      _ => null,
-    };
-    if (refused != null) {
-      state = state.copyWith(error: () => refused);
+    if (portRefused(reach, port) case final refused?) {
+      _session.setError(refused);
       return;
     }
-    final run = ref.read(profilesProvider.notifier).runFor(entry.file, contextLength);
-    var hosted = (
-      modelId: entry.file.id,
-      alias: serveAlias(entry.model),
-      port: port,
-      contextLength: run.contextLength,
-      reach: reach,
-      enginePort: 0, // a free one, just below
-      engineKey: generateApiKey(),
-    );
-    state = state.copyWith(
-      phase: ServePhase.starting,
-      hosted: () => hosted,
-      error: () => null,
-      step: () => null,
-      links: const [],
-      ipv6Link: false,
-      netStatus: () => null,
-    );
-    final attempt = ++_attempts;
-    bool stopped() => attempt != _attempts || state.phase != ServePhase.starting; // Stop was pressed meanwhile
-    // The hosting before this one has closed everything first, so its port and its doors are free.
-    await _closing;
-    if (stopped()) return;
-    final enginePort = await EngineProcess.freePort();
-    if (stopped()) return;
-    hosted = _withEnginePort(hosted, enginePort);
-    state = state.copyWith(hosted: () => hosted);
-    if (!local) await _closeLeftovers();
-    if (stopped()) return;
-    final storage = ref.read(storageProvider);
-    late final NetworkHosting hosting;
-    hosting = _hosting = NetworkHosting(
-      net: ref.read(serveNetProvider),
+    await _session.host(
+      backend as ServeControl,
+      model: entry.model,
+      file: entry.file,
+      run: ref.read(profilesProvider.notifier).runFor(entry.file, contextLength),
       reach: reach,
       connection: state.connection,
       port: port,
-      gate: gate,
-      enginePort: hosted.enginePort,
-      engineKey: hosted.engineKey,
-      certificateFolder: Directory('${storage.dir.path}${Platform.pathSeparator}serve-certificate'),
-      saveDoors: storage.writeServeDoors,
-      onChange: () => _netChanged(hosting),
-    )..modelThinking = (kind: entry.model.thinking, levels: entry.model.thinkingLevels);
-    try {
-      await hosting.start((step) {
-        if (identical(_hosting, hosting) && state.phase == ServePhase.starting) {
-          state = state.copyWith(step: () => step);
-        }
-      });
-    } on HostingFailure catch (f) {
-      if (identical(_hosting, hosting)) {
-        _hosting = null;
-        gate.endSession();
-        if (state.phase == ServePhase.starting) {
-          state = state.copyWith(phase: ServePhase.idle, hosted: () => null, step: () => null, error: () => f.message);
-        }
-      }
-      return;
-    }
-    if (!identical(_hosting, hosting) || stopped()) {
-      // Stopped meanwhile: Stop closed it already, unless it started only after Stop had looked.
-      if (identical(_hosting, hosting)) await _stopNet();
-      return;
-    }
-    state = state.copyWith(step: () => null);
-    _netChanged(hosting);
-    try {
-      for (var tries = 0; ; tries++) {
-        try {
-          await (backend as ServeControl).startServing(
-            entry.file,
-            run,
-            port: hosted.enginePort,
-            alias: hosted.alias,
-            apiKey: hosted.engineKey,
-            // Guests' conversations are not kept on this PC's disk.
-            saveStates: local,
-            onEnded: _ended,
-          );
-          break;
-        } on PortInUse {
-          // The engine's own port behind the front door was taken meanwhile: another one.
-          if (tries >= 2 || state.phase != ServePhase.starting) rethrow;
-          hosted = _withEnginePort(hosted, await EngineProcess.freePort());
-          hosting.enginePort = hosted.enginePort;
-          state = state.copyWith(hosted: () => _withEnginePort(state.hosted ?? hosted, hosted.enginePort));
-        }
-      }
-      hosting.modelLoading = false;
-      if (state.phase == ServePhase.starting) state = state.copyWith(phase: ServePhase.hosting);
-    } on EngineStopped {
-      // Stop hosting while it loaded is not a failure (the phase is idle already); anything else that stopped the
-      // engine is said.
-      if (state.phase == ServePhase.starting) {
-        // The page first (closing the network side can take seconds), then the closing.
-        state = state.copyWith(
-          phase: ServePhase.idle,
-          hosted: () => null,
-          error: () => 'The model stopped loading: something else stopped the engine. Host it again.',
-        );
-        await _stopNet();
-      }
-    } on EngineFailure catch (e) {
-      if (state.phase == ServePhase.starting) {
-        state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => _words(e));
-        await _stopNet();
-      }
-    } on Object catch (e) {
-      // Anything else that went wrong while the engine started: never left loading with the network side open.
-      if (state.phase == ServePhase.starting) {
-        state = state.copyWith(
-          phase: ServePhase.idle,
-          hosted: () => null,
-          error: () =>
-              'Hosting stopped while the model was loading, because of an unexpected error: $e. Host it again.',
-        );
-        await _stopNet();
-      }
-    }
+    );
   }
 
   Future<void> stop() async {
     final backend = ref.read(backendProvider);
     if (state.phase == ServePhase.idle || backend is! ServeControl) return;
-    _attempts++;
-    state = state.copyWith(phase: ServePhase.idle, hosted: () => null, error: () => null, step: () => null);
-    await Future.wait([_stopNet(), (backend as ServeControl).stopServing()]);
-  }
-
-  /// Closes the doors and the front door; requests and devices still waiting are turned away.
-  Future<void> _stopNet() {
-    final hosting = _hosting;
-    _hosting = null;
-    gate.endSession();
-    if (hosting == null) return _closing ?? Future.value();
-    // Whatever goes wrong while closing, the app carries on (and the next Host is not held up by an error).
-    return _closing = hosting.stop().catchError((Object _) {});
-  }
-
-  /// The network side's links or status changed.
-  void _netChanged(NetworkHosting? hosting) {
-    if (hosting == null || !identical(_hosting, hosting) || state.phase == ServePhase.idle) return;
-    state = state.copyWith(
-      links: hosting.links,
-      ipv6Link: hosting.ipv6Link,
-      netStatus: () => hosting.status == null ? null : (text: hosting.status!, fine: hosting.statusFine),
-    );
-  }
-
-  void _ended(EngineFailure ended) {
-    if (state.phase != ServePhase.hosting) return;
-    unawaited(_stopNet());
-    state = state.copyWith(
-      phase: ServePhase.idle,
-      hosted: () => null,
-      error: () => 'Hosting stopped. ${_words(ended)}',
-    );
-  }
-
-  /// A failure in words for the Serve page: what happened, then the engine's last error line if it wrote one.
-  static String _words(EngineFailure e) {
-    final error = engineErrorLine(e.log);
-    return error == null ? e.message : '${e.message} The engine said: $error';
+    await _session.stop(backend as ServeControl);
   }
 }
 

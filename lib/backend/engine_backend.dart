@@ -4,10 +4,9 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
+import 'package:meta/meta.dart';
 
 import '../benchmark/amd_gpu.dart';
-import '../benchmark/share.dart' show installIdIn;
 import '../benchmark/hardware.dart';
 import '../benchmark/nvml.dart';
 import '../data/attachments.dart';
@@ -26,6 +25,8 @@ import '../engine/tuning.dart';
 import '../system/busy.dart';
 import '../system/downloads.dart';
 import '../system/folders.dart';
+import '../system/install_id.dart';
+import '../system/watch.dart';
 import 'backend.dart';
 
 /// The models on this computer and how each one starts.
@@ -57,10 +58,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   final Storage _storage;
 
-  final _visionCaps = ValueNotifier<VisionCapabilities>(const VisionCapabilities());
+  final _visionCaps = Watch<VisionCapabilities>(const VisionCapabilities());
 
   @override
-  ValueListenable<VisionCapabilities> get visionCapabilities => _visionCaps;
+  Watchable<VisionCapabilities> get visionCapabilities => _visionCaps;
 
   @override
   Future<ImageSupport> imageSupport(ModelFile file) async {
@@ -291,10 +292,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     return kept is Map<String, dynamic> ? kept : null;
   }
 
-  final _tuning = ValueNotifier<String?>(null);
+  final _tuning = Watch<String?>(null);
 
   @override
-  ValueListenable<String?> get tuning => _tuning;
+  Watchable<String?> get tuning => _tuning;
 
   /// The latest tune: the next one, and every engine start, waits for it.
   Future<Map<String, dynamic>?>? _tuneRun;
@@ -469,20 +470,20 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// The longest context each model file says it can run with, once read.
   final _maxContexts = <String, int>{};
 
-  final _engineState = ValueNotifier(const EngineState(EnginePhase.stopped));
-  final _logChanged = _Changed();
+  final _engineState = Watch(const EngineState(EnginePhase.stopped));
+  final _logChanged = Signal();
 
   /// The engine whose output is shown: the last one started, also after it has ended.
   EngineProcess? _lastEngine;
 
   @override
-  ValueListenable<EngineState> get engineState => _engineState;
+  Watchable<EngineState> get engineState => _engineState;
 
   @override
   List<String> get logLines => _lastEngine?.log ?? const [];
 
   @override
-  Listenable get logChanged => _logChanged;
+  Changes get logChanged => _logChanged;
 
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
@@ -1205,11 +1206,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
           ...launcherEnvironment(installIdIn(_storage.dir), prefs.shareBenchmarks),
         },
         workingDirectory: folder,
-        onOutput: _logChanged.changed,
+        onOutput: _logChanged.notify,
       );
       _lastEngine = engine;
       if (vision != null) _withVision[engine] = true;
-      _logChanged.changed();
+      _logChanged.notify();
     } on ProcessException catch (e) {
       throw EngineFailure('The engine could not start: ${e.message}');
     }
@@ -1251,10 +1252,6 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     arguments: ['--alias', alias, '--metrics', '-np', '1', if (!saveStates) ...['--cache-ram', '0']],
     environment: {...environment, 'LLAMA_API_KEY': apiKey},
   );
-}
-
-class _Changed extends ChangeNotifier {
-  void changed() => notifyListeners();
 }
 
 /// One reply being written, and how to stop it.

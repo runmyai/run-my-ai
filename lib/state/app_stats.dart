@@ -10,7 +10,6 @@ import '../benchmark/hardware.dart';
 import '../benchmark/nvml.dart';
 import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
-import '../system/firebase.dart';
 import 'about.dart';
 import 'feedback.dart' show cutText;
 import 'first_run.dart';

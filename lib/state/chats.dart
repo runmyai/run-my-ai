@@ -10,7 +10,6 @@ import '../data/models.dart';
 import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
 import '../system/chime.dart';
-import '../system/folders.dart';
 import 'benchmark.dart';
 import 'chat_lines.dart';
 import 'prefs.dart';
