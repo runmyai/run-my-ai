@@ -54,7 +54,7 @@ class RuntimePaths {
     final dir = Directory(pythonDir);
     if (!dir.existsSync()) return false;
     for (final e in dir.listSync()) {
-      if (e is Directory && e.uri.pathSegments.last.contains('3.14')) {
+      if (e is Directory && e.path.split(Platform.pathSeparator).last.contains('3.14')) {
         final bin = os == 'windows' ? 'python.exe' : 'python3.14';
         final sub = os == 'windows' ? '' : 'bin${Platform.pathSeparator}';
         if (File('${e.path}${Platform.pathSeparator}$sub$bin').existsSync()) return true;
