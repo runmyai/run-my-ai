@@ -67,7 +67,7 @@ export default function toolsExtension(pi: ExtensionAPI) {
 	pi.registerCommand("tools", {
 		description: "Enable/disable tools",
 		handler: async (_args, ctx) => {
-			if (ctx.mode !== "tui") {
+			if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
 				ctx.ui.notify("/tools requires TUI mode", "error");
 				return;
 			}

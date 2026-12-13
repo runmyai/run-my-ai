@@ -12,6 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
+import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -19,6 +20,8 @@ import type {
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import type { ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
+import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
@@ -83,6 +86,115 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		string,
 		{ resolve: (value: any) => void; reject: (error: Error) => void }
 	>();
+
+	// --- Component transport for ui.custom/widgets/footers over RPC ---
+	// Components render to text lines (with ANSI colours); the client draws
+	// them and sends key presses back. Width is fixed; the client reflows.
+	const RPC_RENDER_WIDTH = 100;
+	const rpcKeybindings = KeybindingsManager.create();
+	const widgetComponents = new Map<string, Component>();
+
+	interface RpcComponentHost {
+		main?: Component;
+		overlay?: Component;
+		overlayHidden: boolean;
+		mainHidden: boolean;
+		focused?: Component;
+	}
+
+	function rpcTargetComponent(host: RpcComponentHost): Component | undefined {
+		if (host.overlay && !host.overlayHidden) return host.overlay;
+		return host.mainHidden ? undefined : host.main;
+	}
+
+	function renderRpcComponent(component: Component | undefined): string[] {
+		if (!component) return [];
+		try {
+			return [...component.render(RPC_RENDER_WIDTH)];
+		} catch {
+			return [];
+		}
+	}
+
+	function rpcOverlayHandle(
+		host: RpcComponentHost,
+		which: "overlay" | "main",
+		notifyRender: () => void,
+	): OverlayHandle {
+		const isHidden = () => (which === "overlay" ? host.overlayHidden : host.mainHidden);
+		const setHidden = (hidden: boolean) => {
+			if (which === "overlay") host.overlayHidden = hidden;
+			else host.mainHidden = hidden;
+			notifyRender();
+		};
+		return {
+			hide: () => {
+				if (which === "overlay") host.overlay = undefined;
+				else host.mainHidden = true;
+				notifyRender();
+			},
+			setHidden,
+			isHidden,
+			focus: () => {
+				host.focused = which === "overlay" ? host.overlay : host.main;
+				notifyRender();
+			},
+			unfocus: () => {
+				host.focused = undefined;
+				notifyRender();
+			},
+			isFocused: () => rpcTargetComponent(host) !== undefined && host.focused === rpcTargetComponent(host),
+			getBounds: () => undefined,
+		};
+	}
+
+	function createRpcTuiStub(host: RpcComponentHost, notifyRender: () => void): TUI {
+		const stub = {
+			render: (_width: number) => renderRpcComponent(rpcTargetComponent(host)),
+			requestRender: () => notifyRender(),
+			renderNow: () => notifyRender(),
+			setFocus: (component: Component | null) => {
+				host.focused = component ?? undefined;
+			},
+			getFocusedComponent: () => host.focused ?? rpcTargetComponent(host) ?? null,
+			showOverlay: (component: Component) => {
+				host.overlay = component;
+				host.overlayHidden = false;
+				host.focused = component;
+				notifyRender();
+				return rpcOverlayHandle(host, "overlay", notifyRender);
+			},
+			hideOverlay: () => {
+				host.overlay = undefined;
+				notifyRender();
+			},
+			hasOverlay: () => host.overlay !== undefined,
+			start: () => {},
+			stop: () => {},
+			addChild: () => {},
+			removeChild: () => {},
+			clear: () => {},
+			addInputListener: () => () => {},
+			removeInputListener: () => {},
+			setSuspendSignalHandler: () => {},
+			onTerminalColorSchemeChange: () => () => {},
+			setTerminalColorSchemeNotifications: () => {},
+			getShowHardwareCursor: () => false,
+			setShowHardwareCursor: () => {},
+			getClearOnShrink: () => false,
+			setClearOnShrink: () => {},
+			queryTerminalColors: async () => ({ foreground: "#ffffff", background: "#000000" }),
+		};
+		return stub as unknown as TUI;
+	}
+
+	function disposeRpcComponent(component: Component | undefined): void {
+		try {
+			(component as (Component & { dispose?(): void }) | undefined)?.dispose?.();
+		} catch {
+			// Dispose is best-effort.
+		}
+	}
 
 	// Extension shutdown requests (ctx.shutdown()) wait until input is attached, no command is
 	// being handled, and the session is idle. See checkShutdownRequested().
@@ -182,24 +294,68 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			} as RpcExtensionUIRequest);
 		},
 
-		setWorkingMessage(_message?: string): void {
-			// Working message not supported in RPC mode - requires TUI loader access
+		setWorkingMessage(message?: string): void {
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setWorkingMessage",
+				message,
+			} as RpcExtensionUIRequest);
 		},
 
-		setWorkingVisible(_visible: boolean): void {
-			// Working visibility not supported in RPC mode - requires TUI loader access
+		setWorkingVisible(visible: boolean): void {
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setWorkingVisible",
+				visible,
+			} as RpcExtensionUIRequest);
 		},
 
-		setWorkingIndicator(_options?: WorkingIndicatorOptions): void {
-			// Working indicator customization not supported in RPC mode - requires TUI loader access
+		setWorkingIndicator(options?: WorkingIndicatorOptions): void {
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setWorkingIndicator",
+				options,
+			} as RpcExtensionUIRequest);
 		},
 
-		setHiddenThinkingLabel(_label?: string): void {
-			// Hidden thinking label not supported in RPC mode - requires TUI message rendering access
+		setHiddenThinkingLabel(label?: string): void {
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setHiddenThinkingLabel",
+				label,
+			} as RpcExtensionUIRequest);
 		},
 
 		setWidget(key: string, content: unknown, options?: ExtensionWidgetOptions): void {
-			// Only support string arrays in RPC mode - factory functions are ignored
+			const previous = widgetComponents.get(key);
+			if (previous) {
+				disposeRpcComponent(previous);
+				widgetComponents.delete(key);
+			}
+			if (typeof content === "function") {
+				const host: RpcComponentHost = { overlayHidden: false, mainHidden: false };
+				let component: Component | undefined;
+				const notify = () => {
+					output({
+						type: "extension_ui_request",
+						id: crypto.randomUUID(),
+						method: "setWidget",
+						widgetKey: key,
+						widgetLines: renderRpcComponent(component),
+						widgetPlacement: options?.placement,
+					} as RpcExtensionUIRequest);
+				};
+				const made = (content as (tui: TUI, theme: Theme) => Component)(createRpcTuiStub(host, notify), theme);
+				component = made;
+				host.main = made;
+				widgetComponents.set(key, made);
+				notify();
+				return;
+			}
 			if (content === undefined || Array.isArray(content)) {
 				output({
 					type: "extension_ui_request",
@@ -210,15 +366,62 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					widgetPlacement: options?.placement,
 				} as RpcExtensionUIRequest);
 			}
-			// Component factories are not supported in RPC mode - would need TUI access
 		},
 
-		setFooter(_factory: unknown): void {
-			// Custom footer not supported in RPC mode - requires TUI access
+		setFooter(factory: unknown): void {
+			if (factory === undefined) {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setFooter",
+					footerLines: undefined,
+				} as RpcExtensionUIRequest);
+				return;
+			}
+			const host: RpcComponentHost = { overlayHidden: false, mainHidden: false };
+			const footerData = {
+				getGitBranch: () => undefined,
+				getExtensionStatuses: () => new Map<string, string>(),
+				getAvailableProviderCount: () => 0,
+				onBranchChange: () => () => {},
+			} as unknown as ReadonlyFooterDataProvider;
+			disposeRpcComponent(host.main);
+			const made = (factory as (tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component)(
+				createRpcTuiStub(host, () => {}),
+				theme,
+				footerData,
+			);
+			host.main = made;
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setFooter",
+				footerLines: renderRpcComponent(made),
+			} as RpcExtensionUIRequest);
 		},
 
-		setHeader(_factory: unknown): void {
-			// Custom header not supported in RPC mode - requires TUI access
+		setHeader(factory: unknown): void {
+			if (factory === undefined) {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setHeader",
+					headerLines: undefined,
+				} as RpcExtensionUIRequest);
+				return;
+			}
+			const host: RpcComponentHost = { overlayHidden: false, mainHidden: false };
+			const made = (factory as (tui: TUI, theme: Theme) => Component)(
+				createRpcTuiStub(host, () => {}),
+				theme,
+			);
+			host.main = made;
+			output({
+				type: "extension_ui_request",
+				id: crypto.randomUUID(),
+				method: "setHeader",
+				headerLines: renderRpcComponent(made),
+			} as RpcExtensionUIRequest);
 		},
 
 		setTitle(title: string): void {
@@ -231,9 +434,78 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			} as RpcExtensionUIRequest);
 		},
 
-		async custom() {
-			// Custom UI not supported in RPC mode
-			return undefined as never;
+		async custom(factory: unknown, options?: { overlay?: boolean; onHandle?: (handle: OverlayHandle) => void }) {
+			const id = crypto.randomUUID();
+			const host: RpcComponentHost = { overlayHidden: false, mainHidden: false };
+			let closed = false;
+			let resolveDone: ((value: never) => void) | undefined;
+			const donePromise = new Promise<never>((resolve) => {
+				resolveDone = resolve;
+			});
+			const done = (result: never) => {
+				if (closed) return;
+				closed = true;
+				resolveDone?.(result);
+			};
+			let queued = false;
+			const sendLines = () => {
+				if (closed) return;
+				output({
+					type: "extension_ui_request",
+					id,
+					method: "custom",
+					lines: renderRpcComponent(rpcTargetComponent(host)),
+				} as RpcExtensionUIRequest);
+			};
+			const requestRender = () => {
+				if (queued || closed) return;
+				queued = true;
+				queueMicrotask(() => {
+					queued = false;
+					sendLines();
+				});
+			};
+			const makeFactory = factory as (
+				tui: TUI,
+				theme: Theme,
+				keybindings: KeybindingsManager,
+				done: (result: never) => void,
+			) => Component | Promise<Component>;
+			const component = await makeFactory(createRpcTuiStub(host, requestRender), theme, rpcKeybindings, done);
+			host.main = component;
+			host.focused = component;
+			if (closed) {
+				disposeRpcComponent(component);
+				return donePromise;
+			}
+			if (options?.overlay) {
+				options.onHandle?.(rpcOverlayHandle(host, "main", requestRender));
+			}
+			sendLines();
+			while (!closed) {
+				const response = await new Promise<RpcExtensionUIResponse>((resolve, reject) => {
+					pendingExtensionRequests.set(id, { resolve, reject });
+				});
+				if ("cancelled" in response && response.cancelled) {
+					closed = true;
+					disposeRpcComponent(host.overlay);
+					disposeRpcComponent(component);
+					return undefined as never;
+				}
+				const key = "key" in response ? response.key : undefined;
+				if (key) {
+					try {
+						rpcTargetComponent(host)?.handleInput?.(key);
+					} catch {
+						// A throwing component handler must not kill the RPC loop.
+					}
+				}
+				if (!closed) sendLines();
+			}
+			const result = await donePromise;
+			disposeRpcComponent(host.overlay);
+			disposeRpcComponent(component);
+			return result;
 		},
 
 		pasteToEditor(text: string): void {
@@ -328,7 +600,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			output(toJsonEvent(event));
+			const jsonEvent = toJsonEvent(event);
+			if (
+				event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end"
+			) {
+				output({
+					...jsonEvent,
+					toolLabel: session.getToolDefinition(event.toolName)?.label ?? event.toolName,
+				});
+			} else {
+				output(jsonEvent);
+			}
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}

@@ -302,7 +302,44 @@ export type RpcExtensionUIRequest =
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
-	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string };
+	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setWorkingMessage";
+			message: string | undefined;
+	  }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingVisible"; visible: boolean }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setWorkingIndicator";
+			options: { frames?: string[]; intervalMs?: number } | undefined;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setHiddenThinkingLabel";
+			label: string | undefined;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setFooter";
+			footerLines: string[] | undefined;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "setHeader";
+			headerLines: string[] | undefined;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "custom";
+			lines: string[];
+	  };
 
 // ============================================================================
 // Engine Events (stdout)
@@ -335,6 +372,7 @@ export interface RpcEngineTimingsEvent {
 export type RpcExtensionUIResponse =
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }
+	| { type: "extension_ui_response"; id: string; key: string }
 	| { type: "extension_ui_response"; id: string; cancelled: true };
 
 // ============================================================================

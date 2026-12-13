@@ -1,0 +1,245 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
+import { createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai/compat";
+import { Type } from "typebox";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.ts";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import { createInMemoryModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
+import { createTestExtensionsResult, createTestResourceLoader, fixtureModel } from "./utilities.ts";
+
+const rpcIo = vi.hoisted(() => ({
+	outputLines: [] as string[],
+	lineHandler: undefined as ((line: string) => void) | undefined,
+}));
+
+vi.mock("../src/core/output-guard.js", () => ({
+	flushRawStdout: vi.fn(async () => {}),
+	takeOverStdout: vi.fn(),
+	waitForRawStdoutBackpressure: vi.fn(async () => {}),
+	writeRawStdout: (line: string) => {
+		rpcIo.outputLines.push(line);
+	},
+}));
+
+vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
+
+vi.mock("../src/modes/rpc/jsonl.js", () => ({
+	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
+		rpcIo.lineHandler = onLine;
+		return () => {};
+	}),
+	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
+}));
+
+type ParsedLine = Record<string, any>;
+
+function parsedLines(): ParsedLine[] {
+	return rpcIo.outputLines
+		.flatMap((line) => line.split("\n"))
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as ParsedLine);
+}
+
+interface Harness {
+	lineHandler: (line: string) => void;
+	records: () => ParsedLine[];
+	cleanup: () => Promise<void>;
+	tempDir: string;
+}
+
+async function startRpc(options: {
+	extensionFactory?: (pi: any) => void;
+	streamFn?: StreamFn;
+	tools?: AgentTool[];
+}): Promise<Harness> {
+	rpcIo.outputLines = [];
+	rpcIo.lineHandler = undefined;
+	const tempDir = join(tmpdir(), `pi-rpc-ui-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+	mkdirSync(tempDir, { recursive: true });
+	const model: Model<any> = fixtureModel("anthropic", "claude-sonnet-4-6");
+	const sessionManager = SessionManager.inMemory();
+	const agent = new Agent({
+		initialState: { model, systemPrompt: "Test", tools: options.tools ?? [] },
+		streamFn: options.streamFn ?? (() => createAssistantMessageEventStream()),
+		sessionId: sessionManager.getSessionId(),
+	});
+	const modelRegistry = await createInMemoryModelRegistry(inMemoryCredentialStore());
+	getModelRuntime(modelRegistry).registerProvider("anthropic", {
+		name: "Anthropic",
+		baseUrl: "https://example.test/v1",
+		apiKey: "test-key",
+		api: "openai-completions",
+		models: [model],
+	});
+	const extensionsResult = options.extensionFactory
+		? await createTestExtensionsResult([options.extensionFactory], tempDir)
+		: undefined;
+	const session = new AgentSession({
+		agent,
+		sessionManager,
+		settingsManager: SettingsManager.create(tempDir, tempDir),
+		cwd: tempDir,
+		modelRuntime: getModelRuntime(modelRegistry),
+		resourceLoader: createTestResourceLoader(extensionsResult ? { extensionsResult } : undefined),
+	});
+	const runtimeHost = {
+		session,
+		newSession: vi.fn(async () => ({ cancelled: true })),
+		switchSession: vi.fn(async () => ({ cancelled: true })),
+		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
+		dispose: vi.fn(async () => {}),
+		setRebindSession: vi.fn(),
+	} as unknown as AgentSessionRuntime;
+	void runRpcMode(runtimeHost);
+	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+	return {
+		lineHandler: rpcIo.lineHandler!,
+		records: parsedLines,
+		tempDir,
+		cleanup: async () => {
+			try {
+				await session.abort();
+			} catch {}
+			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		},
+	};
+}
+
+describe("RPC extension UI transport", () => {
+	afterEach(() => {
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+	});
+
+	it("drives ui.custom with rendered lines and key responses; forwards widget/footer factories", async () => {
+		const seen: { custom?: string } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("uitest", {
+					handler: async (_args: string, ctx: any) => {
+						ctx.ui.setWidget("status", () => ({ render: () => ["widget-line"] }));
+						ctx.ui.setFooter(() => ({ render: () => ["footer-line"] }));
+						ctx.ui.setWorkingVisible(false);
+						const result = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => ({
+								render: () => ["Pick a number:", "1) one", "2) two"],
+								handleInput: (data: string) => {
+									if (data === "2") done("two");
+								},
+							}),
+						);
+						seen.custom = result;
+					},
+				});
+			},
+		});
+		try {
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/uitest" }));
+			await vi.waitFor(() => {
+				const lines = harness.records();
+				expect(lines.some((r) => r.method === "setWidget" && r.widgetLines?.includes("widget-line"))).toBe(true);
+				expect(lines.some((r) => r.method === "setFooter" && r.footerLines?.includes("footer-line"))).toBe(true);
+				expect(lines.some((r) => r.method === "setWorkingVisible" && r.visible === false)).toBe(true);
+				const custom = lines.find((r) => r.method === "custom");
+				expect(custom?.lines).toContain("Pick a number:");
+				return custom;
+			});
+			const custom = harness.records().find((r) => r.method === "custom")!;
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id: custom.id, key: "2" }));
+			await vi.waitFor(() => expect(seen.custom).toBe("two"));
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
+	it("enriches tool execution events with the tool display label", async () => {
+		let calls = 0;
+		const probeTool: AgentTool = {
+			name: "probe",
+			label: "Probe Tool",
+			description: "probe",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "probed" }], details: {} }),
+		} as AgentTool;
+		const streamFn = (() => {
+			calls++;
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				if (calls === 1) {
+					const partial = {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }],
+						api: "openai-completions",
+						provider: "anthropic",
+						model: "claude-sonnet-4-6",
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					} as any;
+					stream.push({ type: "start", partial });
+					stream.push({ type: "done", reason: "toolUse", message: partial });
+				} else {
+					const partial = {
+						role: "assistant",
+						content: [{ type: "text", text: "done" }],
+						api: "openai-completions",
+						provider: "anthropic",
+						model: "claude-sonnet-4-6",
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					} as any;
+					stream.push({ type: "start", partial });
+					stream.push({ type: "done", reason: "stop", message: partial });
+				}
+			});
+			return stream;
+		}) as StreamFn;
+		const harness = await startRpc({
+			tools: [probeTool],
+			streamFn,
+			extensionFactory: (pi) => {
+				pi.registerTool({
+					name: "probe",
+					label: "Probe Tool",
+					description: "probe",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text", text: "probed" }] }),
+				});
+			},
+		});
+		try {
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "use probe" }));
+			await vi.waitFor(() => {
+				const lines = harness.records();
+				const start = lines.find((r) => r.type === "tool_execution_start");
+				expect(start?.toolName).toBe("probe");
+				expect(start?.toolLabel).toBe("Probe Tool");
+				expect(lines.some((r) => r.type === "tool_execution_end" && r.toolLabel === "Probe Tool")).toBe(true);
+			});
+		} finally {
+			await harness.cleanup();
+		}
+	});
+});
