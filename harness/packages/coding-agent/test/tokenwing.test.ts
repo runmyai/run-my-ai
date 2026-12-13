@@ -18,7 +18,6 @@ import {
 	setTokenWingEngine,
 	type TokenWingEngineEvent,
 	tokenWingChatTemplateKwargs,
-	tokenWingModelHasThinkingSwitch,
 } from "../src/extensions/tokenwing/engine-state.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
@@ -191,23 +190,19 @@ describe("tokenwing engine provider", () => {
 		expect(getTokenWingEngine("sess-a")?.conversationId).toBe("chat-a");
 		expect(getTokenWingEngine("sess-b")?.baseUrl).toBe("http://b.test");
 		expect(getTokenWingEngine("sess-c")).toBeUndefined();
-		expect(tokenWingModelHasThinkingSwitch("flint-40b")).toBe(false);
-		expect(tokenWingModelHasThinkingSwitch("qwen3.8-flash-next")).toBe(true);
-		expect(tokenWingModelHasThinkingSwitch("ling-3.0-flash")).toBe(true);
 		const settings = getTokenWingEngine("sess-b")!;
-		expect(tokenWingChatTemplateKwargs(settings, "flint-40b")).toBeUndefined();
-		expect(tokenWingChatTemplateKwargs(settings, "qwen3.8-flash-next")).toEqual({
+		// The app decides per model: kwargs are sent iff set_engine carried a thinking object.
+		expect(tokenWingChatTemplateKwargs(settings)).toEqual({
 			enable_thinking: true,
 			reasoning_effort: "xhigh",
 		});
-		expect(
-			tokenWingChatTemplateKwargs({ ...settings, thinking: { enabled: false, effort: "low" } }, "ling-3.0-flash"),
-		).toEqual({
+		expect(tokenWingChatTemplateKwargs({ ...settings, thinking: { enabled: false, effort: "low" } })).toEqual({
 			enable_thinking: false,
 		});
+		expect(tokenWingChatTemplateKwargs({ baseUrl: "http://x.test", conversationId: "c" })).toBeUndefined();
 	});
 
-	it("sends conversation header, engine fields, and thinking kwargs only to switch models", async () => {
+	it("sends conversation header, engine fields, and thinking kwargs only when set_engine carries thinking", async () => {
 		setTokenWingEngine("sess-1", {
 			baseUrl: "http://engine.test",
 			conversationId: "chat-1",
@@ -225,6 +220,8 @@ describe("tokenwing engine provider", () => {
 		expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
 		expect(post.body?.cache_disk_save).toBeUndefined();
 
+		// Without a thinking object in set_engine, nothing is sent (the Flint case).
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
 		captured.length = 0;
 		const flint = runtime.getModel("tokenwing", "flint-40b")!;
 		await runtime.streamSimple(flint, context, { sessionId: "sess-1" }).result();

@@ -91,21 +91,15 @@ export function resetTokenWingEngineState(): void {
 }
 
 /**
- * Whether a model has a thinking switch the engine configures through
- * `chat_template_kwargs`, mirroring the app: Qwen (effort levels) and Ling
- * (on/off) do; Flint always thinks and gets nothing sent.
+ * The `chat_template_kwargs` value for a request, or undefined when nothing
+ * should be sent. The app owns the thinking switch per model: it includes a
+ * thinking object in `set_engine` only for models that have one (Qwen, Ling),
+ * and leaves it out otherwise (e.g. Flint, which always thinks).
  */
-export function tokenWingModelHasThinkingSwitch(modelId: string): boolean {
-	const id = modelId.toLowerCase();
-	return id.includes("qwen") || id.includes("ling");
-}
-
-/** The `chat_template_kwargs` value for a model, or undefined when nothing should be sent. */
 export function tokenWingChatTemplateKwargs(
 	settings: TokenWingEngineSettings,
-	modelId: string,
 ): { enable_thinking: boolean; reasoning_effort?: string } | undefined {
-	if (!settings.thinking || !tokenWingModelHasThinkingSwitch(modelId)) return undefined;
+	if (!settings.thinking) return undefined;
 	const { enabled, effort } = settings.thinking;
 	return {
 		enable_thinking: enabled,

@@ -106,7 +106,7 @@ function createEngineFetch(
 				const json = JSON.parse(body) as Record<string, unknown>;
 				json.timings_per_token = true;
 				json.return_progress = true;
-				const kwargs = tokenWingChatTemplateKwargs(settings, model.id);
+				const kwargs = tokenWingChatTemplateKwargs(settings);
 				if (kwargs) json.chat_template_kwargs = kwargs;
 				if (sideRequest) json.cache_disk_save = false;
 				body = JSON.stringify(json);
