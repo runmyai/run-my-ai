@@ -1,11 +1,8 @@
-import { join } from "node:path";
-import { ModelsError } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { selectConfig } from "./cli/config-selector.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { APP_NAME, CONFIG_DIR_NAME, getAgentDir } from "./config.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
-import { ModelRuntime } from "./core/model-runtime.ts";
 import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { DefaultResourceLoader, formatPackageInstallWarning, isBuiltinExtension } from "./core/resource-loader.ts";
@@ -14,7 +11,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/tru
 
 export type PackageCommand = "install" | "remove" | "update" | "list";
 
-type UpdateTarget = { type: "extensions"; source?: string } | { type: "models" };
+type UpdateTarget = { type: "extensions"; source?: string };
 
 interface PackageCommandOptions {
 	command: PackageCommand;
@@ -46,7 +43,7 @@ function getPackageCommandUsage(command: PackageCommand): string {
 		case "remove":
 			return `${APP_NAME} remove <source> [-l] [--approve|--no-approve]`;
 		case "update":
-			return `${APP_NAME} update [source] [--extensions|--models] [--extension <source>] [--approve|--no-approve]`;
+			return `${APP_NAME} update [source] [--extensions] [--extension <source>] [--approve|--no-approve]`;
 
 		case "list":
 			return `${APP_NAME} list [--approve|--no-approve]`;
@@ -115,11 +112,10 @@ Examples:
 			console.log(`${chalk.bold("Usage:")}
   ${getPackageCommandUsage("update")}
 
-Update installed packages or model catalogs.
+Update installed packages.
 
 Options:
   --extensions            Update installed packages only
-  --models                Refresh model catalogs only
   --extension <source>    Update one package only
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
@@ -127,7 +123,6 @@ Options:
 Short forms:
   ${APP_NAME} update                Update all extensions
   ${APP_NAME} update --extensions   Update all extensions
-  ${APP_NAME} update --models       Refresh model catalogs only
   ${APP_NAME} update <source>       Update one package
 `);
 			return;
@@ -167,7 +162,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let conflictingOptions: string | undefined;
 	let source: string | undefined;
 	let extensionsFlag = false;
-	let modelsFlag = false;
 	let extensionFlagSource: string | undefined;
 
 	for (let index = 0; index < rest.length; index++) {
@@ -189,15 +183,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		if (arg === "--extensions") {
 			if (command === "update") {
 				extensionsFlag = true;
-			} else {
-				invalidOption = invalidOption ?? arg;
-			}
-			continue;
-		}
-
-		if (arg === "--models") {
-			if (command === "update") {
-				modelsFlag = true;
 			} else {
 				invalidOption = invalidOption ?? arg;
 			}
@@ -247,15 +232,7 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 
 	let updateTarget: UpdateTarget | undefined;
 	if (command === "update") {
-		if (modelsFlag) {
-			if (extensionsFlag || extensionFlagSource) {
-				conflictingOptions = conflictingOptions ?? "--models cannot be combined with --extensions or --extension";
-			}
-			if (source) {
-				conflictingOptions = conflictingOptions ?? "--models cannot be combined with a positional source";
-			}
-			updateTarget = { type: "models" };
-		} else if (extensionFlagSource) {
+		if (extensionFlagSource) {
 			if (extensionsFlag) {
 				conflictingOptions = conflictingOptions ?? "--extension cannot be combined with --extensions";
 			}
@@ -291,46 +268,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 
 function updateTargetIncludesExtensions(target: UpdateTarget): boolean {
 	return target.type === "extensions";
-}
-
-async function refreshModelCatalogs(agentDir: string): Promise<void> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 15_000);
-	try {
-		const modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			allowModelNetwork: false,
-			signal: controller.signal,
-		});
-		const result = await modelRuntime.refresh({
-			allowNetwork: true,
-			force: true,
-			signal: controller.signal,
-		});
-		if (result.aborted) {
-			throw new Error("Model catalog refresh timed out.");
-		}
-		const failures: string[] = [];
-		for (const [provider, error] of result.errors) {
-			// A stale login only affects that provider's catalog; the others are still worth refreshing.
-			if (error instanceof ModelsError && error.code === "oauth") {
-				console.warn(
-					chalk.yellow(
-						`Warning: skipped model catalog for ${provider}: ${error.message}\nLog in again with \`${APP_NAME} auth login ${provider}\` to refresh it.`,
-					),
-				);
-			} else {
-				failures.push(`${provider}: ${error.message}`);
-			}
-		}
-		if (failures.length > 0) {
-			throw new Error(`Could not refresh model catalogs: ${failures.join("; ")}`);
-		}
-	} finally {
-		clearTimeout(timeout);
-	}
-	console.log(chalk.green("Model catalogs refreshed"));
 }
 
 export interface PackageCommandRuntimeOptions {
@@ -532,17 +469,6 @@ export async function handlePackageCommand(
 		console.error(chalk.red(`Missing ${options.command} source.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
 		process.exitCode = 1;
-		return true;
-	}
-
-	if (options.command === "update" && options.updateTarget?.type === "models") {
-		try {
-			await refreshModelCatalogs(getAgentDir());
-		} catch (error: unknown) {
-			const message = error instanceof Error ? error.message : "Unknown model catalog refresh error";
-			console.error(chalk.red(`Error: ${message}`));
-			process.exitCode = 1;
-		}
 		return true;
 	}
 

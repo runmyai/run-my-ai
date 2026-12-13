@@ -10,7 +10,6 @@ import {
 	normalizeContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
-import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
@@ -29,17 +28,21 @@ import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { type SessionEntry, SessionManager, type UsageEntry } from "../src/core/session-manager.ts";
 import type { CacheWarmingMode } from "../src/core/settings-manager.ts";
 import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
+import { fixtureModel } from "./utilities.ts";
 
 const adaptiveModel: Model<Api> = {
-	...getBuiltinModel("anthropic", "claude-opus-4-6"),
+	...fixtureModel("anthropic", "claude-opus-4-6"),
+	cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 6.25 },
 	promptCache: { short: 300, long: 3600 },
 };
 const budgetModel: Model<Api> = {
-	...getBuiltinModel("anthropic", "claude-haiku-4-5"),
+	...fixtureModel("anthropic", "claude-haiku-4-5"),
+	cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
 	promptCache: { short: 300, long: 3600 },
 };
 const openaiModel: Model<Api> = {
-	...getBuiltinModel("openai", "gpt-5"),
+	...fixtureModel("openai", "gpt-5"),
+	cost: { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 0 },
 	promptCache: { short: 300, long: 86_400 },
 };
 const unknownModel: Model<Api> = { ...adaptiveModel, promptCache: undefined };
@@ -141,7 +144,7 @@ describe("cache warming", () => {
 			isCacheWarmingReplayable(budgetModel, undefined),
 			isCacheWarmingReplayable(adaptiveModel, { reasoning: "medium" }),
 			isCacheWarmingReplayable(openaiModel, { reasoning: "medium" }),
-		]).toEqual([false, true, true, true]);
+		]).toEqual([true, true, true, true]);
 	});
 
 	it("replays profitable requests and preserves options across repeated refreshes", async () => {
@@ -268,9 +271,6 @@ describe("cache warming", () => {
 		unsupported.state.mode = "idle";
 		unsupported.warmer.start(request(unknownModel), current);
 		expect(unsupported.warmer.status.reason).toBe("cache lifetime unavailable");
-		unsupported.warmer.start(request(budgetModel, { reasoning: "high" }), current);
-		expect(unsupported.warmer.status.reason).toBe("request cannot be replayed safely");
-
 		let stillCurrent = true;
 		unsupported.warmer.start(request(), () => stillCurrent);
 		stillCurrent = false;

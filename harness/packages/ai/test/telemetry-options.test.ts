@@ -1,8 +1,6 @@
 import { NOOP_TELEMETRY_CONTEXT, type TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { describe, expect, it } from "vitest";
 import { buildBaseOptions } from "../src/api/simple-options.ts";
-import { generateImages } from "../src/images.ts";
-import { registerImagesApiProvider } from "../src/images-api-registry.ts";
 import { createModels, createProvider } from "../src/models.ts";
 import type { DeferredHandle, ImageModel, ImagesContext, Model, ProviderRequestOptions } from "../src/types.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
@@ -127,24 +125,8 @@ describe("ProviderRequestOptions.telemetry", () => {
 		expect(observed.every((value) => value === telemetry)).toBe(true);
 	});
 
-	it("survives direct and Models image dispatch", async () => {
+	it("survives Models image dispatch", async () => {
 		const observed: Array<TelemetrySpan | undefined> = [];
-		registerImagesApiProvider({
-			api: imageModel.api,
-			generateImages: async (requestModel, _context, options) => {
-				observed.push(options?.telemetry);
-				return {
-					api: requestModel.api,
-					provider: requestModel.provider,
-					model: requestModel.id,
-					output: [],
-					stopReason: "stop",
-					timestamp: 0,
-				};
-			},
-		});
-		await generateImages(imageModel, imagesContext, { telemetry });
-
 		const models = createModels();
 		models.setProvider(
 			createProvider({
@@ -170,6 +152,6 @@ describe("ProviderRequestOptions.telemetry", () => {
 		);
 		await models.generateImages(imageModel, imagesContext, { telemetry });
 
-		expect(observed).toEqual([telemetry, telemetry]);
+		expect(observed).toEqual([telemetry]);
 	});
 });

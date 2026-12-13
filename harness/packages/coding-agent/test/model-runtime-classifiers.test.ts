@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InMemoryModelsStore } from "@earendil-works/pi-ai";
+import { createProvider, envApiKeyAuth, InMemoryModelsStore } from "@earendil-works/pi-ai";
+import { typesafeSystemOneApi } from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -33,12 +34,48 @@ describe("ModelRuntime classifiers", () => {
 			modelsPath = join(dir, "models.json");
 			writeFileSync(modelsPath, JSON.stringify(modelsJson));
 		}
-		return ModelRuntime.create({
+		const runtime = await ModelRuntime.create({
 			credentials: AuthStorage.inMemory(),
 			modelsStore: new InMemoryModelsStore(),
 			modelsPath,
 			allowModelNetwork: false,
 		});
+		const jevModel = {
+			type: "classifier" as const,
+			id: "jev-latest",
+			name: "Jev",
+			api: "typesafe-system-one" as const,
+			provider: "typesafe",
+			baseUrl: "https://api.typesafe.com/v1",
+			input: ["text", "image"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 64000,
+		};
+		runtime.registerNativeProvider(
+			createProvider({
+				id: "typesafe",
+				auth: { apiKey: envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"]) },
+				models: [jevModel],
+				classifiers: { "typesafe-system-one": typesafeSystemOneApi() },
+			}),
+		);
+		runtime.registerNativeProvider(
+			createProvider({
+				id: "openrouter",
+				auth: { apiKey: envApiKeyAuth("OpenRouter API key", ["OPENROUTER_API_KEY"]) },
+				models: [
+					{
+						...jevModel,
+						id: "typesafe/jev-1.14",
+						name: "Jev 1.14",
+						provider: "openrouter",
+						baseUrl: "https://openrouter.ai/api/v1",
+					},
+				],
+				classifiers: { "typesafe-system-one": typesafeSystemOneApi() },
+			}),
+		);
+		return runtime;
 	}
 
 	/** Classifies one image and returns the request body and headers the service received. */

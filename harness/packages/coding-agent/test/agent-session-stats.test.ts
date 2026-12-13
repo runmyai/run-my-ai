@@ -1,11 +1,5 @@
 import { Agent } from "@earendil-works/pi-agent-core";
-import {
-	type AssistantMessage,
-	getModel,
-	streamSimple,
-	type ToolResultMessage,
-	type Usage,
-} from "@earendil-works/pi-ai/compat";
+import { type AssistantMessage, streamSimple, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -13,9 +7,9 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { getUsageCostBreakdown } from "../src/core/usage-totals.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
-import { createTestResourceLoader } from "./utilities.ts";
+import { createTestResourceLoader, fixtureModel } from "./utilities.ts";
 
-const model = getModel("anthropic", "claude-sonnet-4-6")!;
+const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 
 function createUsage(totalTokens: number): Usage {
 	return {

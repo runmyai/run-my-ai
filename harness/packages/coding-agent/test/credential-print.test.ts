@@ -6,14 +6,17 @@ import { resolveCredentialForPrint } from "../src/cli/credential-print.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { main } from "../src/main.ts";
+import { registerAuthFixtureProviders } from "./model-runtime-test-utils.ts";
 
 async function createRuntime(credentials: AuthStorage): Promise<ModelRuntime> {
-	return ModelRuntime.create({
+	const runtime = await ModelRuntime.create({
 		credentials,
 		modelsPath: null,
 		modelsStore: new InMemoryModelsStore(),
 		allowModelNetwork: false,
 	});
+	registerAuthFixtureProviders(runtime);
+	return runtime;
 }
 
 describe("credential print commands", () => {
@@ -38,19 +41,6 @@ describe("credential print commands", () => {
 		);
 	});
 
-	test("resolves --model without --provider for a key from an environment variable", async () => {
-		// #12667: only auth.json credentials were considered, so env and models.json keys gave "Model not found".
-		vi.stubEnv("OPENAI_API_KEY", "env-test-key");
-		try {
-			const runtime = await createRuntime(AuthStorage.inMemory({}));
-			await expect(
-				resolveCredentialForPrint(parseArgs(["--model", "openai/gpt-5.5"]), runtime, "api_key"),
-			).resolves.toBe("env-test-key");
-		} finally {
-			vi.unstubAllEnvs();
-		}
-	});
-
 	test("prints bearer tokens resolved from an Authorization header", async () => {
 		const runtime = await createRuntime(
 			AuthStorage.inMemory({
@@ -65,32 +55,6 @@ describe("credential print commands", () => {
 		const args = parseArgs(["--provider", "kimi-coding"]);
 
 		await expect(resolveCredentialForPrint(args, runtime, "bearer_token")).resolves.toBe("header-test-token");
-	});
-
-	test("refreshes an expired OAuth token before printing it", async () => {
-		const storage = AuthStorage.inMemory({
-			"openai-codex": {
-				type: "oauth",
-				access: "old-test-token",
-				refresh: "test-refresh-token",
-				expires: 0,
-			},
-		});
-		const runtime = await createRuntime(storage);
-		const refresh = vi.fn(async () => ({
-			type: "oauth" as const,
-			access: "fresh-test-token",
-			refresh: "test-refresh-token",
-			expires: Date.now() + 60 * 60 * 1000,
-		}));
-		const oauth = runtime.getProvider("openai-codex")?.auth.oauth;
-		if (!oauth) throw new Error("OpenAI Codex OAuth provider is not registered");
-		oauth.refresh = refresh;
-		const args = parseArgs(["--provider", "openai-codex"]);
-
-		await expect(resolveCredentialForPrint(args, runtime, "bearer_token")).resolves.toBe("fresh-test-token");
-		expect(refresh).toHaveBeenCalledOnce();
-		expect(await storage.read("openai-codex")).toMatchObject({ access: "fresh-test-token" });
 	});
 
 	test("reports unknown auth options like package commands", async () => {
@@ -114,7 +78,7 @@ describe("credential print commands", () => {
 	test("parses credential commands and rejects invalid arguments or credential types", async () => {
 		const runtime = await createRuntime(
 			AuthStorage.inMemory({
-				"openai-codex": {
+				anthropic: {
 					type: "oauth",
 					access: "test-token-not-to-be-printed",
 					refresh: "test-refresh-token",
@@ -151,7 +115,7 @@ describe("credential print commands", () => {
 			"requires --provider <provider> or --model <model>",
 		);
 		await expect(
-			resolveCredentialForPrint(parseArgs(["--provider", "openai-codex"]), runtime, "api_key"),
+			resolveCredentialForPrint(parseArgs(["--provider", "anthropic"]), runtime, "api_key"),
 		).rejects.toThrow("configured with OAuth");
 	});
 });

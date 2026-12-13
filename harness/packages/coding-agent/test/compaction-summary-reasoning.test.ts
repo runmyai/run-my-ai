@@ -21,11 +21,7 @@ vi.mock("@earendil-works/pi-ai/compat", async (importOriginal) => {
 	};
 });
 
-function createModel(
-	reasoning: boolean,
-	maxTokens = 8192,
-	compat?: Model<"anthropic-messages">["compat"],
-): Model<"anthropic-messages"> {
+function createModel(reasoning: boolean, maxTokens = 8192): Model<"anthropic-messages"> {
 	return {
 		id: reasoning ? "reasoning-model" : "non-reasoning-model",
 		name: reasoning ? "Reasoning Model" : "Non-reasoning Model",
@@ -37,7 +33,6 @@ function createModel(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 200000,
 		maxTokens,
-		...(compat ? { compat } : {}),
 	};
 }
 
@@ -269,27 +264,7 @@ describe("generateSummary reasoning options", () => {
 		expect(completeSimpleMock.mock.calls[0][2]).not.toHaveProperty("reasoning");
 	});
 
-	it("leaves Anthropic refusal fallback handling to pi-ai model metadata", async () => {
-		await generateSummary(
-			messages,
-			createModel(true, 8192, {
-				allowedFallbackModels: [
-					{
-						provider: "anthropic",
-						model: "claude-opus-4-8",
-						cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-					},
-				],
-			}),
-			undefined,
-			"test-key",
-		);
-
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		expect(completeSimpleMock.mock.calls[0][2]).not.toHaveProperty("refusalFallbacks");
-	});
-
-	it("does not set Anthropic refusal fallback for models without allowed fallback targets", async () => {
+	it("does not set refusal fallbacks in summarization options", async () => {
 		await generateSummary(messages, createModel(true), undefined, "test-key");
 
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);

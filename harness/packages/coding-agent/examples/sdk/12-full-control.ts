@@ -4,7 +4,7 @@
  * Replace everything - no discovery, explicit configuration.
  */
 
-import { getModel } from "@earendil-works/pi-ai/compat";
+import type { Model } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createExtensionRuntime,
@@ -18,12 +18,20 @@ const modelRuntime = await ModelRuntime.create({
 	authPath: "/tmp/my-agent/auth.json",
 	modelsPath: "/tmp/my-agent/models.json",
 });
-if (process.env.MY_ANTHROPIC_KEY) {
-	await modelRuntime.setRuntimeApiKey("anthropic", process.env.MY_ANTHROPIC_KEY);
-}
-
-const model = getModel("anthropic", "claude-sonnet-4-6");
-if (!model) throw new Error("Model not found");
+// The model is served by a local OpenAI-style server; override with
+// OPENAI_BASE_URL and OPENAI_MODEL to use a different server or model.
+const model: Model<"openai-completions"> = {
+	id: process.env.OPENAI_MODEL ?? "local-model",
+	name: process.env.OPENAI_MODEL ?? "local-model",
+	api: "openai-completions",
+	provider: "local-openai",
+	baseUrl: process.env.OPENAI_BASE_URL ?? "http://127.0.0.1:11434/v1",
+	reasoning: false,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 8192,
+};
 
 // In-memory settings with overrides
 const settingsManager = SettingsManager.inMemory({

@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from "vitest";
 import { runAuthLogout } from "../src/cli/auth-logout.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { CredentialSynchronizationError, ModelRuntime } from "../src/core/model-runtime.ts";
+import { registerAuthFixtureProviders } from "./model-runtime-test-utils.ts";
 
 async function setup(data: Record<string, Credential>) {
 	const credentials = AuthStorage.inMemory(data);
@@ -12,6 +13,7 @@ async function setup(data: Record<string, Credential>) {
 		modelsStore: new InMemoryModelsStore(),
 		allowModelNetwork: false,
 	});
+	registerAuthFixtureProviders(modelRuntime);
 	const lines: string[] = [];
 	const errors: string[] = [];
 	const run = (args: string[]) =>

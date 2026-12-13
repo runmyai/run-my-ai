@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import { getModel, normalizeContext } from "../src/compat.ts";
+import { normalizeContext } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
+import { customCompletionsModel } from "./custom-model.ts";
 
 interface FakeOpenAIClientOptions {
 	apiKey: string;
@@ -81,7 +82,11 @@ describe("openai-completions prompt caching", () => {
 	});
 
 	function createModel(overrides: Partial<Model<"openai-completions">> = {}): Model<"openai-completions"> {
-		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini");
+		const baseModel = customCompletionsModel({
+			provider: "openai",
+			id: "gpt-4o-mini",
+			baseUrl: "https://api.openai.com/v1",
+		});
 		return {
 			...(baseModel as Omit<Model<"openai-completions">, "api">),
 			api: "openai-completions",
@@ -258,15 +263,25 @@ describe("openai-completions prompt caching", () => {
 	it.each(["accounts/fireworks/models/glm-5p3", "accounts/fireworks/routers/glm-5p3-fast"] as const)(
 		"sends Fireworks session affinity for %s",
 		async (modelId) => {
-			const model = getModel("fireworks", modelId);
+			const model = customCompletionsModel({
+				provider: "fireworks",
+				id: modelId,
+				baseUrl: "https://api.fireworks.ai/inference/v1",
+				compat: { sendSessionAffinityHeaders: true },
+			});
 			const { headers } = await captureRequest({ sessionId: "fireworks-session" }, model);
 
 			expect(headers["x-session-affinity"]).toBe("fireworks-session");
 		},
 	);
 
-	it("sends Baseten session affinity for built-in catalog models", async () => {
-		const model = getModel("baseten", "zai-org/GLM-5.2");
+	it("sends Baseten session affinity", async () => {
+		const model = customCompletionsModel({
+			provider: "baseten",
+			id: "zai-org/GLM-5.2",
+			baseUrl: "https://api.baseten.co/v1",
+			compat: { sendSessionAffinityHeaders: true },
+		});
 		const { headers } = await captureRequest({ sessionId: "baseten-catalog-session" }, model);
 
 		expect(headers["x-session-affinity"]).toBe("baseten-catalog-session");
@@ -303,7 +318,11 @@ describe("openai-completions prompt caching", () => {
 	});
 
 	it("sends OpenRouter session-affinity header by default for built-in OpenRouter models", async () => {
-		const model = getModel("openrouter", "auto");
+		const model = customCompletionsModel({
+			provider: "openrouter",
+			id: "auto",
+			baseUrl: "https://openrouter.ai/api/v1",
+		});
 		const { payload, headers } = await captureRequest({ sessionId: "session-openrouter" }, model);
 
 		expect(payload?.session_id).toBeUndefined();

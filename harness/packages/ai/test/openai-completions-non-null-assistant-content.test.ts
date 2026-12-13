@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { convertMessages } from "../src/api/openai-completions.ts";
-import { getModel, normalizeContext, stream } from "../src/compat.ts";
+import { normalizeContext, stream } from "../src/compat.ts";
 import type { AssistantMessage, Model, OpenAICompletionsCompat, Usage } from "../src/types.ts";
+import { customCompletionsModel } from "./custom-model.ts";
 
 const emptyUsage: Usage = {
 	input: 0,
@@ -32,7 +33,6 @@ const baseCompat: Omit<
 	requiresReasoningContentOnAssistantMessages: false,
 	thinkingFormat: "openai",
 	openRouterRouting: {},
-	vercelGatewayRouting: {},
 	chatTemplateKwargs: {},
 	chatTemplateArgs: {},
 	zaiToolStream: false,
@@ -49,7 +49,11 @@ const baseCompat: Omit<
 };
 
 function buildModel(): Model<"openai-completions"> {
-	const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini");
+	const baseModel = customCompletionsModel({
+		provider: "openai",
+		id: "gpt-4o-mini",
+		baseUrl: "https://api.openai.com/v1",
+	});
 	return { ...baseModel, api: "openai-completions", input: ["text", "image"] };
 }
 
@@ -91,7 +95,12 @@ describe("requiresNonNullAssistantContent", () => {
 		["@cf/openai/gpt-oss-20b", ""],
 		["@cf/zai-org/glm-5.3", null],
 	] as const)("sends %s tool-call-only assistant content as %j", async (id, content) => {
-		const model = getModel("cloudflare-workers-ai", id);
+		const model = customCompletionsModel({
+			provider: "cloudflare-workers-ai",
+			id,
+			baseUrl: "https://api.cloudflare.com/client/v4/accounts/test/ai/v1",
+			compat: { requiresNonNullAssistantContent: content !== null },
+		});
 		let payload: unknown;
 		await stream(model, buildContext(model), {
 			apiKey: "test",

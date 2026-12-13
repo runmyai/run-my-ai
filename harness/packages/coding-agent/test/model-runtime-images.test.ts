@@ -7,10 +7,10 @@ import {
 	type AssistantImages,
 	type ClassifierModel,
 	createProvider,
+	envApiKeyAuth,
 	type ImageModel,
 	type ImagesOptions,
 	InMemoryModelsStore,
-	isModelType,
 	type Model,
 } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
@@ -82,27 +82,106 @@ describe("ModelRuntime image generation", () => {
 			modelsPath = join(dir, "models.json");
 			writeFileSync(modelsPath, JSON.stringify(modelsJson));
 		}
-		return ModelRuntime.create({
+		const runtime = await ModelRuntime.create({
 			credentials: AuthStorage.inMemory(),
 			modelsStore: new InMemoryModelsStore(),
 			modelsPath,
 			allowModelNetwork: false,
 		});
-	}
-
-	it("lists built-in OpenRouter image models separately from chat models", async () => {
-		const runtime = await createRuntime();
-		const images = runtime.getModelsOfType("image", "openrouter");
-		expect(images.length).toBeGreaterThan(0);
-		expect(runtime.getModels("openrouter").every((model) => isModelType(model, "chat"))).toBe(true);
-		expect(runtime.getModelOfType("image", "openrouter", images[0].id)).toBe(images[0]);
-		expect(runtime.getModel("openrouter", "google/gemini-3-pro-image")?.api).toBe("openai-completions");
-		expect(runtime.getModelOfType("image", "openrouter", "google/gemini-3-pro-image")?.type).toBe("image");
-		const classifiers = runtime.getModelsOfType("classifier", "openrouter");
-		expect(runtime.getAllModels("openrouter").length).toBe(
-			runtime.getModels("openrouter").length + images.length + classifiers.length,
+		runtime.registerNativeProvider(
+			createProvider({
+				id: "anthropic",
+				auth: { apiKey: envApiKeyAuth("Anthropic API key", ["ANTHROPIC_API_KEY"]) },
+				api: {
+					"anthropic-messages": {
+						stream: () => {
+							throw new Error("unused in tests");
+						},
+						streamSimple: () => {
+							throw new Error("unused in tests");
+						},
+					},
+				},
+				models: [
+					{
+						id: "claude-sonnet-4-6",
+						name: "Claude Sonnet 4.6",
+						api: "anthropic-messages",
+						provider: "anthropic",
+						baseUrl: "https://api.anthropic.com",
+						reasoning: true,
+						input: ["text", "image"],
+						cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+						contextWindow: 200000,
+						maxTokens: 64000,
+					} as Model<"anthropic-messages">,
+				],
+			}),
 		);
-	});
+		runtime.registerNativeProvider(
+			createProvider({
+				id: "openrouter",
+				auth: { apiKey: envApiKeyAuth("OpenRouter API key", ["OPENROUTER_API_KEY"]) },
+				models: [
+					{
+						id: "openrouter/auto",
+						name: "Auto",
+						api: "openai-completions",
+						provider: "openrouter",
+						baseUrl: "https://openrouter.ai/api/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 8192,
+					} as Model<"openai-completions">,
+					{
+						id: "google/gemini-3-pro-image",
+						name: "Gemini 3 Pro Image",
+						api: "openai-completions",
+						provider: "openrouter",
+						baseUrl: "https://openrouter.ai/api/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 8192,
+					} as Model<"openai-completions">,
+					{
+						type: "image",
+						id: "google/gemini-3-pro-image",
+						name: "Gemini 3 Pro Image",
+						api: "openai-completions",
+						provider: "openrouter",
+						baseUrl: "https://openrouter.ai/api/v1",
+						input: ["text"],
+						output: ["image"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					},
+				],
+				images: {
+					"openai-completions": {
+						generateImages: async (model) => okImageResult(model),
+					},
+				},
+			}),
+		);
+		runtime.registerNativeProvider(
+			createProvider({
+				id: "typesafe",
+				auth: { apiKey: envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"]) },
+				models: [classifierModel("typesafe", "jev-latest")],
+				classifiers: {
+					"test-classifier": {
+						classify: async () => {
+							throw new Error("unused in tests");
+						},
+					},
+				},
+			}),
+		);
+		return runtime;
+	}
 
 	it("extension model lists replace undeclared models of every operation", async () => {
 		const runtime = await createRuntime();

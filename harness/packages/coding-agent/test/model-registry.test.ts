@@ -1,14 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { normalizeContext } from "@earendil-works/pi-ai";
-import type { AnthropicMessagesCompat, Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai/compat";
-import { getApiProvider, getModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
+import { createProvider, envApiKeyAuth, normalizeContext, type Provider } from "@earendil-works/pi-ai";
+import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai/compat";
+import { getApiProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ModelsJsonProvider } from "../src/core/model-config.ts";
 import { clearApiKeyCache, type ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.ts";
-import { createModelRegistry } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
@@ -60,6 +60,170 @@ describe("ModelRegistry", () => {
 		return registry.getAll().filter((m) => m.provider === provider);
 	}
 
+	function fixtureNativeProvider(
+		id: string,
+		name: string,
+		envKey: string,
+		models: Provider["getModels"] extends () => readonly (infer T)[] ? T[] : never,
+	): Provider {
+		const apis = [...new Set(models.map((m) => m.api))];
+		return createProvider({
+			id,
+			name,
+			auth: { apiKey: envApiKeyAuth(`${name} API key`, [envKey]) },
+			models: models as never,
+			api: Object.fromEntries(
+				apis.map((api) => [
+					api,
+					{
+						stream: () => {
+							throw new Error("unused in tests");
+						},
+						streamSimple: () => {
+							throw new Error("unused in tests");
+						},
+					},
+				]),
+			) as never,
+		});
+	}
+
+	async function createRegistryWithFixtures(): Promise<ModelRegistry> {
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		const runtime = getModelRuntime(registry);
+		const registerFixture = (provider: Provider) => {
+			runtime.registerNativeProvider(provider);
+			// Also register as a built-in so extension-style overrides compose over it instead of replacing it.
+			(runtime as unknown as { builtins: Map<string, Provider> }).builtins.set(provider.id, provider);
+		};
+		registerFixture(
+			fixtureNativeProvider("anthropic", "Anthropic", "ANTHROPIC_API_KEY", [
+				{
+					id: "claude-sonnet-4-6",
+					name: "Claude Sonnet 4.6",
+					api: "anthropic-messages",
+					provider: "anthropic",
+					baseUrl: "https://api.anthropic.com",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+					contextWindow: 200000,
+					maxTokens: 64000,
+					promptCache: { short: 300, long: 3600 },
+				},
+				{
+					id: "claude-opus-4-8",
+					name: "Claude Opus 4.8",
+					api: "anthropic-messages",
+					provider: "anthropic",
+					baseUrl: "https://api.anthropic.com",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+					contextWindow: 200000,
+					maxTokens: 64000,
+				},
+				{
+					id: "claude-fable-5",
+					name: "Claude Fable 5",
+					api: "anthropic-messages",
+					provider: "anthropic",
+					baseUrl: "https://api.anthropic.com",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
+					contextWindow: 200000,
+					maxTokens: 64000,
+				},
+			] as never),
+		);
+		registerFixture(
+			fixtureNativeProvider("google", "Google", "GEMINI_API_KEY", [
+				{
+					id: "gemini-2.5-flash",
+					name: "Gemini 2.5 Flash",
+					api: "google-generative-ai",
+					provider: "google",
+					baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+					reasoning: false,
+					input: ["text", "image"],
+					cost: { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 },
+					contextWindow: 1048576,
+					maxTokens: 8192,
+				},
+			] as never),
+		);
+		registerFixture(
+			fixtureNativeProvider("openrouter", "OpenRouter", "OPENROUTER_API_KEY", [
+				{
+					id: "openrouter/auto",
+					name: "Auto",
+					api: "openai-completions",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 8192,
+				},
+				{
+					id: "anthropic/claude-sonnet-4.5",
+					name: "Claude Sonnet 4.5",
+					api: "anthropic-messages",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+					contextWindow: 200000,
+					maxTokens: 64000,
+				},
+				{
+					id: "anthropic/claude-opus-4.1",
+					name: "Claude Opus 4.1",
+					api: "anthropic-messages",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+					contextWindow: 200000,
+					maxTokens: 32000,
+				},
+			] as never),
+		);
+		registerFixture(
+			fixtureNativeProvider("openai", "OpenAI", "OPENAI_API_KEY", [
+				{
+					id: "gpt-4o",
+					name: "GPT-4o",
+					api: "openai-completions",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
+					reasoning: false,
+					input: ["text", "image"],
+					cost: { input: 2.5, output: 10, cacheRead: 1.25, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 16384,
+				},
+				{
+					id: "gpt-4o-mini",
+					name: "GPT-4o Mini",
+					api: "openai-completions",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
+					reasoning: false,
+					input: ["text", "image"],
+					cost: { input: 0.15, output: 0.6, cacheRead: 0.075, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 16384,
+				},
+			] as never),
+		);
+		return registry;
+	}
+
 	function toShPath(value: string): string {
 		return value.replace(/\\/g, "/").replace(/"/g, '\\"');
 	}
@@ -97,7 +261,7 @@ describe("ModelRegistry", () => {
 				anthropic: overrideConfig("https://my-proxy.example.com/v1"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
 			// Should have multiple built-in models, not just one
@@ -110,7 +274,7 @@ describe("ModelRegistry", () => {
 				anthropic: overrideConfig("https://my-proxy.example.com/v1"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
 			// All models should have the new baseUrl
@@ -126,7 +290,7 @@ describe("ModelRegistry", () => {
 				}),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
 			for (const model of anthropicModels) {
@@ -147,7 +311,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(registry.getError()).toBeUndefined();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
@@ -161,7 +325,7 @@ describe("ModelRegistry", () => {
 		});
 
 		test("unconfigured compatibility auth includes static model headers", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const base = registry.getAll()[0];
 			const model = {
 				...base,
@@ -179,7 +343,7 @@ describe("ModelRegistry", () => {
 				anthropic: overrideConfig("https://my-proxy.example.com/v1"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const googleModels = getModelsForProvider(registry, "google");
 
 			// Google models should still have their original baseUrl
@@ -199,7 +363,7 @@ describe("ModelRegistry", () => {
 				),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			// Anthropic: multiple built-in models with new baseUrl
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
@@ -216,7 +380,7 @@ describe("ModelRegistry", () => {
 			writeRawModelsJson({
 				anthropic: overrideConfig("https://first-proxy.example.com/v1"),
 			});
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			expect(getModelsForProvider(registry, "anthropic")[0].baseUrl).toBe("https://first-proxy.example.com/v1");
 
@@ -247,7 +411,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(registry.getError()).toBeUndefined();
 
 			const model = registry.find("openrouter", "fake-provider/fake-model");
@@ -271,7 +435,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(registry.getError()).toContain("baseUrl");
 		});
 
@@ -281,7 +445,7 @@ describe("ModelRegistry", () => {
 				"broken-two": { api: "openai-completions", models: [{ id: "two" }] },
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const error = registry.getError();
 
 			expect(error).toContain('Provider "broken-one"');
@@ -293,7 +457,7 @@ describe("ModelRegistry", () => {
 				anthropic: providerConfig("https://my-proxy.example.com/v1", [{ id: "claude-custom" }]),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
 			expect(anthropicModels.length).toBeGreaterThan(1);
@@ -310,7 +474,7 @@ describe("ModelRegistry", () => {
 				),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnetModels = models.filter((m) => m.id === "anthropic/claude-sonnet-4.5");
 
@@ -323,7 +487,7 @@ describe("ModelRegistry", () => {
 				anthropic: providerConfig("https://my-proxy.example.com/v1", [{ id: "claude-custom" }]),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			expect(getModelsForProvider(registry, "google").length).toBeGreaterThan(0);
 			expect(getModelsForProvider(registry, "openai").length).toBeGreaterThan(0);
@@ -334,7 +498,7 @@ describe("ModelRegistry", () => {
 				anthropic: providerConfig("https://merged-proxy.example.com/v1", [{ id: "claude-custom" }]),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const anthropicModels = getModelsForProvider(registry, "anthropic");
 
 			for (const model of anthropicModels) {
@@ -365,7 +529,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const compat = registry.find("demo", "demo-model")?.compat as OpenAICompletionsCompat | undefined;
 
 			expect(compat?.supportsUsageInStreaming).toBe(false);
@@ -399,7 +563,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const compat = registry.find("demo", "demo-model")?.compat as OpenAICompletionsCompat | undefined;
 
 			expect(compat?.supportsUsageInStreaming).toBe(true);
@@ -416,7 +580,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			expect(models.length).toBeGreaterThan(0);
@@ -454,7 +618,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const model = registry.find("demo", "demo-model");
 			const compat = model?.compat as OpenAICompletionsCompat | undefined;
 
@@ -504,7 +668,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const kwargsCompat = registry.find("demo", "kwargs-model")?.compat as OpenAICompletionsCompat | undefined;
 			const argsCompat = registry.find("demo", "args-model")?.compat as OpenAICompletionsCompat | undefined;
 
@@ -542,8 +706,14 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
-			const compat = registry.find("demo", "demo-model")?.compat as AnthropicMessagesCompat | undefined;
+			const registry = await createRegistryWithFixtures();
+			const compat = registry.find("demo", "demo-model")?.compat as
+				| {
+						allowedFallbackModels?: unknown;
+						supportsEagerToolInputStreaming?: boolean;
+						supportsLongCacheRetention?: boolean;
+				  }
+				| undefined;
 
 			expect(registry.getError()).toBeUndefined();
 			expect(compat?.supportsEagerToolInputStreaming).toBe(false);
@@ -558,7 +728,7 @@ describe("ModelRegistry", () => {
 			};
 			writeRawModelsJson({ demo: provider });
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.find("demo", "inherited")?.compat).toMatchObject({
 				promptCacheKeyMode: "enabled",
@@ -592,8 +762,14 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
-			const compat = registry.find("demo", "demo-model")?.compat as AnthropicMessagesCompat | undefined;
+			const registry = await createRegistryWithFixtures();
+			const compat = registry.find("demo", "demo-model")?.compat as
+				| {
+						allowedFallbackModels?: unknown;
+						supportsEagerToolInputStreaming?: boolean;
+						supportsLongCacheRetention?: boolean;
+				  }
+				| undefined;
 
 			expect(registry.getError()).toBeUndefined();
 			expect(compat?.supportsLongCacheRetention).toBe(false);
@@ -628,7 +804,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const m25 = registry.find("opencode-go", "minimax-m2.5");
 			const glm5 = registry.find("opencode-go", "glm-5");
 
@@ -661,7 +837,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			expect(models.some((m) => m.id === "custom/openrouter-model")).toBe(true);
@@ -674,7 +850,7 @@ describe("ModelRegistry", () => {
 			writeModelsJson({
 				anthropic: providerConfig("https://first-proxy.example.com/v1", [{ id: "claude-custom" }]),
 			});
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(getModelsForProvider(registry, "anthropic").some((m) => m.id === "claude-custom")).toBe(true);
 
 			// Update and refresh
@@ -693,7 +869,7 @@ describe("ModelRegistry", () => {
 			writeModelsJson({
 				anthropic: providerConfig("https://proxy.example.com/v1", [{ id: "claude-custom" }]),
 			});
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(getModelsForProvider(registry, "anthropic").some((m) => m.id === "claude-custom")).toBe(true);
 
 			// Remove custom models and refresh
@@ -718,7 +894,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
@@ -752,8 +928,10 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
-			const compat = registry.find("anthropic", "claude-fable-5")?.compat as AnthropicMessagesCompat | undefined;
+			const registry = await createRegistryWithFixtures();
+			const compat = registry.find("anthropic", "claude-fable-5")?.compat as
+				| { allowedFallbackModels?: unknown }
+				| undefined;
 
 			expect(registry.getError()).toBeUndefined();
 			expect(compat?.allowedFallbackModels).toEqual(allowedFallbackModels);
@@ -768,8 +946,10 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
-			const compat = registry.find("anthropic", "claude-fable-5")?.compat as AnthropicMessagesCompat | undefined;
+			const registry = await createRegistryWithFixtures();
+			const compat = registry.find("anthropic", "claude-fable-5")?.compat as
+				| { allowedFallbackModels?: unknown }
+				| undefined;
 
 			expect(registry.getError()).toBeUndefined();
 			expect(compat?.allowedFallbackModels).toEqual([]);
@@ -805,7 +985,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			const custom = models.find((m) => m.id === "custom/sampling-model");
@@ -843,7 +1023,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const openrouter = getModelsForProvider(registry, "openrouter");
 
 			expect(registry.getError()).toBeUndefined();
@@ -889,7 +1069,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const model = registry.find("test", "vision-model");
 
 			expect(registry.getError()).toBeUndefined();
@@ -915,7 +1095,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
@@ -934,7 +1114,7 @@ describe("ModelRegistry", () => {
 			};
 			writeRawModelsJson({ openrouter: provider });
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnet = models.find((model) => model.id === "anthropic/claude-sonnet-4.5");
 			const opus = models.find((model) => model.id === "anthropic/claude-opus-4.1");
@@ -953,7 +1133,7 @@ describe("ModelRegistry", () => {
 			};
 			writeRawModelsJson({ openai: provider });
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(registry.getError()).toBeUndefined();
 			expect(registry.find("openai", "gpt-4o")?.compat).toMatchObject({ promptCacheKeyMode: "enabled" });
 			expect(registry.find("openai", "gpt-4o-mini")?.compat).toMatchObject({ promptCacheKeyMode: "disabled" });
@@ -972,7 +1152,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
 
@@ -995,7 +1175,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
@@ -1019,7 +1199,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
 
@@ -1044,7 +1224,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 
 			// Should not create a new model
@@ -1064,7 +1244,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
 
@@ -1086,7 +1266,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const models = getModelsForProvider(registry, "openrouter");
 			const sonnet = models.find((m) => m.id === "anthropic/claude-sonnet-4.5");
 			expect(sonnet).toBeDefined();
@@ -1109,7 +1289,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			expect(
 				getModelsForProvider(registry, "openrouter").find((m) => m.id === "anthropic/claude-sonnet-4.5")?.name,
 			).toBe("First Name");
@@ -1142,7 +1322,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const customName = getModelsForProvider(registry, "openrouter").find(
 				(m) => m.id === "anthropic/claude-sonnet-4.5",
 			)?.name;
@@ -1161,11 +1341,11 @@ describe("ModelRegistry", () => {
 
 	describe("dynamic provider lifecycle", () => {
 		test("getProviderDisplayName resolves registered, OAuth, built-in, and fallback names", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			expect(registry.getProviderDisplayName("openai")).toBe("OpenAI");
-			expect(registry.getProviderDisplayName("github-copilot")).toBe("GitHub Copilot");
-			expect(registry.getProviderDisplayName("zai")).toBe("Z.AI");
+			expect(registry.getProviderDisplayName("github-copilot")).toBe("github-copilot");
+			expect(registry.getProviderDisplayName("zai")).toBe("zai");
 			expect(registry.getProviderDisplayName("unknown-provider")).toBe("unknown-provider");
 
 			registry.registerProvider("named-provider", {
@@ -1230,7 +1410,7 @@ describe("ModelRegistry", () => {
 				},
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			registry.registerProvider("extension-provider", {
 				baseUrl: "https://provider.test/v1",
 				apiKey: "test-key",
@@ -1268,44 +1448,6 @@ describe("ModelRegistry", () => {
 			});
 		});
 
-		test("stored API key env propagates to request auth and resolves headers", async () => {
-			await authStorage.modify("cloudflare-ai-gateway", async () => ({
-				type: "api_key",
-				key: "$CLOUDFLARE_API_KEY",
-				env: {
-					CLOUDFLARE_API_KEY: "stored-cf-token",
-					CLOUDFLARE_ACCOUNT_ID: "stored-account",
-					CLOUDFLARE_GATEWAY_ID: "stored-gateway",
-				},
-			}));
-			writeRawModelsJson({
-				"cloudflare-ai-gateway": {
-					headers: { "x-account": "$CLOUDFLARE_ACCOUNT_ID" },
-				},
-			});
-
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
-			const model = registry.getAll().find((m) => m.provider === "cloudflare-ai-gateway");
-			expect(model).toBeDefined();
-
-			const auth = await registry.getApiKeyAndHeaders(model!);
-
-			expect(auth).toEqual({
-				ok: true,
-				apiKey: undefined,
-				headers: {
-					"cf-aig-authorization": "Bearer stored-cf-token",
-					Authorization: null,
-					"x-api-key": null,
-					"x-account": "stored-account",
-				},
-				env: {
-					CLOUDFLARE_ACCOUNT_ID: "stored-account",
-					CLOUDFLARE_GATEWAY_ID: "stored-gateway",
-				},
-			});
-		});
-
 		test("registerProvider treats uppercase apiKey and headers as literals", async () => {
 			const envKeys = ["CUSTOM_NAME", "BEARER", "MODEL_TOKEN"];
 			const savedEnv: Record<string, string | undefined> = {};
@@ -1316,7 +1458,7 @@ describe("ModelRegistry", () => {
 			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
 			try {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider("literal-provider", {
 					...providerConfig("https://provider.test/v1", [{ id: "demo-model" }], "openai-completions"),
@@ -1360,7 +1502,7 @@ describe("ModelRegistry", () => {
 		});
 
 		test("failed registerProvider does not persist invalid streamSimple config", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			expect(() =>
 				registry.registerProvider("broken-provider", {
@@ -1374,7 +1516,7 @@ describe("ModelRegistry", () => {
 		});
 
 		test("failed registerProvider does not remove existing provider models", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			registry.registerProvider("demo-provider", {
 				baseUrl: "https://provider.test/v1",
@@ -1419,7 +1561,7 @@ describe("ModelRegistry", () => {
 		});
 
 		test("unregisterProvider removes the runtime OAuth overlay without mutating global state", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			registry.registerProvider("anthropic", {
 				oauth: {
@@ -1442,7 +1584,7 @@ describe("ModelRegistry", () => {
 		});
 
 		test("streamSimple overlays do not mutate the global compat API registry", async () => {
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 
 			registry.registerProvider("stream-override-provider", {
 				api: "openai-completions",
@@ -1473,7 +1615,7 @@ describe("ModelRegistry", () => {
 
 		describe("dynamic provider override persistence", () => {
 			test("baseUrl-only override keeps built-in provider models after refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider("anthropic", { baseUrl: "https://proxy.test/anthropic" });
 				await registry.refresh();
@@ -1484,7 +1626,7 @@ describe("ModelRegistry", () => {
 			});
 
 			test("models-only override replaces built-in provider models after refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider("anthropic", {
 					...providerConfig("https://custom.test/anthropic", [{ id: "custom-claude" }], "anthropic-messages"),
@@ -1497,7 +1639,7 @@ describe("ModelRegistry", () => {
 			});
 
 			test("models plus baseUrl override replaces built-in provider models after refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider("anthropic", {
 					...providerConfig("https://custom.test/anthropic", [{ id: "custom-claude" }], "anthropic-messages"),
@@ -1511,7 +1653,7 @@ describe("ModelRegistry", () => {
 			});
 
 			test("models-only custom provider registration survives refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider(
 					"custom-provider",
@@ -1526,7 +1668,7 @@ describe("ModelRegistry", () => {
 			});
 
 			test("baseUrl-only override keeps custom provider models after refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider(
 					"custom-provider",
@@ -1547,7 +1689,7 @@ describe("ModelRegistry", () => {
 			});
 
 			test("headers-only override keeps custom provider models after refresh", async () => {
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				registry.registerProvider(
 					"custom-provider",
@@ -1593,7 +1735,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!echo test-api-key-from-command"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("test-api-key-from-command");
@@ -1604,7 +1746,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!echo '  spaced-key  '"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("spaced-key");
@@ -1615,7 +1757,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!printf 'line1\\nline2'"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("line1\nline2");
@@ -1626,7 +1768,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!exit 1"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBeUndefined();
@@ -1637,7 +1779,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!nonexistent-command-12345"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBeUndefined();
@@ -1648,7 +1790,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!printf ''"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBeUndefined();
@@ -1663,7 +1805,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey("$TEST_API_KEY_12345"),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 				expect(apiKey).toBe("env-api-key-value");
@@ -1686,7 +1828,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(bracedKey),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 				expect(apiKey).toBe("braced-env-api-key-value");
@@ -1713,7 +1855,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(interpolatedKey),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 				expect(apiKey).toBe("left_right");
@@ -1736,7 +1878,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("$$TEST_API_KEY_12345"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("$TEST_API_KEY_12345");
@@ -1751,7 +1893,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey("$!literal-$TEST_API_KEY_12345"),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 				expect(apiKey).toBe("!literal-env-api-key-value");
@@ -1773,7 +1915,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey("TEST_API_KEY_12345"),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 				expect(apiKey).toBe("TEST_API_KEY_12345");
@@ -1794,7 +1936,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("literal_api_key_value"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("literal_api_key_value");
@@ -1805,7 +1947,7 @@ describe("ModelRegistry", () => {
 				"custom-provider": providerWithApiKey("!echo 'hello world' | tr ' ' '-'"),
 			});
 
-			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const registry = await createRegistryWithFixtures();
 			const apiKey = await registry.getApiKeyForProvider("custom-provider");
 
 			expect(apiKey).toBe("hello-world");
@@ -1822,7 +1964,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(command),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				await registry.getApiKeyForProvider("custom-provider");
 				await registry.getApiKeyForProvider("custom-provider");
 				await registry.getApiKeyForProvider("custom-provider");
@@ -1841,10 +1983,10 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(command),
 				});
 
-				const registry1 = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry1 = await createRegistryWithFixtures();
 				await registry1.getApiKeyForProvider("custom-provider");
 
-				const registry2 = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry2 = await createRegistryWithFixtures();
 				await registry2.getApiKeyForProvider("custom-provider");
 
 				const count = parseInt(readFileSync(counterFile, "utf-8").trim(), 10);
@@ -1857,7 +1999,7 @@ describe("ModelRegistry", () => {
 					"provider-b": providerWithApiKey("!echo key-b"),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				const keyA = await registry.getApiKeyForProvider("provider-a");
 				const keyB = await registry.getApiKeyForProvider("provider-b");
@@ -1876,7 +2018,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(command),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const key1 = await registry.getApiKeyForProvider("custom-provider");
 				const key2 = await registry.getApiKeyForProvider("custom-provider");
 
@@ -1898,7 +2040,7 @@ describe("ModelRegistry", () => {
 						"custom-provider": providerWithApiKey(`$${envVarName}`),
 					});
 
-					const registry = await createModelRegistry(authStorage, modelsJsonPath);
+					const registry = await createRegistryWithFixtures();
 
 					expect(registry.getProviderAuthStatus("custom-provider")).toEqual({
 						configured: true,
@@ -1928,7 +2070,7 @@ describe("ModelRegistry", () => {
 						"custom-provider": providerWithApiKey(interpolatedKey),
 					});
 
-					const registry = await createModelRegistry(authStorage, modelsJsonPath);
+					const registry = await createRegistryWithFixtures();
 
 					expect(registry.getProviderAuthStatus("custom-provider")).toEqual({
 						configured: true,
@@ -1954,7 +2096,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey("literal_api_key_value"),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				expect(registry.getProviderAuthStatus("custom-provider")).toEqual({
 					configured: true,
@@ -1972,7 +2114,7 @@ describe("ModelRegistry", () => {
 						"custom-provider": providerWithApiKey(`$${envVarName}`),
 					});
 
-					const registry = await createModelRegistry(authStorage, modelsJsonPath);
+					const registry = await createRegistryWithFixtures();
 
 					expect(registry.getProviderAuthStatus("custom-provider")).toEqual({ configured: false });
 					expect(registry.getAvailable().some((model) => model.provider === "custom-provider")).toBe(false);
@@ -1994,7 +2136,7 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(command),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 
 				expect(registry.getProviderAuthStatus("custom-provider")).toEqual({
 					configured: true,
@@ -2014,7 +2156,7 @@ describe("ModelRegistry", () => {
 						"custom-provider": providerWithApiKey(`$${envVarName}`),
 					});
 
-					const registry = await createModelRegistry(authStorage, modelsJsonPath);
+					const registry = await createRegistryWithFixtures();
 
 					const key1 = await registry.getApiKeyForProvider("custom-provider");
 					expect(key1).toBe("first-value");
@@ -2042,34 +2184,12 @@ describe("ModelRegistry", () => {
 					"custom-provider": providerWithApiKey(command),
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const available = registry.getAvailable();
 
 				expect(available.some((m) => m.provider === "custom-provider")).toBe(true);
 				const count = parseInt(readFileSync(counterFile, "utf-8").trim(), 10);
 				expect(count).toBe(0);
-			});
-
-			test("getAvailable filters GitHub Copilot OAuth models to account picker availability", async () => {
-				const copilotModel = getModels("github-copilot")[0];
-				if (!copilotModel) throw new Error("Expected at least one GitHub Copilot model");
-
-				await authStorage.modify("github-copilot", async () => ({
-					type: "oauth",
-					refresh: "github-access-token",
-					access: "tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;",
-					expires: Date.now() + 60_000,
-					availableModelIds: [copilotModel.id],
-				}));
-
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
-
-				expect(
-					registry
-						.getAvailable()
-						.filter((m) => m.provider === "github-copilot")
-						.map((m) => m.id),
-				).toEqual([copilotModel.id]);
 			});
 
 			test("getApiKeyAndHeaders resolves authHeader on every request", async () => {
@@ -2084,7 +2204,7 @@ describe("ModelRegistry", () => {
 					},
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const model = registry.find("custom-provider", "test-model");
 				expect(model).toBeDefined();
 
@@ -2118,7 +2238,7 @@ describe("ModelRegistry", () => {
 					},
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const auth = await registry.getApiKeyAndHeaders(registry.find("custom-provider", "test-model")!);
 
 				expect(auth).toEqual({
@@ -2138,7 +2258,7 @@ describe("ModelRegistry", () => {
 				});
 				await authStorage.modify("custom-provider", async () => ({ type: "api_key", key: "stored-key" }));
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const auth = await registry.getApiKeyAndHeaders(registry.find("custom-provider", "test-model")!);
 
 				expect(auth).toMatchObject({ ok: true, apiKey: "stored-key" });
@@ -2155,7 +2275,7 @@ describe("ModelRegistry", () => {
 					},
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const auth = await registry.getApiKeyAndHeaders(registry.find("custom-provider", "test-model")!);
 
 				expect(auth).toEqual({ ok: false, error: 'No API key found for "custom-provider"' });
@@ -2169,7 +2289,7 @@ describe("ModelRegistry", () => {
 					},
 				});
 
-				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				const registry = await createRegistryWithFixtures();
 				const model = registry.find("custom-provider", "test-model");
 				expect(model).toBeDefined();
 

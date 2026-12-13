@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { clampMaxTokensToContext } from "../src/api/simple-options.ts";
-import { getModel } from "../src/compat.ts";
 import type { AssistantMessage, Model } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
+import { customCompletionsModel } from "./custom-model.ts";
 
 const WINDOW = 1_048_576;
 
 function modelWith(maxTokens: number, contextWindow = WINDOW): Model<"openai-completions"> {
-	const { compat: _compat, ...base } = getModel("openai", "gpt-4o-mini")!;
+	const base = customCompletionsModel({ provider: "openai", id: "gpt-4o-mini", baseUrl: "https://api.openai.com/v1" });
 	return { ...base, api: "openai-completions", contextWindow, maxTokens };
 }
 

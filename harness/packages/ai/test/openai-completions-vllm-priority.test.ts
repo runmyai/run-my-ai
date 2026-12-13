@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import { getModel, normalizeContext } from "../src/compat.ts";
+import { normalizeContext } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
+import { customCompletionsModel } from "./custom-model.ts";
 
 interface CapturedCompletionsPayload {
 	priority?: number;
@@ -51,7 +52,11 @@ vi.mock("openai", () => {
 });
 
 function createModel(overrides: Partial<Model<"openai-completions">> = {}): Model<"openai-completions"> {
-	const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini");
+	const baseModel = customCompletionsModel({
+		provider: "openai",
+		id: "gpt-4o-mini",
+		baseUrl: "https://api.openai.com/v1",
+	});
 	return {
 		...(baseModel as Omit<Model<"openai-completions">, "api">),
 		api: "openai-completions",

@@ -1,15 +1,17 @@
 /**
  * An Agent with the tools of an MCP server plus a codemode tool that calls them from JavaScript.
  *
- *   ANTHROPIC_API_KEY=... node packages/agent/examples/mcp-codemode/main.ts \
+ *   OPENAI_BASE_URL=http://127.0.0.1:11434/v1 OPENAI_MODEL=<model-id> \
+ *     node packages/agent/examples/mcp-codemode/main.ts \
  *     npx -y @modelcontextprotocol/server-filesystem .
  *
+ * The model is served by a local OpenAI-style server at OPENAI_BASE_URL.
  * The arguments are the command that starts a stdio MCP server.
  */
 
 import { Agent } from "@earendil-works/pi-agent-core";
-import { createModels } from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
 import { createCodemodeTool, createMcpTools, createNestedToolRunner } from "./tools.ts";
 
@@ -19,10 +21,45 @@ if (!command) {
 	process.exit(1);
 }
 
+const baseUrl = process.env.OPENAI_BASE_URL;
+const modelId = process.env.OPENAI_MODEL;
+if (!baseUrl || !modelId) {
+	console.error("Set OPENAI_BASE_URL and OPENAI_MODEL for a local OpenAI-style server.");
+	process.exit(1);
+}
+
+const model: Model<"openai-completions"> = {
+	id: modelId,
+	name: modelId,
+	api: "openai-completions",
+	provider: "local-openai",
+	baseUrl,
+	reasoning: false,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 8192,
+};
+
 const models = createModels();
-models.setProvider(anthropicProvider());
-const model = models.getModel("anthropic", "claude-sonnet-4-6");
-if (!model) throw new Error("Model not found");
+models.setProvider(
+	createProvider({
+		id: "local-openai",
+		name: "Local OpenAI-style server",
+		baseUrl,
+		auth: {
+			apiKey: {
+				name: "Local server API key",
+				resolve: async ({ ctx }) => ({
+					auth: { apiKey: (await ctx.env("OPENAI_API_KEY")) ?? "local" },
+					source: "OPENAI_API_KEY",
+				}),
+			},
+		},
+		models: [model],
+		api: { "openai-completions": openAICompletionsApi() },
+	}),
+);
 
 const client = new McpClient({ name: "pi-agent-example", version: "1.0.0" });
 await client.connect(new StdioTransport({ command, args }));

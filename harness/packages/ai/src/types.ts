@@ -1,23 +1,6 @@
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { AnthropicOptions } from "./api/anthropic-messages.ts";
-import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
-import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
-import type { GoogleOptions } from "./api/google-generative-ai.ts";
-import type { GoogleVertexOptions } from "./api/google-vertex.ts";
-import type { MistralOptions } from "./api/mistral-conversations.ts";
-import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
-import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
-import type { PiMessagesOptions } from "./api/pi-messages.ts";
-import type {
-	AnthropicMessagesCompat,
-	BedrockCompat,
-	GoogleCompat,
-	MistralConversationsCompat,
-	OpenAICompletionsCompat,
-	OpenAIResponsesCompat,
-	SystemOneCompat,
-} from "./providers/compat-schema.ts";
+import type { OpenAICompletionsCompat, SystemOneCompat } from "./providers/compat-schema.ts";
 import type {
 	CacheRetention,
 	ModelCost,
@@ -33,19 +16,12 @@ import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import type { ClientIdentity } from "./utils/identity.ts";
 
 export type {
-	AnthropicAllowedFallbackModel,
-	AnthropicMessagesCompat,
-	BedrockCompat,
 	ChatTemplateKwargValue,
-	GoogleCompat,
-	MistralConversationsCompat,
 	OpenAICompletionsCompat,
-	OpenAIResponsesCompat,
 	OpenRouterRouting,
 	SessionAffinityFormat,
 	SystemOneCompat,
 	ThinkingTokenBudgetField,
-	VercelGatewayRouting,
 } from "./providers/compat-schema.ts";
 export type {
 	CacheRetention,
@@ -63,30 +39,15 @@ export type {
 } from "./providers/model-schema.ts";
 export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
-export type KnownApi =
-	| "openai-completions"
-	| "mistral-conversations"
-	| "openai-responses"
-	| "azure-openai-responses"
-	| "openai-codex-responses"
-	| "anthropic-messages"
-	| "bedrock-converse-stream"
-	| "google-generative-ai"
-	| "google-vertex"
-	| "pi-messages";
+export type KnownApi = "openai-completions";
 
 export type Api = KnownApi | (string & {});
 
-export type KnownImageApi = "openrouter-chat-images" | "openrouter-images" | "pi-image";
+export type KnownImageApi = never;
 
 export type ImageApi = KnownImageApi | (string & {});
 
-export type KnownClassifierApi =
-	| "typesafe-system-one"
-	| "cloudflare-workers-ai-system-one"
-	| "llama-cpp-classify"
-	| "openai-decisions"
-	| "pi-decision";
+export type KnownClassifierApi = "typesafe-system-one" | "llama-cpp-classify";
 
 export type ClassifierApi = KnownClassifierApi | (string & {});
 
@@ -302,16 +263,7 @@ export type DeferredCancelOptions = ProviderRequestOptions<Model<Api>>;
  * this is tree-shake safe.
  */
 export interface ApiOptionsMap {
-	"anthropic-messages": AnthropicOptions;
 	"openai-completions": OpenAICompletionsOptions;
-	"openai-responses": OpenAIResponsesOptions;
-	"openai-codex-responses": OpenAICodexResponsesOptions;
-	"azure-openai-responses": AzureOpenAIResponsesOptions;
-	"google-generative-ai": GoogleOptions;
-	"google-vertex": GoogleVertexOptions;
-	"mistral-conversations": MistralOptions;
-	"bedrock-converse-stream": BedrockOptions;
-	"pi-messages": PiMessagesOptions;
 }
 
 /**
@@ -908,19 +860,7 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	/** Sampling parameter overrides selected by the effective pi thinking level. */
 	samplingParamsByThinkingLevel?: SamplingParamsByThinkingLevel;
 	/** Compatibility overrides for OpenAI-compatible APIs. If not set, auto-detected from baseUrl. */
-	compat?: TApi extends "openai-completions"
-		? OpenAICompletionsCompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? OpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? AnthropicMessagesCompat
-				: TApi extends "bedrock-converse-stream"
-					? BedrockCompat
-					: TApi extends "mistral-conversations"
-						? MistralConversationsCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
-							? GoogleCompat
-							: never;
+	compat?: TApi extends "openai-completions" ? OpenAICompletionsCompat : never;
 }
 
 /** Image-generation model: usable with `generateImages()` only. */
@@ -935,7 +875,7 @@ export interface ClassifierModel<TApi extends ClassifierApi> extends BaseModel<T
 	type: "classifier";
 	contextWindow: number;
 	/** Compatibility overrides for System One APIs. If not set, auto-detected from provider, baseUrl, and id. */
-	compat?: TApi extends "typesafe-system-one" | "cloudflare-workers-ai-system-one" ? SystemOneCompat : never;
+	compat?: TApi extends "typesafe-system-one" ? SystemOneCompat : never;
 }
 
 /** Model shape for each model type. */

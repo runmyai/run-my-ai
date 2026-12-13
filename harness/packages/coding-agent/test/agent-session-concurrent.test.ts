@@ -10,7 +10,6 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
-	getModel,
 	type ImageContent,
 	type TextContent,
 } from "@earendil-works/pi-ai/compat";
@@ -25,7 +24,7 @@ import {
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
 } from "../src/core/system-prompt.ts";
-import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
+import { createTestExtensionsResult, createTestResourceLoader, fixtureModel } from "./utilities.ts";
 
 function createAssistantMessage(text: string): AssistantMessage {
 	return {
@@ -68,7 +67,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	async function createSession() {
-		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		let abortSignal: AbortSignal | undefined;
 
 		// Use a stream function that responds to abort
@@ -103,6 +102,13 @@ describe("AgentSession concurrent prompt guard", () => {
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 		// Set a runtime API key so validation passes
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
 
 		session = new AgentSession({
 			agent,
@@ -179,7 +185,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should queue extension-origin steering messages while streaming", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		let abortSignal: AbortSignal | undefined;
 		let sawSteeringMessage = false;
 		let lastInputSource: string | undefined;
@@ -247,6 +253,13 @@ describe("AgentSession concurrent prompt guard", () => {
 			},
 		]);
 
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
+
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -290,7 +303,7 @@ describe("AgentSession concurrent prompt guard", () => {
 
 	it("should allow prompt() after previous completes", async () => {
 		// Create session with a stream that completes immediately
-		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
@@ -314,6 +327,13 @@ describe("AgentSession concurrent prompt guard", () => {
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
 
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
+
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -334,7 +354,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should wait for queued agent events before emitting tool_call", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		const tool = {
 			name: "dummy",
 			description: "Dummy tool",
@@ -420,6 +440,13 @@ describe("AgentSession concurrent prompt guard", () => {
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
 
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
+
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -481,7 +508,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should persist message_end events in order with slow extension handlers", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		const tool = {
 			name: "dummy",
 			description: "Dummy tool",
@@ -567,6 +594,13 @@ describe("AgentSession concurrent prompt guard", () => {
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
 
 		session = new AgentSession({
 			agent,

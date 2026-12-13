@@ -1,17 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModelsError } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
-import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { DefaultPackageManager, type ResolvedPaths } from "../src/core/package-manager.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import { main } from "../src/main.ts";
 import { ConfigSelectorComponent } from "../src/modes/interactive/components/config-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
-import { handlePackageCommand } from "../src/package-manager-cli.ts";
 import { allowNetwork } from "./test-network-env.ts";
 
 describe("package commands", () => {
@@ -25,10 +22,6 @@ describe("package commands", () => {
 	let originalPath: string | undefined;
 	let originalExitCode: typeof process.exitCode;
 	let originalExecPath: string;
-
-	async function runPackageCommandDirectly(args: string[]): Promise<void> {
-		expect(await handlePackageCommand(args)).toBe(true);
-	}
 
 	function extensionPaths(
 		packageRoot: string,
@@ -417,88 +410,6 @@ describe("package commands", () => {
 			logSpy.mockRestore();
 			errorSpy.mockRestore();
 		}
-	});
-
-	it("refreshes only model catalogs with update --models", async () => {
-		const refresh = vi.fn(async () => ({ aborted: false, errors: new Map<string, Error>() }));
-		const create = vi.spyOn(ModelRuntime, "create").mockResolvedValue({ refresh } as unknown as ModelRuntime);
-		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-		await expect(runPackageCommandDirectly(["update", "--models"])).resolves.toBeUndefined();
-
-		expect(create).toHaveBeenCalledWith({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			allowModelNetwork: false,
-			signal: expect.any(AbortSignal),
-		});
-		expect(refresh).toHaveBeenCalledWith({
-			allowNetwork: true,
-			force: true,
-			signal: expect.any(AbortSignal),
-		});
-		expect(logSpy.mock.calls.map(([message]) => String(message)).join("\n")).toContain("Model catalogs refreshed");
-		expect(errorSpy).not.toHaveBeenCalled();
-		expect(process.exitCode).toBeUndefined();
-	});
-
-	it("warns about a stale provider login during update --models and keeps the refresh successful", async () => {
-		const errors = new Map<string, Error>([
-			[
-				"anthropic",
-				new ModelsError("oauth", "OAuth refresh failed for anthropic", { cause: new Error("invalid_grant") }),
-			],
-		]);
-		const refresh = vi.fn(async () => ({ aborted: false, errors }));
-		vi.spyOn(ModelRuntime, "create").mockResolvedValue({ refresh } as unknown as ModelRuntime);
-		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-		await expect(runPackageCommandDirectly(["update", "--models"])).resolves.toBeUndefined();
-
-		const warnings = warnSpy.mock.calls.map(([message]) => String(message)).join("\n");
-		expect(warnings).toContain(
-			"skipped model catalog for anthropic: OAuth refresh failed for anthropic: invalid_grant",
-		);
-		expect(warnings).toContain("pi auth login anthropic");
-		expect(logSpy.mock.calls.map(([message]) => String(message)).join("\n")).toContain("Model catalogs refreshed");
-		expect(errorSpy).not.toHaveBeenCalled();
-		expect(process.exitCode).toBeUndefined();
-	});
-
-	it("fails update --models when a catalog refresh fails for a reason other than a stale login", async () => {
-		const errors = new Map<string, Error>([
-			["anthropic", new ModelsError("oauth", "OAuth refresh failed for anthropic")],
-			["openrouter", new Error("OpenRouter model list request failed: 500")],
-		]);
-		const refresh = vi.fn(async () => ({ aborted: false, errors }));
-		vi.spyOn(ModelRuntime, "create").mockResolvedValue({ refresh } as unknown as ModelRuntime);
-		vi.spyOn(console, "warn").mockImplementation(() => {});
-		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-		await expect(runPackageCommandDirectly(["update", "--models"])).resolves.toBeUndefined();
-
-		const stderr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
-		expect(stderr).toContain(
-			"Could not refresh model catalogs: openrouter: OpenRouter model list request failed: 500",
-		);
-		expect(stderr).not.toContain("anthropic");
-		expect(process.exitCode).toBe(1);
-	});
-
-	it("rejects update --models combined with another update target", async () => {
-		const create = vi.spyOn(ModelRuntime, "create");
-		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-		await expect(runPackageCommandDirectly(["update", "--models", "--extensions"])).resolves.toBeUndefined();
-
-		expect(create).not.toHaveBeenCalled();
-		expect(errorSpy.mock.calls.map(([message]) => String(message)).join("\n")).toContain(
-			"--models cannot be combined with --extensions or --extension",
-		);
-		expect(process.exitCode).toBe(1);
 	});
 
 	it("cycles project package overrides in config local mode", async () => {

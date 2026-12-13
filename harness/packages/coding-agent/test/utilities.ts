@@ -3,13 +3,12 @@ import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils
  * Shared test utilities for coding-agent tests.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { OAuthCredentials } from "@earendil-works/pi-ai";
-import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
-import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import type { Model, OAuthCredentials } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -62,15 +61,6 @@ function loadAuthStorage(): AuthStorageData {
 	}
 }
 
-function saveAuthStorage(storage: AuthStorageData): void {
-	const configDir = dirname(AUTH_PATH);
-	if (!existsSync(configDir)) {
-		mkdirSync(configDir, { recursive: true, mode: 0o700 });
-	}
-	writeFileSync(AUTH_PATH, JSON.stringify(storage, null, 2), "utf-8");
-	chmodSync(AUTH_PATH, 0o600);
-}
-
 /**
  * Resolve API key for a provider from ~/.pi/agent/auth.json
  *
@@ -89,15 +79,7 @@ export async function resolveApiKey(provider: string): Promise<string | undefine
 	}
 
 	if (entry.type === "oauth") {
-		const oauth = builtinProviders().find((candidate) => candidate.id === provider)?.auth.oauth;
-		if (!oauth) return undefined;
-		let credential = entry;
-		if (Date.now() >= credential.expires) {
-			credential = await oauth.refresh(credential, new AbortController().signal);
-			storage[provider] = credential;
-			saveAuthStorage(storage);
-		}
-		return (await oauth.toAuth(credential)).apiKey;
+		return undefined;
 	}
 
 	return undefined;
@@ -113,6 +95,22 @@ export function hasAuthForProvider(provider: string): boolean {
 
 /** Path to the real pi agent config directory */
 export const PI_AGENT_DIR = join(homedir(), ".pi", "agent");
+
+/** A plain OpenAI-style model used as a fixture instead of a built-in catalog model. */
+export function fixtureModel(provider: string, id: string): Model<"openai-completions"> {
+	return {
+		id,
+		name: id,
+		api: "openai-completions",
+		provider,
+		baseUrl: "https://example.test/v1",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8192,
+	};
+}
 
 /**
  * Get an AuthStorage instance backed by ~/.pi/agent/auth.json
@@ -136,8 +134,8 @@ export function assistantMsg(text: string) {
 	return {
 		role: "assistant" as const,
 		content: [{ type: "text" as const, text }],
-		api: "anthropic-messages" as const,
-		provider: "anthropic",
+		api: "faux" as const,
+		provider: "faux",
 		model: "test",
 		usage: {
 			input: 1,
@@ -254,7 +252,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	const tempDir = join(tmpdir(), `pi-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
 
-	const model = getModel("anthropic", "claude-sonnet-4-6")!;
+	const model = fixtureModel("anthropic", "claude-sonnet-4-6");
 	const agent = new Agent({
 		getApiKey: () => API_KEY,
 		initialState: {

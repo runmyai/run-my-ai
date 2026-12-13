@@ -180,7 +180,7 @@ describe("post-login model discovery", () => {
 
 	it("selects the default model from the refreshed catalog", async () => {
 		const login = await startLogin();
-		await login.discover(["fast", "claude-opus-5-5"]);
+		await login.discover(["claude-opus-5-5", "fast"]);
 		expect(login.setModel).toHaveBeenCalledWith(
 			expect.objectContaining({ provider: "anthropic", id: "claude-opus-5-5" }),
 			{ persist: true },

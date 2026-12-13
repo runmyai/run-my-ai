@@ -1,11 +1,7 @@
 // #12376: SDK-based adapters report HTTP error responses to `onResponse`, like the fetch-based adapters do.
 import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
-import { stream as streamAzure } from "../src/api/azure-openai-responses.ts";
-import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
 import { stream as streamCompletions } from "../src/api/openai-completions.ts";
-import { stream as streamResponses } from "../src/api/openai-responses.ts";
 import type { Api, AssistantMessageEventStream, Model, ProviderResponse, StreamOptions } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
@@ -54,27 +50,6 @@ const adapters: { api: Api; stream: StreamFn; headers: boolean }[] = [
 		api: "openai-completions",
 		stream: (m, o) => streamCompletions(m as Model<"openai-completions">, context, o),
 		headers: true,
-	},
-	{
-		api: "openai-responses",
-		stream: (m, o) => streamResponses(m as Model<"openai-responses">, context, o),
-		headers: true,
-	},
-	{
-		api: "azure-openai-responses",
-		stream: (m, o) => streamAzure(m as Model<"azure-openai-responses">, context, o),
-		headers: true,
-	},
-	{
-		api: "anthropic-messages",
-		stream: (m, o) => streamAnthropic(m as Model<"anthropic-messages">, context, o),
-		headers: true,
-	},
-	// @google/genai's ApiError carries no headers.
-	{
-		api: "google-generative-ai",
-		stream: (m, o) => streamGoogle(m as Model<"google-generative-ai">, context, o),
-		headers: false,
 	},
 ];
 

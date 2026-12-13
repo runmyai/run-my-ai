@@ -1,11 +1,9 @@
 import type { Static } from "@earendil-works/pi-schema";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
-	AnthropicMessagesCompatSchema,
-	BedrockCompatSchema,
 	OpenAICompletionsCompatSchema,
-	OpenAIResponsesCompatSchema,
 	ProviderCompatSchema,
+	SystemOneCompatSchema,
 } from "../src/providers/compat-schema.ts";
 
 type ProviderCompat = Static<typeof ProviderCompatSchema>;
@@ -32,11 +30,7 @@ describe("compatibility schemas", () => {
 		const completionsDefaults = defaults(OpenAICompletionsCompatSchema);
 		expect(completionsDefaults).not.toHaveProperty("thinkingFormat");
 		expect(completionsDefaults).not.toHaveProperty("supportsLongCacheRetention");
-		expect(defaults(OpenAIResponsesCompatSchema)).toMatchObject({ supportsDeveloperRole: true });
-		const anthropicDefaults = defaults(AnthropicMessagesCompatSchema);
-		expect(anthropicDefaults).not.toHaveProperty("sendSessionAffinityHeaders");
-		expect(anthropicDefaults).toMatchObject({ supportsLongCacheRetention: true });
-		expect(defaults(BedrockCompatSchema)).toMatchObject({ supportsStrictMode: false });
+		expect(defaults(SystemOneCompatSchema)).toEqual({});
 	});
 
 	it("does not assign API-specific defaults to the provider superset", () => {

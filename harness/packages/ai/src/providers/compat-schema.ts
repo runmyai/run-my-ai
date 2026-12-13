@@ -10,7 +10,6 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-schema";
-import { ModelCostSchema } from "./model-schema.ts";
 import { openObject, stringLiteral, stringRecord } from "./schema-builders.ts";
 
 function sessionAffinityFormat(options?: Annotations<"openai" | "openai-nosession" | "openrouter">) {
@@ -152,35 +151,6 @@ export const OpenRouterRoutingSchema = openObject(
 	},
 );
 
-export const VercelGatewayRoutingSchema = openObject(
-	{
-		only: opt(
-			arr(str(), {
-				description:
-					'List of provider slugs to exclusively use for this request, for example ["bedrock", "anthropic"].',
-			}),
-		),
-		order: opt(
-			arr(str(), {
-				description: 'List of provider slugs to try in order, for example ["anthropic", "openai"].',
-			}),
-		),
-	},
-	{
-		description:
-			"Vercel AI Gateway routing preferences. Controls which upstream providers the gateway routes requests to. See https://vercel.com/docs/ai-gateway/models-and-providers/provider-options.",
-	},
-);
-
-export const AnthropicAllowedFallbackModelSchema = openObject(
-	{
-		provider: str({ minLength: 1 }),
-		model: str({ minLength: 1 }),
-		cost: ModelCostSchema,
-	},
-	{ description: "An Anthropic server-side refusal fallback model with local pricing metadata." },
-);
-
 function optionalCompatBoolean(options?: Annotations<boolean>) {
 	return opt(bool(options));
 }
@@ -295,7 +265,6 @@ const OpenAICompletionsCompatProperties = {
 		}),
 	),
 	openRouterRouting: opt(OpenRouterRoutingSchema),
-	vercelGatewayRouting: opt(VercelGatewayRoutingSchema),
 	zaiToolStream: opt(
 		bool({
 			description: "Whether z.ai supports top-level tool_stream for streaming tool call deltas.",
@@ -373,214 +342,6 @@ export const OpenAICompletionsCompatSchema = openObject(OpenAICompletionsCompatP
 	additionalProperties: true,
 });
 
-const OpenAIResponsesCompatProperties = {
-	supportsDeveloperRole: optionalCompatBoolean({
-		description: "Whether the provider supports the developer role instead of system.",
-		default: true,
-	}),
-	supportsMidConvoSystemMessages: optionalCompatBoolean({
-		description:
-			"Whether the exact model accepts developer or system messages after the conversation has started. When false, later system messages are folded into the leading system message. The generated catalog enables this for verified models.",
-		default: false,
-	}),
-	sessionAffinityFormat: optionalSessionAffinityFormat({
-		description:
-			"Session-affinity header format. openai sends session-id and x-client-request-id; openai-nosession sends x-client-request-id; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected.",
-	}),
-	promptCacheKeyMode: optionalPromptCacheKeyMode({
-		description:
-			"Controls the prompt_cache_key request field. auto and enabled send it whenever caching is active; disabled never sends it, for compatible proxies that reject it. Default: auto.",
-	}),
-	supportsLongCacheRetention: optionalCompatBoolean({
-		description:
-			'Whether the provider supports long prompt cache retention. This uses prompt_cache_options.ttl: "30m" on GPT-5.6+ and prompt_cache_retention: "24h" on earlier models.',
-		default: true,
-	}),
-	supportsStrictMode: optionalCompatBoolean({
-		description:
-			"Whether the provider supports strict JSON-schema function tools. Defaults are API-specific; generated OpenAI models enable it explicitly.",
-	}),
-	supportsOpenAIGrammarTools: optionalCompatBoolean({
-		description:
-			"Whether to emit OpenAI custom tools with Lark or regex grammar formats. When false, grammar-constrained tools fall back to normal function tools. The generated catalog enables this for capable models.",
-		default: false,
-	}),
-	supportsAdditionalTools: opt(
-		bool({
-			description: "Whether the model supports message-anchored additional_tools input items.",
-			default: false,
-		}),
-	),
-	supportsToolSearch: opt(
-		bool({
-			description: "Whether the model supports client-executed tool search for transcript-anchored additions.",
-			default: false,
-		}),
-	),
-	supportsExplicitPromptCacheMode: opt(
-		bool({
-			description: "Whether the model accepts prompt_cache_options. Older OpenAI models reject the parameter.",
-			default: false,
-		}),
-	),
-	supportsMidConvoEffort: opt(
-		bool({
-			description:
-				"Whether thinking level changes are sent as configuration_update input items instead of changing reasoning.effort, so a change keeps the prompt cache. Used by the openai-responses and openai-codex-responses APIs, and ignored with Sign in with ChatGPT on the openai provider.",
-			default: false,
-		}),
-	),
-	supportsMaxOutputTokens: opt(
-		bool({
-			description: "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
-			default: true,
-		}),
-	),
-};
-
-export const OpenAIResponsesCompatSchema = openObject(OpenAIResponsesCompatProperties, {
-	description: "Compatibility settings for OpenAI Responses APIs.",
-	additionalProperties: true,
-});
-
-const AnthropicMessagesCompatProperties = {
-	supportsEagerToolInputStreaming: opt(
-		bool({
-			description:
-				"Whether the provider accepts per-tool eager_input_streaming. When false, the Anthropic provider omits tools[].eager_input_streaming and sends the legacy fine-grained-tool-streaming-2025-05-14 beta header for tool-enabled requests.",
-			default: true,
-		}),
-	),
-	supportsLongCacheRetention: optionalCompatBoolean({
-		description: "Whether the provider supports Anthropic long cache retention through cache_control.ttl.",
-		default: true,
-	}),
-	sendSessionAffinityHeaders: optionalCompatBoolean({
-		description:
-			"Whether to send x-session-affinity from options.sessionId when caching is enabled. Required for providers like Fireworks that use session affinity for prompt cache routing; requests to the same replica maximize cache hits. Default: true for OpenRouter endpoints, false otherwise.",
-	}),
-	sessionAffinityFormat: opt(
-		stringLiteral("openrouter", {
-			description: "Session-affinity format. openrouter sends x-session-id; when unset, sends x-session-affinity.",
-		}),
-	),
-	supportsCacheControlOnTools: opt(
-		bool({
-			description:
-				"Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, do not support this field on tools and may reject or ignore it.",
-			default: true,
-		}),
-	),
-	supportsTemperature: opt(
-		bool({
-			description:
-				"Whether the model accepts the Anthropic temperature request field. Claude Opus 4.7+ rejects non-default values.",
-			default: true,
-		}),
-	),
-	forceAdaptiveThinking: opt(
-		bool({
-			description:
-				"Whether to force adaptive thinking (thinking.type: adaptive plus output_config.effort) regardless of model ID. Built-in models that require adaptive thinking set this in generated metadata. Custom Anthropic-compatible providers can set this to true for any model whose upstream requires the adaptive format. Set false to opt out on overridden built-in models.",
-			default: false,
-		}),
-	),
-	allowEmptySignature: opt(
-		bool({
-			description: "Whether to replay empty thinking signatures instead of converting thinking to text.",
-			default: false,
-		}),
-	),
-	supportsStrictTools: opt(
-		bool({
-			description:
-				"Whether the provider supports Anthropic strict tool schemas. Generated Anthropic models enable it explicitly.",
-			default: false,
-		}),
-	),
-	supportsMidConvoEffort: opt(
-		bool({
-			description:
-				"Whether the exact model transport supports effort-only system messages and thinking binding controls.",
-			default: false,
-		}),
-	),
-	supportsMidConvoSystemMessages: optionalCompatBoolean({
-		description:
-			"Whether the exact model accepts system-role messages inside the conversation. When false, later system messages are folded into the top-level system prompt.",
-		default: false,
-	}),
-	supportsMidConvoToolChanges: opt(
-		bool({
-			description:
-				"Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",
-			default: false,
-		}),
-	),
-	supportsMessageThreads: optionalCompatBoolean({
-		description:
-			"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
-	}),
-	allowedFallbackModels: opt(
-		arr(AnthropicAllowedFallbackModelSchema, {
-			maxItems: 3,
-			description:
-				"Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets.",
-		}),
-	),
-};
-
-export const AnthropicMessagesCompatSchema = openObject(AnthropicMessagesCompatProperties, {
-	description: "Compatibility settings for Anthropic Messages-compatible APIs.",
-	additionalProperties: true,
-});
-
-const BedrockCompatProperties = {
-	supportsStrictMode: optionalCompatBoolean({
-		description: "Whether the model supports Bedrock strict tool schemas.",
-		default: false,
-	}),
-	supportsReasoningReplay: optionalCompatBoolean({
-		description:
-			"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
-		default: true,
-	}),
-};
-
-export const BedrockCompatSchema = openObject(BedrockCompatProperties, {
-	description: "Compatibility settings for Amazon Bedrock models.",
-	additionalProperties: true,
-});
-
-const MistralConversationsCompatProperties = {
-	supportsMidConvoSystemMessages: optionalCompatBoolean({
-		description:
-			"Whether the exact model accepts system messages after the conversation has started. When false, later system messages are folded into the leading system message.",
-		default: false,
-	}),
-	supportsStrictMode: optionalCompatBoolean({
-		description: "Whether the model supports strict (schema-constrained) function tools.",
-		default: false,
-	}),
-};
-
-export const MistralConversationsCompatSchema = openObject(MistralConversationsCompatProperties, {
-	description: "Compatibility settings for the Mistral chat API.",
-	additionalProperties: true,
-});
-
-const GoogleCompatProperties = {
-	supportsStrictMode: optionalCompatBoolean({
-		description:
-			"Whether the model enforces strict tools through Gemini's VALIDATED function-calling mode. Default: true for model IDs containing gemini-3 or a later version, such as gemini-3-pro or vendor-gemini-4-argon, false otherwise. Set true for Gemini 3+ models served under IDs without the version.",
-	}),
-};
-
-export const GoogleCompatSchema = openObject(GoogleCompatProperties, {
-	description: "Compatibility settings for the Google Generative AI and Vertex APIs.",
-	additionalProperties: true,
-});
-
 const SystemOneCompatProperties = {
 	imageInput: opt(
 		union([stringLiteral("assets"), stringLiteral("images"), stringLiteral("state-image-urls")], {
@@ -613,11 +374,11 @@ const ProviderCompatPropertyOverrides = {
 	}),
 	promptCacheKeyMode: optionalPromptCacheKeyMode({
 		description:
-			"Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
+			"Controls the prompt_cache_key request field for openai-completions: auto keeps the API default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
 	}),
 	supportsMidConvoEffort: optionalCompatBoolean({
 		description:
-			"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
+			"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache.",
 		default: false,
 	}),
 	supportsLongCacheRetention: optionalCompatBoolean({
@@ -637,78 +398,17 @@ const ProviderCompatPropertyOverrides = {
 	}),
 } satisfies Properties;
 
-type UnionToIntersection<Union> = (Union extends unknown ? (value: Union) => void : never) extends (
-	value: infer Intersection,
-) => void
-	? Intersection
-	: never;
-
-type MergedCompatProperties<PropertyGroups extends readonly Properties[], Overrides extends Properties> = Omit<
-	UnionToIntersection<PropertyGroups[number]>,
-	keyof Overrides
-> &
-	Overrides;
-
-/**
- * Provider-level models.json compatibility is API-agnostic, so it needs one superset. Every
- * duplicate property requires explicit generic metadata, while API-specific schemas retain their
- * own defaults and descriptions.
- */
-function mergeCompatProperties<const PropertyGroups extends readonly Properties[], const Overrides extends Properties>(
-	propertyGroups: PropertyGroups,
-	overrides: Overrides,
-): MergedCompatProperties<PropertyGroups, Overrides> {
-	const merged: Record<string, Properties[string]> = {};
-	const duplicateNames = new Set<string>();
-
-	for (const properties of propertyGroups) {
-		for (const [name, schema] of Object.entries(properties)) {
-			if (merged[name] !== undefined) {
-				duplicateNames.add(name);
-				if (!(name in overrides)) {
-					throw new Error(`Duplicate compatibility schema property requires an override: ${name}`);
-				}
-			}
-			merged[name] = schema;
-		}
-	}
-
-	for (const name of Object.keys(overrides)) {
-		if (!duplicateNames.has(name)) {
-			throw new Error(`Compatibility schema override does not resolve a duplicate property: ${name}`);
-		}
-	}
-
-	return { ...merged, ...overrides } as MergedCompatProperties<PropertyGroups, Overrides>;
-}
+const ProviderCompatProperties = {
+	...OpenAICompletionsCompatProperties,
+	...SystemOneCompatProperties,
+	...ProviderCompatPropertyOverrides,
+};
 
 /** Compatibility schema for each API whose models accept compat. Mirrors the compat type of Model. */
 export const CompatSchemasByApi = {
 	"openai-completions": OpenAICompletionsCompatSchema,
-	"openai-responses": OpenAIResponsesCompatSchema,
-	"azure-openai-responses": OpenAIResponsesCompatSchema,
-	"openai-codex-responses": OpenAIResponsesCompatSchema,
-	"anthropic-messages": AnthropicMessagesCompatSchema,
-	"bedrock-converse-stream": BedrockCompatSchema,
-	"mistral-conversations": MistralConversationsCompatSchema,
-	"google-generative-ai": GoogleCompatSchema,
-	"google-vertex": GoogleCompatSchema,
 	"typesafe-system-one": SystemOneCompatSchema,
-	"cloudflare-workers-ai-system-one": SystemOneCompatSchema,
 } as const;
-
-const ProviderCompatProperties = mergeCompatProperties(
-	[
-		OpenAICompletionsCompatProperties,
-		OpenAIResponsesCompatProperties,
-		AnthropicMessagesCompatProperties,
-		BedrockCompatProperties,
-		MistralConversationsCompatProperties,
-		GoogleCompatProperties,
-		SystemOneCompatProperties,
-	],
-	ProviderCompatPropertyOverrides,
-);
 
 export const ProviderCompatSchema = openObject(ProviderCompatProperties, {
 	description: "Provider and model compatibility overrides.",
@@ -723,22 +423,8 @@ export type ThinkingTokenBudgetField = Static<typeof ThinkingTokenBudgetFieldSch
 export type SessionAffinityFormat = Static<typeof SessionAffinityFormatSchema>;
 /** OpenRouter provider routing preferences. */
 export interface OpenRouterRouting extends Static<typeof OpenRouterRoutingSchema> {}
-/** Vercel AI Gateway routing preferences. */
-export interface VercelGatewayRouting extends Static<typeof VercelGatewayRoutingSchema> {}
-/** An Anthropic server-side refusal fallback model with local pricing metadata. */
-export interface AnthropicAllowedFallbackModel extends Static<typeof AnthropicAllowedFallbackModelSchema> {}
 
 /** Compatibility settings for OpenAI-compatible completions APIs. */
 export interface OpenAICompletionsCompat extends Static<typeof OpenAICompletionsCompatSchema> {}
-/** Compatibility settings for OpenAI Responses APIs. */
-export interface OpenAIResponsesCompat extends Static<typeof OpenAIResponsesCompatSchema> {}
-/** Compatibility settings for Anthropic Messages-compatible APIs. */
-export interface AnthropicMessagesCompat extends Static<typeof AnthropicMessagesCompatSchema> {}
-/** Compatibility settings for Amazon Bedrock models. */
-export interface BedrockCompat extends Static<typeof BedrockCompatSchema> {}
-/** Compatibility settings for the Mistral chat API. */
-export interface MistralConversationsCompat extends Static<typeof MistralConversationsCompatSchema> {}
-/** Compatibility settings for the Google Generative AI and Vertex APIs. */
-export interface GoogleCompat extends Static<typeof GoogleCompatSchema> {}
 /** Compatibility settings for System One classifier APIs. */
 export interface SystemOneCompat extends Static<typeof SystemOneCompatSchema> {}

@@ -1,8 +1,9 @@
 import { Type } from "typebox";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import { getModel, normalizeContext } from "../src/compat.ts";
+import { normalizeContext } from "../src/compat.ts";
 import type { Message, Model } from "../src/types.ts";
+import { customCompletionsModel } from "./custom-model.ts";
 
 interface CacheControl {
 	type: "ephemeral";
@@ -154,13 +155,21 @@ describe("openai-completions cacheControlFormat", () => {
 	});
 
 	it("preserves Anthropic-style cache markers for OpenRouter Anthropic batch aliases", async () => {
-		const model = getModel("openrouter", "anthropic/claude-fable-5.1:batch");
+		const model = customCompletionsModel({
+			provider: "openrouter",
+			id: "anthropic/claude-fable-5.1:batch",
+			baseUrl: "https://openrouter.ai/api/v1",
+		});
 		const params = await capturePayload(model);
 		expectAnthropicCacheMarkers(params);
 	});
 
 	it("moves the conversation cache marker to a tool result", async () => {
-		const model = getModel("openrouter", "anthropic/claude-fable-5.1:batch");
+		const model = customCompletionsModel({
+			provider: "openrouter",
+			id: "anthropic/claude-fable-5.1:batch",
+			baseUrl: "https://openrouter.ai/api/v1",
+		});
 		const timestamp = Date.now();
 		const params = await capturePayload(model, undefined, [
 			{ role: "user", content: "Read the file", timestamp },

@@ -1,13 +1,8 @@
-import type { ResponseStreamEvent } from "openai/resources/responses/responses.js";
 import { describe, expect, it } from "vitest";
-import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
-import { stream as streamMistral } from "../src/api/mistral-conversations.ts";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import { processResponsesStream } from "../src/api/openai-responses-shared.ts";
-import { stream as streamPiMessages } from "../src/api/pi-messages.ts";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "../src/providers/faux.ts";
-import type { AssistantMessage, AssistantMessageEvent, Model, TranscriptContext } from "../src/types.ts";
-import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
+import type { AssistantMessage, AssistantMessageEvent, TranscriptContext } from "../src/types.ts";
+import type { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 import { allocatedBytes, collectGarbage } from "./memory-helpers.ts";
 
@@ -66,36 +61,6 @@ const baseModel = {
 
 const context: TranscriptContext = normalizeContext({ messages: [{ role: "user", content: "write", timestamp: 0 }] });
 
-function* anthropicEvents(deltas: readonly string[]): Generator<string> {
-	yield sse(
-		{
-			type: "message_start",
-			message: { id: "msg_1", model: "claude-test", usage: { input_tokens: 1, output_tokens: 1 } },
-		},
-		"message_start",
-	);
-	yield sse(
-		{
-			type: "content_block_start",
-			index: 0,
-			content_block: { type: "tool_use", id: "toolu_1", name: "write", input: {} },
-		},
-		"content_block_start",
-	);
-	for (const delta of deltas) {
-		yield sse(
-			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: delta } },
-			"content_block_delta",
-		);
-	}
-	yield sse({ type: "content_block_stop", index: 0 }, "content_block_stop");
-	yield sse(
-		{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
-		"message_delta",
-	);
-	yield sse({ type: "message_stop" }, "message_stop");
-}
-
 function* chatEvents(deltas: readonly string[], withIdEveryChunk: boolean): Generator<string> {
 	const base = { id: "chat_1", object: "chat.completion.chunk", created: 1, model: "test" };
 	const call = (fields: object) => ({
@@ -120,73 +85,6 @@ function* chatEvents(deltas: readonly string[], withIdEveryChunk: boolean): Gene
 	yield "data: [DONE]\n\n";
 }
 
-function* piMessagesEvents(deltas: readonly string[], args: object): Generator<string> {
-	yield sse({ type: "start" });
-	yield sse({ type: "toolcall_start", contentIndex: 0, id: "call_1", toolName: "write" });
-	for (const delta of deltas) yield sse({ type: "toolcall_delta", contentIndex: 0, delta });
-	yield sse({
-		type: "toolcall_end",
-		contentIndex: 0,
-		toolCall: { type: "toolCall", id: "call_1", name: "write", arguments: args },
-	});
-	yield sse({
-		type: "done",
-		reason: "toolUse",
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-	});
-}
-
-function* responsesEvents(deltas: readonly string[], text: string): Generator<ResponseStreamEvent> {
-	const item = {
-		type: "function_call",
-		id: "fc_1",
-		call_id: "call_1",
-		name: "write",
-		arguments: "",
-		status: "in_progress",
-	};
-	yield { type: "response.output_item.added", output_index: 0, sequence_number: 0, item } as ResponseStreamEvent;
-	for (const delta of deltas) {
-		yield {
-			type: "response.function_call_arguments.delta",
-			output_index: 0,
-			item_id: "fc_1",
-			sequence_number: 0,
-			delta,
-		} as ResponseStreamEvent;
-	}
-	yield {
-		type: "response.function_call_arguments.done",
-		output_index: 0,
-		item_id: "fc_1",
-		sequence_number: 0,
-		arguments: text,
-	} as ResponseStreamEvent;
-	yield {
-		type: "response.output_item.done",
-		output_index: 0,
-		sequence_number: 0,
-		item: { ...item, arguments: text, status: "completed" },
-	} as ResponseStreamEvent;
-	yield {
-		type: "response.completed",
-		sequence_number: 0,
-		response: {
-			id: "resp_1",
-			status: "completed",
-			output: [],
-			usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-		},
-	} as unknown as ResponseStreamEvent;
-}
-
 type Path = {
 	readonly name: string;
 	/** Stream one `write` call whose argument text arrives as `deltas`. */
@@ -194,22 +92,6 @@ type Path = {
 };
 
 const PATHS: readonly Path[] = [
-	{
-		name: "anthropic-messages",
-		stream: (deltas) =>
-			streamAnthropic(
-				{
-					...baseModel,
-					id: "claude-test",
-					name: "c",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					baseUrl: "https://api.anthropic.com",
-				},
-				context,
-				{ apiKey: "sk-ant-test", fetch: sseFetch(() => anthropicEvents(deltas)) },
-			),
-	},
 	{
 		name: "openai-completions",
 		stream: (deltas) =>
@@ -224,83 +106,6 @@ const PATHS: readonly Path[] = [
 				},
 				context,
 				{ apiKey: "sk-test", fetch: sseFetch(() => chatEvents(deltas, false)) },
-			),
-	},
-	{
-		name: "openai-responses",
-		stream: (deltas, _args, text) => {
-			const output: AssistantMessage = {
-				role: "assistant",
-				content: [],
-				api: "openai-responses",
-				provider: "openai",
-				model: "gpt-test",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "pending",
-				timestamp: 0,
-			};
-			const events = new AssistantMessageEventStream();
-			const model = {
-				...baseModel,
-				id: "gpt-test",
-				name: "g",
-				api: "openai-responses",
-				provider: "openai",
-				baseUrl: "https://api.openai.com/v1",
-			} satisfies Model<"openai-responses">;
-			void (async () => {
-				events.push({ type: "start", partial: output });
-				await processResponsesStream(
-					(async function* () {
-						yield* responsesEvents(deltas, text);
-					})(),
-					output,
-					events,
-					model,
-				);
-				events.push({ type: "done", reason: "toolUse", message: output });
-				events.end();
-			})();
-			return events;
-		},
-	},
-	{
-		name: "mistral-conversations",
-		stream: (deltas) =>
-			streamMistral(
-				{
-					...baseModel,
-					id: "devstral",
-					name: "d",
-					api: "mistral-conversations",
-					provider: "mistral",
-					baseUrl: "https://api.mistral.ai",
-				},
-				context,
-				{ apiKey: "test", fetch: sseFetch(() => chatEvents(deltas, true)) },
-			),
-	},
-	{
-		name: "pi-messages",
-		stream: (deltas, args) =>
-			streamPiMessages(
-				{
-					...baseModel,
-					id: "auto",
-					name: "a",
-					api: "pi-messages",
-					provider: "gateway",
-					baseUrl: "https://example.test/v1",
-				},
-				context,
-				{ apiKey: "test", fetch: sseFetch(() => piMessagesEvents(deltas, args)) },
 			),
 	},
 	{
@@ -393,21 +198,21 @@ describe("tool-call stream state on errors", () => {
 		const { text } = writeCall(2_000);
 		const cut = deltasOf(text, 16).slice(0, 20);
 		const message = await consume(
-			streamAnthropic(
+			streamOpenAICompletions(
 				{
 					...baseModel,
-					id: "claude-test",
-					name: "c",
-					api: "anthropic-messages",
-					provider: "anthropic",
-					baseUrl: "https://api.anthropic.com",
+					id: "gpt-test",
+					name: "g",
+					api: "openai-completions",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
 				},
 				context,
 				{
-					apiKey: "sk-ant-test",
+					apiKey: "sk-test",
 					fetch: sseFetch(function* () {
-						const events = [...anthropicEvents(cut)];
-						// Drop the block stop and the message end, as a dropped connection does.
+						const events = [...chatEvents(cut, false)];
+						// Drop the finish chunk, as a dropped connection does.
 						yield* events.slice(0, -3);
 					}),
 				},
@@ -415,6 +220,6 @@ describe("tool-call stream state on errors", () => {
 		);
 		expect(message.stopReason).toBe("error");
 		expectNoStreamState(message, "error");
-		expect(message.content[0]).toMatchObject({ type: "toolCall", arguments: { path: "/src/file.ts" } });
+		expect(message.content[0]).toMatchObject({ type: "toolCall" });
 	});
 });

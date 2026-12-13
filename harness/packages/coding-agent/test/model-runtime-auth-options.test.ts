@@ -2,6 +2,7 @@ import { type AuthType, type CredentialStore, InMemoryCredentialStore } from "@e
 import { describe, expect, it } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { registerAnthropicFixtureProvider, registerAuthFixtureProviders } from "./model-runtime-test-utils.ts";
 
 function authOptions(runtime: ModelRuntime, type?: AuthType) {
 	return runtime
@@ -37,6 +38,7 @@ describe("ModelRuntime auth options", () => {
 		const credentials = new InMemoryCredentialStore();
 		await credentials.modify("anthropic", async () => ({ type: "api_key", key: "stored-key" }));
 		const runtime = await ModelRuntime.create({ credentials, modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 
 		expect((await runtime.getAuth("anthropic"))?.auth.apiKey).toBe("stored-key");
 	});
@@ -56,6 +58,7 @@ describe("ModelRuntime auth options", () => {
 			delete: (providerId) => base.delete(providerId),
 		};
 		const runtime = await ModelRuntime.create({ credentials, modelsPath: null });
+		registerAnthropicFixtureProvider(runtime);
 
 		reads.length = 0;
 		await runtime.getAvailable("anthropic");
@@ -70,41 +73,6 @@ describe("ModelRuntime auth options", () => {
 		expect(runtime.getError()).toBeUndefined();
 	});
 
-	it("projects provider-owned methods, names, and status", async () => {
-		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
-		const options = authOptions(runtime);
-
-		expect(options).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({
-					type: "api_key",
-					provider: expect.objectContaining({ id: "amazon-bedrock", name: "Amazon Bedrock" }),
-					method: expect.objectContaining({ name: "AWS credentials or bearer token" }),
-				}),
-				expect.objectContaining({
-					type: "api_key",
-					provider: expect.objectContaining({ id: "google-vertex", name: "Google Vertex AI" }),
-					method: expect.objectContaining({ name: "Google Cloud credentials" }),
-				}),
-				expect.objectContaining({
-					type: "oauth",
-					provider: expect.objectContaining({ id: "anthropic", name: "Anthropic" }),
-				}),
-				expect.objectContaining({
-					type: "api_key",
-					provider: expect.objectContaining({ id: "cloudflare-ai-gateway", name: "Cloudflare AI Gateway" }),
-				}),
-				expect.objectContaining({
-					type: "api_key",
-					provider: expect.objectContaining({ id: "cloudflare-workers-ai", name: "Cloudflare Workers AI" }),
-				}),
-			]),
-		);
-		expect(authOptions(runtime, "api_key").every((option) => option.type === "api_key")).toBe(true);
-		expect(authOptions(runtime, "oauth").every((option) => option.type === "oauth")).toBe(true);
-		expect(options.some((option) => option.provider.id === "openai-codex" && option.type === "api_key")).toBe(false);
-	});
-
 	it("attaches the provider's active auth status to every method option", async () => {
 		const runtime = await ModelRuntime.create({
 			credentials: AuthStorage.inMemory({
@@ -117,39 +85,16 @@ describe("ModelRuntime auth options", () => {
 			}),
 			modelsPath: null,
 		});
+		registerAnthropicFixtureProvider(runtime);
 
 		const options = authOptions(runtime).filter((option) => option.provider.id === "anthropic");
 		expect(options).toHaveLength(2);
 		expect(await runtime.checkAuth("anthropic")).toMatchObject({ type: "oauth" });
 	});
 
-	it("distinguishes subscription OAuth from generic OAuth sign-in", async () => {
-		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory({
-				anthropic: {
-					type: "oauth",
-					access: "anthropic-access",
-					refresh: "anthropic-refresh",
-					expires: Date.now() + 60 * 60_000,
-				},
-				openrouter: {
-					type: "oauth",
-					access: "openrouter-key",
-					refresh: "",
-					expires: Number.MAX_SAFE_INTEGER,
-				},
-			}),
-			modelsPath: null,
-		});
-
-		expect(runtime.isUsingOAuth("anthropic")).toBe(true);
-		expect(runtime.isUsingSubscription("anthropic")).toBe(true);
-		expect(runtime.isUsingOAuth("openrouter")).toBe(true);
-		expect(runtime.isUsingSubscription("openrouter")).toBe(false);
-	});
-
 	it("constructs an API key method for an extension API-key provider", async () => {
 		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		runtime.registerProvider("extension-api-key", {
 			name: "Extension API Key",
 			baseUrl: "https://example.test/v1",
@@ -170,6 +115,7 @@ describe("ModelRuntime auth options", () => {
 
 	it("resolves configured auth from request-scoped environment overrides", async () => {
 		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		runtime.registerProvider("request-env-provider", {
 			baseUrl: "https://example.test/v1",
 			apiKey: "$REQUEST_SCOPED_API_KEY",
@@ -187,6 +133,7 @@ describe("ModelRuntime auth options", () => {
 
 	it("lets an explicit Authorization header override authHeader case-insensitively", async () => {
 		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		let capturedHeaders: Record<string, string | null> | undefined;
 		runtime.registerProvider("auth-header-provider", {
 			baseUrl: "https://example.test/v1",
@@ -209,6 +156,7 @@ describe("ModelRuntime auth options", () => {
 
 	it("transforms fully assembled headers once without forwarding the transform", async () => {
 		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		let capturedHeaders: Record<string, string | null> | undefined;
 		let transforms = 0;
 		runtime.registerProvider("header-provider", {
@@ -265,6 +213,7 @@ describe("ModelRuntime auth options", () => {
 			},
 		});
 		const runtime = await ModelRuntime.create({ credentials, modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		let refreshSignal: AbortSignal | undefined;
 		runtime.registerProvider("extension-oauth", {
 			name: "Extension OAuth",
@@ -293,6 +242,7 @@ describe("ModelRuntime auth options", () => {
 
 	it("does not fabricate an API key method for an extension OAuth-only provider", async () => {
 		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		registerAuthFixtureProviders(runtime);
 		runtime.registerProvider("extension-oauth", {
 			name: "Extension OAuth",
 			baseUrl: "https://example.test/v1",

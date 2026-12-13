@@ -390,10 +390,6 @@ export function getProgramResumeCommand(
 	return { argv: [...argv, ...resumeFlags], cwd };
 }
 
-function hasDefaultModelProvider(providerId: string): providerId is keyof typeof defaultModelPerProvider {
-	return providerId in defaultModelPerProvider;
-}
-
 function llamaCppPostLoginGuidance(
 	actionLabel: string,
 	availableModelCount: number,
@@ -6250,11 +6246,7 @@ export class InteractiveMode {
 		// Dynamic catalogs may be empty until the first authenticated network refresh.
 		const deferSelection =
 			isUnknownModel(previousModel) &&
-			(isLlamaCpp ||
-				(hasDefaultModelProvider(providerId) &&
-					!session.modelRuntime
-						.getAvailableSnapshot()
-						.some((model) => model.provider === providerId && model.id === defaultModelPerProvider[providerId])));
+			(isLlamaCpp || !session.modelRuntime.getAvailableSnapshot().some((model) => model.provider === providerId));
 		const finishAuthentication = async () => {
 			let selectedModel: Model<any> | undefined;
 			let selectionStatus: string | undefined;
@@ -6266,15 +6258,13 @@ export class InteractiveMode {
 					const guidance = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
 					selectionStatus = guidance.status;
 					selectionError = guidance.error;
-				} else if (!hasDefaultModelProvider(providerId)) {
-					selectionError = `${actionLabel}, but no default model is configured for provider "${providerId}". Use /model to select a model.`;
 				} else if (providerModels.length === 0) {
 					selectionError = `${actionLabel}, but no models are available for that provider. Use /model to select a model.`;
 				} else {
 					const defaultModelId = defaultModelPerProvider[providerId];
-					selectedModel = providerModels.find((model) => model.id === defaultModelId);
+					selectedModel = providerModels.find((model) => model.id === defaultModelId) ?? providerModels[0];
 					if (!selectedModel) {
-						selectionError = `${actionLabel}, but its default model "${defaultModelId}" is not available. Use /model to select a model.`;
+						selectionError = `${actionLabel}, but no models are available for that provider. Use /model to select a model.`;
 					} else {
 						try {
 							await this.session.setModel(selectedModel, { persist: true });
