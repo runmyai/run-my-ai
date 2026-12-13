@@ -7,8 +7,8 @@ const model: ImageModel<"pi-image"> = {
 	id: "nano-banana",
 	name: "Nano Banana",
 	api: "pi-image",
-	provider: "radius",
-	baseUrl: "https://radius.example/v1",
+	provider: "gateway",
+	baseUrl: "https://gateway.example/v1",
 	input: ["text", "image"],
 	output: ["image", "text"],
 	cost: { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.083333 },
@@ -51,7 +51,7 @@ describe("Pi Image", () => {
 		);
 
 		const result = await generateImages(model, context, {
-			apiKey: "radius-key",
+			apiKey: "gateway-key",
 			aspectRatio: "16:9",
 			size: "2K",
 			sessionId: "sess-1",
@@ -61,7 +61,7 @@ describe("Pi Image", () => {
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		const [url, init] = fetchMock.mock.calls[0];
-		expect(String(url)).toBe("https://radius.example/v1/image");
+		expect(String(url)).toBe("https://gateway.example/v1/image");
 		expect(init?.method).toBe("POST");
 		expect(JSON.parse(String(init?.body))).toEqual({
 			model: "nano-banana",
@@ -76,7 +76,7 @@ describe("Pi Image", () => {
 
 		expect(result).toMatchObject({
 			api: "pi-image",
-			provider: "radius",
+			provider: "gateway",
 			model: "nano-banana",
 			stopReason: "stop",
 			output: [
@@ -106,7 +106,7 @@ describe("Pi Image", () => {
 			),
 		);
 
-		const result = await generateImages(model, context, { apiKey: "radius-key", fetch: fetchMock });
+		const result = await generateImages(model, context, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(result.stopReason).toBe("stop");
 		expect(result.usage?.cost.input).toBeCloseTo(0.0003);
 		expect(result.usage?.cost.output).toBeCloseTo(0.005);
@@ -128,7 +128,7 @@ describe("Pi Image", () => {
 			),
 		);
 
-		const result = await generateImages(model, context, { apiKey: "radius-key", fetch: fetchMock });
+		const result = await generateImages(model, context, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(result.stopReason).toBe("stop");
 		expect(result.usage?.cost).toMatchObject({ total: 0.04, totalFromProvider: true });
 	});
@@ -143,7 +143,7 @@ describe("Pi Image", () => {
 			),
 		);
 
-		const result = await generateImages(model, context, { apiKey: "radius-key", maxRetries: 0, fetch: fetchMock });
+		const result = await generateImages(model, context, { apiKey: "gateway-key", maxRetries: 0, fetch: fetchMock });
 
 		expect(result.stopReason).toBe("error");
 		expect(result.output).toEqual([]);
@@ -162,7 +162,7 @@ describe("Pi Image", () => {
 		const onResponse = vi.fn();
 
 		const result = await generateImages(model, context, {
-			apiKey: "radius-key",
+			apiKey: "gateway-key",
 			maxRetries: 0,
 			fetch: fetchMock,
 			onResponse,
@@ -183,7 +183,7 @@ describe("Pi Image", () => {
 			),
 		);
 
-		const result = await generateImages(model, context, { apiKey: "radius-key", fetch: badFetch });
+		const result = await generateImages(model, context, { apiKey: "gateway-key", fetch: badFetch });
 		expect(result.stopReason).toBe("error");
 		expect(result.output).toEqual([]);
 		expect(result.errorMessage).toContain("invalid image block");
@@ -205,12 +205,12 @@ describe("Pi Image", () => {
 			),
 		);
 
-		const ok = await generateImages(model, inputWithImage, { apiKey: "radius-key", fetch: fetchMock });
+		const ok = await generateImages(model, inputWithImage, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(ok.stopReason).toBe("stop");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 
 		const textOnlyModel: ImageModel<"pi-image"> = { ...model, input: ["text"] };
-		const rejected = await generateImages(textOnlyModel, inputWithImage, { apiKey: "radius-key", fetch: fetchMock });
+		const rejected = await generateImages(textOnlyModel, inputWithImage, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(rejected.stopReason).toBe("error");
 		expect(rejected.errorMessage).toContain("does not support image input");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -222,7 +222,7 @@ describe("Pi Image", () => {
 		const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new DOMException("Aborted", "AbortError"));
 
 		const result = await generateImages(model, context, {
-			apiKey: "radius-key",
+			apiKey: "gateway-key",
 			signal: controller.signal,
 			fetch: fetchMock,
 		});

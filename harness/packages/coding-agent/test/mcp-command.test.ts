@@ -91,26 +91,26 @@ describe("pi mcp", () => {
 	it("sends the token of the provider named by auth.provider", async () => {
 		const server = await startOAuthMcpServer();
 		try {
-			const radius = { radius: { url: server.url, auth: { provider: "radius" } } };
+			const example = { example: { url: server.url, auth: { provider: "example" } } };
 			const token = server.issueAccessToken();
 			const requested: string[] = [];
-			const signedIn = await run(["list"], radius, undefined, async (provider) => {
+			const signedIn = await run(["list"], example, undefined, async (provider) => {
 				requested.push(provider);
 				return token;
 			});
-			expect(signedIn).toMatchObject({ exitCode: 0, output: expect.stringContaining("radius: connected, 1 tool") });
-			expect(requested).toContain("radius");
+			expect(signedIn).toMatchObject({ exitCode: 0, output: expect.stringContaining("example: connected, 1 tool") });
+			expect(requested).toContain("example");
 
 			// Without the provider's credentials the hint names the provider's /login, not `pi mcp login`.
-			const signedOut = await run(["list"], radius, undefined, async () => undefined);
+			const signedOut = await run(["list"], example, undefined, async () => undefined);
 			expect(signedOut.exitCode).toBe(1);
-			expect(signedOut.output).toContain("radius: needs sign-in (codemode, global)");
-			expect(signedOut.output).toContain("  sign in with: /login radius in pi");
+			expect(signedOut.output).toContain("example: needs sign-in (codemode, global)");
+			expect(signedOut.output).toContain("  sign in with: /login example in pi");
 
 			for (const command of ["login", "logout"]) {
-				expect(await run([command, "radius"], radius)).toMatchObject({
+				expect(await run([command, "example"], example)).toMatchObject({
 					exitCode: 1,
-					output: `MCP server "radius" uses the credentials of provider "radius". Run "pi auth ${command} radius".`,
+					output: `MCP server "example" uses the credentials of provider "example". Run "pi auth ${command} example".`,
 				});
 			}
 		} finally {

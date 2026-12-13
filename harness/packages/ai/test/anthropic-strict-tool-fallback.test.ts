@@ -314,12 +314,12 @@ describe("Anthropic preferred strict tool fallback", () => {
 		const gatewayModel: Model<"pi-messages"> = {
 			...model,
 			api: "pi-messages",
-			provider: "radius",
-			baseUrl: "https://radius.example/v1",
+			provider: "gateway",
+			baseUrl: "https://gateway.example/v1",
 			compat: undefined,
 		};
 		const result = await streamPiMessages(gatewayModel, transcript, {
-			apiKey: "radius-test",
+			apiKey: "gateway-test",
 			fetch: async (_input, init) => {
 				const request = JSON.parse(init?.body as string) as { context: TranscriptContext };
 				expect(request.context).toEqual(JSON.parse(JSON.stringify(transcript)));

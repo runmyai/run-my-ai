@@ -7,8 +7,8 @@ const model: ClassifierModel<"pi-decision"> = {
 	id: "jev-latest",
 	name: "Jev Latest",
 	api: "pi-decision",
-	provider: "radius",
-	baseUrl: "https://radius.example/v1",
+	provider: "gateway",
+	baseUrl: "https://gateway.example/v1",
 	input: ["text"],
 	cost: { input: 0.5, output: 1.5, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 262144,
@@ -65,14 +65,14 @@ describe("Pi Decision", () => {
 		);
 
 		const result = await classify(model, context, {
-			apiKey: "radius-key",
+			apiKey: "gateway-key",
 			sessionId: "sess-1",
 			fetch: fetchMock,
 		});
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		const [url, init] = fetchMock.mock.calls[0];
-		expect(String(url)).toBe("https://radius.example/v1/decision");
+		expect(String(url)).toBe("https://gateway.example/v1/decision");
 		expect(init?.method).toBe("POST");
 		expect(JSON.parse(String(init?.body))).toEqual({
 			model: "jev-latest",
@@ -87,7 +87,7 @@ describe("Pi Decision", () => {
 
 		expect(result).toMatchObject({
 			api: "pi-decision",
-			provider: "radius",
+			provider: "gateway",
 			model: "jev-latest",
 			stopReason: "stop",
 			answers: {
@@ -120,7 +120,7 @@ describe("Pi Decision", () => {
 			),
 		);
 
-		const result = await classify(model, context, { apiKey: "radius-key", maxRetries: 0, fetch: fetchMock });
+		const result = await classify(model, context, { apiKey: "gateway-key", maxRetries: 0, fetch: fetchMock });
 
 		expect(result.stopReason).toBe("error");
 		expect(result.answers).toEqual({});
@@ -140,7 +140,7 @@ describe("Pi Decision", () => {
 		const onResponse = vi.fn();
 
 		const result = await classify(model, context, {
-			apiKey: "radius-key",
+			apiKey: "gateway-key",
 			maxRetries: 0,
 			fetch: fetchMock,
 			onResponse,
@@ -169,7 +169,7 @@ describe("Pi Decision", () => {
 				{ status: 200, headers: { "content-type": "application/json" } },
 			),
 		);
-		const badChoice = await classify(model, context, { apiKey: "radius-key", fetch: badChoiceFetch });
+		const badChoice = await classify(model, context, { apiKey: "gateway-key", fetch: badChoiceFetch });
 		expect(badChoice.stopReason).toBe("error");
 		expect(badChoice.errorMessage).toContain('unknown choice "invented"');
 
@@ -190,7 +190,7 @@ describe("Pi Decision", () => {
 				{ status: 200, headers: { "content-type": "application/json" } },
 			),
 		);
-		const badProb = await classify(model, context, { apiKey: "radius-key", fetch: badProbFetch });
+		const badProb = await classify(model, context, { apiKey: "gateway-key", fetch: badProbFetch });
 		expect(badProb.stopReason).toBe("error");
 		expect(badProb.errorMessage).toContain("out-of-range probability");
 
@@ -211,7 +211,7 @@ describe("Pi Decision", () => {
 				{ status: 200, headers: { "content-type": "application/json" } },
 			),
 		);
-		const protoChoice = await classify(model, context, { apiKey: "radius-key", fetch: protoChoiceFetch });
+		const protoChoice = await classify(model, context, { apiKey: "gateway-key", fetch: protoChoiceFetch });
 		expect(protoChoice.stopReason).toBe("error");
 		expect(protoChoice.errorMessage).toContain('unknown choice "toString"');
 
@@ -232,7 +232,7 @@ describe("Pi Decision", () => {
 				{ status: 200, headers: { "content-type": "application/json" } },
 			),
 		);
-		const unknownProbKey = await classify(model, context, { apiKey: "radius-key", fetch: unknownProbKeyFetch });
+		const unknownProbKey = await classify(model, context, { apiKey: "gateway-key", fetch: unknownProbKeyFetch });
 		expect(unknownProbKey.stopReason).toBe("error");
 		expect(unknownProbKey.errorMessage).toContain('unknown choice "bogus"');
 	});
@@ -258,7 +258,7 @@ describe("Pi Decision", () => {
 			),
 		);
 
-		const okResult = await classify(imageModel, { ...context, images }, { apiKey: "radius-key", fetch: fetchMock });
+		const okResult = await classify(imageModel, { ...context, images }, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(okResult.stopReason).toBe("stop");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
@@ -270,7 +270,7 @@ describe("Pi Decision", () => {
 			},
 		});
 
-		const rejected = await classify(model, { ...context, images }, { apiKey: "radius-key", fetch: fetchMock });
+		const rejected = await classify(model, { ...context, images }, { apiKey: "gateway-key", fetch: fetchMock });
 		expect(rejected.stopReason).toBe("error");
 		expect(rejected.errorMessage).toContain("does not support image input");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
