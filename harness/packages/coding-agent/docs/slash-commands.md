@@ -36,9 +36,8 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 |---|---|
 | `/copy` | Copy the last assistant message |
 | `/export [path]` | Export the session as HTML or JSONL |
-| `/share` | Upload the session and return a viewer link |
 
-Review a session before exporting or sharing it. Sessions can contain prompts, tool arguments, command output, file contents, and credentials exposed during the conversation.
+Review a session before exporting it. Sessions can contain prompts, tool arguments, command output, file contents, and credentials exposed during the conversation.
 
 ## Runtime and project
 
