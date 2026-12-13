@@ -71,7 +71,16 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 
 	// Commands (available for invocation via prompt)
-	| { id?: string; type: "get_commands" };
+	| { id?: string; type: "get_commands" }
+
+	// Engine (TokenWing): bind the current session to the app's engine chat
+	| {
+			id?: string;
+			type: "set_engine";
+			baseUrl: string;
+			conversationId: string;
+			thinking?: { enabled: boolean; effort?: string };
+	  };
 
 // ============================================================================
 // RPC Slash Command (for get_commands response)
@@ -241,6 +250,15 @@ export type RpcResponse =
 			data: { commands: RpcSlashCommand[] };
 	  }
 
+	// Engine (TokenWing)
+	| {
+			id?: string;
+			type: "response";
+			command: "set_engine";
+			success: true;
+			data: { conversationId: string; models: string[] };
+	  }
+
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
 
@@ -285,6 +303,29 @@ export type RpcExtensionUIRequest =
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
 	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string };
+
+// ============================================================================
+// Engine Events (stdout)
+// ============================================================================
+
+/** Prompt-read progress from the TokenWing engine (`return_progress`). */
+export interface RpcEngineProgressEvent {
+	type: "engine_progress";
+	provider: string;
+	model: string;
+	processed: number;
+	total: number;
+	cache: number;
+	timeMs: number;
+}
+
+/** The engine's whole `timings` object for a finished model call, unchanged. */
+export interface RpcEngineTimingsEvent {
+	type: "engine_timings";
+	provider: string;
+	model: string;
+	timings: Record<string, unknown>;
+}
 
 // ============================================================================
 // Extension UI Commands (stdin)

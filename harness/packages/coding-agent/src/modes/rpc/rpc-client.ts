@@ -256,6 +256,15 @@ export class RpcClient {
 	/**
 	 * Set model by provider and ID.
 	 */
+	async setEngine(settings: {
+		baseUrl: string;
+		conversationId: string;
+		thinking?: { enabled: boolean; effort?: string };
+	}): Promise<{ conversationId: string; models: string[] }> {
+		const response = await this.send({ type: "set_engine", ...settings });
+		return this.getData(response);
+	}
+
 	async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
 		const response = await this.send({ type: "set_model", provider, modelId });
 		return this.getData(response);

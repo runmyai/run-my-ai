@@ -1,0 +1,405 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
+import type { Model } from "@earendil-works/pi-ai";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.ts";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { continueFromWrittenText } from "../src/extensions/tokenwing/continuation.ts";
+import {
+	asTokenWingSideRequest,
+	getTokenWingEngine,
+	onTokenWingEngineEvent,
+	resetTokenWingEngineState,
+	setTokenWingEngine,
+	type TokenWingEngineEvent,
+	tokenWingChatTemplateKwargs,
+	tokenWingModelHasThinkingSwitch,
+} from "../src/extensions/tokenwing/engine-state.ts";
+import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
+import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
+import { createTestResourceLoader } from "./utilities.ts";
+
+const rpcIo = vi.hoisted(() => ({
+	outputLines: [] as string[],
+	lineHandler: undefined as ((line: string) => void) | undefined,
+}));
+
+vi.mock("../src/core/output-guard.js", () => ({
+	flushRawStdout: vi.fn(async () => {}),
+	takeOverStdout: vi.fn(),
+	waitForRawStdoutBackpressure: vi.fn(async () => {}),
+	writeRawStdout: (line: string) => {
+		rpcIo.outputLines.push(line);
+	},
+}));
+
+vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
+
+vi.mock("../src/modes/rpc/jsonl.js", () => ({
+	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
+		rpcIo.lineHandler = onLine;
+		return () => {};
+	}),
+	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
+}));
+
+interface CapturedRequest {
+	method: string;
+	url: string;
+	headers: Record<string, string>;
+	body: Record<string, unknown> | undefined;
+}
+
+const TIMINGS = { cache_n: 42, prompt_n: 10, predicted_n: 3, moe_stream: { tokens: 3 } };
+
+function sseBody(): string {
+	const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+	return (
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			prompt_progress: { processed: 5, total: 10, cache: 2, time_ms: 12 },
+			choices: [],
+		}) +
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: { reasoning_content: "thinking " } }],
+		}) +
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: { content: "hello" } }],
+		}) +
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			timings: TIMINGS,
+			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+		}) +
+		"data: [DONE]\n\n"
+	);
+}
+
+function makeFakeEngine(captured: CapturedRequest[]) {
+	return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const method = (init?.method ?? "GET").toUpperCase();
+		const headers: Record<string, string> = {};
+		const rawHeaders = init?.headers;
+		if (rawHeaders instanceof Headers) {
+			for (const [k, v] of rawHeaders) headers[k.toLowerCase()] = v;
+		} else if (Array.isArray(rawHeaders)) {
+			for (const [k, v] of rawHeaders) headers[k.toLowerCase()] = v;
+		} else if (rawHeaders) for (const [k, v] of Object.entries(rawHeaders)) headers[k.toLowerCase()] = String(v);
+		let body: Record<string, unknown> | undefined;
+		if (typeof init?.body === "string") {
+			try {
+				body = JSON.parse(init.body) as Record<string, unknown>;
+			} catch {
+				body = undefined;
+			}
+		}
+		captured.push({ method, url, headers, body });
+		const pathname = (() => {
+			try {
+				return new URL(url).pathname;
+			} catch {
+				return url;
+			}
+		})();
+		if (pathname.endsWith("/v1/models") || pathname === "/models") {
+			return Response.json({
+				object: "list",
+				data: [
+					{ id: "flint-40b", max_model_len: 32768 },
+					{ id: "qwen3.8-flash-next", max_model_len: 131072 },
+					{ id: "ling-3.0-flash" },
+				],
+			});
+		}
+		if (pathname.endsWith("/apply-template")) {
+			return Response.json({ prompt: "<templated>" });
+		}
+		if (pathname === "/completion") {
+			return Response.json({ content: "continued", timings: { cache_n: 42, prompt_n: 3, predicted_n: 2 } });
+		}
+		if (method === "DELETE") {
+			return new Response(null, { status: 200 });
+		}
+		return new Response(sseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+	};
+}
+
+const context = {
+	messages: [{ role: "user" as const, content: "hi", timestamp: 0 }],
+};
+
+async function createRuntime() {
+	const runtime = await ModelRuntime.create({
+		credentials: inMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerNativeProvider(createTokenWingProvider());
+	return runtime;
+}
+
+describe("tokenwing engine provider", () => {
+	let captured: CapturedRequest[];
+	let events: TokenWingEngineEvent[];
+	let originalFetch: typeof globalThis.fetch;
+
+	beforeEach(() => {
+		resetTokenWingEngineState();
+		captured = [];
+		events = [];
+		onTokenWingEngineEvent((e) => events.push(e));
+		originalFetch = globalThis.fetch;
+		globalThis.fetch = makeFakeEngine(captured) as typeof globalThis.fetch;
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		resetTokenWingEngineState();
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+	});
+
+	it("stores engine settings per session and applies thinkingSwitch rules", () => {
+		setTokenWingEngine("sess-a", { baseUrl: "http://a.test", conversationId: "chat-a" });
+		setTokenWingEngine("sess-b", {
+			baseUrl: "http://b.test",
+			conversationId: "chat-b",
+			thinking: { enabled: true, effort: "xhigh" },
+		});
+		expect(getTokenWingEngine("sess-a")?.conversationId).toBe("chat-a");
+		expect(getTokenWingEngine("sess-b")?.baseUrl).toBe("http://b.test");
+		expect(getTokenWingEngine("sess-c")).toBeUndefined();
+		expect(tokenWingModelHasThinkingSwitch("flint-40b")).toBe(false);
+		expect(tokenWingModelHasThinkingSwitch("qwen3.8-flash-next")).toBe(true);
+		expect(tokenWingModelHasThinkingSwitch("ling-3.0-flash")).toBe(true);
+		const settings = getTokenWingEngine("sess-b")!;
+		expect(tokenWingChatTemplateKwargs(settings, "flint-40b")).toBeUndefined();
+		expect(tokenWingChatTemplateKwargs(settings, "qwen3.8-flash-next")).toEqual({
+			enable_thinking: true,
+			reasoning_effort: "xhigh",
+		});
+		expect(
+			tokenWingChatTemplateKwargs({ ...settings, thinking: { enabled: false, effort: "low" } }, "ling-3.0-flash"),
+		).toEqual({
+			enable_thinking: false,
+		});
+	});
+
+	it("sends conversation header, engine fields, and thinking kwargs only to switch models", async () => {
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			thinking: { enabled: true, effort: "xhigh" },
+		});
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const qwen = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		const result = await runtime.streamSimple(qwen, context, { sessionId: "sess-1" }).result();
+		expect(result.stopReason).toBe("stop");
+		const post = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(post.headers["x-conversation-id"]).toBe("chat-1");
+		expect(post.body?.timings_per_token).toBe(true);
+		expect(post.body?.return_progress).toBe(true);
+		expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
+		expect(post.body?.cache_disk_save).toBeUndefined();
+
+		captured.length = 0;
+		const flint = runtime.getModel("tokenwing", "flint-40b")!;
+		await runtime.streamSimple(flint, context, { sessionId: "sess-1" }).result();
+		const flintPost = captured.find((r) => r.method === "POST")!;
+		expect(flintPost.body?.chat_template_kwargs).toBeUndefined();
+	});
+
+	it("emits progress and final timings engine events", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		// The response tap finishes asynchronously after the stream result.
+		await vi.waitFor(() => expect(events.some((e) => e.type === "engine_timings")).toBe(true));
+		const progress = events.filter((e) => e.type === "engine_progress");
+		expect(progress).toHaveLength(1);
+		expect(progress[0]).toMatchObject({ processed: 5, total: 10, cache: 2, timeMs: 12 });
+		const timings = events.filter((e) => e.type === "engine_timings");
+		expect(timings).toHaveLength(1);
+		expect(timings[0]).toMatchObject({ timings: TIMINGS });
+	});
+
+	it("marks side requests with cache_disk_save: false", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		await runtime.streamSimple(model, context, asTokenWingSideRequest({ sessionId: "sess-1" })).result();
+		const post = captured.find((r) => r.method === "POST")!;
+		expect(post.body?.cache_disk_save).toBe(false);
+	});
+
+	it("fails with a clear message when no engine is set for the session", async () => {
+		setTokenWingEngine("sess-a", { baseUrl: "http://a.test", conversationId: "chat-a" });
+		setTokenWingEngine("sess-b", { baseUrl: "http://b.test", conversationId: "chat-b" });
+		const runtime = await createRuntime();
+		const model: Model<"openai-completions"> = {
+			id: "flint-40b",
+			name: "Flint",
+			api: "openai-completions",
+			provider: "tokenwing",
+			baseUrl: "http://engine.test",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 8192,
+		};
+		const result = await runtime.streamSimple(model, context, { sessionId: "sess-unknown" }).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("set_engine");
+		expect(captured.some((r) => r.url.includes("/chat/completions"))).toBe(false);
+	});
+
+	it("sends the stop DELETE for the chat when the request is aborted", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-9" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+
+		const delayedFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			const method = (init?.method ?? "GET").toUpperCase();
+			captured.push({ method, url, headers: {}, body: undefined });
+			if (method === "DELETE") return new Response(null, { status: 200 });
+			if (url.includes("/v1/models")) return Response.json({ data: [{ id: "flint-40b" }] });
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						new TextEncoder().encode(
+							`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, delta: { content: "partial" } }] })}\n\n`,
+						),
+					);
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: delayedFetch,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		const first = await iterator.next();
+		expect(first.done).toBe(false);
+		controller.abort();
+		await vi.waitFor(() =>
+			expect(captured.some((r) => r.method === "DELETE" && r.url.includes("/v1/stream?conv_id=chat-9"))).toBe(true),
+		);
+		await iterator.return?.();
+	});
+
+	it("continues from written text via /apply-template + /completion", async () => {
+		const result = await continueFromWrittenText({
+			baseUrl: "http://engine.test",
+			messages: [{ role: "user", content: "hi", timestamp: 0 }],
+			written: "partial think",
+			added: " + more",
+			conversationId: "chat-1",
+			fetchFn: makeFakeEngine(captured) as typeof globalThis.fetch,
+		});
+		expect(result.text).toBe("continued");
+		expect(result.timings).toMatchObject({ cache_n: 42, prompt_n: 3 });
+		const templ = captured.find((r) => r.url.includes("/apply-template"))!;
+		expect(templ.body?.messages).toEqual([{ role: "user", content: "hi", timestamp: 0 }]);
+		const completion = captured.find((r) => r.url.endsWith("/completion"))!;
+		expect(completion.body?.prompt).toBe("<templated>partial think + more");
+		expect(completion.headers["x-conversation-id"]).toBe("chat-1");
+	});
+
+	it("binds the engine for the current session over RPC set_engine", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const tempDir = join(tmpdir(), `pi-tokenwing-rpc-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		const runtime = await createRuntime();
+		const model: Model<"openai-completions"> = {
+			id: "flint-40b",
+			name: "Flint",
+			api: "openai-completions",
+			provider: "tokenwing",
+			baseUrl: "http://engine.test",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 8192,
+		};
+		const sessionManager = SessionManager.inMemory();
+		const agent = new Agent({
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+			sessionId: sessionManager.getSessionId(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settingsManager: SettingsManager.create(tempDir, tempDir),
+			cwd: tempDir,
+			modelRuntime: runtime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		const runtimeHost = {
+			session,
+			newSession: vi.fn(async () => ({ cancelled: true })),
+			switchSession: vi.fn(async () => ({ cancelled: true })),
+			fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
+			dispose: vi.fn(async () => {}),
+			setRebindSession: vi.fn(),
+		} as unknown as AgentSessionRuntime;
+		try {
+			void runRpcMode(runtimeHost);
+			await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-1",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat",
+					thinking: { enabled: true, effort: "low" },
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-1");
+				expect(response?.success).toBe(true);
+				expect(response?.data?.models).toContain("flint-40b");
+			});
+			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat");
+			expect(getTokenWingEngine(session.sessionId)?.thinking).toEqual({ enabled: true, effort: "low" });
+		} finally {
+			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+});

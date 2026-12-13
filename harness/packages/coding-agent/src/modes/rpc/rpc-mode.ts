@@ -25,6 +25,7 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { onTokenWingEngineEvent, setTokenWingEngine } from "../../extensions/tokenwing/engine-state.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -394,6 +395,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
+	// Forward TokenWing engine progress/timings to the client as RPC events.
+	const unsubscribeEngineEvents = onTokenWingEngineEvent((event) => {
+		output(event);
+	});
+
 	await rebindSession();
 	registerSignalHandlers();
 
@@ -719,6 +725,34 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "get_commands", { commands });
 			}
 
+			case "set_engine": {
+				const baseUrl = command.baseUrl?.trim();
+				const conversationId = command.conversationId?.trim();
+				if (!baseUrl) return error(id, "set_engine", "set_engine requires a non-empty baseUrl");
+				if (!conversationId) return error(id, "set_engine", "set_engine requires a non-empty conversationId");
+				if (command.thinking !== undefined && typeof command.thinking.enabled !== "boolean") {
+					return error(id, "set_engine", "set_engine thinking.enabled must be a boolean");
+				}
+				setTokenWingEngine(session.sessionId, {
+					baseUrl: baseUrl.replace(/\/+$/, ""),
+					conversationId,
+					...(command.thinking
+						? {
+								thinking: {
+									enabled: command.thinking.enabled,
+									...(command.thinking.effort ? { effort: command.thinking.effort } : {}),
+								},
+							}
+						: {}),
+				});
+				await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+				const models = session.modelRuntime
+					.getAvailableSnapshot()
+					.filter((m) => m.provider === "tokenwing")
+					.map((m) => m.id);
+				return success(id, "set_engine", { conversationId, models });
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -732,6 +766,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		unsubscribeEngineEvents();
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		await runtimeHost.dispose();

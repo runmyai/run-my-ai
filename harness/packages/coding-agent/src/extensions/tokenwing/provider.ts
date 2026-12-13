@@ -1,0 +1,317 @@
+import {
+	type Api,
+	createAssistantMessageEventStream,
+	type Model,
+	type Provider,
+	type SimpleStreamOptions,
+	type StreamFunction,
+	type StreamOptions,
+} from "@earendil-works/pi-ai";
+import { stream, streamSimple } from "@earendil-works/pi-ai/compat";
+import {
+	emitTokenWingEngineEvent,
+	getActiveTokenWingEngine,
+	getTokenWingEngine,
+	isTokenWingSideRequest,
+	type TokenWingEngineSettings,
+	tokenWingChatTemplateKwargs,
+} from "./engine-state.ts";
+
+const PROVIDER_ID = "tokenwing";
+
+interface EngineModelsResponse {
+	data?: Array<{
+		id?: string;
+		name?: string;
+		max_model_len?: number;
+		context_length?: number;
+		capabilities?: string[];
+	}>;
+}
+
+function engineUrl(baseUrl: string, path: string): string {
+	return `${baseUrl.replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+function toTokenWingModel(
+	entry: NonNullable<EngineModelsResponse["data"]>[number],
+	settings: TokenWingEngineSettings,
+): Model<"openai-completions"> {
+	const id = entry.id ?? "model";
+	return {
+		id,
+		name: entry.name ?? id,
+		api: "openai-completions",
+		provider: PROVIDER_ID,
+		baseUrl: settings.baseUrl,
+		reasoning: true,
+		input: entry.capabilities?.includes("vision") ? ["text", "image"] : ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: entry.max_model_len ?? entry.context_length ?? 32768,
+		maxTokens: 8192,
+	};
+}
+
+/** Tell the engine to stop its work on this chat at once (its stream DELETE). */
+export async function stopTokenWingStream(
+	settings: TokenWingEngineSettings,
+	fetchFn: typeof globalThis.fetch = globalThis.fetch,
+): Promise<void> {
+	try {
+		await fetchFn(engineUrl(settings.baseUrl, `/v1/stream?conv_id=${encodeURIComponent(settings.conversationId)}`), {
+			method: "DELETE",
+			signal: AbortSignal.timeout(5_000),
+		});
+	} catch {
+		// The engine may already be gone; stopping is best-effort.
+	}
+}
+
+interface EngineChunkInfo {
+	progress?: { processed?: number; total?: number; cache?: number; time_ms?: number };
+	timings?: Record<string, unknown>;
+}
+
+function readEngineChunk(line: string): EngineChunkInfo | undefined {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("data:")) return undefined;
+	const data = trimmed.slice(5).trim();
+	if (!data || data === "[DONE]") return undefined;
+	try {
+		const json = JSON.parse(data) as { prompt_progress?: EngineChunkInfo["progress"]; timings?: unknown };
+		const info: EngineChunkInfo = {};
+		if (json.prompt_progress && typeof json.prompt_progress === "object") info.progress = json.prompt_progress;
+		if (json.timings && typeof json.timings === "object") info.timings = json.timings as Record<string, unknown>;
+		return info.progress || info.timings ? info : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Wrap a fetch so engine fields are added to every chat-completions body and
+ * the SSE response is teed for prompt progress / final timings.
+ */
+function createEngineFetch(
+	baseFetch: typeof globalThis.fetch,
+	settings: TokenWingEngineSettings,
+	model: Model<"openai-completions">,
+	sideRequest: boolean,
+	onTimingsDone: (timings: Record<string, unknown>) => void,
+): typeof globalThis.fetch {
+	return async (input, init) => {
+		let body = init?.body;
+		if (typeof body === "string") {
+			try {
+				const json = JSON.parse(body) as Record<string, unknown>;
+				json.timings_per_token = true;
+				json.return_progress = true;
+				const kwargs = tokenWingChatTemplateKwargs(settings, model.id);
+				if (kwargs) json.chat_template_kwargs = kwargs;
+				if (sideRequest) json.cache_disk_save = false;
+				body = JSON.stringify(json);
+			} catch {
+				// Leave non-JSON bodies untouched.
+			}
+		}
+		const headers = new Headers(init?.headers);
+		headers.set("X-Conversation-Id", settings.conversationId);
+		const response = await baseFetch(input, { ...init, body, headers });
+		if (response.ok && response.body && typeof response.body.tee === "function") {
+			const [primary, tap] = response.body.tee();
+			void tapEngineStream(tap, model, onTimingsDone);
+			return new Response(primary, {
+				status: response.status,
+				statusText: response.statusText,
+				headers: response.headers,
+			});
+		}
+		return response;
+	};
+}
+
+function tapEngineStream(
+	tap: ReadableStream<Uint8Array>,
+	model: Model<"openai-completions">,
+	onTimingsDone: (timings: Record<string, unknown>) => void,
+): void {
+	void (async () => {
+		const reader = tap.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		let lastTimings: Record<string, unknown> | undefined;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				buffer += decoder.decode(value, { stream: true });
+				let idx = buffer.indexOf("\n");
+				while (idx >= 0) {
+					const line = buffer.slice(0, idx);
+					buffer = buffer.slice(idx + 1);
+					const info = readEngineChunk(line);
+					if (info?.progress) {
+						emitTokenWingEngineEvent({
+							type: "engine_progress",
+							provider: PROVIDER_ID,
+							model: model.id,
+							processed: info.progress.processed ?? 0,
+							total: info.progress.total ?? 0,
+							cache: info.progress.cache ?? 0,
+							timeMs: info.progress.time_ms ?? 0,
+						});
+					}
+					if (info?.timings) lastTimings = info.timings;
+					idx = buffer.indexOf("\n");
+				}
+			}
+		} catch {
+			// The tap is observational only; the primary stream carries the reply.
+		} finally {
+			if (lastTimings) onTimingsDone(lastTimings);
+		}
+	})();
+}
+
+function errorStream(model: Model<"openai-completions">, message: string) {
+	const stream = createAssistantMessageEventStream();
+	stream.push({
+		type: "error",
+		reason: "error",
+		error: {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: message,
+			timestamp: Date.now(),
+		},
+	});
+	stream.end();
+	return stream;
+}
+
+/** The tokenwing provider: our engine over the kept openai-completions API. */
+export function createTokenWingProvider(): Provider {
+	let models: Model<"openai-completions">[] = [];
+
+	const wrap = <TApi extends Api>(kind: "stream" | "streamSimple"): StreamFunction<TApi> => {
+		return ((model: Model<TApi>, context: Parameters<StreamFunction<TApi>>[1], options?: StreamOptions) => {
+			const tokenwingModel = model as Model<"openai-completions">;
+			const settings = getTokenWingEngine(options?.sessionId);
+			if (!settings) {
+				return errorStream(
+					tokenwingModel,
+					"TokenWing engine is not set for this session. Call set_engine with { baseUrl, conversationId, thinking } first; Pi has no other provider configured.",
+				);
+			}
+			const baseFetch = options?.fetch ?? globalThis.fetch;
+			let timingsEmitted = false;
+			const emitTimings = (timings: Record<string, unknown>) => {
+				if (timingsEmitted) return;
+				timingsEmitted = true;
+				emitTokenWingEngineEvent({
+					type: "engine_timings",
+					provider: PROVIDER_ID,
+					model: tokenwingModel.id,
+					timings,
+				});
+			};
+			const engineFetch = createEngineFetch(
+				baseFetch,
+				settings,
+				tokenwingModel,
+				isTokenWingSideRequest(options),
+				emitTimings,
+			);
+			const signal = options?.signal;
+			const onAbort = () => {
+				void stopTokenWingStream(settings, baseFetch);
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+			const requestOptions = {
+				...options,
+				fetch: engineFetch,
+				headers: { ...options?.headers, "X-Conversation-Id": settings.conversationId },
+			};
+			const result =
+				kind === "stream"
+					? stream(model, context, requestOptions as Parameters<typeof stream>[2])
+					: streamSimple(model, context, requestOptions as SimpleStreamOptions);
+			void result
+				.result()
+				.catch(() => undefined)
+				.finally(() => signal?.removeEventListener("abort", onAbort));
+			return result;
+		}) as StreamFunction<TApi>;
+	};
+
+	const provider: Provider = {
+		id: PROVIDER_ID,
+		name: "TokenWing engine",
+		auth: {
+			apiKey: {
+				name: "TokenWing engine",
+				check: async () => (getActiveTokenWingEngine() ? { type: "api_key", source: "set_engine" } : undefined),
+				resolve: async () => {
+					const settings = getActiveTokenWingEngine();
+					if (!settings) return undefined;
+					return { auth: { apiKey: "tokenwing", baseUrl: settings.baseUrl }, source: "set_engine" };
+				},
+			},
+		},
+		getModels: () => models,
+		refreshModels: async (context) => {
+			const settings = getActiveTokenWingEngine();
+			if (!settings) return;
+			if (context.stored) {
+				const restored = context.stored.models.filter(
+					(model): model is Model<"openai-completions"> =>
+						model.provider === PROVIDER_ID && model.api === "openai-completions",
+				);
+				if (
+					!(await context.publish({
+						update: () => {
+							models = restored;
+						},
+					}))
+				) {
+					return;
+				}
+			}
+			if (!context.allowNetwork || context.signal.aborted) return;
+			try {
+				const response = await globalThis.fetch(engineUrl(settings.baseUrl, "/v1/models"), {
+					signal: context.signal,
+					headers: { "X-Conversation-Id": settings.conversationId },
+				});
+				if (!response.ok) return;
+				const payload = (await response.json()) as EngineModelsResponse;
+				const listed = (payload.data ?? []).filter((entry) => typeof entry.id === "string" && entry.id.length > 0);
+				const fresh = listed.map((entry) => toTokenWingModel(entry, settings));
+				await context.publish({
+					persist: { models: fresh, checkedAt: Date.now() },
+					update: () => {
+						models = fresh;
+					},
+				});
+			} catch {
+				// Keep the last-known list; availability re-checks will retry.
+			}
+		},
+		stream: wrap("stream"),
+		streamSimple: wrap("streamSimple"),
+	};
+
+	return provider;
+}
