@@ -32,6 +32,7 @@ class PrefsData {
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.harnessBundlePath,
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -84,6 +85,10 @@ class PrefsData {
   final int starReplies;
   final bool starCardClosed;
 
+  /// Development setting: the folder holding the built harness bundle (`cli.js`) to run; null: the built-in
+  /// development path (see devHarnessBundlePath in lib/harness/harness_setup.dart). Release packaging replaces it.
+  final String? harnessBundlePath;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -107,6 +112,7 @@ class PrefsData {
     thinkingChoices: thinkingChoices,
     starReplies: starReplies,
     starCardClosed: starCardClosed,
+    harnessBundlePath: harnessBundlePath,
   );
 }
 
@@ -203,6 +209,7 @@ class Storage {
       },
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
+      harnessBundlePath: json['harnessBundlePath'] as String?,
     );
   }
 
@@ -224,6 +231,7 @@ class Storage {
     if (data.thinkingChoices.isNotEmpty) 'thinkingChoices': data.thinkingChoices,
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
+    if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
   });
 
   WindowData? readWindow() {

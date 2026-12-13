@@ -14,6 +14,8 @@ import 'cli/terminal_command.dart';
 import 'data/chat_store.dart';
 import 'data/storage.dart';
 import 'dev/screenshot.dart';
+import 'harness/harness_process.dart';
+import 'harness/harness_setup.dart';
 import 'state/app_stats.dart';
 import 'state/prefs.dart';
 import 'state/providers.dart';
@@ -66,6 +68,9 @@ Future<void> main() async {
     'dark' || 'dark2' || 'dark3' => ThemeMode.dark,
     _ => null,
   };
+  // The harness starts with the app (its runtime installs in the background on
+  // first setup) and stops with it; screens do not use it yet.
+  final harnessManager = startHarnessSetup(storage);
   runApp(
     appWith(
       storage: storage,
@@ -73,6 +78,7 @@ Future<void> main() async {
       backend: EngineBackend(storage),
       section: section,
       themeMode: themeMode,
+      harnessManager: harnessManager,
     ),
   );
   scheduleScreenshot();
@@ -102,12 +108,14 @@ Widget appWith({
   Section? section,
   ThemeMode? themeMode,
   Chime Function(Ref ref)? chime,
+  HarnessManager? harnessManager,
 }) {
   return ProviderScope(
     overrides: [
       storageProvider.overrideWithValue(storage),
       chatStoreProvider.overrideWithValue(chatStore),
       backendProvider.overrideWithValue(backend),
+      if (harnessManager != null) harnessManagerProvider.overrideWithValue(harnessManager),
       if (section != null) sectionProvider.overrideWith(() => SectionNotifier(section)),
       if (chime != null) chimeProvider.overrideWith(chime),
     ],

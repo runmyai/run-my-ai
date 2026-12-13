@@ -1,0 +1,335 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import '../engine/win32_job.dart';
+
+/// The harness lifecycle phases a screen can show later.
+enum HarnessPhase { idle, starting, running, stopped, error }
+
+/// The harness's state, with the plain message an error screen can show.
+class HarnessState {
+  const HarnessState(this.phase, [this.message]);
+
+  const HarnessState.idle() : phase = HarnessPhase.idle, message = null;
+  const HarnessState.starting() : phase = HarnessPhase.starting, message = null;
+  const HarnessState.running() : phase = HarnessPhase.running, message = null;
+  const HarnessState.stopped() : phase = HarnessPhase.stopped, message = null;
+  const HarnessState.error(this.message) : phase = HarnessPhase.error;
+
+  final HarnessPhase phase;
+  final String? message;
+}
+
+/// Starts the harness process (tests give their own).
+typedef HarnessStarter =
+    Future<Process> Function(
+      String exe,
+      List<String> args, {
+      Map<String, String>? environment,
+      String? workingDirectory,
+    });
+
+/// Starts [exe] in its own process group on Linux (`setsid`: the pid stays the
+/// group id, so the whole group can be ended at once); on Windows a plain
+/// start (the manager ties it to a Job Object instead).
+Future<Process> startInOwnProcessGroup(
+  String exe,
+  List<String> args, {
+  Map<String, String>? environment,
+  String? workingDirectory,
+}) async {
+  if (Platform.isWindows) {
+    return Process.start(exe, args, environment: environment, workingDirectory: workingDirectory);
+  }
+  try {
+    return await Process.start('setsid', [exe, ...args], environment: environment, workingDirectory: workingDirectory);
+  } on ProcessException {
+    return Process.start(exe, args, environment: environment, workingDirectory: workingDirectory);
+  }
+}
+
+/// Ends the whole process group [pid] leads (Linux): TERM first, KILL when
+/// [force]. On Windows the Job Object does this; a plain kill is the fallback.
+Future<void> killProcessGroup(int pid, {bool force = false}) async {
+  if (Platform.isWindows) return;
+  try {
+    await Process.run('/bin/kill', [force ? '-KILL' : '-TERM', '-$pid']);
+  } on ProcessException {
+    // The group is already gone.
+  }
+}
+
+/// The watchdog that ends the harness's process group when the app itself ends:
+/// it waits on a pipe from the app (closed however the app ends), then stops
+/// the group, forcibly after a grace. Mirrors the engine's watcher.
+Future<Process?> _startWatchdog(int pgid) async {
+  if (Platform.isWindows) return null;
+  try {
+    return await Process.start('/bin/sh', [
+      '-c',
+      r'''
+read -r _ <&0
+kill -TERM -"$1" 2>/dev/null
+n=0
+while [ "$n" -lt 3 ] && kill -0 -"$1" 2>/dev/null; do sleep 1; n=$((n+1)); done
+kill -KILL -"$1" 2>/dev/null
+''',
+      'sh',
+      '$pgid',
+    ]);
+  } on ProcessException {
+    return null;
+  }
+}
+
+/// Owns the harness process: starts it with our Node (never the PC's own),
+/// restarts it when it crashes (at the 4th crash within an hour it stops and
+/// reports an error state instead), and ends its whole process group on stop.
+class HarnessManager {
+  HarnessManager({
+    required this.bundleCli,
+    required this.nodePath,
+    required this.agentDir,
+    required this.homeDir,
+    this.pathEntries = const [],
+    this.workingDirectory,
+    HarnessStarter? starter,
+    DateTime Function()? clock,
+    this.restartDelay = const Duration(seconds: 1),
+    this.readyTimeout = const Duration(seconds: 30),
+    this.logFile,
+  }) : _starter = starter ?? startInOwnProcessGroup,
+       _clock = clock ?? DateTime.now;
+
+  /// The built harness bundle's CLI (`<bundle>/cli.js`).
+  final String bundleCli;
+
+  /// Our pinned Node from the runtime folder.
+  final String nodePath;
+
+  /// The harness's own agent directory (`<data>/harness`): never `~/.pi`.
+  final String agentDir;
+
+  /// The HOME the harness process sees (inside the app's data folder).
+  final String homeDir;
+
+  /// Folders put first on the harness's PATH (the runtime's ripgrep folder first).
+  final List<String> pathEntries;
+
+  final String? workingDirectory;
+  final Duration restartDelay;
+  final Duration readyTimeout;
+  final File? logFile;
+
+  final HarnessStarter _starter;
+  final DateTime Function() _clock;
+
+  final _states = StreamController<HarnessState>.broadcast();
+  final _stdoutLines = StreamController<String>.broadcast();
+  final _crashes = <DateTime>[];
+
+  Process? _process;
+  Process? _watchdog;
+  Win32Job? _job;
+  Completer<void>? _ready;
+  Future<void>? _startFuture;
+  var _stopping = false;
+  var _state = const HarnessState.idle();
+  final _log = <String>[];
+
+  /// The current state; [states] speaks each change.
+  HarnessState get state => _state;
+  Stream<HarnessState> get states => _states.stream;
+
+  /// Every stdout line (RPC JSON lines), for the screens that will consume them.
+  Stream<String> get stdoutLines => _stdoutLines.stream;
+
+  /// The process's last output lines (stderr merged in), for an error message.
+  List<String> get log => List.unmodifiable(_log);
+
+  bool get running => _process != null && _state.phase == HarnessPhase.running;
+
+  void _setState(HarnessState next) {
+    _state = next;
+    if (!_states.isClosed) _states.add(next);
+  }
+
+  void _addLog(String line) {
+    _log.add(line);
+    if (_log.length > 400) _log.removeAt(0);
+    final file = logFile;
+    if (file != null) {
+      try {
+        file.writeAsStringSync('$line\n', mode: FileMode.append);
+      } on FileSystemException {
+        // The log is a courtesy; never let it break the harness.
+      }
+    }
+  }
+
+  /// Reports an error state without a process (first setup uses this when the
+  /// runtime cannot be installed, so the harness is never started).
+  void reportError(String message) {
+    if (_stopping) return;
+    _setState(HarnessState.error(message));
+  }
+
+  /// Starts the harness (when it is not already running) and waits until its
+  /// RPC answers `get_state`. Crashes are restarted by [_onExit]; start itself
+  /// only throws when the process cannot be spawned at all.
+  Future<void> start() {
+    if (_process != null) return _startFuture ?? Future<void>.value();
+    return _startFuture = _start().whenComplete(() => _startFuture = null);
+  }
+
+  Future<void> _start() async {
+    _stopping = false;
+    _setState(const HarnessState.starting());
+    final existingPath = Platform.environment['PATH'] ?? '';
+    final environment = <String, String>{
+      ...Platform.environment,
+      'PI_CODING_AGENT_DIR': agentDir,
+      'HOME': homeDir,
+      'PATH': [...pathEntries, if (existingPath.isNotEmpty) existingPath].join(Platform.isWindows ? ';' : ':'),
+    };
+    Directory(agentDir).createSync(recursive: true);
+    Directory(homeDir).createSync(recursive: true);
+    final process = await _starter(nodePath, [bundleCli, '--mode', 'rpc'], environment: environment, workingDirectory: workingDirectory);
+    _process = process;
+    // Writing to a dead harness's stdin surfaces here; it is not an error worth failing on.
+    unawaited(process.stdin.done.catchError((_) => null));
+    if (Platform.isWindows) {
+      _job = Win32Job.attach(process.pid);
+    } else {
+      _watchdog = await _startWatchdog(process.pid);
+    }
+    _ready = Completer<void>();
+    process.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen((line) {
+          _addLog(line);
+          if (!_stdoutLines.isClosed) _stdoutLines.add(line);
+          if (_ready != null && !_ready!.isCompleted && line.contains('"harness-boot"')) {
+            _ready!.complete();
+          }
+        }, onError: (Object _) {});
+    process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(_addLog, onError: (Object _) {});
+    process.exitCode.then(_onExit);
+    _sendBootPing(process);
+    try {
+      await _ready!.future.timeout(readyTimeout);
+      _setState(const HarnessState.running());
+    } on TimeoutException {
+      // The process may still come up slowly; a later exit decides. Treat a
+      // silent process as crashed once, through the same path.
+      if (_process == process && !_stopping) {
+        _addLog('[harness did not answer get_state in time]');
+        await _endGroup(process);
+      }
+    }
+  }
+
+  void _sendBootPing(Process process) {
+    try {
+      process.stdin.writeln(jsonEncode({'id': 'harness-boot', 'type': 'get_state'}));
+    } on IOException {
+      // The process is already gone; its exit handles the restart.
+    }
+  }
+
+  /// Sends one RPC command object as a JSON line.
+  void send(Map<String, Object?> command) {
+    final process = _process;
+    if (process == null) return;
+    try {
+      process.stdin.writeln(jsonEncode(command));
+    } on IOException {
+      // Gone; the exit path restarts or reports.
+    }
+  }
+
+  Future<void> _onExit(int code) async {
+    final wasWatchdog = _watchdog;
+    _watchdog = null;
+    _job?.close();
+    _job = null;
+    _process = null;
+    try {
+      await wasWatchdog?.stdin.close();
+    } on IOException {
+      // Already gone.
+    }
+    if (_stopping) {
+      _setState(const HarnessState.stopped());
+      return;
+    }
+    _addLog('[the harness ended with exit code $code]');
+    final now = _clock();
+    _crashes.add(now);
+    _crashes.removeWhere((c) => now.difference(c) > const Duration(hours: 1));
+    if (_crashes.length >= 4) {
+      _setState(
+        const HarnessState.error(
+          'The harness stopped 4 times within an hour, so it was not started again. '
+          'Close and reopen the app to try again.',
+        ),
+      );
+      return;
+    }
+    _setState(const HarnessState.starting());
+    await Future<void>.delayed(restartDelay);
+    if (!_stopping) unawaited(start());
+  }
+
+  /// Ends the harness and everything it started (its whole process group on
+  /// Linux, its Job Object on Windows), then waits briefly for it to end.
+  Future<void> stop() async {
+    _stopping = true;
+    final process = _process;
+    final watchdog = _watchdog;
+    if (process == null) {
+      _setState(const HarnessState.stopped());
+      return;
+    }
+    try {
+      await watchdog?.stdin.close();
+    } on IOException {
+      // Already gone.
+    }
+    await _endGroup(process);
+    try {
+      await process.exitCode.timeout(const Duration(seconds: 5), onTimeout: () => -1);
+    } on TimeoutException {
+      await killProcessGroup(process.pid, force: true);
+    }
+    _setState(const HarnessState.stopped());
+  }
+
+  Future<void> _endGroup(Process process) async {
+    if (Platform.isWindows) {
+      _job?.close();
+      _job = null;
+      process.kill();
+      return;
+    }
+    await killProcessGroup(process.pid);
+    process.kill();
+    // closing stdin ends an RPC harness politely when the group kill raced it
+    try {
+      await process.stdin.close();
+    } on IOException {
+      // Already gone.
+    }
+  }
+
+  /// Releases stream controllers (tests and app shutdown after [stop]).
+  Future<void> dispose() async {
+    await _states.close();
+    await _stdoutLines.close();
+  }
+}

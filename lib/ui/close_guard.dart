@@ -119,6 +119,10 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
         () async {
           if (ref.exists(serveProvider)) await ref.read(serveProvider.notifier).stop();
         },
+        // The harness ends with the app (its whole process group).
+        () async {
+          await ref.read(harnessManagerProvider)?.stop();
+        },
       ],
       end: () async {
         DataLock.releaseApp();

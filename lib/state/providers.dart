@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../data/chat_store.dart';
+import '../harness/harness_process.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../system/firebase.dart';
@@ -11,6 +12,9 @@ import '../system/folders.dart';
 final storageProvider = Provider<Storage>((ref) => throw UnimplementedError('storageProvider not set'));
 final backendProvider = Provider<Backend>((ref) => throw UnimplementedError('backendProvider not set'));
 final chatStoreProvider = Provider<ChatStore>((ref) => throw UnimplementedError('chatStoreProvider not set'));
+
+/// The harness process owner, set in main(); null in tests that do not start one.
+final harnessManagerProvider = Provider<HarnessManager?>((ref) => null);
 
 final catalogProvider = FutureProvider<List<CatalogModel>>((ref) => ref.read(backendProvider).loadCatalog());
 
