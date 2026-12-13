@@ -13,7 +13,6 @@ export interface ShellConfig {
 /** Environment variable that carries the command when `commandTransport` is `"env"`. */
 export const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
 
-// Keep in sync with packages/durable/src/env/node.ts.
 function isLegacyWslBashPath(path: string): boolean {
 	const normalized = win32.normalize(path).toLowerCase();
 	const systemRoot = process.env.SystemRoot;
@@ -27,7 +26,6 @@ function isLegacyWslBashPath(path: string): boolean {
 	return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized);
 }
 
-// Keep in sync with packages/durable/src/env/node.ts.
 // Bash builds for Windows (Git Bash, MSYS2, Cygwin) parse their command line with the Cygwin
 // runtime, which silently cuts quoted arguments after about 8 KB and splits unquoted ones at
 // newlines (#12340), so `bash -c <command>` can run only part of a command. The command goes in
@@ -54,7 +52,6 @@ function isWindowsBashPath(path: string): boolean {
 	return (name === "bash.exe" || name === "bash") && !segments.includes("windowsapps");
 }
 
-// Matches harness-v2's pathExists (packages/durable/src/env/node.ts).
 // On Unix this is identical to existsSync() (both are access(F_OK)), just
 // spelled with try/catch. On Windows we explicitly avoid existsSync(): its
 // extra stat check rejects runnable Store aliases (nodejs/node#36790).
@@ -103,7 +100,6 @@ function findExecutableOnPath(executable: string): string | null {
 	return null;
 }
 
-// Keep in sync with packages/durable/src/env/node.ts.
 // Git for Windows reports its POSIX shell as `<root>/usr/bin/sh.exe`.
 const GIT_FOR_WINDOWS_SHELL_SUFFIX = win32.join("usr", "bin", "sh.exe");
 

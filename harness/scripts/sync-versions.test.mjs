@@ -46,8 +46,8 @@ test("pins published and private dependencies without touching registry aliases,
 				"@earendil-works/pi-ai": "1.0.0",
 			},
 		});
-		await writeManifest(root, "packages/evals", {
-			name: "@earendil-works/pi-evals",
+		await writeManifest(root, "packages/telemetry", {
+			name: "@earendil-works/pi-telemetry",
 			version: "9.9.9",
 			private: true,
 			dependencies: {
@@ -79,7 +79,7 @@ test("pins published and private dependencies without touching registry aliases,
 		for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
 			assert.equal(agentManifest[section]["@earendil-works/pi-ai"], "2.0.0");
 		}
-		const evalsManifest = await readManifest(root, "packages/evals");
+		const evalsManifest = await readManifest(root, "packages/telemetry");
 		assert.equal(evalsManifest.dependencies["@earendil-works/pi-coding-agent"], "2.0.0");
 		assert.equal(evalsManifest.dependencies["@mariozechner/pi-ai"], "npm:@earendil-works/pi-ai@1.0.0");
 		const appManifest = await readManifest(root, "apps/p2");
@@ -115,18 +115,18 @@ test("syncs to the published packages only, not to private fixtures or nested co
 			name: "@earendil-works/pi-coding-agent",
 			version: "1.0.0",
 		});
-		await writeManifest(root, "packages/chord/test/examples/deps/greeting", {
+		await writeManifest(root, "packages/telemetry/test/examples/deps/greeting", {
 			name: "example-greeting",
 			version: "1.0.0",
 			private: true,
 		});
-		await writeManifest(root, "packages/chord/test/examples/plugins/report", {
+		await writeManifest(root, "packages/telemetry/test/examples/plugins/report", {
 			name: "report",
 			private: true,
 			dependencies: { "example-greeting": "file:../../deps/greeting" },
 		});
-		await writeManifest(root, "packages/evals", {
-			name: "@earendil-works/pi-evals",
+		await writeManifest(root, "packages/telemetry", {
+			name: "@earendil-works/pi-telemetry",
 			version: "2.0.0",
 			private: true,
 			dependencies: { "@earendil-works/pi-coding-agent": "1.0.0" },
@@ -134,9 +134,9 @@ test("syncs to the published packages only, not to private fixtures or nested co
 
 		const result = runSyncVersions(root);
 		assert.equal(result.status, 0, result.stderr);
-		const evalsManifest = await readManifest(root, "packages/evals");
+		const evalsManifest = await readManifest(root, "packages/telemetry");
 		assert.equal(evalsManifest.dependencies["@earendil-works/pi-coding-agent"], "2.0.0");
-		const pluginManifest = await readManifest(root, "packages/chord/test/examples/plugins/report");
+		const pluginManifest = await readManifest(root, "packages/telemetry/test/examples/plugins/report");
 		assert.equal(pluginManifest.dependencies["example-greeting"], "file:../../deps/greeting");
 	} finally {
 		await rm(root, { recursive: true, force: true });
