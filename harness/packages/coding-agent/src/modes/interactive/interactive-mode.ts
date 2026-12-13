@@ -400,7 +400,7 @@ function llamaCppPostLoginGuidance(
 ): { status?: string; error?: string } {
 	return availableModelCount === 0
 		? {
-				error: `${actionLabel}. No llama.cpp models are available. Use /llama to download or load a model, then /model to select it.`,
+				error: `${actionLabel}. No llama.cpp models are available. Load a model on the llama.cpp server, then use /model to select it.`,
 			}
 		: {
 				status: `${actionLabel}. Use /model to select a llama.cpp model.`,

@@ -115,27 +115,6 @@ function parseLoadProgress(data: unknown): LlamaProgress | undefined {
 	};
 }
 
-function parseDownloadProgress(data: unknown): LlamaProgress | undefined {
-	if (typeof data !== "object" || data === null) return undefined;
-	const nested = (data as { progress?: unknown }).progress;
-	const files = typeof nested === "object" && nested !== null ? nested : data;
-	let done = 0;
-	let total = 0;
-	for (const value of Object.values(files as Record<string, unknown>)) {
-		if (typeof value !== "object" || value === null) continue;
-		const entry = value as { done?: unknown; total?: unknown };
-		if (typeof entry.done !== "number" || typeof entry.total !== "number") continue;
-		done += entry.done;
-		total += entry.total;
-	}
-	if (total <= 0) return undefined;
-	return {
-		message: "Downloading model",
-		ratio: done / total,
-		detail: `${formatBytes(done)} / ${formatBytes(total)}`,
-	};
-}
-
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	const units = ["KiB", "MiB", "GiB", "TiB"];
@@ -246,10 +225,6 @@ export class LlamaClient {
 		}
 	}
 
-	async download(model: string, signal?: AbortSignal): Promise<void> {
-		await this.request("/models", { method: "POST", body: JSON.stringify({ model }), signal });
-	}
-
 	async watch(onEvent: (event: LlamaModelEvent) => void, signal?: AbortSignal): Promise<void> {
 		const headers = new Headers();
 		if (this.apiKey) headers.set("Authorization", `Bearer ${this.apiKey}`);
@@ -307,51 +282,6 @@ export class LlamaClient {
 					);
 				}
 				await sleep(250, signal);
-			}
-		} finally {
-			unlink();
-			watcher.abort();
-		}
-	}
-
-	async downloadAndWait(
-		model: string,
-		onProgress: (progress: LlamaProgress) => void,
-		signal?: AbortSignal,
-	): Promise<LlamaModelInfo[]> {
-		const watcher = new AbortController();
-		const unlink = linkSignal(signal, watcher);
-		let finished = false;
-		let failure: string | undefined;
-		let sawDownloading = false;
-		let polls = 0;
-		void this.watch((event) => {
-			if (event.model !== model) return;
-			if (event.event === "download_finished") finished = true;
-			if (event.event === "download_failed") failure = errorMessage(event.data, "Download failed");
-			if (event.event === "download_progress") {
-				sawDownloading = true;
-				const progress = parseDownloadProgress(event.data);
-				if (progress) onProgress(progress);
-			}
-		}, watcher.signal).catch(() => {});
-		try {
-			await this.download(model, signal);
-			onProgress({ message: "Downloading model" });
-			while (true) {
-				if (signal?.aborted) throw signal.reason ?? new Error("Cancelled");
-				if (failure) throw new Error(failure);
-				const models = await this.list({ signal });
-				polls++;
-				const entry = models.find((candidate) => candidate.id === model);
-				if (entry?.status.value === "downloading") {
-					sawDownloading = true;
-					const progress = parseDownloadProgress(entry.status.progress);
-					if (progress) onProgress(progress);
-				} else if (finished || (entry && (sawDownloading || polls >= 2))) {
-					return this.list({ reload: true, signal });
-				}
-				await sleep(500, signal);
 			}
 		} finally {
 			unlink();
