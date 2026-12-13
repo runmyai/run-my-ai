@@ -59,7 +59,7 @@ The store is for small state such as IDs, cursors, or summaries. One value may h
 
 ## Models
 
-`models` reaches the model catalog and runs non-LLM models with the session's credentials: decision models (type `"classifier"`), which answer typed questions about JSON state and, for some models, images, and image models, which generate images. Chat models are listed but cannot be run from scripts. Which decision and image models exist is described in [Use decision models](models.md#use-decision-models) and [Use image models](models.md#use-image-models).
+`models` reaches the available models and runs non-LLM models through their providers: decision models (type `"classifier"`), which answer typed questions about JSON state and, for some models, images, and image models, which generate images. Chat models are listed but cannot be run from scripts. Which decision and image models exist is described in [Use decision models](models.md#use-decision-models) and [Use image models](models.md#use-image-models).
 
 ```ts
 type ModelType = "chat" | "image" | "classifier";
@@ -79,7 +79,7 @@ interface ModelInfo {
 declare const models: {
   /** Every known model of a type, optionally for one provider. */
   getModelsOfType(type: ModelType, provider?: string): Promise<ModelInfo[]>;
-  /** Models of a type whose provider has working credentials. */
+  /** Models of a type whose provider is configured. */
   getAvailableOfType(type: ModelType, provider?: string): Promise<ModelInfo[]>;
   /** One catalog entry, or undefined. */
   getModelOfType(type: ModelType, provider: string, id: string): Promise<ModelInfo | undefined>;
@@ -92,7 +92,7 @@ declare const models: {
 
 `classify()` and `generateImages()` use only the `provider` and `id` of `model`, so `{ provider, id }` works as well. They do not throw on provider errors: check `stopReason` and `errorMessage`. At most four such calls run at once per script; more calls wait for a free slot, so `Promise.all()` over many items is fine. Their usage is added to the `codemode` tool result and counts toward the session cost.
 
-Model IDs differ between providers, for example `typesafe/jev-latest` and `openrouter/typesafe/jev-1.13`. Use `models.getAvailableOfType(type)` to find the IDs that work with the current credentials.
+Model IDs differ between providers. Use `models.getAvailableOfType(type)` to find the IDs of models whose providers are configured.
 
 ### Classify
 

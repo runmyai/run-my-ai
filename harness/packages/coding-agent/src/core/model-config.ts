@@ -90,7 +90,10 @@ const ModelOverrideSchema = Type.Object({
 const ProviderConfigSchema = Type.Object({
 	name: Type.Optional(Type.String({ minLength: 1, description: "Display name." })),
 	baseUrl: Type.Optional(
-		Type.String({ minLength: 1, description: "API base URL. Also applies to the provider's built-in models." }),
+		Type.String({
+			minLength: 1,
+			description: "API base URL. Also applies to the provider's extension-provided models.",
+		}),
 	),
 	apiKey: Type.Optional(
 		Type.String({

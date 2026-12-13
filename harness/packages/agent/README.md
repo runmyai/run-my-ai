@@ -12,13 +12,41 @@ npm install @earendil-works/pi-agent-core
 
 ```typescript
 import { Agent } from "@earendil-works/pi-agent-core";
-import { createModels } from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+
+const model: Model<"openai-completions"> = {
+  id: "local-model",
+  name: "local-model",
+  api: "openai-completions",
+  provider: "local",
+  baseUrl: process.env.LOCAL_LLM_BASE_URL ?? "http://127.0.0.1:11434/v1",
+  reasoning: false,
+  input: ["text", "image"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128000,
+  maxTokens: 8192,
+};
 
 const models = createModels();
-models.setProvider(anthropicProvider());
-const model = models.getModel("anthropic", "claude-sonnet-4-6");
-if (!model) throw new Error("Model not found");
+models.setProvider(
+  createProvider({
+    id: "local",
+    name: "Local server",
+    baseUrl: model.baseUrl,
+    auth: {
+      apiKey: {
+        name: "Local server API key",
+        resolve: async ({ ctx }) => ({
+          auth: { apiKey: (await ctx.env("LOCAL_LLM_API_KEY")) ?? "local" },
+          source: "LOCAL_LLM_API_KEY",
+        }),
+      },
+    },
+    models: [model],
+    api: { "openai-completions": openAICompletionsApi() },
+  }),
+);
 
 const agent = new Agent({
   initialState: {
@@ -237,7 +265,7 @@ const agent = new Agent({
   // Pass your app's attribution, or null to send none.
   identity: { attribution: { name: "my-app", url: "https://my-app.example" } },
 
-  // Dynamic API key resolution (for expiring OAuth tokens)
+  // Dynamic API key resolution (e.g. a short-lived key from your own service)
   getApiKey: async (provider) => refreshToken(),
 
   // Tool execution mode: "parallel" (default) or "sequential"
@@ -339,7 +367,7 @@ await agent.continue();
 ### State Management
 
 ```typescript
-agent.state.model = getModel("openai", "gpt-4o");
+agent.state.model = models.getModel("local", "local-model")!;
 agent.state.thinkingLevel = "medium";
 agent.state.tools = [myTool];
 agent.toolExecution = "sequential";
@@ -544,7 +572,7 @@ const context: AgentContext = {
 };
 
 const config: AgentLoopConfig = {
-  model: getModel("openai", "gpt-4o"),
+  model: models.getModel("local", "local-model")!,
   convertToLlm: (msgs) => msgs.filter(m => ["user", "assistant", "toolResult"].includes(m.role)),
   toolExecution: "parallel",  // overridden by per-tool executionMode if set
   beforeToolCall: async ({ toolCall, args, context }) => undefined,

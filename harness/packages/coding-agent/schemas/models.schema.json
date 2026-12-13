@@ -24,7 +24,7 @@
             "baseUrl": {
               "type": "string",
               "minLength": 1,
-              "description": "API base URL. Also applies to the provider's built-in models."
+              "description": "API base URL. Also applies to the provider's extension-provided models."
             },
             "apiKey": {
               "type": "string",

@@ -17,7 +17,7 @@ try {
 }
 ```
 
-This uses the working directory, discovered resources, stored settings, and configured credentials. `prompt()` resolves when the run finishes.
+This uses the working directory, discovered resources, stored settings, and configured providers. `prompt()` resolves when the run finishes.
 
 The [complete minimal example](../examples/sdk/01-minimal.ts) also streams text events. All [SDK examples](../examples/sdk/) are typechecked with the repository.
 
@@ -129,7 +129,7 @@ See the focused examples for [models](../examples/sdk/02-custom-model.ts), [tool
 | [Extensions](../examples/sdk/06-extensions.ts) | Load file-based and inline extensions |
 | [Context files](../examples/sdk/07-context-files.ts) | Add or replace project instructions |
 | [Prompt templates](../examples/sdk/08-prompt-templates.ts) | Add file-style prompt templates |
-| [Credentials](../examples/sdk/09-api-keys-and-oauth.ts) | Configure credential and model storage |
+| [API keys](../examples/sdk/09-api-keys.ts) | Configure model storage and runtime API keys |
 | [Settings](../examples/sdk/10-settings.ts) | Supply file-backed or in-memory settings |
 | [Sessions](../examples/sdk/11-sessions.ts) | Control session persistence and restoration |
 | [Full control](../examples/sdk/12-full-control.ts) | Replace default discovery and state services |

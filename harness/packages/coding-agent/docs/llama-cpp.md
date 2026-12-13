@@ -59,23 +59,15 @@ The router also supports preset files via `--models-preset`, as described in the
 
 ## Configure Pi
 
-Start Pi and configure the provider:
-
-```text
-/login llama.cpp
-```
-
-Enter the router URL and optional API key. The default URL is `http://127.0.0.1:9931`.
-
-Use `/model` to select a model for the current session.
-
-Environment variables can configure the same values without `/login`:
+Start Pi with the router's address in the environment:
 
 ```bash
 export LLAMA_BASE_URL=http://127.0.0.1:9931
 export LLAMA_API_KEY=optional-secret
 pi
 ```
+
+The default URL is `http://127.0.0.1:9931`. Use `/model` to select a model for the current session.
 
 If the server uses an API key, start `llama serve` with the matching `--api-key` value. Keep `--host 127.0.0.1` for local-only access.
 

@@ -8,12 +8,12 @@ Add `"$schema": "https://pi.dev/schemas/models.schema.json"` to `models.json` fo
 
 ## Providers
 
-Each key under `providers` is a provider ID. A built-in provider ID changes that provider. Any other ID adds a provider, which needs `baseUrl` and an `api` at provider or model level.
+Each key under `providers` is a provider ID. An ID matching an extension-provided provider changes that provider. Any other ID adds a provider, which needs `baseUrl` and an `api` at provider or model level.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | string |  | Display name. |
-| `baseUrl` | string |  | API base URL. Also applies to the provider's built-in models. |
+| `baseUrl` | string |  | API base URL. Also applies to the provider's extension-provided models. |
 | `apiKey` | string |  | Literal key, "$NAME" environment interpolation, or "!command" output. |
 | `api` | string |  | API for the provider's models, such as "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai". |
 | `headers` | object |  | Request headers. Values resolve like apiKey. |
@@ -58,7 +58,7 @@ Each `models` entry adds a model to the provider. An entry whose `id` matches an
 
 ## Model overrides
 
-Each `modelOverrides` key is the ID of a built-in or extension model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it.
+Each `modelOverrides` key is the ID of an extension-provided model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it.
 
 | Field | Type | Default | Description |
 |---|---|---|---|

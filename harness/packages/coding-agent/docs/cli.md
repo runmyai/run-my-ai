@@ -12,9 +12,6 @@ pi uninstall <source> [options]
 pi update [target] [options]
 pi list
 pi config [options]
-pi auth login <provider> [--api-key] [--no-browser]
-pi auth logout <provider>
-pi auth <check|print-api-key|print-bearer-token> [options]
 pi mcp <add|remove|list|login|logout> [options]
 ```
 
@@ -60,7 +57,7 @@ RPC mode rejects `@file` arguments. JSON and RPC modes reserve stdout for protoc
 pi --model sonnet:high
 ```
 
-See [Choose a Model](models.md) for model selection and [Providers](providers.md) for credentials.
+See [Choose a Model](models.md) for model selection and [Providers](providers.md) for provider configuration.
 
 - `--provider <name>`<br>
   Restricts `--model` lookup to one provider. It requires `--model`.
@@ -98,7 +95,7 @@ See [Sessions and Context](sessions.md) for resuming, forking, naming, and stori
 - `--session-dir <dir>`<br>
   Overrides storage and lookup. It takes precedence over `PI_CODING_AGENT_SESSION_DIR` and the `sessionDir` setting.
 - `--agent-dir <dir>`<br>
-  Uses `<dir>` as the config directory (settings, auth, models, resources, and the default session storage) instead of `~/.pi/agent`. It takes precedence over `PI_CODING_AGENT_DIR` and is passed on to processes Pi starts. Works with subcommands too, such as `pi --agent-dir <dir> install <source>`.
+  Uses `<dir>` as the config directory (settings, models, resources, and the default session storage) instead of `~/.pi/agent`. It takes precedence over `PI_CODING_AGENT_DIR` and is passed on to processes Pi starts. Works with subcommands too, such as `pi --agent-dir <dir> install <source>`.
 - `--no-session`<br>
   Uses an in-memory session that is not persisted.
 - `-n`, `--name <name>`<br>
@@ -243,7 +240,7 @@ See [Configuration](configuration.md) for saved configuration, [Security](securi
 - `-na`, `--no-approve`<br>
   Ignores trust-gated project-local configuration and resources for this process.
 - `--offline`<br>
-  Disables automatic network activity, including model catalog refreshes. Equivalent to `PI_OFFLINE=1`.
+  Disables automatic network activity at startup. Equivalent to `PI_OFFLINE=1`.
 - `-h`, `--help`<br>
   Shows help, including flags registered by loaded extensions, then exits.
 - `-v`, `--version`<br>
@@ -278,7 +275,6 @@ Running `pi update` without a target updates all installed packages. Pi itself i
 |---|---|
 | Update all installed packages | `pi update` or `pi update --extensions` |
 | Update one installed package | `pi update <source>` |
-| Refresh model catalogs | `pi update --models` |
 
 ### Aliases and command options
 
@@ -287,42 +283,6 @@ Running `pi update` without a target updates all installed packages. Pi itself i
 - `pi update --extension <source>` is an alias for `pi update <source>`.
 - `-a`, `--approve` trusts project-local files for one command. `-na`, `--no-approve` ignores trust-gated project-local files.
 - Append `-h` or `--help` to a command for its exact usage and option constraints.
-
-## Credential commands
-
-`pi auth login <provider>` logs in to a provider in the terminal and exits, without starting a session. It signs in with an account and opens the browser, like `/login <provider>`. Providers without account sign-in ask for an API key. It requires an interactive terminal.
-
-| Option | Description |
-|---|---|
-| `--api-key` | Save an API key instead of signing in with an account; the key is read without echoing it |
-| `--no-browser` | Do not open a browser; use the provider's other sign-in method, such as a device code, for example over SSH. Asks when there are several. Not allowed with `--api-key` |
-
-`pi auth logout <provider>` removes the credentials that `pi auth login` or `/login` stored, like `/logout`. Environment variables and `models.json` config are unchanged. It exits with status `0` when nothing is stored, so it is safe to repeat.
-
-```sh
-pi auth login anthropic
-pi auth logout anthropic
-pi auth check --provider openai --json
-```
-
-The other authentication commands require `--provider <provider>` or `--model <model>`. See [Providers](providers.md) for supported methods.
-
-| Command | Description |
-|---|---|
-| `pi auth check` | Print `ready`, `not_ready`, or `invalid`; exit with status `0`, `1`, or `2`, respectively |
-| `pi auth print-api-key` | Print the resolved API key |
-| `pi auth print-bearer-token` | Print a resolved OAuth bearer token |
-
-| Option | Applies to | Description |
-|---|---|---|
-| `--provider <provider>` | All | Resolve credentials for a provider |
-| `--model <model>` | All | Resolve credentials from a model; may be combined with `--provider` |
-| `--json` | `auth check` | Write the structured result as JSON |
-| `--credentials` | `auth check` | Emit the resolved credential when ready |
-| `--no-refresh` | `auth check` | Do not refresh expired OAuth credentials; refresh is the default |
-| `--min-expiry <duration>` | `print-bearer-token` | Require remaining token lifetime using `ms`, `s`, `m`, or `h`, such as `30m` |
-
-Credential-printing commands write secrets to stdout.
 
 ## MCP commands
 

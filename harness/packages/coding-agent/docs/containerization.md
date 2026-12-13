@@ -8,10 +8,10 @@ You can isolate the complete Pi process or keep Pi on the host and route selecte
 
 | Method | Where Pi runs | What is isolated | Credential handling | Best for |
 |---|---|---|---|---|
-| Plain Docker | Container | Pi, built-in tools, `!` commands, and extensions | Credentials passed into the container | A straightforward local container boundary |
-| Docker Sandboxes | Managed sandbox | Pi, built-in tools, `!` commands, and extensions | Provider credentials remain on the host and are substituted by the proxy | Managed local isolation without exposing the real provider key |
+| Plain Docker | Container | Pi, built-in tools, `!` commands, and extensions | Only configuration you pass in | A straightforward local container boundary |
+| Docker Sandboxes | Managed sandbox | Pi, built-in tools, `!` commands, and extensions | Local endpoint only; no provider secrets to forward | Managed local isolation |
 | OpenShell | Local or remote sandbox | Pi, built-in tools, `!` commands, and extensions | Policy-controlled credentials and inference routing | Filesystem, process, network, and credential policies |
-| Gondolin extension | Host | Built-in tools and `!` commands | Stored Pi credentials remain on the host, but commands inherit host environment variables | A local micro-VM for tool execution while retaining the host interface |
+| Gondolin extension | Host | Built-in tools and `!` commands | Pi configuration stays on the host, but commands inherit host environment variables | A local micro-VM for tool execution while retaining the host interface |
 
 The method changes where extensions run. When the complete Pi process runs inside an isolated environment, its extensions run there too. When host Pi delegates built-in tools through Gondolin, other extension tools still run on the host unless they also delegate their work.
 
@@ -20,7 +20,7 @@ The method changes where extensions run. When the complete Pi process runs insid
 An isolated process can still affect resources you expose to it:
 
 - A read-write host mount lets Pi modify those host files.
-- Mounting `~/.pi/agent` exposes your Pi credentials, settings, extensions, and sessions.
+- Mounting `~/.pi/agent` exposes your Pi settings, `models.json`, extensions, and sessions.
 - Environment variables passed into a container are available to processes inside it.
 - Network access may allow code or tool output to leave the environment.
 - Tool-only isolation does not constrain the host Pi process or extension tools that do not use the isolated backend.
@@ -59,15 +59,14 @@ From the working folder you want Pi to access, run:
 
 ```bash
 docker run --rm -it \
-  -e ANTHROPIC_API_KEY \
   -v "$PWD:/workspace" \
   -v pi-agent-home:/root/.pi/agent \
   pi-sandbox
 ```
 
-Replace `ANTHROPIC_API_KEY` with the credential required by your provider. The named `pi-agent-home` volume keeps container-local settings, credentials, and sessions between runs.
+Configure your model server in the container-local `models.json` (for a server on the host, use `http://host.docker.internal:<port>/v1` as its `baseUrl`). The named `pi-agent-home` volume keeps container-local settings, `models.json`, and sessions between runs.
 
-Do not mount the host's `~/.pi/agent` unless the container should have access to your host Pi configuration and credentials.
+Do not mount the host's `~/.pi/agent` unless the container should have access to your host Pi configuration.
 
 ### Verify the workspace
 
@@ -81,26 +80,7 @@ The command should report `/workspace`. Changes under `/workspace` write through
 
 ## Run Pi with Docker Sandboxes
 
-[Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) runs the complete Pi process inside a managed sandbox. Its proxy can keep the real provider credential on the host and substitute it when requests leave the sandbox.
-
-Configure credentials before creating the sandbox. Do not run `/login` inside the sandbox because that writes a real credential into it.
-
-### Use a Claude Pro or Max token
-
-Generate the token with `claude setup-token` on a machine with Claude Code. If an `anthropic` secret is already configured, remove it first so the proxy does not add an API-key header alongside the bearer token:
-
-```bash
-sbx secret rm anthropic
-
-sbx secret set-custom \
-  --host api.anthropic.com \
-  --env ANTHROPIC_OAUTH_TOKEN \
-  --placeholder 'sk-ant-oat01-{rand}'
-```
-
-`sbx secret set-custom` reads the real token from standard input. The sandbox receives an OAuth-shaped placeholder, which the proxy replaces only for requests to the configured host.
-
-For an Anthropic API key, use `sbx secret set anthropic` instead.
+[Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) runs the complete Pi process inside a managed sandbox. Point Pi at your local OpenAI-style endpoint as usual; there are no provider accounts or stored credentials to forward into the sandbox.
 
 ### Start Pi
 
@@ -148,13 +128,13 @@ openshell sandbox upload pi-sandbox ./working-folder /workspace
 openshell sandbox download pi-sandbox /workspace/working-folder ./working-folder-out
 ```
 
-OpenShell inference routing can keep raw model credentials outside the sandbox. When configured, point Pi at the corresponding OpenAI-compatible or Anthropic-compatible endpoint exposed by the gateway.
+When OpenShell inference routing is configured, point Pi at the OpenAI-compatible endpoint exposed by the gateway.
 
 ## Route tools through Gondolin
 
-[Gondolin](https://github.com/earendil-works/gondolin) is a local Linux micro-VM. Its example extension keeps the Pi process and file-based provider credentials on the host while routing the built-in tools and user `!` commands into the VM.
+[Gondolin](https://github.com/earendil-works/gondolin) is a local Linux micro-VM. Its example extension keeps the Pi process on the host while routing the built-in tools and user `!` commands into the VM.
 
-Commands inside the VM inherit the host process environment. Provider keys supplied through environment variables can therefore be visible inside the VM. Do not use this pattern as a credential boundary unless you remove sensitive variables or change the extension's environment handling.
+Commands inside the VM inherit the host process environment, including any sensitive variables the host Pi process was started with. Do not use this pattern as a secret boundary unless you remove sensitive variables or change the extension's environment handling.
 
 Gondolin requires Node.js 23.6 or newer and QEMU installed through your operating-system package manager.
 

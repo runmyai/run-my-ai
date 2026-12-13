@@ -1,6 +1,6 @@
 # Quickstart
 
-Pi runs in your terminal and works with files on your machine. To use it, you need access to a model through a supported provider. This can be a subscription, an API key, or a local model.
+Pi runs in your terminal and works with files on your machine. To use it, you need a model server Pi can reach: a local OpenAI-style server, a llama.cpp router, or a custom provider.
 
 For native Windows setup, read [Windows Setup](windows.md). For Android, read [Termux Setup](termux.md).
 
@@ -55,17 +55,18 @@ The interface shows your conversation, an editor for prompts and commands, and a
 
 ## 3. Choose a model
 
-A **model** generates Pi's responses. A **provider** is the service or account Pi uses to access that model.
+A **model** generates Pi's responses. A **provider** is the server Pi uses to access that model.
 
-In Pi, run:
+Pi has no built-in hosted providers. Configure a local OpenAI-style server in `models.json`, or connect a llama.cpp router:
 
-```text
-/login
+```bash
+export LLAMA_BASE_URL=http://127.0.0.1:9931
+pi
 ```
 
-Choose a provider, then follow the prompts to use a subscription or store an API key. Run `/model` afterward if you want to select a different available model.
+Then run `/model` to select a model.
 
-See [Choose a model and provider](models.md) for supported providers, environment-variable authentication, local models, and custom endpoints.
+See [Choose a model](models.md) for local servers, llama.cpp, and custom endpoints, and [Providers](providers.md) for provider keys.
 
 ## 4. Give Pi a task
 

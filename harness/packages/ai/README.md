@@ -2,7 +2,7 @@
 
 Unified LLM API with provider collections, automatic auth resolution, token and cost tracking, and simple context persistence and hand-off to other models mid-session.
 
-**Note**: The chat catalog only includes models that support tool calling (function calling), as this is essential for agentic workflows. Image and classifier catalogs use their operation-specific capabilities.
+**Note**: pi-ai ships no hosted providers and no model catalog. You register providers for the servers you use; chat models should support tool calling (function calling), as this is essential for agentic workflows.
 
 ## Table of Contents
 
@@ -10,17 +10,14 @@ Unified LLM API with provider collections, automatic auth resolution, token and 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Providers and Models](#providers-and-models)
-  - [Provider Factories](#provider-factories)
-  - [All Built-in Providers](#all-built-in-providers)
+  - [Registering Providers](#registering-providers)
   - [Querying Models](#querying-models)
-  - [Static Catalog Reads](#static-catalog-reads)
   - [Dynamic Providers](#dynamic-providers)
 - [Auth](#auth)
   - [How Auth Resolves](#how-auth-resolves)
   - [Transforming Request Headers](#transforming-request-headers)
   - [Client Identity](#client-identity)
   - [Credential Store](#credential-store)
-  - [Environment Variables](#environment-variables)
 - [Tools](#tools)
   - [Defining Tools](#defining-tools)
   - [Handling Tool Calls](#handling-tool-calls)
@@ -51,50 +48,17 @@ Unified LLM API with provider collections, automatic auth resolution, token and 
 - [Context Serialization](#context-serialization)
 - [Browser Usage](#browser-usage)
 - [Bundling and Tree Shaking](#bundling-and-tree-shaking)
-- [OAuth Providers](#oauth-providers)
-  - [Vertex AI](#vertex-ai)
-  - [CLI Login](#cli-login)
-  - [Programmatic OAuth](#programmatic-oauth)
 - [Migrating from the Old Global API](#migrating-from-the-old-global-api)
 - [Development](#development)
 - [License](#license)
 
 ## Supported Providers
 
-- **OpenAI** (including the Decisions classifier API)
-- **Ant Ling**
-- **Azure OpenAI (Responses)**
-- **OpenAI Codex** (ChatGPT Plus/Pro subscription, requires OAuth, see below)
-- **TypeSafe** (System One classifier API)
-- **DeepSeek**
-- **NVIDIA NIM**
-- **Anthropic**
-- **Google**
-- **Vertex AI** (Gemini via Vertex AI)
-- **Mistral**
-- **Groq**
-- **Cerebras**
-- **Cloudflare AI Gateway**
-- **Cloudflare Workers AI**
-- **xAI**
-- **OpenRouter**
-- **Vercel AI Gateway**
-- **ZAI Coding Plan (Global)** (with separate China provider)
-- **MiniMax** (with separate China provider)
-- **Together AI**
-- **Baseten**
-- **Hugging Face**
-- **Moonshot AI** (with separate China provider)
-- **GitHub Copilot** (requires OAuth, see below)
-- **Amazon Bedrock**
-- **OpenCode Zen**
-- **OpenCode Go**
-- **Fireworks** (uses OpenAI- and Anthropic-compatible APIs)
-- **Kimi For Coding** (Moonshot AI subscription endpoint, uses Anthropic-compatible API)
-- **Meta** (Model API, uses OpenAI Responses-compatible API)
-- **Qwen Token Plan** (separate Team and Individual providers, each with a China provider)
-- **Xiaomi MiMo** (defaults to API billing endpoint, with separate Token Plan providers for `cn`/`ams`/`sgp` regions)
-- **Any OpenAI-compatible API**: Ollama, vLLM, LM Studio, etc.
+pi-ai includes one wire protocol implementation:
+
+- **OpenAI-compatible chat completions** (`openai-completions`), for any server that speaks that API: Ollama, vLLM, LM Studio, llama.cpp, proxies, and similar.
+
+For other protocols, register a custom provider with your own `stream`/`streamSimple` implementation (see [Custom Providers](#custom-providers)). Local decision models use the `llama-cpp-classify` and `typesafe-system-one` classifier APIs, and a `faux` provider supports tests without a server.
 
 ## Installation
 
@@ -106,18 +70,43 @@ Tool parameters are JSON Schema. The examples build them with `@earendil-works/p
 
 ## Quick Start
 
-You build a `Models` collection of providers and stream through it. The quickest start registers every built-in provider; apps that care about bundle size register individual providers instead (see [Provider Factories](#provider-factories) and [Bundling and Tree Shaking](#bundling-and-tree-shaking)).
+You build a `Models` collection of providers and stream through it. Register a provider for your server — here a local OpenAI-compatible server at `LOCAL_LLM_BASE_URL`:
 
 ```typescript
-import { type Context, type Tool } from '@earendil-works/pi-ai';
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
+import { createModels, createProvider, type Context, type Model, type Tool } from '@earendil-works/pi-ai';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { obj, opt, str } from '@earendil-works/pi-schema';
 
-// A Models collection with every built-in provider registered
-const models = builtinModels();
+const model: Model<'openai-completions'> = {
+  id: 'local-model',
+  name: 'local-model',
+  api: 'openai-completions',
+  provider: 'local',
+  baseUrl: process.env.LOCAL_LLM_BASE_URL ?? 'http://127.0.0.1:11434/v1',
+  reasoning: false,
+  input: ['text', 'image'],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128000,
+  maxTokens: 8192,
+};
 
-// Sync lookup against the collection
-const model = models.getModel('openai', 'gpt-4o-mini')!;
+const models = createModels();
+models.setProvider(createProvider({
+  id: 'local',
+  name: 'Local server',
+  baseUrl: model.baseUrl,
+  auth: {
+    apiKey: {
+      name: 'Local server API key',
+      resolve: async ({ ctx }) => ({
+        auth: { apiKey: (await ctx.env('LOCAL_LLM_API_KEY')) ?? 'local' },
+        source: 'LOCAL_LLM_API_KEY',
+      }),
+    },
+  },
+  models: [model],
+  api: { 'openai-completions': openAICompletionsApi() },
+}));
 
 // Define tools with JSON Schema; pi-schema's builders also type the arguments
 const tools: Tool[] = [{
@@ -136,7 +125,7 @@ const context: Context = {
 };
 
 // Option 1: Streaming with all event types.
-// Auth resolves through the provider (OPENAI_API_KEY from the environment here).
+// Auth resolves through the provider.
 const s = models.stream(model, context);
 
 for await (const event of s) {
@@ -233,61 +222,50 @@ for (const block of response.content) {
 }
 ```
 
-`usage.cost.totalFromProvider` is `true` when `usage.cost.total` is the billed cost reported by the provider and `false` when it is estimated from the model's catalog rates. A missing value, as in sessions recorded before this field existed, also means `false`.
+`usage.cost.totalFromProvider` is `true` when `usage.cost.total` is the billed cost reported by the provider and `false` when it is estimated from the model's configured rates. A missing value, as in sessions recorded before this field existed, also means `false`.
 
 Snippets in the rest of this README assume a `models` collection set up like this (with the relevant providers registered).
 
-`usage.cost.total` is the best available total cost. For OpenRouter chat responses, it uses the cost reported by OpenRouter, including both the OpenRouter charge and upstream inference cost for BYOK requests. When provider accounting is unavailable or invalid, it falls back to the model's catalog rates. The `input`, `output`, `cacheRead`, and `cacheWrite` cost components remain catalog estimates and may not sum to a provider-reported total.
+`usage.cost.total` is the best available total cost: the provider-reported cost when available and valid, otherwise the model's configured rates. The `input`, `output`, `cacheRead`, and `cacheWrite` cost components remain rate-based estimates and may not sum to a provider-reported total.
 
 ## Providers and Models
 
-A **provider** is the runtime unit: it owns its model catalog, its auth (API key resolution, OAuth flows), and its stream behavior. A `Models` collection holds providers and routes every request to the provider that owns the model.
+A **provider** is the runtime unit: it owns its model list, its auth resolution, and its stream behavior. A `Models` collection holds providers and routes every request to the provider that owns the model.
 
-Providers internally share **API implementations** (the wire protocols): Anthropic models use `anthropic-messages`, OpenAI uses `openai-responses`, while xAI, Groq, Cerebras, OpenRouter, and most others share `openai-completions`. Mixed-API providers (GitHub Copilot, OpenCode Zen) dispatch per model.
+Providers use **API implementations** (the wire protocols) keyed by `model.api`. pi-ai ships `openai-completions`; a provider can dispatch per model when its models use different implementations.
 
-### Provider Factories
+### Registering Providers
 
-For apps that only need specific providers, there is one factory per built-in provider, each a subpath import that pulls only that provider's catalog:
+Build providers with `createProvider()` and register them on a collection:
 
 ```typescript
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
-import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
-import { amazonBedrockProvider } from '@earendil-works/pi-ai/providers/amazon-bedrock';
-// ...one module per provider in the Supported Providers list
+import { createModels, createProvider } from '@earendil-works/pi-ai';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 
 const models = createModels();
-models.setProvider(anthropicProvider());
-models.setProvider(openrouterProvider());
+models.setProvider(createProvider({
+  id: 'local',
+  auth: { apiKey: { name: 'Local API key', resolve: async () => ({ auth: { apiKey: 'local' }, source: 'local' }) } },
+  models: [/* Model<'openai-completions'> entries */],
+  api: { 'openai-completions': openAICompletionsApi() },
+}));
 ```
 
-Provider factories import their model catalog and a lazy API wrapper. They do not import other providers. With bundler code splitting, SDK implementations (`@anthropic-ai/sdk`, `openai`, `@google/genai`, etc.) stay in lazy chunks loaded on the first request to a model of that API.
-
-### All Built-in Providers
-
-For apps that want everything (as in Quick Start):
-
-```typescript
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
-
-const models = builtinModels(); // a Models collection with every built-in provider registered
-```
-
-This imports all catalogs and every built-in provider factory. It is the heavy, explicit entrypoint. `builtinModels()` accepts the same options as `createModels()` (`credentials`, `authContext`); `builtinProviders()` returns the provider array if you want to register them on your own collection.
+`createProvider()` wires the model list, auth, and API implementations (chat, image, classifier) for one provider. See [createProvider()](#createprovider) for the full options.
 
 ### Querying Models
 
 Reads are synchronous and return the last-known lists:
 
 ```typescript
-const providers = models.getProviders();           // registered Provider objects
-const provider = models.getProvider('anthropic');  // one provider
+const providers = models.getProviders();        // registered Provider objects
+const provider = models.getProvider('local');     // one provider
 
 const all = models.getModels();                    // every chat model across providers
-const anthropicModels = models.getModels('anthropic');
-const model = models.getModel('anthropic', 'claude-sonnet-4-5');
+const localModels = models.getModels('local');
+const model = models.getModel('local', 'local-model');
 
-for (const m of anthropicModels) {
+for (const m of localModels) {
   console.log(`${m.id}: ${m.name}`);
   console.log(`  API: ${m.api}`);
   console.log(`  Context: ${m.contextWindow} tokens`);
@@ -299,9 +277,8 @@ for (const m of anthropicModels) {
 The unqualified reads `getModels()`/`getModel()`/`getAvailable()` return chat models (`Model<Api>`) usable with `stream()`. The `*OfType` reads return one model type, and `getAllModels()`/`getAllAvailable()` return every type as `AnyModel`:
 
 ```typescript
-const images = models.getModelsOfType('image', 'openrouter');           // ImageModel[]
-const flux = models.getModelOfType('image', 'openrouter', 'black-forest-labs/flux.2-pro');
-const jev = models.getModelOfType('classifier', 'typesafe', 'jev-latest');
+const images = models.getModelsOfType('image', 'local');               // ImageModel[]
+const classifier = models.getModelOfType('classifier', 'llama.cpp', 'some-model');
 const availableImages = await models.getAvailableOfType('image');
 const everything = models.getAllModels();                               // AnyModel[]
 ```
@@ -325,62 +302,36 @@ Dynamically listed chat models are typed `Model<Api>`. Narrow with the `hasApi()
 ```typescript
 import { hasApi } from '@earendil-works/pi-ai';
 
-const m = models.getModel('anthropic', 'claude-sonnet-4-5');
-if (m && hasApi(m, 'anthropic-messages')) {
-  // m: Model<'anthropic-messages'> — stream options fully typed
-  models.stream(m, context, { thinkingEnabled: true, thinkingBudgetTokens: 2048 });
+const m = models.getModel('local', 'local-model');
+if (m && hasApi(m, 'openai-completions')) {
+  // m: Model<'openai-completions'> — stream options fully typed
+  models.stream(m, context);
 }
-```
-
-### Static Catalog Reads
-
-For tooling that wants the generated built-in catalog with full literal typing (provider and model IDs auto-complete), independent of any collection:
-
-```typescript
-import {
-  getAllBuiltinModels,
-  getBuiltinClassifierModel,
-  getBuiltinClassifierModels,
-  getBuiltinImageModel,
-  getBuiltinImageModels,
-  getBuiltinModel,
-  getBuiltinModels,
-  getBuiltinProviders,
-} from '@earendil-works/pi-ai/providers/all';
-
-const model = getBuiltinModel('openai', 'gpt-4o-mini'); // typed Model<'openai-responses'>
-const flux = getBuiltinImageModel('openrouter', 'black-forest-labs/flux.2-pro');
-const jev = getBuiltinClassifierModel('typesafe', 'jev-latest');
-const providers = getBuiltinProviders();
-const openrouterChat = getBuiltinModels('openrouter');        // Model[]
-const openrouterImages = getBuiltinImageModels('openrouter'); // ImageModel[]
-const typesafeClassifiers = getBuiltinClassifierModels('typesafe'); // ClassifierModel[]
-const openrouterAll = getAllBuiltinModels('openrouter');      // AnyModel[]
 ```
 
 ### Dynamic Providers
 
-Providers may have dynamic model lists (a llama.cpp server, a live OpenRouter listing). Reads stay sync; fetching is an explicit async verb:
+Providers may have dynamic model lists (for example, a llama.cpp server listing its loaded models). Reads stay sync; fetching is an explicit async verb:
 
 ```typescript
 // getModels() returns the last-known list (empty before the first refresh)
-await models.refresh({ providers: ['llamacpp'] }); // refresh one provider
-await models.refresh();                            // refresh all providers concurrently, best-effort
-const fresh = models.getModel('llamacpp', 'qwen3-30b');
+await models.refresh({ providers: ['llama.cpp'] }); // refresh one provider
+await models.refresh();                               // refresh all providers concurrently, best-effort
+const fresh = models.getModel('llama.cpp', 'qwen3-30b');
 ```
 
-Static built-in providers are no-ops for `refresh()`. See [createProvider()](#createprovider) for building a dynamic provider.
+Providers with static model lists are no-ops for `refresh()`. See [createProvider()](#createprovider) for building a dynamic provider.
 
 ## Auth
 
-Every provider owns its auth: how API keys resolve (stored credentials, environment variables, ambient sources like AWS profiles or gcloud ADC) and, where supported, OAuth login/refresh flows.
+Every provider owns its auth: `auth.apiKey.resolve()` derives request authentication from configuration, the process environment (through the injected `AuthContext`), and any credential an app chooses to store. pi-ai itself stores nothing; apps that want persistence inject their own `CredentialStore` (the coding agent uses an in-memory store).
 
 ### How Auth Resolves
 
 When you call `models.stream()`, the collection resolves auth through the owning provider and merges it into the request. Explicit per-request values always win:
 
 ```typescript
-// Resolved through the provider (env var, stored credential, OAuth token):
+// Resolved through the provider:
 await models.complete(model, context);
 
 // Explicit key wins over anything the provider would resolve:
@@ -394,16 +345,16 @@ const providerAuth = await models.getAuth(model.provider);
 const modelAuth = await models.getAuth(model);
 
 if (modelAuth) {
-  console.log(`configured via ${modelAuth.source}`); // e.g. "ANTHROPIC_API_KEY", "OAuth", "stored credential"
+  console.log(`configured via ${modelAuth.source}`); // e.g. "LOCAL_LLM_API_KEY"
   console.log(modelAuth.auth.headers);              // Provider auth headers + model.headers
 } else {
   console.log('not configured');
 }
 ```
 
-Both overloads resolve credentials, refresh expired OAuth when necessary, and may return an auth-derived `apiKey`, `headers`, or `baseUrl`. `getAuth()` resolves `undefined` for unconfigured providers and rejects with `ModelsError` when something is actually broken (`"oauth"`: token refresh failed, credential preserved for re-login; `"auth"`: key resolution or credential store failure). Request paths surface the same failures as stream errors.
+Both overloads resolve auth and may return an auth-derived `apiKey`, `headers`, or `baseUrl`. `getAuth()` resolves `undefined` for unconfigured providers and rejects with `ModelsError` when something is actually broken (`"auth"`: key resolution or credential store failure). Request paths surface the same failures as stream errors.
 
-`getAuth()`, `checkAuth()`, `getAvailable()`, login, and logout accept optional caller cancellation through their existing options or interaction objects and remain unbounded when no signal is supplied. Provider `login`, `ApiKeyAuth.check`, `ApiKeyAuth.resolve`, and `OAuthAuth.refresh` implementations always receive a concrete signal and must honor it for blocking work.
+`getAuth()`, `checkAuth()`, and `getAvailable()` accept optional caller cancellation through their existing options and remain unbounded when no signal is supplied. Provider `ApiKeyAuth.check` and `ApiKeyAuth.resolve` implementations always receive a concrete signal and must honor it for blocking work.
 
 ### Transforming Request Headers
 
@@ -445,94 +396,37 @@ const models = createModels({
 await models.completeSimple(model, context, { identity: { attribution: null } });
 ```
 
-- `userAgent`: `"detailed"` (default) sends `pi/<version> (<platform>; <runtime>; <arch>)`, `"short"` sends `pi`, and `{ custom: "..." }` sends the given value. On Bedrock the value is appended to the AWS SDK user agent.
+- `userAgent`: `"detailed"` (default) sends `pi/<version> (<platform>; <runtime>; <arch>)`, `"short"` sends `pi`, and `{ custom: "..." }` sends the given value.
 - `version`: the version in the detailed `User-Agent`. Default: the pi-ai version.
-- `attribution`: provider attribution headers. Absent (default) or `null` sends none; `null` also turns off attribution from a merged identity. `{ name, url, categories? }` maps to each provider's headers:
-  - OpenRouter: `HTTP-Referer: <url>` (the app's identity in OpenRouter's rankings, grouped by origin), `X-OpenRouter-Title: <name>`, and `X-OpenRouter-Categories` (comma-separated).
-  - NVIDIA NIM: `X-BILLING-INVOKE-ORIGIN: <name>` with its first letter upper-cased.
-  - OpenCode: `x-opencode-client: <name>`.
+- `attribution`: provider attribution headers. Absent (default) or `null` sends none; `null` also turns off attribution from a merged identity. `{ name, url, categories? }` maps to each provider's attribution headers where its protocol supports them.
 
   `PI_ATTRIBUTION` is pi's: `{ name: "pi", url: "https://pi.dev", categories: ["cli-agent"] }`.
 
-Identity headers are defaults below provider, model, and request headers, so configured headers win and a `null` request header removes one. Providers that send a fixed client identity, such as GitHub Copilot and Anthropic OAuth, keep it. `withClientIdentity(models, identity)` returns a wrapper of a `Models` (or `MutableModels`) whose requests use `identity` over the one the `Models` was created with, for libraries that receive a `Models` from their host. `identity` is plain JSON, so it can be persisted with other request options.
+Identity headers are defaults below provider, model, and request headers, so configured headers win and a `null` request header removes one. `withClientIdentity(models, identity)` returns a wrapper of a `Models` (or `MutableModels`) whose requests use `identity` over the one the `Models` was created with, for libraries that receive a `Models` from their host. `identity` is plain JSON, so it can be persisted with other request options.
 
 ### Credential Store
 
-Stored credentials (API keys entered interactively, OAuth tokens) live in a `CredentialStore` — one type-tagged credential per provider. pi-ai ships an in-memory default; apps inject persistent storage:
+Apps that persist credentials inject a `CredentialStore` — one type-tagged credential per provider — into `createModels()`. pi-ai ships an in-memory default, which is what the coding agent uses (nothing is written to disk):
 
 ```typescript
 import { createModels, type CredentialStore } from '@earendil-works/pi-ai';
 
-const models = createModels({ credentials: myFileBackedStore });
-// builtinModels() takes the same options:
-// const models = builtinModels({ credentials: myFileBackedStore });
+const models = createModels({ credentials: myStore });
 ```
 
-The contract is small: `read(providerId)`, `list()` for non-secret `{ providerId, type }` metadata, `modify(providerId, fn)` (the only write path — a serialized read-modify-write), and `delete(providerId)`. Each operation accepts optional cancellation options. Enumeration must not resolve secrets or execute configured key commands. OAuth token refresh runs inside `modify`, so concurrent requests and processes cannot double-refresh a rotated token. A stored credential *owns* its provider: environment variables are only consulted when nothing is stored, and a failed refresh never silently falls back to an env key.
+The contract is small: `read(providerId)`, `list()` for non-secret `{ providerId, type }` metadata, `modify(providerId, fn)` (the only write path — a serialized read-modify-write), and `delete(providerId)`. Each operation accepts optional cancellation options. Enumeration must not resolve secrets or execute configured key commands. A stored credential *owns* its provider: ambient resolution through `auth.apiKey.resolve()` is only consulted when nothing is stored.
 
-API-key credentials use the same discriminator as pi's `auth.json` and can carry provider-scoped env/config values:
+API-key credentials can carry provider-scoped env/config values:
 
 ```typescript
 const credential = {
   type: 'api_key',
   key: '...',
   env: {
-    CLOUDFLARE_ACCOUNT_ID: 'account-id',
-    CLOUDFLARE_GATEWAY_ID: 'gateway-id'
+    LLAMA_BASE_URL: 'http://127.0.0.1:9931'
   }
 } as const;
 ```
-
-### Environment Variables
-
-Built-in providers resolve these env vars (Node.js; in browsers pass `apiKey` explicitly):
-
-| Provider | Environment Variable(s) |
-|----------|------------------------|
-| OpenAI | `OPENAI_API_KEY` |
-| Ant Ling | `ANT_LING_API_KEY` |
-| Azure OpenAI | `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_BASE_URL` (e.g. `https://{resource}.ai.azure.com`) or `AZURE_OPENAI_RESOURCE_NAME`. Supports `*.openai.azure.com`, `*.cognitiveservices.azure.com` and `*.ai.azure.com`; root endpoints auto-normalize to `/openai/v1`. Optional: `AZURE_OPENAI_API_VERSION` (default `v1`), `AZURE_OPENAI_DEPLOYMENT_NAME_MAP`. |
-| Anthropic | `ANTHROPIC_API_KEY` or `ANTHROPIC_OAUTH_TOKEN` |
-| TypeSafe | `TYPESAFE_API_KEY` |
-| DeepSeek | `DEEPSEEK_API_KEY` |
-| NVIDIA NIM | `NVIDIA_API_KEY` |
-| Google | `GEMINI_API_KEY` |
-| Vertex AI | `GOOGLE_CLOUD_API_KEY` or `GOOGLE_CLOUD_PROJECT` (or `GCLOUD_PROJECT`) + `GOOGLE_CLOUD_LOCATION` + ADC |
-| Mistral | `MISTRAL_API_KEY` |
-| Groq | `GROQ_API_KEY` |
-| Cerebras | `CEREBRAS_API_KEY` |
-| Cloudflare AI Gateway | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` |
-| Cloudflare Workers AI | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` |
-| xAI | `XAI_API_KEY` |
-| Fireworks | `FIREWORKS_API_KEY` |
-| Together AI | `TOGETHER_API_KEY` |
-| Baseten | `BASETEN_API_KEY` |
-| OpenRouter | `OPENROUTER_API_KEY` |
-| Vercel AI Gateway | `AI_GATEWAY_API_KEY` |
-| ZAI Coding Plan (Global) | `ZAI_API_KEY` |
-| ZAI Coding Plan (China) | `ZAI_CODING_CN_API_KEY` |
-| MiniMax (Global) | `MINIMAX_API_KEY` |
-| MiniMax (China) | `MINIMAX_CN_API_KEY` |
-| Moonshot AI / Moonshot AI (China) | `MOONSHOT_API_KEY` |
-| Hugging Face | `HF_TOKEN` |
-| OpenCode Zen / OpenCode Go | `OPENCODE_API_KEY` |
-| Kimi For Coding | `KIMI_API_KEY` |
-| Meta | `META_API_KEY` |
-| Qwen Token Plan (Team) | `QWEN_TOKEN_PLAN_TEAM_API_KEY` |
-| Qwen Token Plan (Individual) | `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY` |
-| Qwen Token Plan (Team, China) | `QWEN_TOKEN_PLAN_TEAM_CN_API_KEY` |
-| Qwen Token Plan (Individual, China) | `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY` |
-| Xiaomi MiMo (API billing) | `XIAOMI_API_KEY` |
-| Xiaomi MiMo Token Plan (China) | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
-| Xiaomi MiMo Token Plan (Amsterdam) | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
-| Xiaomi MiMo Token Plan (Singapore) | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
-| GitHub Copilot | `COPILOT_GITHUB_TOKEN` |
-
-Qwen Token Plan has a Team and an Individual (Personal) provider per region; each exposes only the
-models documented for its subscription. Set the key variable of your plan.
-Stored credentials remain provider-scoped, so save the key under the provider ID you register.
-
-Amazon Bedrock resolves ambient AWS credentials (`AWS_PROFILE`, access key pairs, `AWS_BEARER_TOKEN_BEDROCK`, ECS task roles, web identity tokens); its provider-owned login flow supports bearer tokens, AWS profiles, and the existing credential chain. Vertex AI resolves either an explicit key or gcloud Application Default Credentials plus project/location, with a provider-owned login flow for API keys, ADC, and service-account files.
 
 ## Tools
 
@@ -582,7 +476,7 @@ const strictTool: Tool = {
 };
 ```
 
-Strict JSON-schema constrained sampling is supported for OpenAI, Anthropic, supported Amazon Bedrock Converse models, Mistral, and Gemini 3 tool calls through the Google Generative AI and Vertex adapters. Google uses `VALIDATED` function-calling mode (or `ANY` when explicitly requested); earlier Gemini versions fall back for `strict: 'prefer'` and reject `strict: 'require'` because they do not enforce required parameters. Gemini 3+ is detected from `gemini-3` or a later version anywhere in the model ID; custom Google models served under IDs without the version can set `compat.supportsStrictMode`. Bedrock strict-tool capability is generated from model structured-output metadata; custom Bedrock models can override `compat.supportsStrictMode`. OpenAI Responses and Chat Completions can also emit grammar-constrained custom tools with OpenAI Lark or regex grammar variants. If multiple OpenAI variants are supplied, Lark is preferred over regex. Grammar constraints are enforced when the active model supports grammar tools; otherwise the tool falls back to normal function/JSON-schema handling. Grammar tool capability is model metadata: the generated catalog sets `compat.supportsOpenAIGrammarTools` for GPT-5+ models on endpoints that pass OpenAI custom tools through (OpenAI, OpenAI Codex, Azure OpenAI Responses, GitHub Copilot, opencode, and Cloudflare AI Gateway). OpenAI rejects `type: "custom"` tools for pre-GPT-5 models, and gateways that normalize tool schemas (e.g. OpenRouter) mangle them, so the flag stays off elsewhere. Custom model definitions can opt in via `compat`. Grammar-capable models reject grammar configurations without a non-empty supported variant. Native grammar tools must have an object parameter schema with exactly one required string property:
+Strict JSON-schema constrained sampling is supported on endpoints that enforce it. Grammar constraints are enforced when the active model supports grammar tools (`compat.supportsOpenAIGrammarTools`); otherwise the tool falls back to normal function/JSON-schema handling. Custom model definitions opt in via `compat`. Grammar-capable models reject grammar configurations without a non-empty supported variant. Native grammar tools must have an object parameter schema with exactly one required string property:
 
 ```typescript
 const patchTool: Tool = {
@@ -756,7 +650,7 @@ Models with vision capabilities can process images. You can check if a model sup
 ```typescript
 import { readFileSync } from 'fs';
 
-const model = models.getModel('openai', 'gpt-4o-mini')!;
+const model = models.getModel('local', 'local-model')!;
 
 // Check if model supports images
 if (model.input.includes('image')) {
@@ -791,14 +685,10 @@ Image models live in the same `Models` collection and on the same `Provider` as 
 
 ### Basic Image Generation
 
+Register an image provider with `createProvider()` (see the example below), then call `generateImages()` on the collection:
+
 ```typescript
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
-
-const models = builtinModels();
-
-const model = models.getModelOfType('image', 'openrouter', 'google/gemini-2.5-flash-image')!;
-
-// Auth resolves through the provider (OPENROUTER_API_KEY here); explicit apiKey wins
+// `models` and `model` come from a provider registered with an `images` implementation
 const result = await models.generateImages(model, {
   input: [{ type: 'text', text: 'Generate a red circle on a plain white background.' }]
 });
@@ -813,7 +703,7 @@ for (const block of result.output) {
 }
 ```
 
-The third argument takes the usual request options plus `aspectRatio` (e.g. `'16:9'`) and `size` (e.g. `'1K'`, `'2K'`, `'4K'`). `openrouter-chat-images` sends them in OpenRouter's `image_config`, while `openrouter-images` sends them as top-level `aspect_ratio` and `resolution`. Which values work depends on the model, and OpenRouter may reject the ones a model does not support:
+The third argument takes the usual request options plus `aspectRatio` (e.g. `'16:9'`) and `size` (e.g. `'1K'`, `'2K'`, `'4K'`), which the provider's image implementation maps to its wire format. Which values work depends on the model:
 
 ```typescript
 const wide = await models.generateImages(
@@ -828,11 +718,19 @@ const wide = await models.generateImages(
 A provider declares image support with the `images` option of [`createProvider()`](#createprovider): a map from `model.api` to an implementation with `generateImages()`. Image models go into the same `models` list as chat models. `api` becomes optional when `images` is present, so an image-only provider is just a provider without chat models:
 
 ```typescript
-import { createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
+import { createProvider, type ApiKeyAuth } from '@earendil-works/pi-ai';
+
+const pixelsApiKeyAuth: ApiKeyAuth = {
+  name: 'Pixels API key',
+  resolve: async ({ ctx }) => {
+    const apiKey = await ctx.env('PIXELS_API_KEY');
+    return apiKey ? { auth: { apiKey }, source: 'PIXELS_API_KEY' } : undefined;
+  },
+};
 
 const pixels = createProvider({
   id: 'pixels',
-  auth: { apiKey: envApiKeyAuth('Pixels API key', ['PIXELS_API_KEY']) },
+  auth: { apiKey: pixelsApiKeyAuth },
   models: [{
     type: 'image',
     id: 'flux-pro',
@@ -849,19 +747,6 @@ const pixels = createProvider({
   },
 });
 models.setProvider(pixels);
-```
-
-The old global API (`getImageModel()` / `getImageModels()` / `getImageProviders()` / `generateImages()`) remains available on the [compat entrypoint](#migrating-from-the-old-global-api):
-
-```typescript
-import { getImageModel, generateImages } from '@earendil-works/pi-ai/compat';
-
-const model = getImageModel('openrouter', 'google/gemini-2.5-flash-image');
-const result = await generateImages(model, {
-  input: [{ type: 'text', text: 'Generate a red circle on a plain white background.' }]
-}, {
-  apiKey: process.env.OPENROUTER_API_KEY
-});
 ```
 
 Some models also support image input:
@@ -885,37 +770,6 @@ console.log(model.input);  // ['text'] or ['text', 'image']
 console.log(model.output); // ['image'] or ['image', 'text']
 ```
 
-### Pi Image
-
-The `pi-image` API sends pi's image-generation types directly to a backend without provider translation, analogous to `pi-messages` and `pi-decision`. Each call sends a single `POST` to `<baseUrl>/image` with bearer auth (`Authorization: Bearer <apiKey>`) and body `{ model, context: { input }, options? }` (`PiImageRequest`), where `options` may carry `aspectRatio`, `size`, `sessionId`, and `metadata`.
-
-A `200 OK` response returns `{ output, usage?, responseId? }` (`PiImageResponse`), where `output` is an array of `TextContent` and base64 `ImageContent` blocks. When `usage.cost.total` is present (including cost-only responses without token counts), pi trusts it as authoritative; otherwise pi computes cost from the model catalog. Non-2xx responses use the `{ error: { message, code?, details? } }` envelope. Requests with input images are rejected client-side if `model.input` does not include `"image"`.
-
-```typescript
-import { createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
-import { piImageApi } from '@earendil-works/pi-ai/api/pi-image.lazy';
-
-const gateway = createProvider({
-  id: 'my-gateway',
-  name: 'My Gateway',
-  auth: { apiKey: envApiKeyAuth('My Gateway API key', ['MY_GATEWAY_API_KEY']) },
-  models: [
-    {
-      type: 'image',
-      id: 'gemini-2.5-flash-image',
-      name: 'Gemini 2.5 Flash Image',
-      api: 'pi-image',
-      provider: 'my-gateway',
-      baseUrl: 'https://gateway.example/v1',
-      input: ['text', 'image'],
-      output: ['image', 'text'],
-      cost: { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.083333 },
-    },
-  ],
-  images: { 'pi-image': piImageApi() },
-});
-```
-
 ### Notes and Limitations
 
 - Image models and chat models share `Models` and `Provider`; list them with `getModelsOfType('image')` and run them with `generateImages()`, never the chat/stream APIs.
@@ -925,31 +779,14 @@ const gateway = createProvider({
 - Some models accept image input, others are text-to-image only. Check `model.input`.
 - Like the streaming APIs, image generation supports options such as `apiKey`, `signal`, `headers`, `onPayload`, and `onResponse`, and results may include `stopReason`, `responseId`, and `usage`.
 - If you want a model to analyze images in a conversation or call tools, use the regular chat APIs with a model that supports image input.
-- Built-in image generation is available through OpenRouter; custom providers can also register `pi-image` or custom image APIs.
+- Custom providers register image implementations per API id through `createProvider()`'s `images` option.
 
 ## Classification
 
-Decision models (model type `"classifier"`) consume structured JSON state, and optionally images, and answer one or more typed questions. They do not use chat or image-generation APIs. TypeSafe's Jev model, Cloudflare's Clef models, OpenAI's GPT-6 Luna, GPT-6 Luna Decisions, Microsoft-Decision-1, Gemini Decision 1, GPT-6 Luna Decision, and Baseten's bison-1, groundhog-1, elephant-1, mammoth-1, and joey-1 are available from these built-in providers:
-
-| Provider | Model IDs | Auth |
-| --- | --- | --- |
-| `typesafe` | `jev-latest` | `TYPESAFE_API_KEY` |
-| `openrouter` | `typesafe/jev-1.13`, `typesafe/jev-1.14`, `~typesafe/jev-latest`, `cloudflare/clef`, `cloudflare/clef-flash`, `cloudflare/clef-omni` | `OPENROUTER_API_KEY` or OpenRouter OAuth |
-| `cloudflare-workers-ai` | `typesafe/jev`, `typesafe/jev-1.14.0`, `@cf/cloudflare/clef`, `@cf/cloudflare/clef-flash`, `@cf/cloudflare/clef-omni` | `CLOUDFLARE_API_KEY` and `CLOUDFLARE_ACCOUNT_ID` |
-| `vercel-ai-gateway` | `typesafe-ai/jev` | `AI_GATEWAY_API_KEY` |
-| `opencode` | `jev-1.13`, `jev-1.13-free`, `jev-1.14`, `gemini-decision-1`, `gpt-6-luna-decision` | `OPENCODE_API_KEY` |
-| `opencode-go` | `jev-1.14`, `gemini-decision-1`, `gpt-6-luna-decision` | `OPENCODE_API_KEY` |
-| `openai` | `gpt-6-luna` | `OPENAI_API_KEY` |
-| `baseten` | `decision-models/baseten-bison-latest`, `decision-models/baseten-groundhog-latest`, `decision-models/baseten-elephant-9b-latest`, `decision-models/baseten-mammoth-27b-latest`, `decision-models/baseten-joey-2b-latest` | `BASETEN_API_KEY` |
-| `github-copilot` | `gpt-6-luna-decisions`, `microsoft-decision-1` | `COPILOT_GITHUB_TOKEN` or GitHub Copilot OAuth |
-
-GitHub Copilot OAuth credentials record the decision models in the account's Copilot model catalog, and `getAvailableOfType('classifier')` lists only those. Microsoft-Decision-1 is limited to Business and Enterprise plans. `gpt-6-luna-decisions` uses the `openai-decisions` API at the account's `/v1/decisions` endpoint.
+Decision models (model type `"classifier"`) consume structured JSON state, and optionally images, and answer one or more typed questions. They do not use chat or image-generation APIs. Local servers provide them through the `typesafe-system-one` and `llama-cpp-classify` classifier APIs (see [Chat models on llama.cpp](#chat-models-on-llamacpp)), and provider extensions can register their own classifier models.
 
 ```typescript
-import { builtinModels } from '@earendil-works/pi-ai/providers/all';
-
-const models = builtinModels();
-const model = models.getModelOfType('classifier', 'typesafe', 'jev-latest')!;
+const [model] = await models.getAvailableOfType('classifier');
 const result = await models.classify(model, {
   state: { message: 'The change works perfectly, thanks.' },
   questions: {
@@ -977,64 +814,17 @@ const result = await models.classify(model, {
 console.log(result.answers);
 ```
 
-The public contract uses `bool` questions and `{ type: "bool", probability }` answers. The TypeSafe adapter translates those to and from its `noul` wire representation. Like image generation, `classify()` resolves to a result with `stopReason: "error"` instead of rejecting for provider, authentication, or response errors.
+The public contract uses `bool` questions and `{ type: "bool", probability }` answers. The System One adapter translates those to and from its `noul` wire representation. Like image generation, `classify()` resolves to a result with `stopReason: "error"` instead of rejecting for provider, authentication, or response errors.
 
-When the service reports token counts, `result.usage` carries them with their cost at the model's catalog price, the same `Usage` shape as chat messages. All System One services report token counts; a request that was answered with malformed answers keeps its usage. Local classifiers such as `llama-cpp-classify` report no usage.
+When the service reports token counts, `result.usage` carries them with their cost at the model's configured rates, the same `Usage` shape as chat messages. System One services report token counts; a request that was answered with malformed answers keeps its usage. Local classifiers such as `llama-cpp-classify` report no usage.
 
-On OpenRouter, System One results also carry the generation ID as `result.responseId`. When OpenRouter reports what it billed, `result.usage.cost.total` is that amount and `cost.totalFromProvider` is `true`, as for chat messages.
-
-`ClassifierOptions.temperature` divides the answer logits by the given value before they are normalized; values above 1 soften the distribution. APIs that cannot apply it, such as System One and OpenAI Decisions, ignore it.
+`ClassifierOptions.temperature` divides the answer logits by the given value before they are normalized; values above 1 soften the distribution. APIs that cannot apply it, such as System One, ignore it.
 
 `ClassifierContext.images` holds image blocks (`{ type: "image", data, mimeType }`) judged together with the state. Only models whose `input` includes `"image"` accept them; `classify()` returns an error result for other models.
 
 ### System One images
 
-System One services take images in three forms. The model's `compat.imageInput` chooses the form (`"assets"`, `"images"`, or `"state-image-urls"`), and `compat.sendImageOptInHeader` controls TypeSafe's opt-in header:
-
-- **TypeSafe** (`typesafe`, and Jev on Workers AI) takes PNG and JPEG images as `assets`, `{ "<image-1>": { type: "image", format: "png", data_base64 } }`. Every asset must be referenced from the request, so the state is sent as `["<image-1>", ..., state]`. Images are experimental on TypeSafe's own API and need the `TypeSafe-Danger-Zone-Images: true` header, which the API sends with requests that carry images.
-- **Clef on Workers AI** takes up to four PNG, JPEG, or WebP images as an `images` list of data URLs, next to the unchanged state.
-- **OpenRouter** takes images as `{ type: "image_url", image_url: { url } }` parts before the state: `[part, ..., state]`. It answers requests with `assets` but drops the images, without an error.
-
-Built-in catalog entries set `compat` explicitly, so they keep their form when `baseUrl` points at a proxy. For models without it, the APIs detect the form: OpenRouter by provider `openrouter` or a `baseUrl` containing `openrouter.ai`, Clef by a model ID starting with `@cf/cloudflare/clef`, and TypeSafe's form with the opt-in header otherwise. A custom provider that reaches OpenRouter through a proxy matches neither check and must set `compat.imageInput: "state-image-urls"` and `compat.sendImageOptInHeader: false`; otherwise OpenRouter drops its images.
-
-Vercel AI Gateway and OpenCode list their Jev models with text input only.
-
-### OpenAI Decisions
-
-The `openai-decisions` API calls OpenAI's [Decisions API](https://developers.openai.com/api/docs/guides/decisions) (`POST /v1/decisions`). GPT-6 Luna is its only model. The state is sent as JSON text; with images, the input is one user message with the state followed by the images as data URLs (at most 128). `choice` and `score` questions map to the Decisions types of the same name. `bool` questions become `predicate` questions; predicates have no criteria field, so the meanings of true and false are appended to the instructions. If OpenAI refuses to answer a question, the whole result is an error. Usage reports input tokens only, priced at the catalog input rate with OpenAI's long-context multiplier.
-
-The endpoint needs an OpenAI API key; Sign in with ChatGPT credentials are rejected, so the `openai` provider hides `gpt-6-luna` from `getAvailableOfType('classifier')` while it uses OAuth. The API rejects inputs above 922K tokens, but requests that run longer than about five seconds, currently above roughly 600K input tokens, fail with a gateway timeout (504).
-
-### Pi Decision
-
-The `pi-decision` API sends pi's decision types directly to a backend without provider translation, analogous to `pi-messages`. Each call sends a single `POST` to `<baseUrl>/decision` with bearer auth (`Authorization: Bearer <apiKey>`) and body `{ model, context: { state, images?, questions }, options? }` (`PiDecisionRequest`), where `options` may carry `sessionId`.
-
-A `200 OK` response returns `{ answers, usage?, responseId? }` (`PiDecisionResponse`), where `answers` maps each question ID to a typed `ClassifierAnswer` (`choice`, `score`, or `bool`) validated against the requested criteria and probability bounds. When `usage.cost.total` is present, pi trusts it as authoritative; otherwise pi computes cost from the model catalog. Non-2xx responses use the `{ error: { message, code?, details? } }` envelope. Requests with `context.images` are rejected client-side if `model.input` does not include `"image"`.
-
-```typescript
-import { createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
-import { piDecisionApi } from '@earendil-works/pi-ai/api/pi-decision.lazy';
-
-const gateway = createProvider({
-  id: 'my-gateway',
-  name: 'My Gateway',
-  auth: { apiKey: envApiKeyAuth('My Gateway API key', ['MY_GATEWAY_API_KEY']) },
-  models: [
-    {
-      type: 'classifier',
-      id: 'jev',
-      name: 'TypeSafe: Jev',
-      api: 'pi-decision',
-      provider: 'my-gateway',
-      baseUrl: 'https://gateway.example/v1',
-      input: ['text', 'image'],
-      cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 262144,
-    },
-  ],
-  classifiers: { 'pi-decision': piDecisionApi() },
-});
-```
+System One services take images in different forms. The model's `compat.imageInput` chooses the form (`"assets"`, `"images"`, or `"state-image-urls"`) the service expects, and `compat.sendImageOptInHeader` controls an opt-in header some services require. Set both in the model's `compat` when your provider proxies a System One service.
 
 ### Chat models on llama.cpp
 
@@ -1086,11 +876,8 @@ Many models support thinking/reasoning capabilities where they can show their in
 ### Unified Interface (streamSimple/completeSimple)
 
 ```typescript
-// Many models across providers support thinking/reasoning
-const model = models.getModel('anthropic', 'claude-sonnet-4-5')!;
-// or models.getModel('openai', 'gpt-5-mini');
-// or models.getModel('google', 'gemini-2.5-flash');
-// or models.getModel('xai', 'grok-4.7');
+// Many models support thinking/reasoning
+const model = models.getModel('local', 'local-model')!;
 
 // Check if model supports reasoning
 if (model.reasoning) {
@@ -1114,7 +901,7 @@ for (const block of response.content) {
 }
 ```
 
-`xhigh` and `max` are model-specific, opt-in levels. Use `getSupportedThinkingLevels(model)` to determine whether a concrete model exposes either level; models such as GPT-5.6 can expose both.
+`xhigh` and `max` are model-specific, opt-in levels. Use `getSupportedThinkingLevels(model)` to determine whether a concrete model exposes either level.
 
 ### Provider-Specific Options (stream/complete)
 
@@ -1123,200 +910,14 @@ for (const block of response.content) {
 ```typescript
 import { hasApi } from '@earendil-works/pi-ai';
 
-// OpenAI Reasoning (o1, o3, gpt-5)
-const openaiModel = models.getModel('openai', 'gpt-5-mini')!;
-if (hasApi(openaiModel, 'openai-responses')) {
-  await models.complete(openaiModel, context, {
+// OpenAI-compatible reasoning effort
+const localModel = models.getModel('local', 'local-model')!;
+if (hasApi(localModel, 'openai-completions')) {
+  await models.complete(localModel, context, {
     reasoningEffort: 'medium',
-    reasoningSummary: 'detailed'  // OpenAI Responses API only
   });
 }
 
-// Anthropic Thinking
-const anthropicModel = models.getModel('anthropic', 'claude-sonnet-4-5')!;
-if (hasApi(anthropicModel, 'anthropic-messages')) {
-  await models.complete(anthropicModel, context, {
-    thinkingEnabled: true,
-    thinkingBudgetTokens: 8192  // Optional token limit
-  });
-}
-
-// Google Gemini Thinking
-const googleModel = models.getModel('google', 'gemini-2.5-flash')!;
-if (hasApi(googleModel, 'google-generative-ai')) {
-  await models.complete(googleModel, context, {
-    thinking: {
-      enabled: true,
-      budgetTokens: 8192  // -1 for dynamic, 0 to disable
-    }
-  });
-}
-```
-
-### Streaming Thinking Content
-
-When streaming, thinking content is delivered through specific events:
-
-```typescript
-const s = models.streamSimple(model, context, { reasoning: 'high' });
-
-for await (const event of s) {
-  switch (event.type) {
-    case 'thinking_start':
-      console.log('[Model started thinking]');
-      break;
-    case 'thinking_delta':
-      process.stdout.write(event.delta);  // Stream thinking content
-      break;
-    case 'thinking_end':
-      console.log('\n[Thinking complete]');
-      break;
-  }
-}
-```
-
-## Stop Reasons
-
-Every `AssistantMessage` includes a `stopReason` field that indicates how the generation ended:
-
-- `"pending"` - Only present in partial messages when we do not know what the stop reason will be
-- `"stop"` - This is the final message the model will produce this turn
-- `"length"` - Output hit the maximum token limit
-- `"toolUse"` - Model is calling tools and expects tool results
-- `"error"` - An error occurred during generation
-- `"aborted"` - Request was cancelled via abort signal
-
-`AssistantMessage` may also include `responseId`, a provider-specific upstream response or message identifier when the underlying API exposes one. Do not assume it is always present across providers.
-
-## Telemetry
-
-Pass an explicit parent span (`TelemetrySpan`, not an adapter) through `telemetry`; omitting it uses the no-op span:
-
-```typescript
-import { InMemoryTelemetryContext } from '@earendil-works/pi-telemetry';
-
-const telemetry = new InMemoryTelemetryContext();
-await telemetry.startSpan({ name: 'application.turn' }, async (span) => {
-  await models.completeSimple(model, context, { telemetry: span });
-});
-```
-
-`Models.stream()` and `streamSimple()` create `pi.ai.request`; `streamDeferred()` creates one `pi.ai.poll` per poll. Their completion helpers use the same spans. These spans include auth/setup, end at the terminal result, and do not require the caller to consume events. Direct provider/API calls are not instrumented.
-
-`AI_TELEMETRY_SCHEMA`, exported from the root and `@earendil-works/pi-ai/models`, defines the typed Pi-owned vocabulary:
-
-- Start attributes: `provider`, `api`, `model`, and `reasoning` only when `options.reasoning` is a string. Provider-native reasoning objects are ignored.
-- End attributes: `stop`, `usage.input`, `usage.output`, `usage.cache_read`, `usage.cache_write`, `cost.total`, and optional `response.id`. `stop: "error"` sets error status with the fixed category `provider_error` and `AssistantMessage.errorMessage` truncated to 500 characters (empty when absent). Cancellation keeps status `ok` with `stop: "aborted"`.
-- `pi.ai.first_chunk` marks the first normalized event, including setup errors. Each completed text, thinking, or tool-call block emits `pi.ai.block` with `type`, `index`, and `chars`; only tool calls include `tool`. Character counts use JavaScript string length; tool counts sum argument delta lengths without serializing arguments.
-
-When `options.telemetry.metrics` is available, the same requests record metrics:
-
-| Metric | Unit | Attributes |
-| --- | --- | --- |
-| `pi.ai.request.duration` | `ms` | `provider`, `model`, `stop` |
-| `pi.ai.first_chunk.duration` | `ms` | `provider`, `model` |
-| `pi.ai.tokens` | `token` | `provider`, `model`, `kind` (`input`, `output`, `cache_read`, `cache_write`) |
-| `pi.ai.cost` | `USD` | `provider`, `model` |
-
-Durations use `performance.now()`. Pending/deferred polls do not add tokens or cost; final completed/error polls do. A parent span without metric capabilities remains valid and simply records no metrics. Adapter-created spans carry the same optional metric and propagation capabilities as their root.
-
-Telemetry does not record prompts, generated text, reasoning content, or arguments in attributes/events. Error status includes up to 500 characters of provider error text, which may contain sensitive data; apply your export policy accordingly. Telemetry observes the existing forwarding path without another stream consumer or per-delta events. Response identifiers and error messages never become metric attributes.
-
-## Error Handling
-
-Request failures after a stream is returned never throw: when a request ends with an error (including aborts and tool call validation errors), the streaming API emits an error event and the final message carries the details. Setup failures may emit `error` without `start`; failures after generation begins emit `start`, any observed updates, then `error`. Direct API `streamSimple()` calls throw synchronously when request auth is missing:
-
-```typescript
-// In streaming
-for await (const event of s) {
-  if (event.type === 'error') {
-    // event.reason is either "error" or "aborted"
-    // event.error is the AssistantMessage with partial content
-    console.error(`Error (${event.reason}):`, event.error.errorMessage);
-    console.log('Partial content:', event.error.content);
-  }
-}
-
-// The final message will have the error details
-const message = await s.result();
-if (message.stopReason === 'error' || message.stopReason === 'aborted') {
-  console.error('Request failed:', message.errorMessage);
-  // message.content contains any partial content received before the error
-  // message.usage contains partial token counts and costs
-}
-```
-
-When using a provider collection, auth failures (OAuth refresh failed, unknown provider) surface as a stream error with `stopReason: "error"`. Direct API `streamSimple()` calls instead throw synchronously when their required auth is absent.
-
-### Aborting Requests
-
-The abort signal allows you to cancel in-progress requests. Aborted requests have `stopReason === 'aborted'`:
-
-```typescript
-const controller = new AbortController();
-
-// Abort after 2 seconds
-setTimeout(() => controller.abort(), 2000);
-
-const s = models.stream(model, {
-  messages: [{ role: 'user', content: 'Write a long story', timestamp: Date.now() }]
-}, {
-  signal: controller.signal
-});
-
-for await (const event of s) {
-  if (event.type === 'text_delta') {
-    process.stdout.write(event.delta);
-  } else if (event.type === 'error') {
-    // event.reason tells you if it was "error" or "aborted"
-    console.log(`${event.reason === 'aborted' ? 'Aborted' : 'Error'}:`, event.error.errorMessage);
-  }
-}
-
-// Get results (may be partial if aborted)
-const response = await s.result();
-if (response.stopReason === 'aborted') {
-  console.log('Request was aborted:', response.errorMessage);
-  console.log('Partial content received:', response.content);
-  console.log('Tokens used:', response.usage);
-}
-```
-
-### Continuing After Abort
-
-Aborted messages can be added to the conversation context and continued in subsequent requests:
-
-```typescript
-const context = {
-  messages: [
-    { role: 'user', content: 'Explain quantum computing in detail', timestamp: Date.now() }
-  ]
-};
-
-// First request gets aborted after 2 seconds
-const controller1 = new AbortController();
-setTimeout(() => controller1.abort(), 2000);
-
-const partial = await models.complete(model, context, { signal: controller1.signal });
-
-// Add the partial response to context
-context.messages.push(partial);
-context.messages.push({ role: 'user', content: 'Please continue', timestamp: Date.now() });
-
-// Continue the conversation
-const continuation = await models.complete(model, context);
-```
-
-### Debugging Provider Payloads
-
-Use the `onPayload` callback to inspect the request payload sent to the provider. This is useful for debugging request formatting issues or provider validation errors.
-
-```typescript
-const response = await models.complete(model, context, {
-  onPayload: (payload) => {
-    console.log('Provider payload:', JSON.stringify(payload, null, 2));
-  }
-});
 ```
 
 The callback is supported by `stream`, `complete`, `streamSimple`, and `completeSimple`.
@@ -1326,13 +927,11 @@ The callback is supported by `stream`, `complete`, `streamSimple`, and `complete
 Use `onProviderStreamEvent` to inspect provider-specific fields that Pi does not include in `AssistantMessage`. The callback receives the parsed event available to the adapter before Pi normalizes it. Treat the event as read-only because mutations can affect normalization. This is not guaranteed to be the original HTTP bytes or SSE frame.
 
 ```typescript
-const openRouterModel = models.getModel('openrouter', 'openrouter/auto')!;
-const response = await models.complete(openRouterModel, context, {
-  headers: { "X-OpenRouter-Metadata": "enabled" },
+const response = await models.complete(model, context, {
   onProviderStreamEvent: (data) => {
     const chunk = data as Record<string, unknown>;
-    if (chunk.openrouter_metadata) {
-      console.log(chunk.openrouter_metadata);
+    if (chunk.server_timing) {
+      console.log(chunk.server_timing);
     }
   },
 });
@@ -1344,10 +943,10 @@ Callbacks are awaited in stream order, so slow callbacks delay stream consumptio
 
 ### createProvider()
 
-`createProvider()` builds a provider from parts: identity, auth, a model list, and an API implementation (`api` for chat models, `images` for image generation, `classifiers` for classification; at least one is required, see [Image Generation](#image-generation)). Use it for local inference servers, proxies, or any OpenAI/Anthropic-compatible endpoint:
+`createProvider()` builds a provider from parts: identity, auth, a model list, and an API implementation (`api` for chat models, `images` for image generation, `classifiers` for classification; at least one is required, see [Image Generation](#image-generation)). Use it for local inference servers, proxies, or any OpenAI-compatible endpoint:
 
 ```typescript
-import { createModels, createProvider, envApiKeyAuth, type Model } from '@earendil-works/pi-ai';
+import { createModels, createProvider, type Model } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 
 const ollamaModel: Model<'openai-completions'> = {
@@ -1379,12 +978,28 @@ models.setProvider(ollama);
 await models.complete(models.getModel('ollama', 'llama-3.1-8b')!, context);
 ```
 
-For providers with real keys, `envApiKeyAuth(displayName, envVars)` gives the standard behavior (stored credential wins, then the first set env var):
+For providers with real keys, a typical `ApiKeyAuth` checks a stored credential first, then the environment:
 
 ```typescript
+import type { ApiKeyAuth } from '@earendil-works/pi-ai';
+
+function envKeyAuth(name: string, envVars: readonly string[]): ApiKeyAuth {
+  return {
+    name,
+    resolve: async ({ ctx, credential }) => {
+      if (credential?.key) return { auth: { apiKey: credential.key }, source: 'stored credential' };
+      for (const envVar of envVars) {
+        const apiKey = await ctx.env(envVar);
+        if (apiKey) return { auth: { apiKey }, source: envVar };
+      }
+      return undefined;
+    },
+  };
+}
+
 const proxy = createProvider({
   id: 'my-proxy',
-  auth: { apiKey: envApiKeyAuth('My proxy API key', ['MY_PROXY_API_KEY']) },
+  auth: { apiKey: envKeyAuth('My proxy API key', ['MY_PROXY_API_KEY']) },
   models: [/* ... */],
   api: openAICompletionsApi(),
 });
@@ -1393,21 +1008,18 @@ const proxy = createProvider({
 Mixed-API providers pass a map keyed by `model.api`; each model dispatches to its API's implementation:
 
 ```typescript
-import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
-import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
-
 const gateway = createProvider({
   id: 'my-gateway',
-  auth: { apiKey: envApiKeyAuth('Gateway key', ['GATEWAY_API_KEY']) },
-  models: [/* models with api: 'anthropic-messages' or 'openai-responses' */],
+  auth: { apiKey: envKeyAuth('Gateway key', ['GATEWAY_API_KEY']) },
+  models: [/* models with api: 'openai-completions' or 'my-custom-api' */],
   api: {
-    'anthropic-messages': anthropicMessagesApi(),
-    'openai-responses': openAIResponsesApi(),
+    'openai-completions': openAICompletionsApi(),
+    'my-custom-api': myCustomStreams,
   },
 });
 ```
 
-Provider-wide endpoint or request transformations belong in the provider's API implementation: wrap the `ProviderStreams` you pass as `api` so every request goes through the transformation before dispatch. The Cloudflare providers do this to materialize account/gateway endpoint placeholders from the resolved provider env:
+Provider-wide endpoint or request transformations belong in the provider's API implementation: wrap the `ProviderStreams` you pass as `api` so every request goes through the transformation before dispatch. For example, to materialize a tenant placeholder in the base URL:
 
 ```typescript
 function tenantStreams(streams: ProviderStreams): ProviderStreams {
@@ -1420,13 +1032,13 @@ function tenantStreams(streams: ProviderStreams): ProviderStreams {
 
 const tenantGateway = createProvider({
   id: 'tenant-gateway',
-  auth: { apiKey: envApiKeyAuth('Gateway key', ['GATEWAY_API_KEY']) },
+  auth: { apiKey: envKeyAuth('Gateway key', ['GATEWAY_API_KEY']) },
   models: [/* ... */],
   api: tenantStreams(openAICompletionsApi()),
 });
 ```
 
-Dynamic model lists use `fetchModels`, which can return models of every type. `Models.refresh()` refreshes every configured dynamic provider, passing its effective API-key or refreshed OAuth credential. A `ModelsStore` persists dynamic catalogs; both stores default to in-memory implementations. Its `read`, `write`, and `delete` operations accept optional cancellation, and `Models` binds those waits to the provider refresh signal.
+Dynamic model lists use `fetchModels`, which can return models of every type. `Models.refresh()` refreshes every configured dynamic provider, passing its effective credential. A `ModelsStore` persists dynamic model lists; both stores default to in-memory implementations. Its `read`, `write`, and `delete` operations accept optional cancellation, and `Models` binds those waits to the provider refresh signal.
 
 ```typescript
 const models = createModels({ credentials, modelsStore });
@@ -1488,12 +1100,10 @@ The API implementations are importable on their own. Each module exports exactly
 
 ```typescript
 import { normalizeContext } from '@earendil-works/pi-ai';
-import { stream } from '@earendil-works/pi-ai/api/anthropic-messages';
+import { stream } from '@earendil-works/pi-ai/api/openai-completions';
 
-const s = stream(claudeModel, normalizeContext(context), {
-  apiKey: process.env.ANTHROPIC_API_KEY,
-  thinkingEnabled: true,
-  thinkingBudgetTokens: 2048,
+const s = stream(localModel, normalizeContext(context), {
+  apiKey: 'local',
 });
 ```
 
@@ -1501,23 +1111,13 @@ Built-in API implementations live under `./api/<api-id>`:
 
 | API id | Options type |
 |--------|--------------|
-| `anthropic-messages` | `AnthropicOptions` |
 | `openai-completions` | `OpenAICompletionsOptions` |
-| `openai-responses` | `OpenAIResponsesOptions` |
-| `openai-codex-responses` | `OpenAICodexResponsesOptions` |
-| `azure-openai-responses` | `AzureOpenAIResponsesOptions` |
-| `google-generative-ai` | `GoogleOptions` |
-| `google-vertex` | `GoogleVertexOptions` |
-| `mistral-conversations` | `MistralOptions` |
-| `bedrock-converse-stream` | `BedrockOptions` |
 
-Importing an implementation module loads its SDK. The `./api/<id>.lazy` wrappers (used by the provider factories) defer that load to the first request when the runtime or bundler supports dynamic import chunking. Legacy raw API subpaths from older releases (`./anthropic`, `./google`, `./mistral`, `./openai-completions`, ...) were removed; use `@earendil-works/pi-ai/api/<api-id>`.
-
-**Anthropic message threads:** with `sessionId` set and `cacheRetention` not `"none"`, Anthropic requests continue from the previous reply on the server (`message-threads-2026-08-12` beta) and send only the new messages. When anything earlier in the request changed, or the server can't continue, the full request is sent. Token counts and prompt caching are unchanged. On by default only for the `anthropic` provider on `api.anthropic.com`; set `compat.supportsMessageThreads` to change that, for example for gateways that forward the `thread` field. Set `disableContinuation: true` on requests that repeat an earlier one, such as cache warming. Call `cleanupSessionResources(sessionId)` when a session ends.
+Importing an implementation module loads its SDK (the `openai` package). The `./api/<id>.lazy` wrappers defer that load to the first request when the runtime or bundler supports dynamic import chunking. Custom API implementations export the same `stream`/`streamSimple` shape.
 
 ### OpenAI Compatibility Settings
 
-The `openai-completions` API is implemented by many providers with minor differences. By default, the library auto-detects compatibility settings based on `baseUrl` for a small set of known OpenAI-compatible providers (Cerebras, xAI, Chutes, DeepSeek, NVIDIA NIM, Together AI, zAi, OpenCode, Cloudflare Workers AI, etc.). For custom proxies or unknown endpoints, you can override these settings via the `compat` field. For `openai-responses` models, the compat field supports Responses-specific flags.
+The `openai-completions` API is implemented by many servers with minor differences. By default, the library auto-detects compatibility settings from `baseUrl` for a small set of known endpoint shapes. For custom proxies or unknown endpoints, override these settings via the `compat` field.
 
 ```typescript
 interface OpenAICompletionsCompat {
@@ -1525,9 +1125,9 @@ interface OpenAICompletionsCompat {
   supportsDeveloperRole?: boolean;   // Send system messages of reasoning models as `developer` instead of `system` (default: true only for `api.openai.com`)
   supportsReasoningEffort?: boolean; // Whether provider supports `reasoning_effort` (default: true)
   supportsUsageInStreaming?: boolean; // Whether provider supports `stream_options: { include_usage: true }` (default: true)
-  supportsStrictMode?: boolean;      // Whether provider supports `strict` in tool definitions (default: false; enabled in metadata for capable built-in models)
-  supportsOpenAIGrammarTools?: boolean; // Whether to emit OpenAI custom Lark/regex grammar tools; false falls back to normal function tools (default: false; the generated catalog enables it for capable models)
-  supportsMidConvoSystemMessages?: boolean; // Whether the model accepts system messages after the conversation started; false folds them into the leading prompt (default: false; the generated catalog enables it for verified models)
+  supportsStrictMode?: boolean;      // Whether provider supports `strict` in tool definitions (default: false)
+  supportsOpenAIGrammarTools?: boolean; // Whether to emit OpenAI custom Lark/regex grammar tools; false falls back to normal function tools (default: false)
+  supportsMidConvoSystemMessages?: boolean; // Whether the model accepts system messages after the conversation started; false folds them into the leading prompt (default: false)
   supportsMidConvoToolAdditions?: boolean; // Whether system messages can add tools mid-conversation via Kimi-style `tools` system messages; requires supportsMidConvoSystemMessages (default: false)
   sendSessionAffinityHeaders?: boolean; // Send session-affinity data from `sessionId` (default: true for OpenRouter, false otherwise)
   sessionAffinityFormat?: 'openai' | 'openai-nosession' | 'openrouter'; // Format for session affinity: 'openai' uses `prompt_cache_key`, `session_id`, `x-client-request-id`, and `x-session-affinity`; 'openai-nosession' uses `prompt_cache_key`, `x-client-request-id`, and `x-session-affinity`; 'openrouter' uses `x-session-id` (default: auto-detected)
@@ -1547,16 +1147,8 @@ interface OpenAICompletionsCompat {
   vercelGatewayRouting?: VercelGatewayRouting; // Vercel AI Gateway routing preferences (default: {})
 }
 
-interface OpenAIResponsesCompat {
-  supportsDeveloperRole?: boolean;   // Whether provider supports `developer` role vs `system` (default: true)
-  sessionAffinityFormat?: 'openai' | 'openai-nosession' | 'openrouter'; // Session-affinity header format: 'openai' sends `session_id` and `x-client-request-id`; 'openai-nosession' sends `x-client-request-id`; 'openrouter' sends `x-session-id`. Does not affect the `prompt_cache_key` body param (default: auto-detected)
-  supportsLongCacheRetention?: boolean; // Whether provider supports `prompt_cache_retention: "24h"` (default: true)
-  supportsStrictMode?: boolean;      // Whether provider supports strict JSON-schema function tools (default: false; enabled in metadata for built-in OpenAI models)
-  supportsOpenAIGrammarTools?: boolean; // Whether to emit OpenAI custom Lark/regex grammar tools; false falls back to normal function tools (default: false; the generated catalog enables it for capable models)
-}
-```
 
-OpenRouter requests send `x-session-id` from `sessionId` when prompt caching is enabled. Chat Completions and Anthropic Messages both auto-detect OpenRouter endpoints unless `sendSessionAffinityHeaders` is explicitly false. On Anthropic-compatible models, `sessionAffinityFormat: "openrouter"` selects `x-session-id`; when unset, the existing `x-session-affinity` format is used. Explicit request headers take precedence over generated headers.
+OpenRouter-style endpoints send `x-session-id` from `sessionId` when prompt caching is enabled, unless `sendSessionAffinityHeaders` is explicitly false. `sessionAffinityFormat: "openrouter"` selects `x-session-id`; when unset, the existing `x-session-affinity` format is used. Explicit request headers take precedence over generated headers.
 
 If `compat` is not set, the library falls back to URL-based detection. If `compat` is partially set, unspecified fields use the detected defaults. This is useful for:
 
@@ -1664,28 +1256,20 @@ When messages from one provider are sent to a different provider, the library au
 
 ```typescript
 import { createModels, type Context } from '@earendil-works/pi-ai';
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
-import { googleProvider } from '@earendil-works/pi-ai/providers/google';
-
+// Register two local providers (see Quick Start for building one)
 const models = createModels();
-models.setProvider(anthropicProvider());
-models.setProvider(openaiProvider());
-models.setProvider(googleProvider());
+models.setProvider(localProviderA);
+models.setProvider(localProviderB);
 
 const context: Context = { messages: [] };
 
-// Start with Claude
-const claude = models.getModel('anthropic', 'claude-sonnet-4-5')!;
-context.messages.push({ role: 'user', content: 'What is 25 * 18?', timestamp: Date.now() });
-context.messages.push(await models.completeSimple(claude, context, { reasoning: 'medium' }));
-
-// Switch to GPT-5 - it sees Claude's answer, but not Claude's thinking
-const gpt5 = models.getModel('openai', 'gpt-5-mini')!;
+// Start with model A
+const modelA = models.getModel('local-a', 'model-a')!;// Switch to model B - it sees model A's answer, but not its thinking
+const modelB = models.getModel('local-b', 'model-b')!;
 context.messages.push({ role: 'user', content: 'Is that calculation correct?', timestamp: Date.now() });
-context.messages.push(await models.complete(gpt5, context));
+context.messages.push(await models.complete(modelB, context));
 
-// Switch to Gemini
+// Switch again
 const gemini = models.getModel('google', 'gemini-2.5-flash')!;
 context.messages.push({ role: 'user', content: 'What was the original question?', timestamp: Date.now() });
 const geminiResponse = await models.complete(gemini, context);
@@ -1724,7 +1308,7 @@ getCurrentTools(messages);        // []
 
 A custom `Provider` or `ProviderStreams` implementation reads the prompt and tools the same way from `context.messages`; `context.systemPrompt` and `context.tools` do not exist at that layer.
 
-Models that accept system messages mid-conversation (`supportsMidConvoSystemMessages` in the model's compat settings, set by the generated catalog for verified models) receive each later system message in place, so the cached prefix stays intact; section changes are framed by name for the model. Every other model receives `collapseSystemMessages(transcript)`: the replayed prompt and current tools as the leading system message, with later system messages dropped. Anthropic models that also set `supportsMidConvoToolChanges` send tool changes as native blocks (`inline-tools-2026-09-15` beta): the top-level tool list holds the initial tools plus a stable deferred placeholder and never changes, later tools are defined by value in `tool_addition` blocks (a new definition under an existing name replaces the old one), and removals are `tool_removal` references, so tool changes do not invalidate the prompt cache. That needs at least one initial tool; otherwise the current tool list is sent at the top level with the system text only. OpenAI Responses models with `supportsAdditionalTools` declare every tool in `additional_tools` items, like Codex: the initial tools in one at the head of the input and later additions and redefinitions at their message, with no top-level tool list. A later item replaces same-name definitions from earlier items but cannot replace a top-level tool or remove any tool, so removals are announced as text, later updates restate the tools that are still unavailable, and calls to removed tools fail at execution. OpenAI Responses models with only `supportsToolSearch`, and Kimi models with `supportsMidConvoToolAdditions`, anchor new tools at their message; a removal or a redeclared name moves the tool state up to that point into the top-level list once. Everything else sends the current tool list at the top level.
+Models that accept system messages mid-conversation (`supportsMidConvoSystemMessages` in the model's compat settings, set in model `compat` for verified models) receive each later system message in place, so the cached prefix stays intact; section changes are framed by name for the model. Every other model receives `collapseSystemMessages(transcript)`: the replayed prompt and current tools as the leading system message, with later system messages dropped. Anthropic models that also set `supportsMidConvoToolChanges` send tool changes as native blocks (`inline-tools-2026-09-15` beta): the top-level tool list holds the initial tools plus a stable deferred placeholder and never changes, later tools are defined by value in `tool_addition` blocks (a new definition under an existing name replaces the old one), and removals are `tool_removal` references, so tool changes do not invalidate the prompt cache. That needs at least one initial tool; otherwise the current tool list is sent at the top level with the system text only. OpenAI Responses models with `supportsAdditionalTools` declare every tool in `additional_tools` items, like Codex: the initial tools in one at the head of the input and later additions and redefinitions at their message, with no top-level tool list. A later item replaces same-name definitions from earlier items but cannot replace a top-level tool or remove any tool, so removals are announced as text, later updates restate the tools that are still unavailable, and calls to removed tools fail at execution. OpenAI Responses models with only `supportsToolSearch`, and Kimi models with `supportsMidConvoToolAdditions`, anchor new tools at their message; a removal or a redeclared name moves the tool state up to that point into the top-level list once. Everything else sends the current tool list at the top level.
 
 ## Context Serialization
 
@@ -1738,7 +1322,7 @@ const context: Context = {
   ]
 };
 
-const model = models.getModel('openai', 'gpt-4o-mini')!;
+const model = models.getModel('local', 'local-model')!;
 const response = await models.complete(model, context);
 context.messages.push(response);
 
@@ -1753,7 +1337,7 @@ const restored: Context = JSON.parse(localStorage.getItem('conversation')!);
 restored.messages.push({ role: 'user', content: 'Tell me more about its type system', timestamp: Date.now() });
 
 // Continue with any model
-const newModel = models.getModel('anthropic', 'claude-3-5-haiku-20241022')!;
+const newModel = models.getModel('local', 'local-model')!;
 const continuation = await models.complete(newModel, restored);
 ```
 
@@ -1763,16 +1347,12 @@ Models are plain serializable data too — no functions or implementations attac
 
 ## Browser Usage
 
-The library supports browser environments. The core entrypoint and provider factories are side-effect free and bundle cleanly. Environment variables are not available in browsers, so pass API keys explicitly — or inject a `CredentialStore` (e.g. localStorage-backed) and let provider auth resolve from stored credentials:
+The library supports browser environments. The core entrypoint is side-effect free and bundles cleanly. Environment variables are not available in browsers, so pass API keys explicitly — or inject a `CredentialStore` (e.g. localStorage-backed) and let provider auth resolve from stored credentials:
 
 ```typescript
 import { createModels } from '@earendil-works/pi-ai';
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-
-const models = createModels();
-models.setProvider(anthropicProvider());
-
-const model = models.getModel('anthropic', 'claude-3-5-haiku-20241022')!;
+// `provider` is a provider you registered for your server (see Quick Start)
+const model = models.getModel('local', 'local-model')!;
 const response = await models.complete(model, {
   messages: [{ role: 'user', content: 'Hello!', timestamp: Date.now() }]
 }, {
@@ -1782,35 +1362,20 @@ const response = await models.complete(model, {
 
 > **Security Warning**: Exposing API keys in frontend code is dangerous. Anyone can extract and abuse your keys. Only use this approach for internal tools or demos. For production applications, use a backend proxy that keeps your API keys secure.
 
-Browser compatibility notes:
-
-- Amazon Bedrock (`bedrock-converse-stream`) is not supported in browser environments. It can still appear in model lists; calls fail at runtime.
-- OAuth login flows are Node-only. They are lazy-loaded behind bundler-opaque imports, so registering an OAuth-capable provider does not pull Node-only code into a browser bundle — only actually logging in would.
-- Use a server-side proxy or backend service if you need Bedrock or OAuth-based auth from a web app.
 
 ## Bundling and Tree Shaking
 
-For small bundles and low-overhead unbundled scripts, import the model runtime and only the providers you need:
-
-```typescript
-import { createModels } from '@earendil-works/pi-ai/models';
-import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
-
-const models = createModels();
-models.setProvider(openaiProvider());
-```
+For small bundles and low-overhead unbundled scripts, import only the model runtime and the API implementations you use:
 
 Rules:
 
-- `@earendil-works/pi-ai/models` exports the model runtime (`createModels`, `createProvider`, model helpers, and their types) without schema validation, built-in catalogs, or SDK implementations. Other types can still use `import type` from the root.
-- `@earendil-works/pi-ai` is the core entrypoint and does not import built-in catalogs, real provider factories, or SDK implementations, but it eagerly imports schema validation (pi-schema). Unbundled Node scripts do not tree-shake its unused exports; prefer `./models`, `./providers/faux`, and specific `./utils/*` subpaths when those are all you need.
-- `@earendil-works/pi-ai/providers/<provider>` imports that provider's catalog and lazy API wrapper only.
-- `@earendil-works/pi-ai/providers/all` imports every built-in provider factory and all catalogs. Use it only when you want the full built-in set.
-- With code splitting, provider SDKs stay in lazy chunks and load on first request.
-- Without code splitting, bundlers fold reachable lazy API implementations into the single bundle. A single-provider bundle then includes that provider's SDK; `providers/all` includes all statically visible SDKs. Bedrock is the exception: its AWS SDK implementation is loaded through a bundler-opaque Node-only import.
-- Importing `@earendil-works/pi-ai/api/<api-id>` directly loads that API implementation and its SDK immediately.
+- `@earendil-works/pi-ai/models` exports the model runtime (`createModels`, `createProvider`, model helpers, and their types) without schema validation or SDK implementations. Other types can still use `import type` from the root.
+- `@earendil-works/pi-ai` is the core entrypoint and does not import provider factories or SDK implementations, but it eagerly imports schema validation (pi-schema). Unbundled Node scripts do not tree-shake its unused exports; prefer `./models`, `./providers/faux`, and specific `./utils/*` subpaths when those are all you need.
+- With code splitting, lazy API wrappers (`@earendil-works/pi-ai/api/<api-id>.lazy`) keep implementations in chunks that load on first request.
+- Without code splitting, bundlers fold reachable lazy API implementations into the single bundle.
+- Importing `@earendil-works/pi-ai/api/<api-id>` directly loads that API implementation immediately.
 
-Avoid `@earendil-works/pi-ai/compat` in new bundled apps; it preserves the old global API and imports the full built-in catalog surface.
+Avoid `@earendil-works/pi-ai/compat` in new bundled apps; it preserves the old global API.
 
 For single-file Node ESM bundles, some SDK dependencies may still use dynamic CommonJS `require()` internally. If you see errors such as `Dynamic require of "child_process" is not supported`, add a Node `require` shim to the bundle. With esbuild:
 
@@ -1822,153 +1387,21 @@ esbuild app.js --bundle --platform=node --format=esm \
 
 This is only for Node bundles; it is not a browser or Cloudflare Workers workaround.
 
-Bedrock is Node-only. Add it like any other provider:
-
-```typescript
-import { createModels } from '@earendil-works/pi-ai';
-import { amazonBedrockProvider } from '@earendil-works/pi-ai/providers/amazon-bedrock';
-
-const models = createModels();
-models.setProvider(amazonBedrockProvider());
-```
-
-In normal Node package usage and code-split bundles, Bedrock loads its AWS SDK implementation lazily. For a standalone single-file bundle that must include Bedrock support, register the implementation module explicitly:
-
-```typescript
-import { setBedrockProviderModule } from '@earendil-works/pi-ai/api/bedrock-converse-stream.lazy';
-import { bedrockProviderModule } from '@earendil-works/pi-ai/bedrock-provider';
-
-setBedrockProviderModule(bedrockProviderModule);
-```
-
-That explicit override bundles the AWS SDK. Without it, Bedrock's opaque runtime import expects the package's Bedrock implementation file to be available at runtime.
-
-Node bundles that split at dynamic imports (esbuild `splitting: true`) can keep Bedrock and the OAuth login flows inside the bundle but lazy: register loaders with literal dynamic imports, which the bundler turns into chunks that load on first use:
-
-```typescript
-import { registerLazyBedrockProvider } from '@earendil-works/pi-ai/lazy-bedrock-provider';
-import { registerLazyOAuthFlows } from '@earendil-works/pi-ai/lazy-oauth';
-
-registerLazyBedrockProvider();
-registerLazyOAuthFlows();
-```
-
-Both modules are Node-only; never import them into a browser bundle.
-
 ### Provider-Scoped Environment Overrides
 
-Pass `env` in stream options to scope provider configuration to a request. Values in `env` are used before process environment variables for provider auth and configuration such as Cloudflare account IDs, Azure OpenAI settings, Vertex project/location, Bedrock settings, `PI_CACHE_RETENTION`, and `HTTP_PROXY`/`HTTPS_PROXY`.
+Pass `env` in stream options to scope provider configuration to a request. Values in `env` are used before process environment variables for provider auth and configuration such as `PI_CACHE_RETENTION` and `HTTP_PROXY`/`HTTPS_PROXY`.
 
 ```typescript
-const models = builtinModels();
-const model = models.getModel('cloudflare-ai-gateway', 'workers-ai/@cf/zai-org/glm-5.3')!;
-
 const response = await models.complete(model, context, {
-  env: {
-    CLOUDFLARE_API_KEY: '...',
-    CLOUDFLARE_ACCOUNT_ID: 'account-id',
-    CLOUDFLARE_GATEWAY_ID: 'gateway-id'
-  }
+  env: { LOCAL_LLM_API_KEY: '...' }
 });
 ```
 
 Use this when one process needs different provider settings per request, or when ambient environment variables should not leak into a provider call.
 
-## OAuth Providers
-
-Several providers support OAuth authentication instead of static API keys:
-
-- **Anthropic** (Claude Pro/Max subscription)
-- **OpenAI** (Sign in with ChatGPT: uses the ChatGPT subscription with the OpenAI API)
-- **OpenAI Codex** (ChatGPT Plus/Pro subscription, access to GPT-5.x Codex models)
-- **GitHub Copilot** (Copilot subscription)
-- **OpenRouter** (OAuth PKCE that mints a user-controlled API key)
-
-Each of these providers carries an `OAuthAuth` on `provider.auth.oauth` with three operations: `login(interaction)` uses the provider-neutral `AuthInteraction.prompt()`/`notify()` protocol and returns a credential, `refresh(credential, signal)` refreshes expiring credentials when applicable, and `toAuth(credential)` derives request auth (GitHub Copilot's per-account base URL comes from here). Provider login interactions and refresh calls always carry a concrete abort signal. Refresh is automatic: `models.getAuth(providerId)` and request paths refresh expired tokens under a credential-store lock, so concurrent requests and processes cannot double-refresh. OpenRouter's OAuth flow instead returns a permanent API key, so its refresh operation is a no-op.
-
-```typescript
-import { createModels } from '@earendil-works/pi-ai';
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-
-const models = createModels({ credentials: myStore }); // persistent CredentialStore
-models.setProvider(anthropicProvider());
-
-// Login: Models drives the flow and persists the credential
-await models.login('anthropic', 'oauth', {
-  prompt: async (p) => {
-    // p.type: 'text' | 'secret' | 'select' | 'manual_code'
-    // manual_code prompts race a local callback server; p.signal aborts them when the server wins
-    return await askUser(p.message);
-  },
-  notify: (event) => {
-    // event.type: 'info' | 'auth_url' | 'device_code' | 'progress'
-    if (event.type === 'info') {
-      console.log(event.message);
-      for (const link of event.links ?? []) console.log(`${link.label ?? 'More information'}: ${link.url}`);
-    }
-    if (event.type === 'auth_url') console.log(`Open: ${event.url}`);
-    if (event.type === 'device_code') console.log(`Code: ${event.userCode} at ${event.verificationUri}`);
-    if (event.type === 'progress') console.log(event.message);
-  },
-});
-
-// From here on, requests resolve and refresh the token automatically
-const model = models.getModel('anthropic', 'claude-sonnet-4-5')!;
-await models.complete(model, context);
-
-// Logout
-await models.logout('anthropic');
-```
-
-### Vertex AI
-
-Vertex AI models support either a Google Cloud API key or Application Default Credentials (ADC). Its provider-owned API-key login flow can configure either method:
-
-- **API key**: Set `GOOGLE_CLOUD_API_KEY` or pass `apiKey` in the call options.
-- **Local development (ADC)**: Run `gcloud auth application-default login`
-- **CI/Production (ADC)**: Set `GOOGLE_APPLICATION_CREDENTIALS` to point to a service account JSON key file
-
-When using ADC, also set `GOOGLE_CLOUD_PROJECT` (or `GCLOUD_PROJECT`) and `GOOGLE_CLOUD_LOCATION`. You can also pass `project`/`location` in the call options. When using `GOOGLE_CLOUD_API_KEY`, `project` and `location` are not required.
-
-```bash
-# Local (uses your user credentials)
-gcloud auth application-default login
-export GOOGLE_CLOUD_PROJECT="my-project"
-export GOOGLE_CLOUD_LOCATION="us-central1"
-
-# CI/Production (service account key file)
-export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account.json"
-```
-
-Official docs: [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials)
-
-### CLI Login
-
-The quickest way to authenticate:
-
-```bash
-npx @earendil-works/pi-ai login              # interactive provider selection
-npx @earendil-works/pi-ai login anthropic    # login to specific provider
-npx @earendil-works/pi-ai list               # list available providers
-```
-
-Credentials are saved to `auth.json` in the current directory.
-
-### Programmatic OAuth
-
-Built-in login and refresh flows are private provider implementations. Use provider-owned `OAuthAuth`, which composes with `CredentialStore` and gets locked auto-refresh through `Models`. The `@earendil-works/pi-ai/oauth` entry point retains only type declarations required by coding-agent extension OAuth compatibility.
-
-Provider notes:
-
-**OpenAI Codex**: Superseded by Sign in with ChatGPT on the OpenAI provider. Requires a ChatGPT Plus or Pro subscription. Provides access to GPT-5.x Codex models with extended context windows and reasoning capabilities. The library automatically handles session-based prompt caching when `sessionId` is provided in stream options unless `cacheRetention` is `"none"`. You can set `transport` in stream options to `"sse"`, `"websocket"`, or `"auto"` for Codex Responses transport selection. When using WebSocket with a `sessionId` and cache retention enabled, connections are reused per session and expire after 5 minutes of inactivity. Call `cleanupSessionResources(sessionId)` when finished so the pooled connection does not keep the process alive.
-
-**Azure OpenAI (Responses)**: Uses the Responses API only. Set `AZURE_OPENAI_API_KEY` and either `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_BASE_URL` supports both `https://<resource>.openai.azure.com` and `https://<resource>.cognitiveservices.azure.com`; root endpoints are normalized to `.../openai/v1` automatically. Use `AZURE_OPENAI_API_VERSION` (defaults to `v1`) to override the API version if needed. Deployment names are treated as model IDs by default, override with `azureDeploymentName` or `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` using comma-separated `model-id=deployment` pairs (for example `gpt-4o-mini=my-deployment,gpt-4o=prod`). Legacy deployment-based URLs are intentionally unsupported.
-
-**GitHub Copilot**: If you get "The requested model is not supported" error, enable the model manually in VS Code: open Copilot Chat, click the model selector, select the model (warning icon), and click "Enable".
-
 ## Migrating from the Old Global API
 
-Older versions exposed a global API: `stream()`/`complete()` dispatching on `model.api` via a global registry, sync `getModel()`/`getModels()`/`getProviders()` catalog reads, `registerApiProvider()`, `getEnvApiKey()`, and per-API lazy stream functions. That surface lives unchanged on the **compat entrypoint**:
+Older versions exposed a global API: `stream()`/`complete()` dispatching on `model.api` via a global registry, sync `getModel()`/`getModels()` catalog reads against a built-in catalog, `registerApiProvider()`, and per-API lazy stream functions. The registry-based surface lives on the **compat entrypoint**:
 
 ```typescript
 // Before
@@ -1978,108 +1411,26 @@ import { getModel, complete } from '@earendil-works/pi-ai';
 import { getModel, complete } from '@earendil-works/pi-ai/compat';
 ```
 
-Compat is a strict superset of the root entrypoint, so a file can switch its import path wholesale. It will be removed in a future release; migrate to `createModels()` + provider factories:
+Compat is a strict superset of the root entrypoint, so a file can switch its import path wholesale. It will be removed in a future release; migrate to `createModels()` + `createProvider()`:
 
 | Old | New |
 |-----|-----|
-| `getModel('openai', 'gpt-4o-mini')` | `models.getModel('openai', 'gpt-4o-mini')` or `getBuiltinModel()` from `providers/all` |
-| `getModels('anthropic')` / `getProviders()` | `models.getModels('anthropic')` / `models.getProviders()` or `getBuiltin*` |
-| `stream(model, ctx, opts)` (env-key injection) | `models.stream(model, ctx, opts)` (provider auth resolution) |
+| `getModel(provider, id)` | `models.getModel(provider, id)` on a collection with your providers registered |
+| `getModels(provider)` / `getProviders()` | `models.getModels(provider)` / `models.getProviders()` |
+| `stream(model, ctx, opts)` | `models.stream(model, ctx, opts)` (provider auth resolution) |
 | `registerApiProvider({ api, stream, streamSimple })` | `createProvider({ id, auth, models, api })` + `models.setProvider()` |
-| `getEnvApiKey('openai')` | `await models.getAuth(model.provider)` |
-| `streamAnthropic(model, ctx, opts)` | `stream` from `@earendil-works/pi-ai/api/anthropic-messages`, or a provider in a collection |
 | `registerFauxProvider()` | `fauxProvider()` + `models.setProvider()` |
-| `getImageModel('openrouter', id)` / `generateImages(model, ctx, { apiKey })` | `models.getModelOfType('image', 'openrouter', id)` / `models.generateImages(model, ctx)` |
+| `generateImages(model, ctx, { apiKey })` | `models.generateImages(model, ctx)` |
 
-The separate `ImagesModels`/`ImagesProvider` collection that existed briefly (`createImagesModels()`, `createImagesProvider()`, `openrouterImagesProvider()`, `builtinImagesModels()`) is gone: image models now live on the regular provider. Replace `builtinImagesModels()` with `builtinModels()`, `imagesModels.getModel()` with `models.getModelOfType('image', ...)`, and `createImagesProvider({ models, api })` with `createProvider({ models, images })`. The old plural image type names are removed; use `ImageModel` and `ImageApi`, and add `type: "image"` to image model literals.
+Image models live on the regular provider: register them with `createProvider({ models, images })`, add `type: "image"` to image model literals, and read them with `models.getModelOfType('image', ...)`. The old plural image type names are removed; use `ImageModel` and `ImageApi`.
 
 ## Development
 
-### Adding a New Provider
+Adding support for a new server usually means writing a provider, not changing pi-ai:
 
-Adding a new LLM provider requires changes across multiple files. The layered layout: API implementations live in `src/api/`, provider factories in `src/providers/`, stable generated catalog wrappers live in `src/providers/<id>.models.ts`, and `src/models.generated.ts` registers them. This checklist covers all necessary steps:
-
-#### 1. Core Types (`src/types.ts`)
-
-- Add the API identifier to `KnownApi` (for example `"bedrock-converse-stream"`), if it is a new API
-- Add the provider name to `KnownProvider` (for example `"amazon-bedrock"`)
-- Add the options type to `ApiOptionsMap`
-
-#### 2. API Implementation (`src/api/<api-id>.ts`, only for a new API)
-
-Create a new API implementation file (for example `bedrock-converse-stream.ts`) that exports exactly `stream` and `streamSimple`, plus:
-
-- An options interface extending `StreamOptions` (for example `BedrockOptions`)
-- Message conversion functions to transform the `TranscriptContext` messages to provider format; read the prompt and tools from the transcript with `getInitialSystemMessage()`, `getCurrentTools()`, and `resolveTranscript()`
-- Tool conversion if the provider supports tools
-- Response parsing to emit standardized events (`text`, `tool_call`, `thinking`, `usage`, `stop`)
-
-Add a lazy wrapper `src/api/<api-id>.lazy.ts` (`<name>Api()` via `lazyApi()`) so providers can reference the implementation without importing its SDK. Add any root-level `export type` re-exports in `src/index.ts` that should remain available from `@earendil-works/pi-ai`.
-
-#### 3. Model Catalog (`catalog/providers/<id>.ts`)
-
-- Add a provider definition and register it in `catalog/providers/index.ts`; see `catalog/README.md` for the build order and helpers
-- Map chat/tool-capable provider data to `Model`, image-generation data to `ImageModel`, and models.dev `type: "decision"` entries to `ClassifierModel`; hydration groups the ignored `src/providers/data/<id>.json` values by API while stable `src/providers/<id>.models.ts` wrappers derive exact model/API types directly from those JSON keys
-- Keep model ids unique within each provider and model type; emit separate entries when an upstream model supports multiple operations
-- Handle provider-specific quirks (pricing format, capability flags, model ID transformations) in the provider definition
-
-#### 4. Provider Factory (`src/providers/<id>.ts`)
-
-- `createProvider()` wiring catalog + auth + the lazy API wrapper
-- Auth: `envApiKeyAuth` for standard key providers, a custom `ApiKeyAuth` for ambient auth (AWS profiles, ADC), `lazyOAuth` where an OAuth flow exists
-- Register the factory in `src/providers/all.ts`
-- If it is a new API: register it in the builtin list in `src/compat.ts`; the `./api/*` subpath export in `package.json` already covers the new module
-
-#### 5. Tests (`test/`)
-
-Create or update test files to cover the new provider:
-
-- `stream.test.ts` - Basic streaming and tool use
-- `tokens.test.ts` - Token usage reporting
-- `abort.test.ts` - Request cancellation
-- `empty.test.ts` - Empty message handling
-- `context-overflow.test.ts` - Context limit errors
-- `unicode-surrogate.test.ts` - Unicode handling
-- `tool-call-without-result.test.ts` - Orphaned tool calls
-- `image-tool-result.test.ts` - Images in tool results
-- `total-tokens.test.ts` - Token counting accuracy
-- `cross-provider-handoff.test.ts` - Cross-provider context replay
-- `providers.test.ts` - Provider listing and auth resolution
-
-For `cross-provider-handoff.test.ts`, add at least one provider/model pair. If the provider exposes multiple model families (for example GPT and Claude), add at least one pair per family.
-
-For providers with non-standard auth (AWS, Google Vertex), create a utility like `bedrock-utils.ts` with credential detection helpers.
-
-#### 6. Coding Agent Integration (`../coding-agent/`)
-
-Update `src/core/model-resolver.ts`:
-
-- Add a default model ID for the provider in `defaultModelPerProvider`
-
-Update `src/cli/args.ts`:
-
-- Add environment variable documentation in the help text
-
-Update `docs/providers.md`:
-
-- Add setup instructions, the environment variable, and the `auth.json` key
-
-#### 7. Documentation
-
-Update `packages/ai/README.md`:
-
-- Add to the Supported Providers table
-- Document any provider-specific options or authentication requirements
-- Add environment variable to the Environment Variables section
-
-#### 8. Changelog
-
-Add an entry to `packages/ai/CHANGELOG.md` under `## [Unreleased]`:
-
-```markdown
-### Added
-- Added support for [Provider Name] provider ([#PR](link) by [@author](link))
-```
+1. **API implementation** (`src/api/<api-id>.ts`, only for a new wire protocol): export `stream` and `streamSimple`, an options interface extending `StreamOptions`, message/tool conversion from the transcript (`getInitialSystemMessage()`, `getCurrentTools()`, `resolveTranscript()`), and response parsing into standardized events. Add a lazy wrapper `src/api/<api-id>.lazy.ts` (`<name>Api()` via `lazyApi()`) so providers can reference it without importing its SDK eagerly.
+2. **Provider**: build it with `createProvider()` — an `auth.apiKey.resolve()` (plus `check()` when resolution can do work), static `models` or a `refreshModels()` for dynamic discovery, and the `api`/`images`/`classifiers` implementations keyed by `model.api`. Most OpenAI-compatible servers need no new code: declare their `baseUrl` and models.
+3. **Tests**: cover streaming, tool use, and auth resolution for the provider with a local stand-in server or the faux provider.
 
 ## License
 

@@ -51,7 +51,7 @@ cd /path/to/project
 pi
 ```
 
-For a built-in AI provider, run `/login` inside Pi to connect a subscription or API key. Then give Pi a task.
+Configure a local model server in `models.json` (or connect a llama.cpp router), then give Pi a task. See [Providers](docs/providers.md).
 
 See the [documentation](docs/index.md) for full setup and usage instructions.
 

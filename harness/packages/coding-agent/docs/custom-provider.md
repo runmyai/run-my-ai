@@ -11,7 +11,6 @@ Provider extensions run inside Pi and can inspect credentials, prompts, tool def
 | Add models behind a supported API | [`models.json`](models.md#configure-a-compatible-endpoint) |
 | Change an existing provider endpoint or headers | `models.json` or a small provider extension |
 | Discover models dynamically | A provider with `refreshModels` |
-| Add a `/login` flow | A provider with native or legacy OAuth configuration |
 | Implement an unsupported wire protocol | A provider with `stream` or `streamSimple` |
 
 A provider extension is an [extension](extensions.md), so it follows the same loading, trust, reload, and error behavior.
@@ -27,18 +26,18 @@ There are two registration forms:
 
 Prefer a complete provider for new integrations that own more than static endpoint and model metadata. Pi composes `models.json` overrides above a registered native provider.
 
-Registering only `baseUrl` or `headers` for an existing provider preserves its built-in models. Supplying `models` in the legacy form replaces that provider's models across chat, image, and classifier operations. An omitted `type` means `"chat"`; image and classifier models require explicit discriminants and implementations keyed by their `api` values through the `images` and `classifiers` fields.
+Registering only `baseUrl` or `headers` for an existing provider preserves its models. Supplying `models` in the legacy form replaces that provider's models across chat, image, and classifier operations. An omitted `type` means `"chat"`; image and classifier models require explicit discriminants and implementations keyed by their `api` values through the `images` and `classifiers` fields.
 
 ### Redirect an existing provider
 
-Register only the fields that should change. This keeps the provider's built-in catalog, authentication, API implementation, and compatibility settings:
+Register only the fields that should change. This keeps the provider's models, authentication, API implementation, and compatibility settings:
 
 ```typescript
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
-  pi.registerProvider("anthropic", {
-    baseUrl: "https://gateway.example.com/anthropic",
+  pi.registerProvider("local", {
+    baseUrl: "https://gateway.example.com/v1",
     headers: {
       "X-Gateway-Key": "$GATEWAY_API_KEY",
     },
@@ -46,7 +45,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-Use this form for a proxy or gateway that preserves the upstream protocol. Do not copy the built-in model list into the extension because doing so turns a small endpoint override into a catalog replacement that can drift.
+Use this form for a proxy or gateway that preserves the upstream protocol. Do not copy the provider's model list into the extension because doing so turns a small endpoint override into a replacement that can drift.
 
 ### Register a compatible endpoint
 
@@ -119,9 +118,9 @@ pi.registerProvider("media-tools", {
 
 Model-level `baseUrl` values take precedence over the provider endpoint. If no `models` list is supplied, built-in models of every operation remain registered. Equal model IDs in different operations remain distinct, including their model-specific headers.
 
-Calls made after initial extension loading take effect immediately. Use `pi.unregisterProvider()` to remove the dynamic provider and restore built-in behavior that it replaced.
+Calls made after initial extension loading take effect immediately. Use `pi.unregisterProvider()` to remove the dynamic provider and restore the behavior it replaced.
 
-See the checked [GitLab Duo provider](../examples/extensions/custom-provider-gitlab-duo/) for a complete registration that delegates streaming to built-in API implementations.
+See the built-in [llama.cpp provider extension](../src/extensions/llama/) for a complete registration with dynamic model discovery against a local server.
 
 ## Provide authentication
 
@@ -132,13 +131,7 @@ Static providers can resolve an API key from a literal, environment interpolatio
 - `$$` emits a literal `$`.
 - `$!` emits a literal leading `!`.
 
-Use native provider authentication when the integration needs stored credentials, custom resolution, provider-scoped environment, or multiple login methods.
-
-An OAuth provider supplies a display name, login flow, token refresh, and access-token resolution. After registration it appears in `/login`, and Pi stores returned credentials in `~/.pi/agent/auth.json`.
-
-OAuth callbacks are UI-neutral. They can open an authorization URL, show a device code, report progress, request input, or ask the user to choose a login method. Honor cancellation and the supplied abort signal during network requests.
-
-Press Enter (`tui.select.confirm`) to open the device-login URL and copy the code, or log in manually. Providers can disable either action with `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` in `onDeviceCode` or native `AuthEvent` notifications.
+Use native provider authentication (`auth.apiKey.resolve`) when the integration needs custom resolution or provider-scoped environment. There is no sign-in flow: `resolve` derives request authentication from configuration and the process environment each time it is called.
 
 Never write access tokens, refresh tokens, authorization headers, or complete provider responses to ordinary logs.
 
