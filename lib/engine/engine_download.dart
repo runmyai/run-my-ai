@@ -249,10 +249,20 @@ class EngineDownload {
     this.onProgress,
     this.unpack = unpackArchive,
     this.beforeInstall,
+    this.installTop = 'tokenwing',
+    this.installMarker,
   });
 
   final EngineRelease release;
   final String asset, build, engineFolder;
+
+  /// The one top folder inside the unpacked archive / file list that holds the installed files (the engine's
+  /// `tokenwing` folder; the runtime installer passes `runtime`).
+  final String installTop;
+
+  /// The file (relative to [installTop]) whose presence proves the install is complete; the engine program by
+  /// default.
+  final String? installMarker;
   final Future<int?> Function(String path) free;
   final void Function(DownloadProgress progress)? onProgress;
 
@@ -417,7 +427,7 @@ class EngineDownload {
   void _swapIn(String top) {
     final sep = Platform.pathSeparator;
     final fresh = Directory('$engineFolder.new'), old = Directory('$engineFolder.old');
-    if (!File('$top$sep$engineProgram').existsSync()) {
+    if (!File('$top$sep${(installMarker ?? engineProgram).replaceAll('/', sep)}').existsSync()) {
       fresh.deleteSync(recursive: true);
       throw const DownloadFailure('The download did not hold the engine. Nothing was changed.');
     }
@@ -455,7 +465,7 @@ class EngineDownload {
     }
     final list = parseEngineFiles(utf8.decode(listBytes), engineBuildName(asset));
     if (list == null) throw DownloadFailure('The release lists no files for $asset.');
-    final staging = '$_parent$sep.engine-files-${release.tag}';
+    final staging = '$_parent$sep.engine-files-${release.tag}-$build';
     Directory(staging).createSync(recursive: true);
     // what the engine here already has, by checksum
     final have = <String, String>{};
@@ -492,7 +502,7 @@ class EngineDownload {
     await beforeInstall?.call();
     final fresh = Directory('$engineFolder.new');
     if (fresh.existsSync()) fresh.deleteSync(recursive: true);
-    final top = '${fresh.path}${sep}tokenwing';
+    final top = '${fresh.path}$sep$installTop';
     try {
       for (final f in list.files) {
         final path = '$top$sep${f.path.replaceAll('/', sep)}';

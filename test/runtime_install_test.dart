@@ -1,0 +1,329 @@
+// The runtime install (Node, uv, ripgrep from the signed file list), Python through uv, and the Git
+// detection/install command: against a local server imitating the release.
+// Run: flutter test test/runtime_install_test.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/engine/engine_download.dart';
+import 'package:runmyai/engine/runtime_install.dart';
+import 'package:runmyai/system/downloads.dart';
+import 'package:runmyai/system/signature.dart';
+
+import 'signing.dart';
+
+/// Imitates the release server: assets under /dl/, store blobs by checksum at
+/// /runmyai/tokenwing-files/resolve/main/, both answering ranges.
+class _Server {
+  late HttpServer server;
+  final files = <String, List<int>>{};
+  final store = <String, List<int>>{};
+  final storeRanges = <String?>[];
+  Completer<void>? hold;
+
+  Uri get origin => Uri.parse('http://127.0.0.1:${server.port}');
+
+  Future<void> start() async {
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      final path = request.uri.path, response = request.response;
+      try {
+        if (path.startsWith('/runmyai/tokenwing-files/resolve/main/')) {
+          final sha = path.split('/').last;
+          final bytes = store[sha];
+          if (bytes == null) {
+            response.statusCode = 404;
+            return;
+          }
+          final range = request.headers.value(HttpHeaders.rangeHeader);
+          storeRanges.add(range);
+          var from = 0;
+          if (range != null) {
+            from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(range)![1]!);
+            response.statusCode = 206;
+            response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          }
+          response.contentLength = bytes.length - from;
+          if (hold != null) {
+            final middle = from + (bytes.length - from) ~/ 2;
+            response.add(bytes.sublist(from, middle));
+            await response.flush();
+            await hold!.future;
+            response.add(bytes.sublist(middle));
+          } else {
+            response.add(bytes.sublist(from));
+          }
+        } else if (path.startsWith('/dl/') && files.containsKey(path.substring(4))) {
+          final bytes = files[path.substring(4)]!;
+          final range = request.headers.value(HttpHeaders.rangeHeader);
+          var from = 0;
+          if (range != null) {
+            from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(range)![1]!);
+            response.statusCode = 206;
+            response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          }
+          response.contentLength = bytes.length - from;
+          response.add(bytes.sublist(from));
+        } else {
+          response.statusCode = 404;
+        }
+      } finally {
+        await response.close();
+      }
+    });
+  }
+
+  final _sums = <String, String>{};
+
+  void put(String name, List<int> bytes) {
+    files[name] = bytes;
+    _sums[name] = sha256.convert(bytes).toString();
+    files['SHA256SUMS'] = utf8.encode([for (final e in _sums.entries) '${e.value}  ${e.key}\n'].join());
+    files['SHA256SUMS.sig'] = utf8.encode(testSign(files['SHA256SUMS']!));
+  }
+
+  void putRuntimeList(Map<String, List<int>> runtimeFiles) {
+    final entries = <Map<String, Object>>[];
+    for (final e in runtimeFiles.entries) {
+      final sha = sha256.convert(e.value).toString();
+      store[sha] = e.value;
+      entries.add({
+        'path': e.key,
+        'size': e.value.length,
+        'sha256': sha,
+        'program': true,
+      });
+    }
+    put(
+      'engine-files.json',
+      utf8.encode(jsonEncode({
+        'format': 1,
+        'version': 'v0.1.0',
+        'store': '$origin/runmyai/tokenwing-files/resolve/main/',
+        'builds': {runtimeBuildName('linux', 'x64'): entries},
+      })),
+    );
+    put(runtimeAsset('linux', 'x64'), [1, 2, 3]);
+  }
+
+  EngineRelease release() => EngineRelease('v0.1.0', {
+    for (final e in files.entries) e.key: (url: Uri.parse('$origin/dl/${e.key}'), size: e.value.length),
+  });
+
+  Future<void> stop() => server.close(force: true);
+}
+
+List<int> _bytes(int seed, int n) {
+  final r = Random(seed);
+  return [for (var i = 0; i < n; i++) r.nextInt(256)];
+}
+
+void main() {
+  setUpAll(() {
+    HttpOverrides.global = null;
+    useTestKey();
+  });
+
+  group('runtime naming', () {
+    test('build and asset names', () {
+      expect(runtimeBuildName('linux', 'x64'), 'runtime-linux-x64');
+      expect(runtimeAsset('linux', 'x64'), 'tokenwing-runtime-linux-x64.tar.gz');
+      expect(runtimeAsset('windows', 'x64'), 'tokenwing-runtime-windows-x64.zip');
+      expect(runtimeNodeRel('linux'), 'node/bin/node');
+      expect(runtimeNodeRel('windows'), 'node/node.exe');
+    });
+
+    test('the file list parses for the runtime build', () {
+      final sha = 'a' * 64;
+      final text = jsonEncode({
+        'format': 1,
+        'version': 'v1',
+        'store': 'http://127.0.0.1:9/runmyai/tokenwing-files/resolve/main/',
+        'builds': {
+          'runtime-linux-x64': [
+            {'path': 'node/bin/node', 'size': 3, 'sha256': sha, 'program': true},
+          ],
+        },
+      });
+      final parsed = parseEngineFiles(text, runtimeBuildName('linux', 'x64'));
+      expect(parsed, isNotNull);
+      expect(parsed!.files.single.path, 'node/bin/node');
+      expect(parsed.files.single.program, isTrue);
+    });
+  });
+
+  group('installing the runtime', () {
+    late _Server server;
+    late Directory tmp;
+
+    setUp(() async {
+      server = _Server();
+      await server.start();
+      tmp = await Directory.systemTemp.createTemp('runmyai-runtime-test-');
+    });
+
+    tearDown(() async {
+      await server.stop();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+
+    test('installs the listed files and resumes after a stop', () async {
+      final nodeBytes = _bytes(1, 1 << 20);
+      final rgBytes = _bytes(2, 1000);
+      server.putRuntimeList({'node/bin/node': nodeBytes, 'ripgrep/rg': rgBytes});
+      final folder = '${tmp.path}/runtime';
+      final client = HttpClient();
+      try {
+        final download = EngineDownload(
+          release: server.release(),
+          asset: runtimeAsset('linux', 'x64'),
+          build: runtimeBuildName('linux', 'x64'),
+          engineFolder: folder,
+          installTop: 'runtime',
+          installMarker: runtimeNodeRel('linux'),
+        );
+        server.hold = Completer<void>();
+        final first = download.run();
+        // Wait until the big file is flowing, then stop; what was written stays.
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        download.stop();
+        server.hold!.complete();
+        server.hold = null;
+        expect(await first, isFalse);
+        expect(File('$folder${Platform.pathSeparator}node').existsSync(), isFalse);
+
+        final resumed = EngineDownload(
+          release: server.release(),
+          asset: runtimeAsset('linux', 'x64'),
+          build: runtimeBuildName('linux', 'x64'),
+          engineFolder: folder,
+          installTop: 'runtime',
+          installMarker: runtimeNodeRel('linux'),
+        );
+        expect(await resumed.run(), isTrue);
+        final installed = File('$folder${Platform.pathSeparator}node${Platform.pathSeparator}bin${Platform.pathSeparator}node');
+        expect(await sha256OfFile(installed.path), sha256.convert(nodeBytes).toString());
+        expect(File('$folder${Platform.pathSeparator}ripgrep${Platform.pathSeparator}rg').existsSync(), isTrue);
+        // The resume asked for the rest by range.
+        expect(server.storeRanges.where((r) => r != null && !r.startsWith('bytes=0-')).isNotEmpty, isTrue);
+      } finally {
+        client.close(force: true);
+      }
+    });
+
+    test('a broken checksum is refused and nothing is installed', () async {
+      final nodeBytes = _bytes(3, 5000);
+      server.putRuntimeList({'node/bin/node': nodeBytes});
+      final sha = sha256.convert(nodeBytes).toString();
+      server.store[sha] = _bytes(9, 5000); // corrupted bytes under the right name
+      final folder = '${tmp.path}/runtime';
+      final client = HttpClient();
+      try {
+        await expectLater(
+          _installViaEngineDownload(client, server, folder),
+          throwsA(isA<DownloadFailure>().having((e) => e.broken, 'broken', isTrue)),
+        );
+        expect(File('$folder${Platform.pathSeparator}node${Platform.pathSeparator}bin${Platform.pathSeparator}node').existsSync(), isFalse);
+      } finally {
+        client.close(force: true);
+      }
+    });
+  });
+
+  group('git detection and install command', () {
+    test('exact command per package manager', () {
+      expect(gitInstallCommand('dnf'), ['pkexec', 'dnf', 'install', '-y', 'git']);
+      expect(gitInstallCommand('apt'), ['pkexec', 'apt-get', 'install', '-y', 'git']);
+      expect(gitInstallCommand('zypper'), ['pkexec', 'zypper', '--non-interactive', 'install', 'git']);
+      expect(gitInstallCommand('pacman'), ['pkexec', 'pacman', '-S', '--noconfirm', 'git']);
+    });
+
+    test('the manager found on this PC wins, in order', () async {
+      expect(await gitPackageManager(hasProgram: (p) async => p == 'apt-get' || p == 'pacman'), 'apt');
+      expect(await gitPackageManager(hasProgram: (p) async => p == 'pacman'), 'pacman');
+      expect(await gitPackageManager(hasProgram: (p) async => false), isNull);
+    });
+
+    test('a refused pkexec prompt is not a success', () async {
+      final refused = await installGit(
+        hasProgram: (p) async => p == 'dnf',
+        run: (program, args, {environment}) async => ProcessResult(1, 126, '', ''),
+      );
+      expect(refused, isFalse);
+    });
+
+    test('a successful install leaves git answering', () async {
+      var installed = false;
+      final ok = await installGit(
+        hasProgram: (p) async => p == 'dnf',
+        run: (program, args, {environment}) async {
+          if (program == 'pkexec') {
+            installed = true;
+            return ProcessResult(1, 0, '', '');
+          }
+          return ProcessResult(1, installed ? 0 : 1, 'git version 2.0', '');
+        },
+      );
+      expect(ok, isTrue);
+    });
+  });
+
+  group('ensureRuntime', () {
+    test('python failure records only pythonMissing', () async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-ensure-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final folder = '${tmp.path}/runtime';
+      // Node, uv and ripgrep already there (empty files): no download needed.
+      for (final rel in [runtimeNodeRel('linux'), runtimeUvRel('linux'), runtimeRipgrepRel('linux')]) {
+        final f = File('$folder${Platform.pathSeparator}${rel.replaceAll('/', Platform.pathSeparator)}');
+        f.parent.createSync(recursive: true);
+        f.writeAsBytesSync([0]);
+      }
+      var installs = 0;
+      final status = await ensureRuntime(
+        client: HttpClient(),
+        release: EngineRelease('v0', const {}),
+        folder: folder,
+        os: 'linux',
+        arch: 'x64',
+        installFiles: ({
+          required client,
+          required release,
+          required folder,
+          required os,
+          required arch,
+          free,
+          onProgress,
+        }) async {
+          installs++;
+          return true;
+        },
+        runProcess: (program, args, {environment}) async {
+          if (program == 'git') return ProcessResult(1, 0, 'git version 2.0', '');
+          return ProcessResult(1, 1, '', 'uv failed'); // python install fails
+        },
+      );
+      expect(installs, 0);
+      expect(status.nodeReady, isTrue);
+      expect(status.requiredReady, isTrue);
+      expect(status.pythonReady, isFalse);
+      expect(status.pythonMissing, isTrue);
+      expect(status.gitPresent, isTrue);
+    });
+  });
+}
+
+Future<bool> _installViaEngineDownload(HttpClient client, _Server server, String folder) {
+  final download = EngineDownload(
+    release: server.release(),
+    asset: runtimeAsset('linux', 'x64'),
+    build: runtimeBuildName('linux', 'x64'),
+    engineFolder: folder,
+    installTop: 'runtime',
+    installMarker: runtimeNodeRel('linux'),
+  );
+  return download.run();
+}
