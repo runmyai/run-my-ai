@@ -33,7 +33,7 @@ export interface OAuthCredential extends OAuthCredentials {
 	type: "oauth";
 }
 
-/** One type-tagged credential per provider — the shape of today's auth.json. */
+/** One type-tagged credential per provider. */
 export type Credential = ApiKeyCredential | OAuthCredential;
 
 /** Non-secret credential metadata for account/status enumeration. */

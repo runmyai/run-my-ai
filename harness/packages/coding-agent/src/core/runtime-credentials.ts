@@ -56,7 +56,7 @@ export class RuntimeCredentials implements CredentialStore {
 	/**
 	 * Resolves when every modification started so far is written or failed. An OAuth refresh may
 	 * already have spent the single-use refresh token, so exiting before its result is written would
-	 * leave only the spent token in auth.json.
+	 * leave only the spent token in the credential store.
 	 */
 	async settled(): Promise<void> {
 		await Promise.all(this.pendingModifications);

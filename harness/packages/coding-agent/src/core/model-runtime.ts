@@ -269,7 +269,7 @@ export class ModelRuntime {
 		const base = this.nativeExtensionProviders.get(providerId) ?? this.builtins.get(providerId);
 		const extension = this.extensionProviders.get(providerId);
 		if (!this.config.getProvider(providerId) && !extension) {
-			// No overlays: use the builtin untouched so its auth/login/stream behavior is exact.
+			// No overlays: use the provider untouched so its auth/stream behavior is exact.
 			this.compositionErrors.delete(providerId);
 			return base;
 		}

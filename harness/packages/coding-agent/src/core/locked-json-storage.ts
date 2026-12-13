@@ -65,7 +65,7 @@ export class FileLockedJsonStorageBackend implements LockedJsonStorageBackend {
 		const delayMs = 20;
 		for (let attempt = 1; ; attempt++) {
 			try {
-				// Lock the resolved file so symlinked aliases of auth.json share one lock (#11655).
+				// Lock the resolved file so symlinked aliases of the same file share one lock (#11655).
 				return lockfile.lockSync(path);
 			} catch (error) {
 				if (!getRetryableLockErrorCode(error) || attempt === maxAttempts) throw error;
@@ -110,7 +110,7 @@ export class FileLockedJsonStorageBackend implements LockedJsonStorageBackend {
 			signal?.throwIfAborted();
 			let release: (() => Promise<void>) | undefined;
 			try {
-				// Lock the resolved file so symlinked aliases of auth.json share one lock (#11655).
+				// Lock the resolved file so symlinked aliases of the same file share one lock (#11655).
 				release = await lockfile.lock(this.path, {
 					retries: 0,
 					stale: staleMs,
