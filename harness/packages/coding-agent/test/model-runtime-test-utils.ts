@@ -1,9 +1,33 @@
-import { type CredentialStore, envApiKeyAuth, type Model, type Provider } from "@earendil-works/pi-ai";
+import {
+	type ApiKeyAuth,
+	type Credential,
+	type CredentialStore,
+	InMemoryCredentialStore,
+	type Model,
+	type Provider,
+} from "@earendil-works/pi-ai";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.ts";
+import { resolveConfigValue } from "../src/core/resolve-config-value.ts";
 
 const runtimes = new WeakMap<ModelRegistry, ModelRuntime>();
+
+/** Seed an in-memory credential store synchronously (test setups pass it straight into ModelRuntime.create). */
+class ResolvingInMemoryCredentialStore extends InMemoryCredentialStore {
+	override async read(providerId: string, options?: { signal?: AbortSignal }) {
+		const credential = await super.read(providerId, options);
+		if (credential?.type !== "api_key" || credential.key === undefined) return credential;
+		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+	}
+}
+
+export function inMemoryCredentialStore(data: Record<string, Credential> = {}): InMemoryCredentialStore {
+	const store = new ResolvingInMemoryCredentialStore();
+	const map = (store as unknown as { credentials: Map<string, Credential> }).credentials;
+	for (const [providerId, credential] of Object.entries(data)) map.set(providerId, credential);
+	return store;
+}
 
 function wrap(runtime: ModelRuntime): ModelRegistry {
 	const registry = new ModelRegistry(runtime);
@@ -25,6 +49,25 @@ export async function createModelRegistry(credentials: CredentialStore, modelsPa
 
 export async function createInMemoryModelRegistry(credentials: CredentialStore): Promise<ModelRegistry> {
 	return wrap(await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false }));
+}
+
+/** Test api-key auth: a stored/runtime key wins, otherwise the first set env var resolves. */
+export function fixtureApiKeyAuth(name: string, envVars: readonly string[]): ApiKeyAuth {
+	return {
+		name,
+		resolve: async ({ ctx, credential, signal }) => {
+			signal.throwIfAborted();
+			if (credential?.key) {
+				return { auth: { apiKey: credential.key }, env: credential.env, source: "stored credential" };
+			}
+			for (const envVar of envVars) {
+				const value = await ctx.env(envVar);
+				signal.throwIfAborted();
+				if (value) return { auth: { apiKey: value }, source: envVar };
+			}
+			return undefined;
+		},
+	};
 }
 
 function fixtureStream(): never {
@@ -76,7 +119,7 @@ function fixtureProvider(
 		name,
 		baseUrl,
 		auth: {
-			...(envKey ? { apiKey: envApiKeyAuth(`${name} API key`, [envKey]) } : {}),
+			...(envKey ? { apiKey: fixtureApiKeyAuth(`${name} API key`, [envKey]) } : {}),
 			...(withOAuth ? { oauth: fixtureOAuth(name, subscription) } : {}),
 		},
 		getModels: () => [model],

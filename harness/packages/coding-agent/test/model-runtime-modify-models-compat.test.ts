@@ -10,9 +10,9 @@ import {
 	type Provider,
 } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 function model(id: string): Model<"openai-completions"> {
 	return {
@@ -32,7 +32,7 @@ function model(id: string): Model<"openai-completions"> {
 describe("extension provider model lifecycle", () => {
 	it("registers native pi-ai providers with their auth implementation", async () => {
 		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory(),
+			credentials: inMemoryCredentialStore(),
 			modelsStore: new InMemoryModelsStore(),
 			modelsPath: null,
 			allowModelNetwork: false,
@@ -79,10 +79,7 @@ describe("extension provider model lifecycle", () => {
 		expect(registry.getRegisteredProviderIds()).toContain("extension-native");
 		expect(registry.find("extension-native", "native")).toBeDefined();
 
-		await runtime.login("extension-native", "api_key", {
-			prompt: async () => "secret",
-			notify: () => {},
-		});
+		await runtime.setRuntimeApiKey("extension-native", "secret");
 		expect(await registry.getProviderAuth("extension-native")).toMatchObject({
 			auth: { apiKey: "secret", baseUrl: "https://resolved.test/v1" },
 		});
@@ -94,7 +91,7 @@ describe("extension provider model lifecycle", () => {
 	// Regression for #9962: initial model selection reads the snapshot before the async refresh finishes.
 	it("marks a native provider with a stored credential as configured when it registers", async () => {
 		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory({
+			credentials: inMemoryCredentialStore({
 				"extension-native": {
 					type: "oauth",
 					access: "access",
@@ -148,7 +145,7 @@ describe("extension provider model lifecycle", () => {
 		);
 		try {
 			const runtime = await ModelRuntime.create({
-				credentials: AuthStorage.inMemory(),
+				credentials: inMemoryCredentialStore(),
 				modelsStore: new InMemoryModelsStore(),
 				modelsPath,
 				allowModelNetwork: false,
@@ -276,7 +273,7 @@ describe("extension provider model lifecycle", () => {
 		);
 		try {
 			const runtime = await ModelRuntime.create({
-				credentials: AuthStorage.inMemory(),
+				credentials: inMemoryCredentialStore(),
 				modelsStore: new InMemoryModelsStore(),
 				modelsPath,
 				allowModelNetwork: false,
@@ -313,7 +310,7 @@ describe("extension provider model lifecycle", () => {
 	it("publishes refreshModels results without forcing ModelsStore persistence", async () => {
 		const modelsStore = new InMemoryModelsStore();
 		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory(),
+			credentials: inMemoryCredentialStore(),
 			modelsStore,
 			modelsPath: null,
 			allowModelNetwork: false,
@@ -334,43 +331,5 @@ describe("extension provider model lifecycle", () => {
 		await runtime.refresh({ allowNetwork: false });
 		expect(runtime.getModel("extension-dynamic", "live")).toBeDefined();
 		expect(await modelsStore.read("extension-dynamic")).toBeUndefined();
-	});
-
-	it("applies legacy OAuth modifyModels after async credential initialization", async () => {
-		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory({
-				"extension-oauth": {
-					type: "oauth",
-					access: "access",
-					refresh: "refresh",
-					expires: Date.now() + 60_000,
-				},
-			}),
-			modelsStore: new InMemoryModelsStore(),
-			modelsPath: null,
-			allowModelNetwork: false,
-		});
-		runtime.registerProvider("extension-oauth", {
-			baseUrl: "https://example.test/v1",
-			api: "openai-completions",
-			models: [model("base")],
-			oauth: {
-				name: "Extension OAuth",
-				login: async () => {
-					throw new Error("not used");
-				},
-				refreshToken: async (credential) => credential,
-				getApiKey: (credential) => credential.access,
-				modifyModels: (models, credential) =>
-					credential.access === "access" ? [...models, model("credential-model")] : models,
-			},
-		});
-
-		await runtime.refresh({ allowNetwork: false });
-		expect(runtime.getModel("extension-oauth", "base")).toBeDefined();
-		expect(runtime.getModel("extension-oauth", "credential-model")).toBeDefined();
-
-		await runtime.logout("extension-oauth");
-		expect(runtime.getModel("extension-oauth", "credential-model")).toBeUndefined();
 	});
 });

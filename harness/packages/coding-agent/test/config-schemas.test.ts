@@ -199,7 +199,6 @@ describe("generated configuration schemas", () => {
 			{ type: "stdio", command: "server", description: "Local tools", enabled: false },
 			{ command: "server", exposure: "codemode-deferred" },
 			{ url: "https://example.com/mcp", headers: { Authorization: "Bearer x" } },
-			{ type: "streamable-http", url: "https://example.com/mcp", auth: { provider: "anthropic" } },
 			{
 				url: "https://example.com/mcp",
 				oauth: {
@@ -230,7 +229,6 @@ describe("generated configuration schemas", () => {
 			{ type: "sse", url: "https://example.com/sse" },
 			{ url: "ftp://example.com/mcp" },
 			{ url: "https://" },
-			{ url: "https://example.com/mcp", auth: { provider: "" } },
 			{ url: "https://example.com/mcp", oauth: { callbackPort: 0 } },
 			{ url: "https://example.com/mcp", oauth: { callbackUrl: "http://example.com/cb" } },
 			{ url: "https://example.com/mcp", oauth: { callbackUrl: "http://localhost/cb?x=1" } },
@@ -263,11 +261,6 @@ describe("generated configuration schemas", () => {
 		const bothTransports = { url: "https://example.com/mcp", command: "server" };
 		expect(typeof validateMcpServerConfig("server", bothTransports)).not.toBe("string");
 		expect(checkEntry(bothTransports)).toBe(false);
-
-		// Documented cross-field looseness: the runtime rejects auth over plain http off loopback.
-		const authOverHttp = { url: "http://example.com/mcp", auth: { provider: "corp" } };
-		expect(typeof validateMcpServerConfig("server", authOverHttp)).toBe("string");
-		expect(checkEntry(authOverHttp)).toBe(true);
 	});
 
 	it("rejects non-positive model token limits", () => {

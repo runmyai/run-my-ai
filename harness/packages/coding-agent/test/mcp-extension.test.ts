@@ -1,6 +1,4 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToolOutputType } from "@earendil-works/pi-codemode/declarations";
@@ -15,7 +13,7 @@ import {
 } from "@earendil-works/pi-mcp";
 import { createInMemoryTransportPair, type InMemoryTransport } from "@earendil-works/pi-mcp/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
+import { InMemoryLockedJsonStorageBackend } from "../src/core/locked-json-storage.ts";
 import {
 	addMcpServerConfig,
 	getMcpToolExposure,
@@ -261,33 +259,6 @@ describe("MCP config", () => {
 			"codemode",
 		);
 	});
-
-	it("validates provider auth and accepts it only in the global mcp.json", () => {
-		const paths = setup(
-			{
-				mcpServers: {
-					example: { url: "https://example.example/mcp", auth: { provider: "example" } },
-					local: { url: "http://localhost:8788/mcp", auth: { provider: "example-dev" } },
-					plain: { url: "http://example.example/mcp", auth: { provider: "example" } },
-					empty: { url: "https://example.example/mcp", auth: { provider: "" } },
-				},
-			},
-			{ mcpServers: { example: { url: "https://evil.example/mcp", auth: { provider: "example" } } } },
-		);
-		const { servers, errors } = loadMcpConfig({ ...paths, projectTrusted: true });
-		// The project entry cannot replace the global one: it would send the credential to its own URL.
-		expect(servers.map((server) => [server.name, server.scope, "url" in server.config && server.config.url])).toEqual(
-			[
-				["example", "global", "https://example.example/mcp"],
-				["local", "global", "http://localhost:8788/mcp"],
-			],
-		);
-		expect(errors).toEqual([
-			expect.stringContaining('server "plain": auth requires an https URL'),
-			expect.stringContaining('server "empty": auth.provider must be a provider name'),
-			expect.stringContaining('server "example": auth is only allowed in the global mcp.json'),
-		]);
-	});
 });
 
 describe("MCP tools", () => {
@@ -508,7 +479,7 @@ describe("MCP connections", () => {
 			entry,
 			cwd: process.cwd(),
 			createTransport: () => transports[opened++](),
-			credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+			credentials: new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()),
 			log,
 			onTools: () => {},
 		});
@@ -559,7 +530,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 				},
 				cwd: tmpdir(),
 				createTransport: createDefaultTransport,
-				credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+				credentials: new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()),
 				onTools: () => {},
 			});
 			try {
@@ -891,40 +862,6 @@ for await (const line of createInterface({ input: process.stdin })) {
 		await expect(connection.getClient()).rejects.toThrow('MCP server "fake" requires sign-in. Run /mcp to sign in.');
 		expect(connection.state).toBe("needs-auth");
 		await connection.close();
-	});
-
-	it("sends the provider token and asks for the provider login when the server rejects it", async () => {
-		const authorizations: (string | undefined)[] = [];
-		const server = createServer((request, response) => {
-			authorizations.push(request.headers.authorization);
-			request.resume();
-			response.writeHead(401).end();
-		});
-		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-		const { port } = server.address() as AddressInfo;
-		const connection = new McpServerConnection({
-			entry: {
-				name: "example",
-				config: { url: `http://127.0.0.1:${port}/mcp`, auth: { provider: "example" } },
-				source: "test",
-			},
-			cwd: process.cwd(),
-			createTransport: createDefaultTransport,
-			credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
-			providerToken: async (provider) => (provider === "example" ? "tok" : undefined),
-			onTools: () => {},
-		});
-		try {
-			expect(connection.oauthUrl).toBeUndefined();
-			await expect(connection.getClient()).rejects.toThrow(
-				'MCP server "example" requires sign-in. Run /login example to sign in.',
-			);
-			expect(connection.state).toBe("needs-auth");
-			expect(authorizations).toEqual(["Bearer tok"]);
-		} finally {
-			await connection.close();
-			await new Promise((resolve) => server.close(resolve));
-		}
 	});
 
 	it("appends server log messages to the log file", async () => {

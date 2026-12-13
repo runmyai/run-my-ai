@@ -1,7 +1,7 @@
-import type { ApiKeyCredential, Credential, CredentialStore, Model, Provider } from "@earendil-works/pi-ai";
+import type { CredentialStore, Model, Provider } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { CredentialSynchronizationError, ModelRuntime } from "../src/core/model-runtime.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 function model(provider: string): Model<"openai-completions"> {
 	return {
@@ -21,7 +21,6 @@ function model(provider: string): Model<"openai-completions"> {
 function provider(
 	id: string,
 	options: {
-		login?: () => Promise<ApiKeyCredential>;
 		refreshModels?: Provider["refreshModels"];
 	} = {},
 ): Provider<"openai-completions"> {
@@ -32,7 +31,6 @@ function provider(
 		auth: {
 			apiKey: {
 				name: "API key",
-				login: async () => options.login?.() ?? { type: "api_key", key: `${id}-key` },
 				check: async ({ credential }) => (credential ? { type: "api_key", source: "stored" } : undefined),
 				resolve: async ({ credential }) =>
 					credential ? { auth: { apiKey: credential.key }, source: "stored" } : undefined,
@@ -51,7 +49,7 @@ function provider(
 
 async function runtimeWithProvider(
 	registered: Provider,
-	credentials: AuthStorage = AuthStorage.inMemory(),
+	credentials: CredentialStore = inMemoryCredentialStore(),
 ): Promise<ModelRuntime> {
 	const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
 	runtime.registerNativeProvider(registered);
@@ -60,55 +58,55 @@ async function runtimeWithProvider(
 }
 
 describe("ModelRuntime credential synchronization", () => {
-	it("publishes locally consistent availability before login and logout resolve", async () => {
-		const credentials = AuthStorage.inMemory();
-		const runtime = await runtimeWithProvider(provider("dynamic"), credentials);
+	it("publishes locally consistent availability after runtime key changes", async () => {
+		const runtime = await runtimeWithProvider(provider("dynamic"));
 
-		await runtime.login("dynamic", "api_key", { prompt: async () => "unused", notify: () => {} });
+		await runtime.setRuntimeApiKey("dynamic", "dynamic-key");
 		expect(runtime.hasConfiguredAuth("dynamic")).toBe(true);
 		expect(runtime.getAvailableSnapshot().map((entry) => entry.id)).toContain("dynamic");
-		expect(await credentials.read("dynamic")).toEqual({ type: "api_key", key: "dynamic-key" });
 
-		await runtime.logout("dynamic");
+		await runtime.removeRuntimeApiKey("dynamic");
 		expect(runtime.hasConfiguredAuth("dynamic")).toBe(false);
 		expect(runtime.getAvailableSnapshot().some((entry) => entry.provider === "dynamic")).toBe(false);
-		expect(await credentials.read("dynamic")).toBeUndefined();
 	});
 
 	it("orders same-provider credential operations through local synchronization", async () => {
-		let markLoginStarted: (() => void) | undefined;
-		let finishLogin: (() => void) | undefined;
-		const loginStarted = new Promise<void>((resolve) => {
-			markLoginStarted = resolve;
+		let blockSync = false;
+		let markStarted: (() => void) | undefined;
+		let finishSync: (() => void) | undefined;
+		const started = new Promise<void>((resolve) => {
+			markStarted = resolve;
 		});
-		const blockedLogin = new Promise<void>((resolve) => {
-			finishLogin = resolve;
+		const blocked = new Promise<void>((resolve) => {
+			finishSync = resolve;
 		});
-		const credentials = AuthStorage.inMemory();
 		const runtime = await runtimeWithProvider(
 			provider("ordered", {
-				login: async () => {
-					markLoginStarted?.();
-					await blockedLogin;
-					return { type: "api_key", key: "ordered-key" };
+				refreshModels: async (context) => {
+					if (!context.allowNetwork && blockSync) {
+						markStarted?.();
+						await blocked;
+					}
 				},
 			}),
-			credentials,
 		);
+		blockSync = true;
 
-		const login = runtime.login("ordered", "api_key", { prompt: async () => "unused", notify: () => {} });
-		await loginStarted;
-		const logout = runtime.logout("ordered");
+		const setKey = runtime.setRuntimeApiKey("ordered", "ordered-key");
+		await started;
+		const removeKey = runtime.removeRuntimeApiKey("ordered");
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(await credentials.read("ordered")).toBeUndefined();
+		// The removal is queued behind the blocked synchronization: the runtime key is still in effect.
+		expect(runtime.getProviderAuthStatus("ordered")).toMatchObject({ configured: true, source: "runtime" });
 
-		finishLogin?.();
-		await Promise.all([login, logout]);
-		expect(await credentials.read("ordered")).toBeUndefined();
+		finishSync?.();
+		await Promise.all([setKey, removeKey]);
 		expect(runtime.hasConfiguredAuth("ordered")).toBe(false);
+		expect(runtime.getProviderAuthStatus("ordered")).toMatchObject({ configured: false });
 	});
 
 	it("allows different providers to run credential flows concurrently", async () => {
+		let blockSync = false;
 		let firstStarted: (() => void) | undefined;
 		let secondStarted: (() => void) | undefined;
 		let finish: (() => void) | undefined;
@@ -121,37 +119,40 @@ describe("ModelRuntime credential synchronization", () => {
 		const blocked = new Promise<void>((resolve) => {
 			finish = resolve;
 		});
-		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		const blocker =
+			(mark: () => void): Provider["refreshModels"] =>
+			async (context) => {
+				if (!context.allowNetwork && blockSync) {
+					mark();
+					await blocked;
+				}
+			};
+		const runtime = await ModelRuntime.create({ credentials: inMemoryCredentialStore(), modelsPath: null });
 		runtime.registerNativeProvider(
 			provider("one", {
-				login: async () => {
-					firstStarted?.();
-					await blocked;
-					return { type: "api_key", key: "one" };
-				},
+				refreshModels: blocker(() => firstStarted?.()),
 			}),
 		);
 		runtime.registerNativeProvider(
 			provider("two", {
-				login: async () => {
-					secondStarted?.();
-					await blocked;
-					return { type: "api_key", key: "two" };
-				},
+				refreshModels: blocker(() => secondStarted?.()),
 			}),
 		);
 		await runtime.refresh({ allowNetwork: false, providers: ["one", "two"] });
+		blockSync = true;
 
-		const one = runtime.login("one", "api_key", { prompt: async () => "unused", notify: () => {} });
-		const two = runtime.login("two", "api_key", { prompt: async () => "unused", notify: () => {} });
+		const one = runtime.setRuntimeApiKey("one", "one-key");
+		const two = runtime.setRuntimeApiKey("two", "two-key");
 		await Promise.all([first, second]);
 		finish?.();
 		await Promise.all([one, two]);
+		expect(runtime.hasConfiguredAuth("one")).toBe(true);
+		expect(runtime.hasConfiguredAuth("two")).toBe(true);
 	});
 
 	it("does not wait for unrelated provider availability during local synchronization", async () => {
 		let stallUnrelated = false;
-		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		const runtime = await ModelRuntime.create({ credentials: inMemoryCredentialStore(), modelsPath: null });
 		runtime.registerNativeProvider(provider("target"));
 		const unrelated = provider("unrelated");
 		if (unrelated.auth.apiKey) {
@@ -164,7 +165,7 @@ describe("ModelRuntime credential synchronization", () => {
 		await runtime.refresh({ allowNetwork: false, providers: ["target", "unrelated"] });
 		stallUnrelated = true;
 
-		await runtime.login("target", "api_key", { prompt: async () => "unused", notify: () => {} });
+		await runtime.setRuntimeApiKey("target", "target-key");
 		expect(runtime.hasConfiguredAuth("target")).toBe(true);
 		await expect(runtime.refresh({ allowNetwork: false, providers: ["target"] })).resolves.toMatchObject({
 			aborted: false,
@@ -212,7 +213,7 @@ describe("ModelRuntime credential synchronization", () => {
 			}),
 		);
 
-		await runtime.login("local-only", "api_key", { prompt: async () => "unused", notify: () => {} });
+		await runtime.setRuntimeApiKey("local-only", "local-only-key");
 		expect(networkRefresh).not.toHaveBeenCalled();
 		expect(runtime.hasConfiguredAuth("local-only")).toBe(true);
 	});
@@ -227,7 +228,7 @@ describe("ModelRuntime credential synchronization", () => {
 		const blocked = new Promise<void>((resolve) => {
 			finish = resolve;
 		});
-		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		const runtime = await ModelRuntime.create({ credentials: inMemoryCredentialStore(), modelsPath: null });
 		runtime.registerNativeProvider(
 			provider("one", {
 				refreshModels: async (context) => {
@@ -252,70 +253,12 @@ describe("ModelRuntime credential synchronization", () => {
 		await first;
 	});
 
-	it("waits for a committed credential mutation to settle before reporting cancellation", async () => {
-		let stored: Credential | undefined;
-		let markCommitted: (() => void) | undefined;
-		let finishMutation: (() => void) | undefined;
-		const committed = new Promise<void>((resolve) => {
-			markCommitted = resolve;
-		});
-		const mutationFinished = new Promise<void>((resolve) => {
-			finishMutation = resolve;
-		});
-		const credentials: CredentialStore = {
-			read: async () => stored,
-			list: async () => (stored ? [{ providerId: "delayed-commit", type: stored.type }] : []),
-			modify: async (_providerId, update) => {
-				const next = await update(stored);
-				if (next) stored = next;
-				markCommitted?.();
-				await mutationFinished;
-				return stored;
-			},
-			delete: async () => {
-				stored = undefined;
-			},
-		};
-		const runtime = await ModelRuntime.create({ credentials, modelsPath: null });
-		runtime.registerNativeProvider(provider("delayed-commit"));
-		await runtime.refresh({ allowNetwork: false, providers: ["delayed-commit"] });
-		const controller = new AbortController();
-		let settled = false;
-		const login = runtime.login("delayed-commit", "api_key", {
-			signal: controller.signal,
-			prompt: async () => "unused",
-			notify: () => {},
-		});
-		const outcome = login.then(
-			() => {
-				settled = true;
-				return undefined;
-			},
-			(error: unknown) => {
-				settled = true;
-				return error;
-			},
-		);
-		await committed;
-		controller.abort();
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(settled).toBe(false);
-
-		finishMutation?.();
-		await expect(outcome).resolves.toMatchObject({
-			name: "CredentialSynchronizationError",
-			credential: { type: "api_key", key: "delayed-commit-key" },
-		});
-		expect(stored).toEqual({ type: "api_key", key: "delayed-commit-key" });
-	});
-
 	it("reports a typed error when cancellation interrupts post-commit synchronization", async () => {
 		let blockCacheRefresh = false;
 		let markCacheRefreshStarted: (() => void) | undefined;
 		const cacheRefreshStarted = new Promise<void>((resolve) => {
 			markCacheRefreshStarted = resolve;
 		});
-		const credentials = AuthStorage.inMemory();
 		const runtime = await runtimeWithProvider(
 			provider("cancelled-sync", {
 				refreshModels: async (context) => {
@@ -325,51 +268,41 @@ describe("ModelRuntime credential synchronization", () => {
 					}
 				},
 			}),
-			credentials,
 		);
 		blockCacheRefresh = true;
 		const controller = new AbortController();
-		const login = runtime.login("cancelled-sync", "api_key", {
-			signal: controller.signal,
-			prompt: async () => "unused",
-			notify: () => {},
-		});
+		const setKey = runtime.setRuntimeApiKey("cancelled-sync", "cancelled-sync-key", { signal: controller.signal });
 		await cacheRefreshStarted;
 		controller.abort();
 
-		await expect(login).rejects.toMatchObject({
+		await expect(setKey).rejects.toMatchObject({
 			name: "CredentialSynchronizationError",
 			providerId: "cancelled-sync",
-			operation: "login",
+			operation: "setRuntimeApiKey",
 			credential: { type: "api_key", key: "cancelled-sync-key" },
 		});
-		expect(await credentials.read("cancelled-sync")).toEqual({
-			type: "api_key",
-			key: "cancelled-sync-key",
-		});
+		expect(runtime.getProviderAuthStatus("cancelled-sync")).toMatchObject({ configured: true, source: "runtime" });
 	});
 
 	it("reports committed credentials when local synchronization fails", async () => {
 		let failCacheRefresh = false;
-		const credentials = AuthStorage.inMemory();
 		const runtime = await runtimeWithProvider(
 			provider("broken-sync", {
 				refreshModels: async (context) => {
 					if (!context.allowNetwork && failCacheRefresh) throw new Error("cache restore failed");
 				},
 			}),
-			credentials,
 		);
 		failCacheRefresh = true;
 
-		const login = runtime.login("broken-sync", "api_key", { prompt: async () => "unused", notify: () => {} });
-		await expect(login).rejects.toMatchObject({
+		const setKey = runtime.setRuntimeApiKey("broken-sync", "broken-sync-key");
+		await expect(setKey).rejects.toMatchObject({
 			name: "CredentialSynchronizationError",
 			providerId: "broken-sync",
-			operation: "login",
+			operation: "setRuntimeApiKey",
 			credential: { type: "api_key", key: "broken-sync-key" },
 		});
-		await expect(login).rejects.toBeInstanceOf(CredentialSynchronizationError);
-		expect(await credentials.read("broken-sync")).toEqual({ type: "api_key", key: "broken-sync-key" });
+		await expect(setKey).rejects.toBeInstanceOf(CredentialSynchronizationError);
+		expect(runtime.getProviderAuthStatus("broken-sync")).toMatchObject({ configured: true, source: "runtime" });
 	});
 });

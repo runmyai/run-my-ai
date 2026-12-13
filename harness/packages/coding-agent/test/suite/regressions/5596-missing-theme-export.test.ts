@@ -5,12 +5,15 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, registerFauxProvider, streamSimple } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentSession } from "../../../src/core/agent-session.ts";
-import { AuthStorage } from "../../../src/core/auth-storage.ts";
 import { convertToLlm } from "../../../src/core/messages.ts";
 import { SessionManager } from "../../../src/core/session-manager.ts";
 import { SettingsManager } from "../../../src/core/settings-manager.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
-import { createInMemoryModelRegistry, getModelRuntime } from "../../model-runtime-test-utils.ts";
+import {
+	createInMemoryModelRegistry,
+	getModelRuntime,
+	inMemoryCredentialStore,
+} from "../../model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "../../utilities.ts";
 
 describe("regression #5596: missing configured theme export", () => {
@@ -31,7 +34,7 @@ describe("regression #5596: missing configured theme export", () => {
 		faux.setResponses([fauxAssistantMessage("hello")]);
 
 		const model = faux.getModel();
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const modelRegistry = await createInMemoryModelRegistry(authStorage);
 		modelRegistry.registerProvider(model.provider, {

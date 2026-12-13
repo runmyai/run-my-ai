@@ -6,14 +6,13 @@ import { type AssistantMessage, createAssistantMessageEventStream, type Model } 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import type * as Shell from "../src/utils/shell.ts";
 import { killTrackedDetachedChildren } from "../src/utils/shell.ts";
-import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { createTestExtensionsResult, createTestResourceLoader, fixtureModel } from "./utilities.ts";
 
 const rpcIo = vi.hoisted(() => ({
@@ -122,7 +121,7 @@ async function createRuntimeHost(options: {
 
 	const sessionManager = SessionManager.inMemory();
 	const settingsManager = SettingsManager.create(tempDir, tempDir);
-	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+	const authStorage = inMemoryCredentialStore();
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
 	if (options.withAuth) {
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
@@ -220,7 +219,7 @@ describe("RPC prompt response semantics", () => {
 					command: "prompt",
 					success: false,
 					error: expect.stringContaining(
-						"No API key found for fake-provider.\n\nUse /login to log into a provider via OAuth or API key. See:",
+						"No API key configured for fake-provider.\n\nConfigure the provider in models.json. See:",
 					),
 				});
 			});

@@ -6,10 +6,9 @@ import { type AssistantMessage, createAssistantMessageEventStream, fauxAssistant
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader, fixtureModel } from "./utilities.ts";
 
 describe("AgentSession auto-compaction queue resume", () => {
@@ -34,7 +33,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		sessionManager = SessionManager.inMemory();
 		settingsManager = SettingsManager.create(tempDir, tempDir);
-		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 

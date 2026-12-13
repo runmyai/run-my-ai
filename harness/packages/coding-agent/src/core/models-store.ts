@@ -4,7 +4,7 @@ import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { type AuthStorageBackend, FileAuthStorageBackend } from "./auth-storage.ts";
+import { FileLockedJsonStorageBackend, type LockedJsonStorageBackend } from "./locked-json-storage.ts";
 
 type StoredModels = Record<string, ModelsStoreEntry>;
 
@@ -45,13 +45,13 @@ export class InMemoryCodingAgentModelsStore implements ModelsStore {
 
 /** Locked JSON-backed storage for dynamically refreshed provider catalogs. */
 export class FileModelsStore implements ModelsStore {
-	private readonly storage: AuthStorageBackend;
+	private readonly storage: LockedJsonStorageBackend;
 	private readonly path: string;
 	private readonly readState: ModelsFileReadState;
 
 	constructor(path: string = join(getAgentDir(), "models-store.json")) {
 		this.path = normalizePath(path);
-		this.storage = new FileAuthStorageBackend(this.path);
+		this.storage = new FileLockedJsonStorageBackend(this.path);
 		this.readState =
 			sharedModelsFileReadState?.path === this.path ? sharedModelsFileReadState.readState : { data: {} };
 		if (!sharedModelsFileReadState) {

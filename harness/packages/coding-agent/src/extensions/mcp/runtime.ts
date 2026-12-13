@@ -92,14 +92,13 @@ function isTransientError(error: unknown): boolean {
 }
 
 function signInRequiredMessage(entry: McpServerEntry): string {
-	const provider = "url" in entry.config ? entry.config.auth?.provider : undefined;
-	return `MCP server "${entry.name}" requires sign-in. Run ${provider ? `/login ${provider}` : "/mcp"} to sign in.`;
+	return `MCP server "${entry.name}" requires sign-in. Run /mcp to sign in.`;
 }
 
 /** HTTP servers authenticate with OAuth unless the config supplies an `Authorization` header or `auth`. */
 function usesOAuth(entry: McpServerEntry): boolean {
 	const { config } = entry;
-	if (!("url" in config) || config.auth) return false;
+	if (!("url" in config)) return false;
 	return !Object.keys(config.headers ?? {}).some((header) => header.toLowerCase() === "authorization");
 }
 
@@ -185,8 +184,6 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		cwd: string;
 		createTransport: McpTransportFactory;
 		credentials: McpOAuthCredentialStore;
-		/** The current token of a pi provider, for servers with `auth.provider`. */
-		providerToken?: (provider: string) => Promise<string | undefined>;
 		onTools: (connection: McpServerConnection) => void;
 		/** Called when `state`, `error`, or `tools` change. */
 		onChange?: (connection: McpServerConnection) => void;
@@ -200,7 +197,6 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.onChange = options.onChange;
 		this.log = options.log;
 		const url = this.oauthUrl;
-		const provider = "url" in this.entry.config ? this.entry.config.auth?.provider : undefined;
 		this.authProvider = url
 			? createMcpAuthProvider({
 					serverUrl: url,
@@ -210,10 +206,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 						this.challenge = challenge;
 					},
 				})
-			: provider
-				? // Read on every request, so the provider's refreshes apply; MCP stores no copy.
-					{ token: async () => options.providerToken?.(provider), settled: async () => {} }
-				: undefined;
+			: undefined;
 	}
 
 	get name(): string {

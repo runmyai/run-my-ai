@@ -7,10 +7,8 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type AuthCheck,
-	type AuthInteraction,
 	type AuthOperationOptions,
 	type AuthResult,
-	type AuthType,
 	type ClassifierApi,
 	type ClassifierContext,
 	type ClassifierModel,
@@ -18,7 +16,6 @@ import {
 	type ClassifierResult,
 	type Context,
 	type Credential,
-	type CredentialInfo,
 	type CredentialStore,
 	clampThinkingLevel,
 	createModels,
@@ -30,11 +27,10 @@ import {
 	type ImageModel,
 	type ImagesContext,
 	type ImagesOptions,
-	type LoginOptions,
+	InMemoryCredentialStore,
 	lazyStream,
 	type Message,
 	type Model,
-	type Models,
 	type ModelsApiStreamOptions,
 	type ModelsClassifierOptions,
 	type ModelsDeferredCancelOptions,
@@ -67,7 +63,6 @@ import {
 } from "@earendil-works/pi-ai/utils/model-operations";
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
-import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -105,9 +100,8 @@ interface ModelRuntimeSnapshot {
 }
 
 export interface CreateModelRuntimeOptions {
-	/** Credential storage. Defaults to the file at authPath. */
+	/** Credential storage. Defaults to an in-memory store; credentials are not persisted. */
 	credentials?: CredentialStore;
-	authPath?: string;
 	modelsPath?: string | null;
 	modelsStore?: ModelsStore;
 	modelsStorePath?: string;
@@ -128,7 +122,7 @@ export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
 	minOAuthValidityMs?: number;
 }
 
-export type CredentialSynchronizationOperation = "login" | "logout" | "setRuntimeApiKey" | "removeRuntimeApiKey";
+export type CredentialSynchronizationOperation = "setRuntimeApiKey" | "removeRuntimeApiKey";
 
 /** Credentials changed successfully, but the local model/auth snapshot could not be synchronized. */
 export class CredentialSynchronizationError extends Error {
@@ -167,7 +161,7 @@ function mergeHeaders(
 }
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
-export class ModelRuntime implements Models {
+export class ModelRuntime {
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
@@ -212,7 +206,7 @@ export class ModelRuntime implements Models {
 	}
 
 	static async create(options: CreateModelRuntimeOptions = {}): Promise<ModelRuntime> {
-		const credentials = new RuntimeCredentials(options.credentials ?? DefaultAuthStorage.create(options.authPath));
+		const credentials = new RuntimeCredentials(options.credentials ?? new InMemoryCredentialStore());
 		const modelsPath =
 			options.modelsPath === null ? undefined : (options.modelsPath ?? join(getAgentDir(), "models.json"));
 		const config = await ModelConfig.load(modelsPath);
@@ -613,10 +607,6 @@ export class ModelRuntime implements Models {
 		return this.credentials.settled();
 	}
 
-	listCredentials(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-		return this.credentials.list(options);
-	}
-
 	getProviderAuthStatus(providerId: string): AuthStatus {
 		if (this.credentials.hasRuntimeApiKey(providerId)) return { configured: true, source: "runtime" };
 		// A stored credential owns the provider, so it is configured only when it resolves. A failing
@@ -830,28 +820,6 @@ export class ModelRuntime implements Models {
 		}
 	}
 
-	login(
-		providerId: string,
-		type: AuthType,
-		interaction: AuthInteraction,
-		options?: LoginOptions,
-	): Promise<Credential> {
-		const signal = operationSignal(interaction.signal);
-		return this.enqueueCredentialOperation(providerId, signal, async () => {
-			const credential = await this.models.login(providerId, type, { ...interaction, signal }, options);
-			await this.synchronizeCredentialState(providerId, "login", credential, signal);
-			return credential;
-		});
-	}
-
-	logout(providerId: string, options: AuthOperationOptions = {}): Promise<void> {
-		const signal = operationSignal(options.signal);
-		return this.enqueueCredentialOperation(providerId, signal, async () => {
-			await this.models.logout(providerId, { signal });
-			await this.synchronizeCredentialState(providerId, "logout", undefined, signal);
-		});
-	}
-
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
 		this.config = await ModelConfig.load(this.modelsPath);
 		if (options.providers) {
@@ -916,7 +884,7 @@ export class ModelRuntime implements Models {
 	private markProvisionallyConfigured(
 		providerId: string,
 		configuredStatus: AuthStatus | undefined,
-		type: AuthType,
+		type: "api_key" | "oauth",
 	): void {
 		if (!this.snapshot.storedProviders.has(providerId) && !configuredStatus?.configured) return;
 		const configuredProviders = new Set(this.snapshot.configuredProviders).add(providerId);
@@ -949,7 +917,7 @@ export class ModelRuntime implements Models {
 		this.markProvisionallyConfigured(
 			providerId,
 			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
-			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
+			"api_key",
 		);
 		void this.refresh({ allowNetwork: false });
 	}

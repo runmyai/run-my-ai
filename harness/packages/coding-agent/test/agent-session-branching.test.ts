@@ -19,8 +19,8 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { API_KEY, fixtureModel } from "./utilities.ts";
 
 describe.skipIf(!API_KEY)("AgentSession forking", () => {
@@ -46,7 +46,7 @@ describe.skipIf(!API_KEY)("AgentSession forking", () => {
 	async function createSession(noSession: boolean = false) {
 		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
 		sessionManager = noSession ? SessionManager.inMemory(tempDir) : SessionManager.create(tempDir);
-		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: API_KEY! }));
 
 		const servicesOptions = {

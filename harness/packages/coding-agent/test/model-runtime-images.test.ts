@@ -7,15 +7,14 @@ import {
 	type AssistantImages,
 	type ClassifierModel,
 	createProvider,
-	envApiKeyAuth,
 	type ImageModel,
 	type ImagesOptions,
 	InMemoryModelsStore,
 	type Model,
 } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { fixtureApiKeyAuth, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 function imageModel(provider: string, id: string): ImageModel<"test-images"> {
 	return {
@@ -83,7 +82,7 @@ describe("ModelRuntime image generation", () => {
 			writeFileSync(modelsPath, JSON.stringify(modelsJson));
 		}
 		const runtime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory(),
+			credentials: inMemoryCredentialStore(),
 			modelsStore: new InMemoryModelsStore(),
 			modelsPath,
 			allowModelNetwork: false,
@@ -91,7 +90,7 @@ describe("ModelRuntime image generation", () => {
 		runtime.registerNativeProvider(
 			createProvider({
 				id: "anthropic",
-				auth: { apiKey: envApiKeyAuth("Anthropic API key", ["ANTHROPIC_API_KEY"]) },
+				auth: { apiKey: fixtureApiKeyAuth("Anthropic API key", ["ANTHROPIC_API_KEY"]) },
 				api: {
 					"anthropic-messages": {
 						stream: () => {
@@ -121,7 +120,7 @@ describe("ModelRuntime image generation", () => {
 		runtime.registerNativeProvider(
 			createProvider({
 				id: "openrouter",
-				auth: { apiKey: envApiKeyAuth("OpenRouter API key", ["OPENROUTER_API_KEY"]) },
+				auth: { apiKey: fixtureApiKeyAuth("OpenRouter API key", ["OPENROUTER_API_KEY"]) },
 				models: [
 					{
 						id: "openrouter/auto",
@@ -169,7 +168,7 @@ describe("ModelRuntime image generation", () => {
 		runtime.registerNativeProvider(
 			createProvider({
 				id: "typesafe",
-				auth: { apiKey: envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"]) },
+				auth: { apiKey: fixtureApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"]) },
 				models: [classifierModel("typesafe", "jev-latest")],
 				classifiers: {
 					"test-classifier": {

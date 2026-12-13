@@ -145,21 +145,6 @@ function checkExposures(entry: Record<string, unknown>): string | undefined {
 	return undefined;
 }
 
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
-
-/** Checks `auth` of an HTTP server, which sends a provider's credential to `url`. Returns an error message. */
-function checkAuth(auth: unknown, url: string): string | undefined {
-	if (auth === undefined) return undefined;
-	if (!isRecord(auth) || typeof auth.provider !== "string" || !auth.provider) {
-		return "auth.provider must be a provider name";
-	}
-	const parsed = new URL(url);
-	if (parsed.protocol !== "https:" && !LOOPBACK_HOSTS.includes(parsed.hostname)) {
-		return "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]";
-	}
-	return undefined;
-}
-
 /**
  * Validate one server entry of the `mcpServers` shape: pi-mcp's shared fields and pi's own. Returns a
  * copy of the config with exposure aliases resolved, or an error message.
@@ -172,9 +157,7 @@ export function validateMcpServerConfig(name: string, raw: unknown): McpServerCo
 				: 'oauth.clientRegistration "cimd" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback',
 	});
 	if (result.kind === "invalid") return result.error;
-	const error =
-		checkExposures(result.config) ??
-		(result.kind === "http" ? checkAuth(result.config.auth, result.config.url) : undefined);
+	const error = checkExposures(result.config);
 	if (error) return `server "${name}": ${error}`;
 	// The cast holds because pi's fields were checked above, which the types cannot express.
 	return result.config as McpServerConfig;

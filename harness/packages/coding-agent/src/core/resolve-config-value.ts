@@ -1,6 +1,6 @@
 /**
  * Resolve configuration values that may be shell commands, environment variables, or literals.
- * Used by auth-storage.ts and model-registry.ts.
+ * Used by provider composition and model registry.
  */
 
 import { execSync, spawnSync } from "child_process";

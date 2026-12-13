@@ -10,7 +10,7 @@ import {
 	OAuthIssuerMismatchError,
 } from "@earendil-works/pi-mcp/oauth";
 import { afterEach, describe, expect, it } from "vitest";
-import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
+import { InMemoryLockedJsonStorageBackend } from "../src/core/locked-json-storage.ts";
 import {
 	createMcpAuthProvider,
 	McpOAuthCredentialStore,
@@ -32,7 +32,7 @@ describe("MCP OAuth refresh", () => {
 		const lockDir = mkdtempSync(join(tmpdir(), "pi-mcp-refresh-"));
 		cleanups.push(() => rmSync(lockDir, { recursive: true, force: true }));
 		// Stores sharing the credential file and lock directory stand in for separate pi processes.
-		const backend = new InMemoryAuthStorageBackend();
+		const backend = new InMemoryLockedJsonStorageBackend();
 		const process = () => {
 			const store = new McpOAuthCredentialStore(backend, lockDir).forServer("test", server.url);
 			const provider = createMcpAuthProvider({
@@ -141,7 +141,7 @@ describe("MCP OAuth sign-in", () => {
 		try {
 			await signInMcpServer({
 				serverUrl: server.url,
-				store: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()).forServer("test", server.url),
+				store: new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()).forServer("test", server.url),
 				settings: settings(server.url),
 				prompt: {
 					showAuthorizationUrl: (url) => void fetch(url),
@@ -161,7 +161,10 @@ describe("MCP OAuth sign-in", () => {
 	it("keeps the granted scope when the server asks for more", async () => {
 		const server = await startOAuthMcpServer();
 		try {
-			const store = new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()).forServer("test", server.url);
+			const store = new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()).forServer(
+				"test",
+				server.url,
+			);
 			const opened: URL[] = [];
 			const signInWith = (challenge: OAuthChallenge) =>
 				signInMcpServer({
@@ -217,7 +220,7 @@ describe("MCP OAuth client ID metadata documents", () => {
 	async function startServer(options: { issParameter?: boolean; cimd?: boolean; redirectPath?: string }) {
 		const server = await startOAuthMcpServer(options);
 		cleanups.push(server.close);
-		const store = new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()).forServer("test", server.url);
+		const store = new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()).forServer("test", server.url);
 		const browser: McpSignInPrompt = {
 			showAuthorizationUrl: (url) => void fetch(url),
 			promptForRedirectUrl: (signal) =>

@@ -1,25 +1,29 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProvider, envApiKeyAuth, normalizeContext, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, type InMemoryCredentialStore, normalizeContext, type Provider } from "@earendil-works/pi-ai";
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai/compat";
 import { getApiProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ModelsJsonProvider } from "../src/core/model-config.ts";
 import { clearApiKeyCache, type ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.ts";
-import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import {
+	createModelRegistry,
+	fixtureApiKeyAuth,
+	getModelRuntime,
+	inMemoryCredentialStore,
+} from "./model-runtime-test-utils.ts";
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
 	let modelsJsonPath: string;
-	let authStorage: AuthStorage;
+	let authStorage: InMemoryCredentialStore;
 
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `pi-test-model-registry-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
 		modelsJsonPath = join(tempDir, "models.json");
-		authStorage = AuthStorage.inMemory();
+		authStorage = inMemoryCredentialStore();
 	});
 
 	afterEach(() => {
@@ -70,7 +74,7 @@ describe("ModelRegistry", () => {
 		return createProvider({
 			id,
 			name,
-			auth: { apiKey: envApiKeyAuth(`${name} API key`, [envKey]) },
+			auth: { apiKey: fixtureApiKeyAuth(`${name} API key`, [envKey]) },
 			models: models as never,
 			api: Object.fromEntries(
 				apis.map((api) => [
@@ -1340,7 +1344,7 @@ describe("ModelRegistry", () => {
 	});
 
 	describe("dynamic provider lifecycle", () => {
-		test("getProviderDisplayName resolves registered, OAuth, built-in, and fallback names", async () => {
+		test("getProviderDisplayName resolves registered, built-in, and fallback names", async () => {
 			const registry = await createRegistryWithFixtures();
 
 			expect(registry.getProviderDisplayName("openai")).toBe("OpenAI");
@@ -1366,29 +1370,6 @@ describe("ModelRegistry", () => {
 				],
 			});
 			expect(registry.getProviderDisplayName("named-provider")).toBe("Named Provider");
-
-			registry.registerProvider("oauth-provider", {
-				baseUrl: "https://provider.test/v1",
-				api: "openai-completions",
-				oauth: {
-					name: "OAuth Provider",
-					login: async () => ({ access: "access", refresh: "refresh", expires: Date.now() + 60_000 }),
-					refreshToken: async (credentials) => credentials,
-					getApiKey: (credentials) => credentials.access,
-				},
-				models: [
-					{
-						id: "demo-model",
-						name: "Demo Model",
-						reasoning: false,
-						input: ["text"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 128000,
-						maxTokens: 4096,
-					},
-				],
-			});
-			expect(registry.getProviderDisplayName("oauth-provider")).toBe("OAuth Provider");
 		});
 
 		test("modelOverrides apply to dynamically registered provider models", async () => {
@@ -1558,29 +1539,6 @@ describe("ModelRegistry", () => {
 			expect(registry.find("demo-provider", "demo-model")).toBeDefined();
 			await expect(registry.refresh()).resolves.toMatchObject({ aborted: false });
 			expect(registry.find("demo-provider", "demo-model")).toBeDefined();
-		});
-
-		test("unregisterProvider removes the runtime OAuth overlay without mutating global state", async () => {
-			const registry = await createRegistryWithFixtures();
-
-			registry.registerProvider("anthropic", {
-				oauth: {
-					name: "Custom Anthropic OAuth",
-					login: async () => ({
-						access: "custom-access-token",
-						refresh: "custom-refresh-token",
-						expires: Date.now() + 60_000,
-					}),
-					refreshToken: async (credentials) => credentials,
-					getApiKey: (credentials) => credentials.access,
-				},
-			});
-
-			expect(registry.getRegisteredProviderConfig("anthropic")?.oauth?.name).toBe("Custom Anthropic OAuth");
-
-			registry.unregisterProvider("anthropic");
-
-			expect(registry.getRegisteredProviderConfig("anthropic")).toBeUndefined();
 		});
 
 		test("streamSimple overlays do not mutate the global compat API registry", async () => {

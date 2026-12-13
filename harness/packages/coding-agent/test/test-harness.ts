@@ -29,11 +29,11 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { AgentSession, type AgentSessionEvent } from "../src/core/agent-session.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import type { Settings } from "../src/core/settings-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { InlineExtension, ResourceLoader } from "../src/index.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import {
 	type CreateTestExtensionsResultInput,
 	createTestExtensionsResult,
@@ -400,7 +400,7 @@ async function createHarnessWithResourceLoader(
 		settingsManager.applyOverrides(options.settings);
 	}
 
-	const authStorage = AuthStorage.inMemory({
+	const authStorage = inMemoryCredentialStore({
 		[model.provider]: { type: "api_key", key: "faux-key" },
 	});
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);

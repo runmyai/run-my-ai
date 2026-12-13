@@ -146,14 +146,6 @@ interface ToggleSetting<K extends string> {
 	description: string;
 }
 
-const WARNING_TOGGLES: readonly ToggleSetting<keyof WarningSettings>[] = [
-	{
-		key: "anthropicExtraUsage",
-		label: "Anthropic extra usage",
-		description: "Warn when Anthropic subscription auth may use paid extra usage",
-	},
-];
-
 const NOTICE_TOGGLES: readonly ToggleSetting<keyof NoticeSettings>[] = [
 	{
 		key: "cacheMisses",
@@ -501,7 +493,6 @@ export class SettingsSelectorComponent extends Container {
 		const supportsImages = getCapabilities().images;
 		const followUpKey = keyDisplayText("app.message.followUp");
 		const cycleThinkingKey = keyDisplayText("app.thinking.cycle");
-		let currentWarnings = { ...config.warnings };
 		let currentNotices = { ...config.notices };
 		const currentModelThinkingLevels = { ...config.modelThinkingLevels };
 		const defaultModelByValue = new Map(
@@ -604,23 +595,6 @@ export class SettingsSelectorComponent extends Container {
 				description: "Default filter when opening /tree",
 				currentValue: config.treeFilterMode,
 				values: ["default", "no-tools", "user-only", "labeled-only", "all"],
-			},
-			{
-				id: "warnings",
-				label: "Warnings",
-				description: "Enable or disable individual warnings",
-				currentValue: "configure",
-				submenu: (_currentValue, done) =>
-					new ToggleSettingsSubmenu(
-						WARNING_TOGGLES,
-						currentWarnings,
-						SETTINGS_DEFAULTS.warnings,
-						(key, value) => {
-							currentWarnings = { ...currentWarnings, [key]: value };
-							callbacks.onWarningsChange(currentWarnings);
-						},
-						() => done(),
-					),
 			},
 			{
 				id: "notices",

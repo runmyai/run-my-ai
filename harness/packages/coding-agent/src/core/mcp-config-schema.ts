@@ -172,17 +172,6 @@ const mcpHttpServerJson = obj(
 			}),
 		),
 		oauth: opt(mcpOAuthJson),
-		auth: opt(
-			obj(
-				{ provider: str({ minLength: 1, description: "A provider name, as used with /login." }) },
-				{
-					description:
-						"Send the credential of a pi provider instead of using OAuth. Allowed only in the user-level " +
-						"mcp.json, and requires an https url except on loopback hosts, since the credential is sent " +
-						"to url.",
-				},
-			),
-		),
 		...sharedServerFields(),
 	},
 	{ description: "A server reached over streamable HTTP." },

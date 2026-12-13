@@ -11,7 +11,6 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
 	CacheWarmer,
 	type CacheWarmingAction,
@@ -27,7 +26,7 @@ import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { type SessionEntry, SessionManager, type UsageEntry } from "../src/core/session-manager.ts";
 import type { CacheWarmingMode } from "../src/core/settings-manager.ts";
-import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { fixtureModel } from "./utilities.ts";
 
 const adaptiveModel: Model<Api> = {
@@ -360,7 +359,7 @@ describe("ExtensionRunner.emitCacheWarmingDecision", () => {
 		for (const factory of factories) {
 			extensions.push(await loadExtensionFromFactory(factory, process.cwd(), eventBus, runtime));
 		}
-		const modelRegistry = await createInMemoryModelRegistry(AuthStorage.inMemory());
+		const modelRegistry = await createInMemoryModelRegistry(inMemoryCredentialStore());
 		const runner = new ExtensionRunner(extensions, runtime, process.cwd(), SessionManager.inMemory(), modelRegistry);
 		const event: CacheWarmingDecisionEvent = {
 			type: "cache_warming_decision",

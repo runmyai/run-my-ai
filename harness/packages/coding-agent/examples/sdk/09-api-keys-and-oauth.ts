@@ -1,5 +1,5 @@
 /**
- * API Keys and OAuth
+ * API Keys
  *
  * Configure provider auth through ModelRuntime.
  */
@@ -15,14 +15,13 @@ console.log("Session with default model runtime");
 defaultAuthSession.dispose();
 
 const customRuntime = await ModelRuntime.create({
-	authPath: "/tmp/my-app/auth.json",
 	modelsPath: "/tmp/my-app/models.json",
 });
 const { session: customAuthSession } = await createAgentSession({
 	sessionManager: SessionManager.inMemory(),
 	modelRuntime: customRuntime,
 });
-console.log("Session with custom auth and models locations");
+console.log("Session with custom models location");
 customAuthSession.dispose();
 
 await modelRuntime.setRuntimeApiKey("anthropic", "sk-my-temp-key");

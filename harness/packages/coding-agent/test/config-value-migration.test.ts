@@ -3,10 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { runMigrations } from "../src/migrations.ts";
-
-import { createModelRegistry } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("config value env var syntax migration", () => {
 	const tempDirs: string[] = [];
@@ -37,54 +35,6 @@ describe("config value env var syntax migration", () => {
 			}
 		}
 	}
-
-	it("leaves uppercase auth.json API key values unchanged", () => {
-		const agentDir = createAgentDir();
-		fs.writeFileSync(
-			path.join(agentDir, "auth.json"),
-			`${JSON.stringify(
-				{
-					anthropic: { type: "api_key", key: "ANTHROPIC_API_KEY" },
-					openai: { type: "api_key", key: "$OPENAI_API_KEY" },
-					opencode: { type: "api_key", key: "public" },
-					github: { type: "oauth", access: "ACCESS_TOKEN", refresh: "REFRESH_TOKEN", expires: 1 },
-				},
-				null,
-				2,
-			)}\n`,
-			"utf-8",
-		);
-		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-
-		withAgentDir(agentDir, () => runMigrations(agentDir));
-
-		const migrated = JSON.parse(fs.readFileSync(path.join(agentDir, "auth.json"), "utf-8")) as Record<
-			string,
-			Record<string, unknown>
-		>;
-		expect(migrated.anthropic.key).toBe("ANTHROPIC_API_KEY");
-		expect(migrated.openai.key).toBe("$OPENAI_API_KEY");
-		expect(migrated.opencode.key).toBe("public");
-		expect(migrated.github.access).toBe("ACCESS_TOKEN");
-		expect(logSpy).not.toHaveBeenCalled();
-	});
-
-	it.each([
-		["malformed", '{\n  "providers": {\n'],
-		["blank", ""],
-	])("does not throw on %s models.json during migrations", async (_name, content) => {
-		const agentDir = createAgentDir();
-		const modelsPath = path.join(agentDir, "models.json");
-		fs.writeFileSync(modelsPath, content, "utf-8");
-
-		withAgentDir(agentDir, () => expect(() => runMigrations(agentDir)).not.toThrow());
-
-		expect(fs.readFileSync(modelsPath, "utf-8")).toBe(content);
-		const registry = await createModelRegistry(AuthStorage.create(path.join(agentDir, "auth.json")), modelsPath);
-		const loadError = registry.getError();
-		expect(loadError).toContain("Failed to parse models.json");
-		expect(loadError).toContain(`File: ${modelsPath}`);
-	});
 
 	it("leaves uppercase models.json API key and header values unchanged", async () => {
 		const agentDir = createAgentDir();
@@ -149,10 +99,7 @@ describe("config value env var syntax migration", () => {
 			expect(provider.modelOverrides?.["model-b"]?.headers?.["x-override-key"]).toBe("OVERRIDE_API_KEY");
 			expect(logSpy).not.toHaveBeenCalled();
 
-			const registry = await createModelRegistry(
-				AuthStorage.create(path.join(agentDir, "auth.json")),
-				path.join(agentDir, "models.json"),
-			);
+			const registry = await createModelRegistry(inMemoryCredentialStore(), path.join(agentDir, "models.json"));
 			const model = registry.find("custom-provider", "model-a");
 			expect(model).toBeDefined();
 			expect(await registry.getApiKeyForProvider("custom-provider")).toBe("CUSTOM_API_KEY");

@@ -32,7 +32,7 @@ import {
 } from "@earendil-works/pi-mcp/oauth";
 import lockfile from "proper-lockfile";
 import { APP_NAME, getAgentDir } from "../../config.ts";
-import { type AuthStorageBackend, FileAuthStorageBackend } from "../../core/auth-storage.ts";
+import { FileLockedJsonStorageBackend, type LockedJsonStorageBackend } from "../../core/locked-json-storage.ts";
 import { isClientMetadataDocumentCallback } from "../../core/mcp-servers.ts";
 
 /** A refresh lock that its holder stopped renewing (the process was killed) is taken over after this. */
@@ -64,12 +64,12 @@ function storeKeys(name: string, serverUrl: string): { key: string; legacyKey: s
 
 /** Per-server OAuth state (client registration, tokens, pending PKCE verifier) in `mcp-auth.json`. */
 export class McpOAuthCredentialStore {
-	private readonly backend: AuthStorageBackend;
+	private readonly backend: LockedJsonStorageBackend;
 	/** Directory for the refresh lock files. Without one, refreshes are only serialized in this process. */
 	private readonly lockDir: string | undefined;
 
-	constructor(backend?: AuthStorageBackend, lockDir?: string) {
-		this.backend = backend ?? new FileAuthStorageBackend(join(getAgentDir(), "mcp-auth.json"));
+	constructor(backend?: LockedJsonStorageBackend, lockDir?: string) {
+		this.backend = backend ?? new FileLockedJsonStorageBackend(join(getAgentDir(), "mcp-auth.json"));
 		this.lockDir = backend ? lockDir : getAgentDir();
 	}
 

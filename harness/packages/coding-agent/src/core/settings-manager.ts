@@ -1068,20 +1068,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	/**
-	 * Stable ID of this installation, e.g. sent to OpenAI as its agent host ID.
-	 * Created on first use. Project settings are ignored so a committed project
-	 * settings file cannot give every clone the same ID.
-	 */
-	getOrCreateDeviceId(): string {
-		if (!this.globalSettings.deviceId) {
-			this.globalSettings.deviceId = randomUUID();
-			this.markModified("deviceId");
-			this.save();
-		}
-		return this.globalSettings.deviceId;
-	}
-
 	getPackages(): PackageSource[] {
 		return [...(this.settings.packages ?? [])];
 	}

@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InMemoryAuthStorageBackend } from "../../src/core/auth-storage.ts";
 import { emitSessionShutdownEvent } from "../../src/core/extensions/runner.ts";
+import { InMemoryLockedJsonStorageBackend } from "../../src/core/locked-json-storage.ts";
 import { runMcpCommand } from "../../src/extensions/mcp/cli.ts";
 import type { McpOAuthConfig, McpServerEntry } from "../../src/extensions/mcp/config.ts";
 import { createMcpExtension } from "../../src/extensions/mcp/index.ts";
@@ -24,7 +24,7 @@ describe("AgentSession MCP OAuth", () => {
 	async function setup(browser: "follow" | "paste", oauth?: McpOAuthConfig) {
 		const server = await startOAuthMcpServer();
 		cleanups.push(server.close);
-		const backend = new InMemoryAuthStorageBackend();
+		const backend = new InMemoryLockedJsonStorageBackend();
 		const entry: McpServerEntry = {
 			name: "issues",
 			config: { url: server.url, exposure: "direct", ...(oauth ? { oauth } : {}) },
@@ -228,7 +228,7 @@ describe("AgentSession MCP OAuth", () => {
 			const exitCode = await runMcpCommand(["login", "issues", "--timeout", "0.5"], {
 				cwd: agentDir,
 				agentDir,
-				credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+				credentials: new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend()),
 				// The user never approves in the browser.
 				openUrl: () => {},
 				log: (line) => output.push(line),

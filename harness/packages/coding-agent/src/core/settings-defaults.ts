@@ -48,9 +48,7 @@ export const SETTINGS_DEFAULTS = {
 		codeBlockIndent: "  ",
 		mermaid: "streaming",
 	},
-	warnings: {
-		anthropicExtraUsage: true,
-	},
+	warnings: {},
 	notices: {
 		cacheMisses: false,
 		cacheWarming: false,

@@ -10,7 +10,6 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { MissingSessionCwdError } from "../../src/core/session-cwd.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type {
@@ -22,6 +21,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "../../src/index.ts";
+import { inMemoryCredentialStore } from "../model-runtime-test-utils.ts";
 
 type RecordedSessionEvent =
 	| SessionBeforeSwitchEvent
@@ -54,7 +54,7 @@ describe("AgentSessionRuntime characterization", () => {
 		});
 		faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]);
 
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 
 		const runtimeOptions = {
@@ -502,7 +502,7 @@ describe("AgentSessionRuntime characterization", () => {
 		});
 		faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]);
 
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 
 		const runtimeOptions = {
@@ -613,7 +613,7 @@ describe("AgentSessionRuntime characterization", () => {
 		mkdirSync(firstDir, { recursive: true });
 		mkdirSync(secondDir, { recursive: true });
 		const { runtime, faux, tempDir } = await createRuntimeForTest(() => {}, { cwd: firstDir });
-		const otherAuthStorage = AuthStorage.inMemory();
+		const otherAuthStorage = inMemoryCredentialStore();
 		await otherAuthStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const otherRuntimeOptions = {
 			agentDir: tempDir,
@@ -686,7 +686,7 @@ describe("AgentSessionRuntime characterization", () => {
 		});
 		const otherDir = join(tempDir, "other");
 		mkdirSync(otherDir, { recursive: true });
-		const otherAuthStorage = AuthStorage.inMemory();
+		const otherAuthStorage = inMemoryCredentialStore();
 		await otherAuthStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const otherRuntimeOptions = {
 			agentDir: tempDir,

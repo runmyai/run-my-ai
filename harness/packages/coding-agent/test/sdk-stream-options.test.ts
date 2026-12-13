@@ -10,13 +10,12 @@ import {
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
-import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("createAgentSession stream options", () => {
 	let tempDir: string;
@@ -96,7 +95,7 @@ describe("createAgentSession stream options", () => {
 		});
 		await resourceLoader.reload();
 
-		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
 		const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
 		let capturedOptions: SimpleStreamOptions | undefined;
@@ -153,7 +152,7 @@ describe("createAgentSession stream options", () => {
 			cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
 			promptCache: { short: 300 },
 		};
-		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
 		const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
 		let providerCalls = 0;

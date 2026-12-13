@@ -1,6 +1,5 @@
 import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
 import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
-import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
 import * as bundledPiTui from "@earendil-works/pi-tui";
 import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
@@ -27,13 +26,11 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 	"@earendil-works/pi-ai": bundledPiAiExtensionView,
 	"@earendil-works/pi-ai/compat": bundledPiAiExtensionView,
 	"@earendil-works/pi-ai/models": bundledPiAiModels,
-	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
 	"@earendil-works/pi-coding-agent": bundledPiCodingAgent,
 	"@mariozechner/pi-agent-core": bundledPiAgentCore,
 	"@mariozechner/pi-tui": bundledPiTui,
 	"@mariozechner/pi-ai": bundledPiAiExtensionView,
 	"@mariozechner/pi-ai/compat": bundledPiAiExtensionView,
 	"@mariozechner/pi-ai/models": bundledPiAiModels,
-	"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
 	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
 };

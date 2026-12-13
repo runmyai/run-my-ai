@@ -13,7 +13,7 @@
 
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { InMemoryAuthStorageBackend } from "../../src/core/auth-storage.ts";
+import { InMemoryLockedJsonStorageBackend } from "../../src/core/locked-json-storage.ts";
 import type { McpHttpServerConfig, McpServerEntry } from "../../src/extensions/mcp/config.ts";
 import type { McpSignInPrompt } from "../../src/extensions/mcp/oauth.ts";
 import {
@@ -147,7 +147,7 @@ async function run(serverUrl: string, scenario: string): Promise<void> {
 		};
 	}
 	const entry: McpServerEntry = { name: "conformance", config, source: "conformance" };
-	const credentials = new McpOAuthCredentialStore(new InMemoryAuthStorageBackend());
+	const credentials = new McpOAuthCredentialStore(new InMemoryLockedJsonStorageBackend());
 	const connection = new McpServerConnection({
 		entry,
 		cwd: tmpdir(),

@@ -2,11 +2,10 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, streamSimple, type ToolResultMessage, type Usage } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { getUsageCostBreakdown } from "../src/core/usage-totals.ts";
-import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader, fixtureModel } from "./utilities.ts";
 
 const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
@@ -64,7 +63,7 @@ function createToolResultMessage(usage: Usage): ToolResultMessage {
 async function createSession() {
 	const settingsManager = SettingsManager.inMemory();
 	const sessionManager = SessionManager.inMemory();
-	const authStorage = AuthStorage.inMemory();
+	const authStorage = inMemoryCredentialStore();
 	await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
 	const session = new AgentSession({
 		agent: new Agent({

@@ -1,4 +1,9 @@
-import { createInMemoryModelRegistry, createModelRegistry, getModelRuntime } from "../model-runtime-test-utils.ts";
+import {
+	createInMemoryModelRegistry,
+	createModelRegistry,
+	getModelRuntime,
+	inMemoryCredentialStore,
+} from "../model-runtime-test-utils.ts";
 /**
  * Local test harness for the new coding-agent test suite.
  */
@@ -12,12 +17,12 @@ import type {
 	FauxModelDefinition,
 	FauxProviderRegistration,
 	FauxResponseStep,
+	InMemoryCredentialStore,
 	Model,
 	ToolResultMessage,
 } from "@earendil-works/pi-ai/compat";
 import { registerFauxProvider, streamSimple } from "@earendil-works/pi-ai/compat";
 import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-session.ts";
-import { AuthStorage } from "../../src/core/auth-storage.ts";
 import type { ExtensionRunner, ExtensionUIContext } from "../../src/core/extensions/index.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -128,7 +133,7 @@ export interface Harness {
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
-	authStorage: AuthStorage;
+	authStorage: InMemoryCredentialStore;
 	faux: FauxProviderRegistration;
 	models: [Model<string>, ...Model<string>[]];
 	getModel(): Model<string>;
@@ -163,7 +168,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 	const settingsManager = SettingsManager.inMemory(options.settings);
 
-	const authStorage = AuthStorage.inMemory();
+	const authStorage = inMemoryCredentialStore();
 	if (withConfiguredAuth) {
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "faux-key" }));
 	}

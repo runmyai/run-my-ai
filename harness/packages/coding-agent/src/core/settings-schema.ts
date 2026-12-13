@@ -141,9 +141,7 @@ const MarkdownSettingsSchema = Type.Object({
 	),
 });
 
-const WarningSettingsSchema = Type.Object({
-	anthropicExtraUsage: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.warnings.anthropicExtraUsage })),
-});
+const WarningSettingsSchema = Type.Object({});
 
 const NoticeSettingsSchema = Type.Object({
 	cacheMisses: Type.Optional(
@@ -319,11 +317,6 @@ export const SettingsSchema = Type.Object(
 		),
 		extensions: Type.Optional(
 			Type.Array(Type.String(), { description: "Local extension file paths or directories." }),
-		),
-		deviceId: Type.Optional(
-			Type.String({
-				description: "Stable installation UUID, generated when authentication first needs it. Global only.",
-			}),
 		),
 		skills: Type.Optional(SkillsInputSchema),
 		prompts: Type.Optional(

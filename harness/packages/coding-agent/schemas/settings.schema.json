@@ -317,10 +317,6 @@
       },
       "description": "Local extension file paths or directories."
     },
-    "deviceId": {
-      "type": "string",
-      "description": "Stable installation UUID, generated when authentication first needs it. Global only."
-    },
     "skills": {
       "anyOf": [
         {
@@ -580,12 +576,7 @@
     },
     "warnings": {
       "type": "object",
-      "properties": {
-        "anthropicExtraUsage": {
-          "type": "boolean",
-          "default": true
-        }
-      }
+      "properties": {}
     },
     "notices": {
       "type": "object",

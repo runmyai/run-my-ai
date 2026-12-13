@@ -655,7 +655,7 @@ describe("AgentSession prompt characterization", () => {
 		harnesses.push(harness);
 
 		await expect(harness.session.prompt("hi")).rejects.toThrow(
-			`No API key found for ${harness.getModel().provider}.`,
+			`No API key configured for ${harness.getModel().provider}.`,
 		);
 	});
 

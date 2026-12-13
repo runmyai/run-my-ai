@@ -15,7 +15,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const modelRuntime = await ModelRuntime.create({
-	authPath: "/tmp/my-agent/auth.json",
 	modelsPath: "/tmp/my-agent/models.json",
 });
 // The model is served by a local OpenAI-style server; override with

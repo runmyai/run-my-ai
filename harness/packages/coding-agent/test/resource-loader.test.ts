@@ -3,15 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { DefaultResourceLoader, loadProjectContextFiles } from "../src/core/resource-loader.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
-
-import { createModelRegistry } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("DefaultResourceLoader", () => {
 	let tempDir: string;
@@ -443,7 +441,7 @@ export default function(pi) {
 			expect(extensionsResult.errors.some((e) => e.error.includes('Command "/deploy" conflicts'))).toBe(false);
 
 			const sessionManager = SessionManager.inMemory();
-			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			const authStorage = inMemoryCredentialStore();
 			const modelRegistry = await createModelRegistry(authStorage);
 			const runner = new ExtensionRunner(
 				extensionsResult.extensions,
@@ -1107,7 +1105,7 @@ export default function(pi: ExtensionAPI) {
 			expect(extensionsResult.extensions[0]?.path).toBe(explicitExtPath);
 
 			const sessionManager = SessionManager.inMemory();
-			const authStorage = AuthStorage.create(join(tempDir, "auth-explicit.json"));
+			const authStorage = inMemoryCredentialStore();
 			const modelRegistry = await createModelRegistry(authStorage);
 			const runner = new ExtensionRunner(
 				extensionsResult.extensions,
@@ -1166,7 +1164,7 @@ export default function(pi: ExtensionAPI) {
 				extensionsResult.runtime,
 				cwd,
 				SessionManager.inMemory(),
-				await createModelRegistry(AuthStorage.create(join(tempDir, "auth-replaceable.json"))),
+				await createModelRegistry(inMemoryCredentialStore()),
 			);
 			expect(runner.getCommand("mcp")?.description).toBe("other mcp");
 			expect(runner.getCommand("llama")?.description).toBe("built-in llama");

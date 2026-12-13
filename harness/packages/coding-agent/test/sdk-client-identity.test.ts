@@ -13,11 +13,10 @@ import {
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VERSION } from "../src/config.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("createAgentSession client identity", () => {
 	let tempDir: string;
@@ -85,7 +84,7 @@ describe("createAgentSession client identity", () => {
 	): Promise<SimpleStreamOptions | undefined> {
 		const settingsManager = SettingsManager.create(cwd, agentDir);
 
-		const authStorage = AuthStorage.inMemory({
+		const authStorage = inMemoryCredentialStore({
 			[model.provider]: { type: "api_key", key: "test-api-key" },
 		});
 		const modelRegistry = await createInMemoryModelRegistry(authStorage);

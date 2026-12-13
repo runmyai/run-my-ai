@@ -118,21 +118,6 @@
                   "$ref": "#/$defs/McpOAuth",
                   "description": "OAuth client settings for servers that do not support dynamic client registration."
                 },
-                "auth": {
-                  "type": "object",
-                  "properties": {
-                    "provider": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "A provider name, as used with /login."
-                    }
-                  },
-                  "required": [
-                    "provider"
-                  ],
-                  "additionalProperties": false,
-                  "description": "Send the credential of a pi provider instead of using OAuth. Allowed only in the user-level mcp.json, and requires an https url except on loopback hosts, since the credential is sent to url."
-                },
                 "description": {
                   "type": "string",
                   "description": "What the server offers, in a sentence. Lists the server in the system prompt, ranks its tools in tool search, and is returned by codemode's describeNamespace()."

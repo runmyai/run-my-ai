@@ -10,9 +10,9 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("AgentSessionRuntime.takeUnreportedDiagnostics", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
@@ -28,7 +28,7 @@ describe("AgentSessionRuntime.takeUnreportedDiagnostics", () => {
 		const tempDir = join(tmpdir(), `pi-runtime-diagnostics-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
 		const faux = registerFauxProvider({ models: [{ id: "faux-1", reasoning: false }] });
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const modelRuntime = await ModelRuntime.create({
 			credentials: authStorage,

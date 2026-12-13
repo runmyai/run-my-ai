@@ -1,4 +1,4 @@
-import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 /**
  * Shared test utilities for coding-agent tests.
  */
@@ -7,10 +7,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { Model, OAuthCredentials } from "@earendil-works/pi-ai";
+import type { Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { AgentSession } from "../src/core/agent-session.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
 import type {
 	Extension,
@@ -30,69 +29,6 @@ import { createCodingTools } from "../src/index.ts";
  */
 export const API_KEY = process.env.ANTHROPIC_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY;
 
-// ============================================================================
-// OAuth API key resolution from ~/.pi/agent/auth.json
-// ============================================================================
-
-const AUTH_PATH = join(homedir(), ".pi", "agent", "auth.json");
-
-type ApiKeyCredential = {
-	type: "api_key";
-	key: string;
-};
-
-type OAuthCredentialEntry = {
-	type: "oauth";
-} & OAuthCredentials;
-
-type AuthCredential = ApiKeyCredential | OAuthCredentialEntry;
-
-type AuthStorageData = Record<string, AuthCredential>;
-
-function loadAuthStorage(): AuthStorageData {
-	if (!existsSync(AUTH_PATH)) {
-		return {};
-	}
-	try {
-		const content = readFileSync(AUTH_PATH, "utf-8");
-		return JSON.parse(content);
-	} catch {
-		return {};
-	}
-}
-
-/**
- * Resolve API key for a provider from ~/.pi/agent/auth.json
- *
- * For API key credentials, returns the key directly.
- * For OAuth credentials, returns the access token (refreshing if expired and saving back).
- *
- */
-export async function resolveApiKey(provider: string): Promise<string | undefined> {
-	const storage = loadAuthStorage();
-	const entry = storage[provider];
-
-	if (!entry) return undefined;
-
-	if (entry.type === "api_key") {
-		return entry.key;
-	}
-
-	if (entry.type === "oauth") {
-		return undefined;
-	}
-
-	return undefined;
-}
-
-/**
- * Check if a provider has credentials in ~/.pi/agent/auth.json
- */
-export function hasAuthForProvider(provider: string): boolean {
-	const storage = loadAuthStorage();
-	return provider in storage;
-}
-
 /** Path to the real pi agent config directory */
 export const PI_AGENT_DIR = join(homedir(), ".pi", "agent");
 
@@ -110,14 +46,6 @@ export function fixtureModel(provider: string, id: string): Model<"openai-comple
 		contextWindow: 200_000,
 		maxTokens: 8192,
 	};
-}
-
-/**
- * Get an AuthStorage instance backed by ~/.pi/agent/auth.json
- * Use this for tests that need real OAuth credentials.
- */
-export function getRealAuthStorage(): AuthStorage {
-	return AuthStorage.create(AUTH_PATH);
 }
 
 /**
@@ -270,7 +198,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		settingsManager.applyOverrides(options.settingsOverrides);
 	}
 
-	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+	const authStorage = inMemoryCredentialStore();
 	const modelRegistry = await createModelRegistry(authStorage, tempDir);
 
 	const session = new AgentSession({

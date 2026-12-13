@@ -2,12 +2,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { discoverAndLoadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-
-import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("Input Event", () => {
 	let tempDir: string;
@@ -30,7 +28,7 @@ describe("Input Event", () => {
 		for (let i = 0; i < extensions.length; i++) fs.writeFileSync(path.join(extensionsDir, `e${i}.ts`), extensions[i]);
 		const result = await discoverAndLoadExtensions([], tempDir, tempDir);
 		const sm = SessionManager.inMemory();
-		const mr = await createInMemoryModelRegistry(AuthStorage.inMemory());
+		const mr = await createInMemoryModelRegistry(inMemoryCredentialStore());
 		return new ExtensionRunner(result.extensions, result.runtime, tempDir, sm, mr);
 	}
 

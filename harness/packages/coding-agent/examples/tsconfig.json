@@ -52,9 +52,6 @@
 			"@earendil-works/pi-ai": [
 				"../../../packages/coding-agent/src/core/extensions/pi-ai-extension-view.ts"
 			],
-			"@earendil-works/pi-ai/oauth": [
-				"../../../packages/ai/src/oauth.ts"
-			],
 			"@earendil-works/pi-ai/*": [
 				"../../../packages/ai/src/*.ts",
 				"../../../packages/ai/src/providers/*.ts"

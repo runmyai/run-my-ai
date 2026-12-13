@@ -9,7 +9,6 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import type {
@@ -19,6 +18,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "../src/index.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 type RecordedSessionEvent =
 	| SessionBeforeSwitchEvent
@@ -42,7 +42,7 @@ describe("AgentSessionRuntime session lifecycle events", () => {
 		const faux = registerFauxProvider();
 		faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]);
 
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const modelRuntime = await ModelRuntime.create({
 			credentials: authStorage,

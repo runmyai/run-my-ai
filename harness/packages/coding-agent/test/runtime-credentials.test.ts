@@ -1,11 +1,11 @@
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import { describe, expect, test, vi } from "vitest";
-import { AuthStorage } from "../src/core/auth-storage.ts";
 import { RuntimeCredentials } from "../src/core/runtime-credentials.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 describe("RuntimeCredentials", () => {
 	test("runtime overrides mask stored credentials without persisting", async () => {
-		const storage = AuthStorage.inMemory({ anthropic: { type: "api_key", key: "stored-key" } });
+		const storage = inMemoryCredentialStore({ anthropic: { type: "api_key", key: "stored-key" } });
 		const credentials = new RuntimeCredentials(storage);
 
 		credentials.setRuntimeApiKey("anthropic", "runtime-key");
@@ -17,7 +17,7 @@ describe("RuntimeCredentials", () => {
 	});
 
 	test("enumeration merges overrides without exposing keys", async () => {
-		const storage = AuthStorage.inMemory({
+		const storage = inMemoryCredentialStore({
 			anthropic: { type: "oauth", access: "access", refresh: "refresh", expires: Date.now() + 60_000 },
 		});
 		const credentials = new RuntimeCredentials(storage);
@@ -63,7 +63,7 @@ describe("RuntimeCredentials", () => {
 	test("keeps a runtime override when persistent deletion is cancelled", async () => {
 		const aborted = new Error("cancelled");
 		aborted.name = "AbortError";
-		const storage = AuthStorage.inMemory({ anthropic: { type: "api_key", key: "stored-key" } });
+		const storage = inMemoryCredentialStore({ anthropic: { type: "api_key", key: "stored-key" } });
 		const deleteSpy = vi.spyOn(storage, "delete").mockRejectedValueOnce(aborted);
 		const credentials = new RuntimeCredentials(storage);
 		credentials.setRuntimeApiKey("anthropic", "runtime-key");
@@ -75,7 +75,7 @@ describe("RuntimeCredentials", () => {
 
 	// #11692: shutdown waits for an OAuth refresh in progress so the rotated token is not lost.
 	test("settled waits until pending modifications are written", async () => {
-		const storage = AuthStorage.inMemory({ anthropic: { type: "api_key", key: "old" } });
+		const storage = inMemoryCredentialStore({ anthropic: { type: "api_key", key: "old" } });
 		const credentials = new RuntimeCredentials(storage);
 		let respond!: () => void;
 		const response = new Promise<void>((resolve) => {
@@ -100,7 +100,7 @@ describe("RuntimeCredentials", () => {
 	});
 
 	test("settled resolves after a pending modification fails", async () => {
-		const credentials = new RuntimeCredentials(AuthStorage.inMemory());
+		const credentials = new RuntimeCredentials(inMemoryCredentialStore());
 		const failed = credentials.modify("anthropic", async () => {
 			throw new Error("invalid_grant");
 		});
@@ -110,7 +110,7 @@ describe("RuntimeCredentials", () => {
 	});
 
 	test("delete clears both the override and persisted credential", async () => {
-		const storage = AuthStorage.inMemory({ anthropic: { type: "api_key", key: "stored-key" } });
+		const storage = inMemoryCredentialStore({ anthropic: { type: "api_key", key: "stored-key" } });
 		const credentials = new RuntimeCredentials(storage);
 		credentials.setRuntimeApiKey("anthropic", "runtime-key");
 

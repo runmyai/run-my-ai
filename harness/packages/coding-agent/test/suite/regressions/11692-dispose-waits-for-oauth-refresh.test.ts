@@ -5,8 +5,8 @@ import {
 	type AgentSessionServices,
 	type CreateAgentSessionRuntimeFactory,
 } from "../../../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../../../src/core/auth-storage.ts";
 import { ModelRuntime } from "../../../src/core/model-runtime.ts";
+import { inMemoryCredentialStore } from "../../model-runtime-test-utils.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
 const providerId = "rotating-oauth";
@@ -62,7 +62,7 @@ describe("regression #11692: OAuth refresh in flight at shutdown", () => {
 	});
 
 	it("dispose waits until the rotated token from a background catalog refresh is saved", async () => {
-		const credentials = AuthStorage.inMemory({
+		const credentials = inMemoryCredentialStore({
 			[providerId]: { type: "oauth", access: "old-access", refresh: "old-refresh", expires: Date.now() - 1000 },
 		});
 		let markRefreshStarted!: () => void;

@@ -10,11 +10,11 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../../../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../../../src/core/auth-storage.ts";
 import { ModelRuntime } from "../../../src/core/model-runtime.ts";
 import { SessionManager } from "../../../src/core/session-manager.ts";
 import type { ExtensionAPI } from "../../../src/index.ts";
 import { runRpcMode } from "../../../src/modes/rpc/rpc-mode.ts";
+import { inMemoryCredentialStore } from "../../model-runtime-test-utils.ts";
 
 // Regression for https://github.com/earendil-works/pi/issues/10470
 
@@ -110,7 +110,7 @@ describe("RPC session replacement emits session_start once (#10470)", () => {
 		const faux = registerFauxProvider({ models: [{ id: "faux-1", reasoning: false }] });
 		faux.setResponses([fauxAssistantMessage("reply")]);
 
-		const authStorage = AuthStorage.inMemory();
+		const authStorage = inMemoryCredentialStore();
 		await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
 		const modelRuntime = await ModelRuntime.create({
 			credentials: authStorage,

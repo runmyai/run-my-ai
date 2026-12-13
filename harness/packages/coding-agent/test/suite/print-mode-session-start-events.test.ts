@@ -9,11 +9,11 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../../src/core/agent-session-runtime.ts";
-import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { ModelRuntime } from "../../src/core/model-runtime.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type { ExtensionAPI } from "../../src/index.ts";
 import { runPrintMode } from "../../src/modes/print-mode.ts";
+import { inMemoryCredentialStore } from "../model-runtime-test-utils.ts";
 
 const stdout = vi.hoisted(() => ({ lines: [] as string[] }));
 
@@ -55,7 +55,7 @@ describe("print mode JSON output of session_start events", () => {
 			}
 		});
 		const modelRuntime = await ModelRuntime.create({
-			credentials: AuthStorage.inMemory(),
+			credentials: inMemoryCredentialStore(),
 			modelsPath: join(tempDir, "models.json"),
 		});
 
