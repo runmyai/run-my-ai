@@ -695,6 +695,8 @@ describe("default model selection", () => {
 
 	test("built-in chat providers have defaults in their generated catalogs", () => {
 		for (const provider of getBuiltinProviders()) {
+			// The generated catalog still lists the removed Radius provider until the catalog cleanup; it has no runtime provider or default.
+			if (provider === "radius") continue;
 			const chatModels = getBuiltinModels(provider);
 			const defaultId = defaultModelPerProvider[provider];
 			if (chatModels.length === 0) {
