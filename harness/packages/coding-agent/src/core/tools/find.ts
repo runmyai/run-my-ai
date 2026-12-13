@@ -180,7 +180,7 @@ export function createFindToolDefinition(
 							return;
 						}
 						if (!fdPath) {
-							settle(() => reject(new Error("fd is not available and could not be downloaded")));
+							settle(() => reject(new Error("fd is not available. Install fd and ensure `fd` is on PATH.")));
 							return;
 						}
 
