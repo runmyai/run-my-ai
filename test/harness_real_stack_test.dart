@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/chat_conversion.dart';
 import 'package:runmyai/data/chat_file.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
@@ -202,5 +203,48 @@ void main() {
     expect(shown.last.text, startsWith('Hello from the'));
     expect(shown.last.stopped, isTrue);
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('an old chat, converted at start, opens in the harness and goes on', () async {
+    final chats = Directory('${tmp.path}/old/chats')..createSync(recursive: true);
+    await Process.run('cp', ['-a', 'test/fixtures/old_chats/.', chats.path]);
+    final report = convertOldChats(chats, pcId: 'pc');
+    expect(report.failures, isEmpty);
+    final path = '${chats.path}/Chat/1001/chat.jsonl';
+    final before = ChatFile.parse(File(path).readAsStringSync());
+    final (_, c) = await start();
+    final opened = await c.openSession(path);
+    expect(opened.sessionId, '1001');
+    await bind(c, '1001');
+    final r = await _drain(c.sendPrompt(message: 'and now?', content: [const HarnessTextPart('and now?')]));
+    expect(r.error, isNull);
+    expect(r.text, 'Hello from the fake engine.');
+    // The request carried the converted history (the shown path), then the new message.
+    final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+    expect(last, contains(before.path.messages.first.text));
+    expect(last, contains('and now?'));
+    final after = ChatFile.parse(File(path).readAsStringSync());
+    expect(after.path.messages.length, before.path.messages.length + 2);
+    expect(after.path.messages.last.text, 'Hello from the fake engine.');
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('every converted fixture chat (plain, PDF, images, code) goes on in the harness', () async {
+    final chats = Directory('${tmp.path}/old2/chats')..createSync(recursive: true);
+    await Process.run('cp', ['-a', 'test/fixtures/old_chats/.', chats.path]);
+    final report = convertOldChats(chats, pcId: 'pc');
+    expect(report.failures, isEmpty);
+    final files = chats.listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('chat.jsonl')).toList();
+    expect(files.length, report.convertedIds.length);
+    for (final f in files) {
+      final (_, c) = await start();
+      final opened = await c.openSession(f.path);
+      final bound = await c.setEngine(baseUrl: 'http://127.0.0.1:$port', conversationId: opened.sessionId, vision: true);
+      await c.setModel(bound.models.first);
+      final r = await _drain(c.sendPrompt(message: 'go on', content: [const HarnessTextPart('go on')]));
+      expect(r.error, isNull, reason: f.path);
+      expect(r.text, 'Hello from the fake engine.', reason: f.path);
+      final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+      if (f.readAsStringSync().contains('"type":"image"')) expect(last, contains('image_url'), reason: f.path);
+    }
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 4)));
 }
 
