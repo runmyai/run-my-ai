@@ -55,13 +55,15 @@ while IFS= read -r line; do
           fi
           case "$line" in
             *failturn*)
-              echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}' ;;
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}'
+              echo '{"type":"agent_settled"}' ;;
             *)
               echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
               echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":5,"predicted_ms":250,"predicted_per_second":20}}'
               echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"world"}}'
               echo '{"type":"engine_timings","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":6,"predicted_ms":300,"predicted_per_second":20,"prompt_n":10}}'
-              echo '{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello world"}],"stopReason":"stop"}]}' ;;
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello world"}],"stopReason":"stop"}]}'
+              echo '{"type":"agent_settled"}' ;;
           esac ;;
       esac ;;
     *)

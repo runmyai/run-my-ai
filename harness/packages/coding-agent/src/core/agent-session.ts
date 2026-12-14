@@ -2275,7 +2275,14 @@ export class AgentSession {
 				hints.push(processed.message);
 				continue;
 			}
-			normalizedImages.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
+			// The caller's vision hints (detail, the image's token budget) stay with the processed image.
+			normalizedImages.push({
+				type: "image",
+				data: processed.data,
+				mimeType: processed.mimeType,
+				...(image.detail ? { detail: image.detail } : {}),
+				...(image.maxTokens !== undefined ? { maxTokens: image.maxTokens } : {}),
+			});
 			hints.push(...processed.hints);
 		}
 		return { images: normalizedImages, hints };

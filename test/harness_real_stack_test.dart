@@ -1,0 +1,206 @@
+// The app's harness client against the REAL harness bundle and a scripted engine (test/fixtures/fake_engine.py):
+// the seam the hand-written fake harness cannot prove. Runs only when RUNMYAI_TEST_NODE and
+// RUNMYAI_TEST_HARNESS_CLI are set (a built bundle's cli.js); skipped otherwise (CI builds no bundle).
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/chat_file.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
+import 'package:runmyai/harness/harness_process.dart';
+
+final _node = Platform.environment['RUNMYAI_TEST_NODE'];
+final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
+final _skip = _node == null || _cli == null ? 'set RUNMYAI_TEST_NODE and RUNMYAI_TEST_HARNESS_CLI' : null;
+
+Future<({String text, String thinking, Object? error})> _drain(Stream<ReplyEvent> s) async {
+  final text = StringBuffer();
+  final thinking = StringBuffer();
+  Object? error;
+  try {
+    await for (final e in s) {
+      if (e is ReplyText) text.write(e.text);
+      if (e is ReplyThinking) thinking.write(e.text);
+    }
+  } catch (e) {
+    error = e;
+  }
+  return (text: text.toString(), thinking: thinking.toString(), error: error);
+}
+
+void main() {
+  late Directory tmp;
+  late Process engine;
+  late int port;
+
+  setUpAll(() async {
+    if (_skip != null) return;
+    tmp = await Directory.systemTemp.createTemp('runmyai-real-stack-');
+    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    port = probe.port;
+    await probe.close();
+    engine = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
+        workingDirectory: tmp.path);
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+  });
+
+  tearDownAll(() async {
+    if (_skip != null) return;
+    engine.kill();
+    tmp.deleteSync(recursive: true);
+  });
+
+  Future<(HarnessManager, HarnessChatClient)> start() async {
+    final manager = HarnessManager(
+      bundleCli: _cli!,
+      nodePath: _node!,
+      agentDir: '${tmp.path}/agent',
+      homeDir: '${tmp.path}/home',
+    );
+    await manager.start();
+    addTearDown(() async {
+      await manager.stop();
+      await manager.dispose();
+    });
+    return (manager, HarnessChatClient(manager));
+  }
+
+  Future<void> bind(HarnessChatClient c, String conv) async {
+    final bound = await c.setEngine(baseUrl: 'http://127.0.0.1:$port', conversationId: conv, thinking: true);
+    await c.setModel(bound.models.first);
+  }
+
+  List<String> chatIds(List<({String id, String type, String? role})> entries) => [
+    for (final e in entries)
+      if (e.type == 'message' && (e.role == 'user' || e.role == 'assistant')) e.id,
+  ];
+
+  test('send, thinking, stop, edit, regenerate, retry, flip, reopen - through the real harness', () async {
+    final (_, c) = await start();
+    final path = '${tmp.path}/chats/Chat/c1/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/c1/files').createSync(recursive: true); // as the app does before new_session
+    await c.newSession(id: 'c1', cwd: '${tmp.path}/chats/Chat/c1/files', sessionPath: path, pcId: 'pc');
+    expect(c.sessionId, 'c1', reason: 'the client must track the session it just created (engine events carry it)');
+    await bind(c, 'c1');
+
+    // 1. A reply streams its thinking and its text.
+    var r = await _drain(c.sendPrompt(message: 'hi', content: [const HarnessTextPart('hi')]));
+    expect(r.error, isNull);
+    expect(r.thinking, 'Let me think.');
+    expect(r.text, 'Hello from the fake engine.');
+
+    // 2. Stop mid-reply keeps what was written; the next reply works.
+    final slow = c.sendPrompt(message: 'slow please', content: [const HarnessTextPart('slow please')]);
+    final drained = _drain(slow);
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    await c.abort();
+    r = await drained;
+    expect(r.text, isNotEmpty);
+    r = await _drain(c.sendPrompt(message: 'again', content: [const HarnessTextPart('again')]));
+    expect(r.text, 'Hello from the fake engine.');
+
+    // 3. Edit the first message: a new version at the chat start.
+    var ids = chatIds(await c.getEntries());
+    r = await _drain(c.sendPrompt(message: 'hi edited', content: [const HarnessTextPart('hi edited')], atEntryId: ids[0]));
+    expect(r.error, isNull);
+
+    // 4. Regenerate the last reply.
+    ids = chatIds(await c.getEntries());
+    r = await _drain(c.regenerate(ids.last));
+    expect(r.text, 'Hello from the fake engine.');
+
+    // 5. A failing reply, then retry.
+    r = await _drain(c.sendPrompt(message: 'fail now', content: [const HarnessTextPart('fail now')]));
+    expect(r.error, isNotNull);
+    ids = chatIds(await c.getEntries());
+    r = await _drain(c.retry(ids.last));
+    expect(r.error, isNotNull, reason: 'the engine fails this text again');
+
+    // 6. Flip the first place back to the original "hi".
+    ids = chatIds(await c.getEntries());
+    await c.selectVersion(ids[0]);
+
+    // 7. The chat file, read the way the app reads it: the first place has two versions and shows "hi".
+    final file = ChatFile.parse(File(path).readAsStringSync());
+    final first = file.path.messages.first;
+    expect(first.text, 'hi');
+    expect(first.versions, 2);
+    expect(file.messages.where((m) => m.text == 'Hello from the fake engine.'), isNotEmpty);
+
+    // 8. Reopen in a fresh harness: the same session, nothing dropped.
+    final (_, c2) = await start();
+    final opened = await c2.openSession(path);
+    expect(opened.sessionId, 'c1');
+    expect(c2.sessionId, 'c1');
+    expect(chatIds(await c2.getEntries()), ids);
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));
+
+  test('the request carries only the chat: no system prompt, no tools, no reasoning_effort', () async {
+    final (_, c) = await start();
+    await c.newSession(id: 'c2', cwd: '${tmp.path}/chats/Chat/c2/files', sessionPath: '${tmp.path}/chats/Chat/c2/chat.jsonl');
+    await bind(c, 'c2');
+    final before = File('${tmp.path}/requests.jsonl').existsSync() ? File('${tmp.path}/requests.jsonl').readAsLinesSync().length : 0;
+    final plain = await _drain(c.sendPrompt(message: 'plain', content: [const HarnessTextPart('plain')]));
+    expect(plain.error, isNull);
+    expect(plain.text, 'Hello from the fake engine.');
+    final lines = File('${tmp.path}/requests.jsonl').readAsLinesSync().skip(before).where((l) => l.contains('chat/completions'));
+    expect(lines, isNotEmpty);
+    for (final l in lines) {
+      expect(l, isNot(contains('"role": "system"')));
+      expect(l, isNot(contains('"tools"')));
+      expect(l, isNot(contains('reasoning_effort')));
+    }
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('an image part reaches the engine as image_url with its detail', () async {
+    final (_, c) = await start();
+    Directory('${tmp.path}/chats/Chat/c3/files').createSync(recursive: true);
+    await c.newSession(id: 'c3', cwd: '${tmp.path}/chats/Chat/c3/files', sessionPath: '${tmp.path}/chats/Chat/c3/chat.jsonl');
+    final bound = await c.setEngine(baseUrl: 'http://127.0.0.1:$port', conversationId: 'c3', vision: true);
+    await c.setModel(bound.models.first);
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    final r = await _drain(c.sendPrompt(message: 'what is this', content: [
+      const HarnessImagePart(png, 'image/png', detail: 'high', maxTokens: 280),
+      const HarnessTextPart('what is this'),
+    ]));
+    expect(r.error, isNull);
+    final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+    expect(last, contains('image_url'));
+    expect(last, contains('data:image/png;base64,'));
+    expect(last, contains('"detail": "high"'));
+    expect(last, contains('"max_tokens": 280'));
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('a long chat drops its oldest messages instead of overflowing the context', () async {
+    final (_, c) = await start();
+    Directory('${tmp.path}/chats/Chat/c4/files').createSync(recursive: true);
+    await c.newSession(id: 'c4', cwd: '${tmp.path}/chats/Chat/c4/files', sessionPath: '${tmp.path}/chats/Chat/c4/chat.jsonl');
+    await bind(c, 'c4');
+    // The fake engine's context is 8192 tokens and its /tokenize counts ~1 token per 4 characters of the request.
+    final big = List.filled(9000, 'word').join(' '); // ~11k tokens by itself
+    var r = await _drain(c.sendPrompt(message: 'FIRST $big', content: [HarnessTextPart('FIRST $big')]));
+    expect(r.error, isNull);
+    r = await _drain(c.sendPrompt(message: 'SECOND short', content: [const HarnessTextPart('SECOND short')]));
+    expect(r.error, isNull);
+    final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+    expect(last, contains('SECOND short'));
+    expect(last, isNot(contains('FIRST ')), reason: 'the oldest message is left out once the chat no longer fits');
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('closing the app mid-reply keeps the half reply, shown as stopped after reopening', () async {
+    final (m, c) = await start();
+    final path = '${tmp.path}/chats/Chat/c5/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/c5/files').createSync(recursive: true);
+    await c.newSession(id: 'c5', cwd: '${tmp.path}/chats/Chat/c5/files', sessionPath: path);
+    await bind(c, 'c5');
+    unawaited(_drain(c.sendPrompt(message: 'slow story', content: [const HarnessTextPart('slow story')])));
+    await Future<void>.delayed(const Duration(milliseconds: 3000));
+    await m.stop(); // the app closing: the harness is asked to end mid-reply
+    final file = ChatFile.parse(File(path).readAsStringSync());
+    final shown = file.path.messages;
+    expect(shown.last.text, startsWith('Hello from the'));
+    expect(shown.last.stopped, isTrue);
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+}
+

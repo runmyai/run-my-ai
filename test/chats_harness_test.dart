@@ -179,6 +179,9 @@ void main() {
     await settle(100);
     final id = state().openId!;
     expect(client.newSessionPaths, ['${dir.path}/chats/Chat/$id/chat.jsonl']);
+    // Its working folder is its own files/, created before the session (the harness refuses a missing one on reopen).
+    expect(client.newSessionCwds, ['${dir.path}/chats/Chat/$id/files']);
+    expect(Directory('${dir.path}/chats/Chat/$id/files').existsSync(), isTrue);
     expect(client.setEngineCalls.single.conversationId, id);
     // The engine's model is selected for the session (Pi refuses to send without a selected model).
     expect(client.selectedModels, ['standin-model']);

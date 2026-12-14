@@ -234,7 +234,10 @@ class HarnessChatClient {
       'pcId': ?pcId,
       'parentSession': ?parentSession,
     });
-    return _dataOf(r)['cancelled'] == true;
+    final cancelled = _dataOf(r)['cancelled'] == true;
+    // The harness is on the new session now: its engine events carry this id (null id: Pi picked one - accept any).
+    if (!cancelled) _sessionId = id;
+    return cancelled;
   }
 
   /// Opens the chat file at [path], repairing it first if needed; the answer names its session and what the
@@ -460,6 +463,7 @@ class _Turn {
   var _done = false;
   var _text = '';
   var _thinking = '';
+  Map<String, Object?>? _lastAgentEnd;
 
   // The word-time derivation of the direct engine stream (ChatStreamReader), fed by the per-chunk timings.
   var _written = 0;
@@ -612,7 +616,12 @@ class _Turn {
       case 'extension_error':
         _fail(EngineFailure(_errorTextOf(msg), log: _client._logTail()));
       case 'agent_end':
-        _agentEnd(msg);
+        // Not the end yet: Pi may retry a failed reply by itself (auto_retry_start ... another agent_end). The
+        // run is over at agent_settled; its outcome is the last agent_end's.
+        _lastAgentEnd = msg;
+      case 'agent_settled':
+        final end = _lastAgentEnd;
+        if (end != null) _agentEnd(end);
     }
   }
 
