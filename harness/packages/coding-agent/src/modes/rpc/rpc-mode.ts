@@ -142,6 +142,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const RPC_RENDER_WIDTH = 100;
 	const rpcKeybindings = KeybindingsManager.create();
 	const widgetComponents = new Map<string, Component>();
+	// The current footer/header components, kept like widgets so a replace or
+	// clear disposes the old one (a disposed footer stops its timers).
+	let currentFooterComponent: Component | undefined;
+	let currentHeaderComponent: Component | undefined;
 
 	interface RpcComponentHost {
 		main?: Component;
@@ -418,6 +422,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 
 		setFooter(factory: unknown): void {
+			if (currentFooterComponent) {
+				disposeRpcComponent(currentFooterComponent);
+				currentFooterComponent = undefined;
+			}
 			if (factory === undefined) {
 				output({
 					type: "extension_ui_request",
@@ -434,7 +442,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				getAvailableProviderCount: () => 0,
 				onBranchChange: () => () => {},
 			} as unknown as ReadonlyFooterDataProvider;
-			disposeRpcComponent(host.main);
 			let footerComponent: Component | undefined;
 			const sendFooter = () => {
 				output({
@@ -451,10 +458,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			);
 			footerComponent = made;
 			host.main = made;
+			currentFooterComponent = made;
 			sendFooter();
 		},
 
 		setHeader(factory: unknown): void {
+			if (currentHeaderComponent) {
+				disposeRpcComponent(currentHeaderComponent);
+				currentHeaderComponent = undefined;
+			}
 			if (factory === undefined) {
 				output({
 					type: "extension_ui_request",
@@ -477,6 +489,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			const made = (factory as (tui: TUI, theme: Theme) => Component)(createRpcTuiStub(host, sendHeader), theme);
 			headerComponent = made;
 			host.main = made;
+			currentHeaderComponent = made;
 			sendHeader();
 		},
 

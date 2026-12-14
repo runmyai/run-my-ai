@@ -292,6 +292,69 @@ describe("RPC extension UI transport", () => {
 		}
 	});
 
+	it("disposes the old footer/header on replace and on clear", async () => {
+		const seen: { disposed?: Record<string, number> } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("footertest2", {
+					handler: async (_args: string, ctx: any) => {
+						const disposed: Record<string, number> = {};
+						const count = (k: string) => {
+							disposed[k] = (disposed[k] ?? 0) + 1;
+						};
+						const plain = (label: string, key: string) => ({
+							render: () => [label],
+							dispose: () => count(key),
+						});
+						const timedFooter = (tui: any) => {
+							let n = 0;
+							const timer = setInterval(() => {
+								n++;
+								tui.requestRender();
+							}, 15);
+							return {
+								render: () => [`footer-a${n}`],
+								dispose: () => {
+									clearInterval(timer);
+									count("a");
+								},
+							};
+						};
+						ctx.ui.setHeader(() => plain("header-a", "h1"));
+						ctx.ui.setFooter(timedFooter);
+						await new Promise((r) => setTimeout(r, 80));
+						ctx.ui.setFooter(() => plain("footer-b", "b"));
+						ctx.ui.setHeader(() => plain("header-b", "h2"));
+						await new Promise((r) => setTimeout(r, 40));
+						ctx.ui.setFooter(undefined);
+						ctx.ui.setHeader(undefined);
+						seen.disposed = disposed;
+					},
+				});
+			},
+		});
+		try {
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/footertest2" }));
+			await vi.waitFor(() => expect(seen.disposed).toEqual({ a: 1, b: 1, h1: 1, h2: 1 }));
+			const footerLines = harness
+				.records()
+				.filter((r) => r.method === "setFooter")
+				.flatMap((r) => r.footerLines ?? []);
+			// The timer-driven footer updated before it was replaced.
+			expect(footerLines).toContain("footer-a0");
+			expect(footerLines).toContain("footer-a1");
+			expect(footerLines).toContain("footer-b");
+			const headerLines = harness
+				.records()
+				.filter((r) => r.method === "setHeader")
+				.flatMap((r) => r.headerLines ?? []);
+			expect(headerLines).toContain("header-a");
+			expect(headerLines).toContain("header-b");
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("tells the app when a custom screen closes, however it ends", async () => {
 		const seen: { byKey?: string; byTimer?: string; byStop?: string } = {};
 		const harness = await startRpc({
