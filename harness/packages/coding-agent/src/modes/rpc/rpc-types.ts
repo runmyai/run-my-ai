@@ -46,6 +46,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "open_session"; path: string; cwd?: string }
 	| { id?: string; type: "set_chat_meta"; patch: RpcChatMetaPatch }
+	| { id?: string; type: "folder_moved"; path: string }
 	| { id?: string; type: "get_chat_meta" }
 	| { id?: string; type: "register_branch"; entryId: string; conversationId: string; forkedFrom?: string }
 	| { id?: string; type: "select_version"; entryId: string }
@@ -240,6 +241,7 @@ export type RpcResponse =
 			};
 	  }
 	| { id?: string; type: "response"; command: "set_chat_meta"; success: true; data: { chat: RpcChatMeta } }
+	| { id?: string; type: "response"; command: "folder_moved"; success: true; data: { entryId: string } }
 	| { id?: string; type: "response"; command: "get_chat_meta"; success: true; data: { chat: RpcChatMeta } }
 	| { id?: string; type: "response"; command: "register_branch"; success: true }
 	| {

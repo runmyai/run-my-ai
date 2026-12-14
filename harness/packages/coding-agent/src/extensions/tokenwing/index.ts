@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
-import { assembleProjectNotesText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
 
 /**
@@ -90,16 +90,22 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
+		let messages = event.messages;
 		const meta = chatMetaFromEntries(entries);
-		if (!meta.mainFolder) return undefined;
-		const text = assembleProjectNotesText({
-			mainFolder: meta.mainFolder,
-			kind: meta.kind,
-			cwd: manager.getCwd(),
-			entries: manager.buildContextEntries(),
-			contextWindow: ctx.model?.contextWindow,
-		});
-		if (!text) return undefined;
-		return { messages: insertProjectNotes(event.messages, text) };
+		if (meta.mainFolder) {
+			const text = assembleProjectNotesText({
+				mainFolder: meta.mainFolder,
+				kind: meta.kind,
+				cwd: manager.getCwd(),
+				entries: manager.buildContextEntries(),
+				contextWindow: ctx.model?.contextWindow,
+			});
+			if (text) messages = insertProjectNotes(messages, text);
+		}
+		// A folder-moved line the app left for the next call (its custom entry stands just
+		// before that prompt): told once, here, never as part of the user's own message.
+		const moved = folderMovedNoticeText(entries);
+		if (moved) messages = insertProjectNotes(messages, moved);
+		return messages === event.messages ? undefined : { messages };
 	});
 }
