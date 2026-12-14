@@ -142,7 +142,15 @@ describe("bash tool on the helper", () => {
 
 	it("a password prompt during the wait backgrounds it and notices", async () => {
 		const tool = createBashToolDefinition(tmp);
+		// A sudo command now cards as admin before it spawns; allow it through.
+		const rpcEvents: Array<Record<string, unknown>> = [];
+		registry.setRpcEventSink((e) => rpcEvents.push(e));
 		const running = tool.execute("c5", { command: "sudo true", wait_seconds: 600 }, undefined, undefined, ctx());
+		await vi.waitFor(() =>
+			expect(rpcEvents.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		);
+		const card = rpcEvents.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+		expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
 		const jobId = await waitForFakeJob();
 		fake.emitEchoOff(jobId, "[sudo] password for user: ");
 		const result = await running;

@@ -23,6 +23,7 @@ import {
 	decidePermission,
 	declineLineFor,
 	effectivePermissionKind,
+	isDeniedPath,
 	type PermissionAskLike,
 	type SafetySnapshot,
 	secretsDenyPaths,
@@ -122,6 +123,8 @@ interface PendingPermission {
 	host?: string;
 	program?: string;
 	commandLabel: string;
+	/** Harness-originated asks (tool gate, admin card) resolve in-process instead of forwarding to the helper. */
+	onAnswer?: (decision: "allow_once" | "always" | "deny") => void;
 }
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
@@ -272,6 +275,7 @@ export class JobRegistry {
 	>();
 	private readonly unknownAnswersNoted = new Set<string>();
 	private readonly declinedByDeletedJob = new Map<string, DeniedAccess[]>();
+	private harnessAskSeq = 0;
 	private landlockAbi: number | undefined;
 
 	constructor(opts: RegistryOptions) {
@@ -547,7 +551,7 @@ export class JobRegistry {
 		const ask: PermissionAskLike = pending;
 		const kind = effectivePermissionKind(ask);
 		if (decision === "deny") {
-			this.recordDenied(pending.jobId, pending);
+			if (pending.jobId) this.recordDenied(pending.jobId, pending);
 			this.rpcEvent({ type: "safety_denied", jobId: pending.jobId, kind, place: pending.place });
 		} else if (decision === "always" && kind !== "admin") {
 			const owner = this.safetySnapshotOwner(pending.sessionId);
@@ -556,6 +560,10 @@ export class JobRegistry {
 				owner.alwaysAllow.push({ kind, value });
 			}
 		}
+		if (pending.onAnswer) {
+			pending.onAnswer(decision);
+			return true;
+		}
 		this.client.permissionReply(id, decision).then(
 			(resolved) => {
 				if (!resolved) this.noteUnknownAnswer(id);
@@ -563,6 +571,69 @@ export class JobRegistry {
 			() => {},
 		);
 		return true;
+	}
+
+	/**
+	 * One permission ask originated by the harness itself (the tool gate,
+	 * the admin card) — the same channel as a helper ask: the deny list
+	 * refuses without a card in every mode, free or Always-matched asks
+	 * answer at once, the rest become a `permission_request` RPC event
+	 * the app answers through `answerPermission`.
+	 */
+	async requestPermission(opts: {
+		sessionId: string;
+		kind: string;
+		place: string;
+		path?: string;
+		host?: string;
+		program?: string;
+		commandLabel: string;
+	}): Promise<"allow_once" | "always" | "deny"> {
+		const ask: PermissionAskLike = {
+			kind: opts.kind,
+			place: opts.place,
+			path: opts.path,
+			host: opts.host,
+			program: opts.program,
+		};
+		const kind = effectivePermissionKind(ask);
+		const denyPaths = secretsDenyPaths(this.agentDir);
+		const targets = [opts.path, opts.place].filter((v): v is string => Boolean(v));
+		if (targets.some((t) => isDeniedPath(t, denyPaths))) {
+			this.rpcEvent({ type: "safety_denied", jobId: "", kind, place: opts.place });
+			return "deny";
+		}
+		const handle = this.handle(opts.sessionId);
+		const roots = handle?.getProjectRoots?.() ?? (handle ? [handle.getCwd()] : []);
+		const decision = decidePermission(this.safetySnapshotFor(opts.sessionId), ask, roots);
+		if (decision.action === "allow") return "allow_once";
+		const id = `tool:${++this.harnessAskSeq}`;
+		return new Promise<"allow_once" | "always" | "deny">((resolve) => {
+			this.pendingPermissions.set(id, {
+				id,
+				jobId: "",
+				sessionId: opts.sessionId,
+				kind: opts.kind,
+				place: opts.place,
+				path: opts.path,
+				host: opts.host,
+				program: opts.program,
+				commandLabel: opts.commandLabel,
+				onAnswer: (d) => resolve(d),
+			});
+			this.rpcEvent({
+				type: "permission_request",
+				id,
+				jobId: "",
+				sessionId: opts.sessionId,
+				kind: decision.kind,
+				place: opts.place,
+				...(opts.path ? { path: opts.path } : {}),
+				...(opts.host ? { host: opts.host } : {}),
+				...(opts.program ? { program: opts.program } : {}),
+				commandLabel: opts.commandLabel,
+			});
+		});
 	}
 
 	/** Record one refused access on its job (once per kind+place). */
@@ -718,12 +789,13 @@ export class JobRegistry {
 			const sessionFile = handle?.getSessionFile();
 			const base = sessionFile ? dirname(sessionFile) : this.agentDir;
 			tmpDir = join(base, "jobs", "tmp", jobId);
-			if (this.landlockAbi === 0) {
+			if (!opts.admin && this.landlockAbi === 0) {
+				// Admin spawns need no Landlock, so no unboxed card for them.
 				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId);
 			} else {
 				box = {
 					version: 1,
-					profile: snapshot.mode === "full" ? "full" : "ask",
+					profile: opts.admin ? "admin" : snapshot.mode === "full" ? "full" : "ask",
 					projectRoots,
 					tmpDir,
 					backupDir: join(base, "backups"),

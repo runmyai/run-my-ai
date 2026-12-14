@@ -5,6 +5,62 @@
 // lives in registry.ts, the texts are the app's settled wording.
 
 import { dirname, join } from "node:path";
+import sensitivePlacesJson from "./sensitive-places.json" with { type: "json" };
+
+/**
+ * Home-relative places a boxed command may only enter after a card
+ * (password stores, browser profiles, cloud credentials). One shared
+ * JSON list: the helper embeds the same file, so the box judge and the
+ * tool gate always agree.
+ */
+export const SENSITIVE_PLACE_DIMS: readonly string[] = sensitivePlacesJson;
+
+/** Whether a canonical path sits at or under any deny-list entry. */
+export function isDeniedPath(path: string, denyPaths: string[]): boolean {
+	return denyPaths.some((entry) => {
+		const base = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
+		return path === base || path.startsWith(`${base}/`);
+	});
+}
+
+/** Whether a canonical path is at or under a sensitive place under [homeDir]. */
+export function isSensitivePath(path: string, homeDir: string): boolean {
+	return SENSITIVE_PLACE_DIMS.some((dim) => isDeniedPath(path, [join(homeDir, dim)]));
+}
+
+/** Whether [target] is at or under any of the project roots. */
+export function isInsideRoots(target: string, projectRoots: string[]): boolean {
+	return insideRoots(target, projectRoots);
+}
+
+export interface ClassifiedToolPath {
+	kind: string;
+	place: string;
+	path: string;
+}
+
+/**
+ * Classify one canonical tool target the way the box judge phrases it:
+ * a sensitive place is `private`; anything else is `read` or `write`
+ * with the containing folder as the place (or the target itself for
+ * directory targets like ls/grep/find).
+ */
+export function classifyToolPath(input: {
+	canonical: string;
+	homeDir: string;
+	isWrite: boolean;
+	targetIsDirectory?: boolean;
+}): ClassifiedToolPath {
+	const { canonical, homeDir, isWrite } = input;
+	if (isSensitivePath(canonical, homeDir)) {
+		return { kind: "private", place: canonical, path: canonical };
+	}
+	return {
+		kind: isWrite ? "write" : "read",
+		place: input.targetIsDirectory ? canonical : dirname(canonical),
+		path: canonical,
+	};
+}
 
 export type SafetyMode = "ask_every_time" | "ask_when_needed" | "full";
 export type SafetySwitchValue = "free" | "asks";
@@ -195,7 +251,8 @@ export function decidePermission(
 	const kind = effectivePermissionKind(ask);
 	if (kind === "read" && insideRoots(ask.place || ask.path || "", projectRoots)) return { action: "allow" };
 	if (snapshot.mode === "full") return { action: "allow" };
-	if (alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
+	// Admin has no Always button: every admin run cards in the ask modes.
+	if (kind !== "admin" && alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
 	const switchNo = permissionSwitch(kind, ask, projectRoots);
 	if (snapshot.mode === "ask_every_time") {
 		return switchNo === 2 ? { action: "allow" } : { action: "card", kind, switch: switchNo };

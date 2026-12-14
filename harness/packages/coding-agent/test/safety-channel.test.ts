@@ -265,6 +265,60 @@ describe("safety channel over the fake helper", () => {
 		}
 	});
 
+	it("sudo via the bash tool cards admin; deny never spawns", async () => {
+		const tool = createBashToolDefinition(project);
+		const ctx2 = {
+			cwd: project,
+			sessionManager: {
+				getSessionId: () => "sess-1",
+				getSessionFile: () => join(tmp, "chat.jsonl"),
+			},
+			model: undefined,
+			thinkingLevel: undefined,
+		} as unknown as ExtensionToolContext;
+		const running = tool.execute("a1", { command: "sudo true", wait_seconds: 10 }, undefined, undefined, ctx2);
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		);
+		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+		expect(card).toMatchObject({ sessionId: "sess-1", commandLabel: "sudo true" });
+		expect(registry.answerPermission(String(card.id), "deny")).toBe(true);
+		await expect(running).rejects.toThrow(
+			"The user declined running this as admin. Don't try another way to get it. Carry on without it, or ask the user.",
+		);
+		expect(fake.jobs.size).toBe(0);
+	});
+
+	it("the admin flag cards admin; allow spawns with the admin box profile", async () => {
+		const tool = createBashToolDefinition(project);
+		const ctx2 = {
+			cwd: project,
+			sessionManager: {
+				getSessionId: () => "sess-1",
+				getSessionFile: () => join(tmp, "chat.jsonl"),
+			},
+			model: undefined,
+			thinkingLevel: undefined,
+		} as unknown as ExtensionToolContext;
+		const running = tool.execute(
+			"a2",
+			{ command: "true", admin: true, wait_seconds: 10 },
+			undefined,
+			undefined,
+			ctx2,
+		);
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		);
+		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+		expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
+		await vi.waitFor(() => expect(fake.jobs.size).toBe(1));
+		const jobId = [...fake.jobs.keys()][0]!;
+		expect(fake.boxSpecs.get(jobId)).toMatchObject({ profile: "admin", admin: true });
+		fake.emitExit(jobId, 0);
+		await running;
+	});
+
 	it("keeps safety snapshots per session over the global fallback", () => {
 		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "full" }, "sess-1");
 		expect(registry.safetySnapshotFor("sess-1").mode).toBe("full");
@@ -502,4 +556,43 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		await allowedRun;
 		expect(existsSync(marker)).toBe(true);
 	}, 30_000);
+
+	it(
+		"admin spawn runs unboxed: the stand-in sudo reads a path the box would card, with no second card",
+		async () => {
+			await startHelper();
+			// A stand-in `sudo` on PATH: execs its arguments, never a real sudo.
+			const binDir = join(tmp, "bin");
+			mkdirSync(binDir, { recursive: true });
+			writeFileSync(join(binDir, "sudo"), "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
+			const savedPath = process.env.PATH;
+			process.env.PATH = `${binDir}:${savedPath ?? ""}`;
+			try {
+				const events: RpcEvent[] = [];
+				const registry = makeRegistry(events);
+				await registry.start();
+				const tool = createBashToolDefinition(project);
+				const running = tool.execute(
+					"s8",
+					{ command: `sudo cat ${outsideFile}`, wait_seconds: 10 },
+					undefined,
+					undefined,
+					ctx(),
+				);
+				await vi.waitFor(() =>
+					expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+				);
+				const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+				expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
+				const result = await running;
+				expect((result.content[0] as { text: string }).text).toContain("outside-body");
+				// Only the admin card: no box read card for the outside file.
+				expect(events.filter((e) => e.type === "permission_request")).toHaveLength(1);
+			} finally {
+				if (savedPath === undefined) delete process.env.PATH;
+				else process.env.PATH = savedPath;
+			}
+		},
+		30_000,
+	);
 });
