@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -2333,4 +2333,705 @@ fn unknown_job_is_an_error_reply() {
     ]));
     assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(false));
     assert!(reply.get("error").and_then(Value::as_str).unwrap().contains("unknown job"));
+}
+
+// ---- Service proxies + masking (H10 T4a) ----
+
+fn write_script(h: &Helper, name: &str, src: &str) -> PathBuf {
+    let p = h.dir.join(name);
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+fn wait_for_path(p: &PathBuf) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !p.exists() {
+        assert!(Instant::now() < deadline, "socket {} never appeared", p.display());
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A stand-in "real" service socket pair (wayland-0, pipewire-0): echoes
+/// every chunk back prefixed with `ECHO:`.
+const ECHO_SERVER: &str = r#"
+import socket, sys, threading
+def serve(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(path)
+    s.listen(8)
+    while True:
+        c, _ = s.accept()
+        def handle(c):
+            try:
+                while True:
+                    d = c.recv(4096)
+                    if not d: break
+                    c.sendall(b"ECHO:" + d)
+            except OSError:
+                pass
+            finally:
+                c.close()
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+for p in sys.argv[1:]:
+    threading.Thread(target=serve, args=(p,), daemon=True).start()
+import time
+while True: time.sleep(60)
+"#;
+
+/// A fake Docker daemon socket: answers any HTTP request with a marker body.
+const DOCKER_SERVER: &str = r#"
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(8)
+BODY = b"FAKE-DOCKER-OK"
+while True:
+    c, _ = s.accept()
+    try:
+        c.settimeout(3)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            chunk = c.recv(4096)
+            if not chunk: break
+            data += chunk
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                  str(len(BODY)).encode() + b"\r\nConnection: close\r\n\r\n" + BODY)
+    except OSError:
+        pass
+    finally:
+        c.close()
+"#;
+
+/// Answer closure for the service tests: plain reads are allowed (the caller
+/// decides everything else), so the program under test actually starts.
+fn read_allow(other: &str) -> impl FnMut(&Value) -> String {
+    let other = other.to_string();
+    move |p: &Value| {
+        if p.get("kind").and_then(Value::as_str) == Some("read") {
+            "allow_once".to_string()
+        } else {
+            other.clone()
+        }
+    }
+}
+
+fn spawn_py(h: &Helper, name: &str, src: &str, args: &[&str]) -> Child {
+    let script = write_script(h, name, src);
+    let mut cmd = Command::new("python3");
+    cmd.arg(&script);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.spawn().expect("spawn python stand-in")
+}
+
+#[test]
+fn svc_ssh_agent_proxy_lists_fixture_key() {
+    // The "real" agent: a throwaway ssh-agent with one generated fixture key.
+    let scratch = std::env::temp_dir().join(format!("runmyai-th-ssh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let sock = scratch.join("agent.sock");
+    let key = scratch.join("id_fixture");
+    let agent_out = Command::new("ssh-agent").arg("-a").arg(&sock).output().expect("ssh-agent");
+    let agent_text = String::from_utf8_lossy(&agent_out.stdout).into_owned();
+    let agent_pid: i64 = agent_text
+        .split("SSH_AGENT_PID=")
+        .nth(1)
+        .and_then(|t| t.trim().split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|t| t.parse().ok())
+        .expect("ssh-agent pid");
+    let _ = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-f"])
+        .arg(&key)
+        .args(["-N", "", "-C", "fixture-key"])
+        .output()
+        .unwrap();
+    let add = Command::new("ssh-add")
+        .arg(&key)
+        .env("SSH_AUTH_SOCK", &sock)
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "ssh-add: {}", String::from_utf8_lossy(&add.stderr));
+
+    let mut h = Helper::start_with_env(&[("SSH_AUTH_SOCK", sock.to_str().unwrap().to_string())]);
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "s1",
+        "j1",
+        vec!["ssh-add".into(), "-l".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    let _ = Command::new("kill").arg(agent_pid.to_string()).output();
+    assert!(
+        run.permissions.iter().all(|p| p.get("kind").and_then(Value::as_str) == Some("read")),
+        "ssh-agent itself is card-free (only plain reads asked): {:?}",
+        run.permissions
+    );
+    assert!(run.spool.contains("fixture-key"), "spool: {}", run.spool);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn svc_docker_proxy_cards_then_pumps() {
+    let probe = Helper::start();
+    let dsock = probe.dir.join("docker.sock");
+    let mut server = spawn_py(&probe, "docker_server.py", DOCKER_SERVER, &[dsock.to_str().unwrap()]);
+    wait_for_path(&dsock);
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[("DOCKER_HOST", format!("unix://{}", dsock.display()))]);
+    let fx = fixture(&h);
+    let argv = || {
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "curl -s --unix-socket \"${DOCKER_HOST#unix://}\" http://localhost/version; echo; echo CURL_EXIT:$?".to_string(),
+        ]
+    };
+    let denied = run_boxed(&mut h, "d1", "j1", argv(), &fx.project, box_obj(&fx, &[], vec![]), read_allow("deny"));
+    assert!(!denied.spool.contains("FAKE-DOCKER-OK"), "denied spool must not reach docker: {}", denied.spool);
+    assert!(
+        denied.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("run")),
+        "docker asks kind run: {:?}",
+        denied.permissions
+    );
+    let allowed = run_boxed(&mut h, "d2", "j2", argv(), &fx.project, box_obj(&fx, &[], vec![]), read_allow("allow_once"));
+    assert!(allowed.spool.contains("FAKE-DOCKER-OK"), "allowed spool: {}", allowed.spool);
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+#[test]
+fn svc_wayland_and_pipewire_proxy_cards() {
+    let probe = Helper::start();
+    let realxdg = probe.dir.join("realxdg");
+    std::fs::create_dir_all(&realxdg).unwrap();
+    let wsock = realxdg.join("wayland-0");
+    let psock = realxdg.join("pipewire-0");
+    let mut server = spawn_py(
+        &probe,
+        "echo_server.py",
+        ECHO_SERVER,
+        &[wsock.to_str().unwrap(), psock.to_str().unwrap()],
+    );
+    wait_for_path(&wsock);
+    wait_for_path(&psock);
+    let xdg = realxdg.to_str().unwrap().to_string();
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[("XDG_RUNTIME_DIR", xdg)]);
+    let fx = fixture(&h);
+    let client = |what: &str, path_expr: &str| {
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            format!(
+                "import socket,os\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(3)\ntry:\n p={path_expr}\n s.connect(p); s.sendall(b'{what}'); print('RECV:'+s.recv(1024).decode())\nexcept Exception as e:\n print('REFUSED')\n"
+            ),
+        ]
+    };
+    let wdeny = run_boxed(
+        &mut h,
+        "w1",
+        "j1",
+        client("ping-wayland", "os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY'])"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    assert!(wdeny.spool.contains("REFUSED"), "wayland denied spool: {}", wdeny.spool);
+    assert!(
+        wdeny.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("window")),
+        "wayland asks kind window: {:?}",
+        wdeny.permissions
+    );
+    let wallow = run_boxed(
+        &mut h,
+        "w2",
+        "j2",
+        client("ping-wayland", "os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY'])"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("allow_once"),
+    );
+    assert!(wallow.spool.contains("RECV:ECHO:ping-wayland"), "wayland allowed spool: {}", wallow.spool);
+
+    let pallow = run_boxed(
+        &mut h,
+        "p1",
+        "j3",
+        client("ping-pipewire", "os.path.join(os.environ['PIPEWIRE_RUNTIME_DIR'],'pipewire-0')"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("allow_once"),
+    );
+    assert!(pallow.spool.contains("RECV:ECHO:ping-pipewire"), "pipewire spool: {}", pallow.spool);
+    assert!(
+        pallow.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("device")),
+        "pipewire asks kind device: {:?}",
+        pallow.permissions
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+#[test]
+fn svc_direct_real_bus_still_refused() {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").expect("test session has XDG_RUNTIME_DIR");
+    let bus = format!("{xdg}/bus");
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            format!(
+                "import socket\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(3)\ntry:\n s.connect('{bus}'); print('CONNECTED')\nexcept Exception:\n print('REFUSED')\n"
+            ),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(run.spool.contains("REFUSED"), "direct real bus spool: {}", run.spool);
+    assert!(!run.spool.contains("CONNECTED"), "direct real bus must never connect: {}", run.spool);
+}
+
+#[test]
+fn svc_proxies_gone_after_job_ends() {
+    // Bound stand-in sockets so the proxies are created.
+    let probe = Helper::start();
+    let realxdg = probe.dir.join("realxdg");
+    std::fs::create_dir_all(&realxdg).unwrap();
+    let _ssh = std::os::unix::net::UnixListener::bind(probe.dir.join("ssh.sock")).unwrap();
+    let _docker = std::os::unix::net::UnixListener::bind(probe.dir.join("docker.sock")).unwrap();
+    let _way = std::os::unix::net::UnixListener::bind(realxdg.join("wayland-0")).unwrap();
+    let xdg = realxdg.to_str().unwrap().to_string();
+    let ssh_env = probe.dir.join("ssh.sock").to_str().unwrap().to_string();
+    let docker_env = format!("unix://{}", probe.dir.join("docker.sock").display());
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[("SSH_AUTH_SOCK", ssh_env), ("DOCKER_HOST", docker_env), ("XDG_RUNTIME_DIR", xdg)]);
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec!["sh".into(), "-c".into(), "ls \"$TMPDIR/svc\"; ls \"$TMPDIR/xdg\"".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    // The proxies were there while the job ran...
+    assert!(run.spool.contains("ssh-agent"), "mid-job svc listing: {}", run.spool);
+    assert!(run.spool.contains("docker"), "mid-job svc listing: {}", run.spool);
+    assert!(run.spool.contains("wayland-0"), "mid-job xdg listing: {}", run.spool);
+    assert!(!fx.tmp.join("svc/ssh-agent").exists(), "ssh proxy socket must be gone");
+    assert!(!fx.tmp.join("svc/docker").exists(), "docker proxy socket must be gone");
+    assert!(!fx.tmp.join("xdg/wayland-0").exists(), "wayland proxy socket must be gone");
+    assert!(!fx.tmp.join("svc").exists(), "svc dir must be gone");
+}
+
+/// Send one boxed spawn and drive it by hand: `on_spawn` runs when the spawn
+/// reply arrives (e.g. to register masks), output events are collected,
+/// permissions denied. Returns (spool, joined output-event bytes).
+fn driven_boxed(h: &mut Helper, req_id: &str, job_id: &str, argv: Vec<String>, fx: &Fixture, boxv: Value) -> (String, String) {
+    let argv_v = Value::Arr(argv.iter().map(|a| s(a)).collect());
+    h.send(obj(vec![
+        ("id".into(), s(req_id)),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s(job_id)),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join(format!("{job_id}.out")).to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), boxv),
+    ]));
+    let mut events_text = String::new();
+    let mut registered = false;
+    loop {
+        let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some(req_id) && !registered {
+            registered = true;
+            h.send(obj(vec![
+                ("id".into(), s("mask1")),
+                ("type".into(), s("register_masks")),
+                ("jobId".into(), s(job_id)),
+                ("values".into(), Value::Arr(driven_boxed_masks())),
+            ]));
+            // The reply line is consumed by the loop below (id match only).
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("permission_request") => {
+                let pid = v.get("id").cloned().unwrap_or(Value::Null);
+                h.send(obj(vec![
+                    ("type".into(), s("permission_reply")),
+                    ("permissionId".into(), pid),
+                    ("decision".into(), s("deny")),
+                ]));
+            }
+            Some("output") => {
+                if let Some(b64) = v.get("dataB64").and_then(Value::as_str) {
+                    events_text.push_str(&String::from_utf8_lossy(&b64_decode(b64).unwrap_or_default()));
+                }
+            }
+            Some("exit") if v.get("jobId").and_then(Value::as_str) == Some(job_id) => break,
+            _ => {}
+        }
+    }
+    let snap = h.request(obj(vec![
+        ("id".into(), s("snap1")),
+        ("type".into(), s("snapshot")),
+        ("jobId".into(), s(job_id)),
+        ("maxBytes".into(), n(1_000_000)),
+    ]));
+    let spool = snap
+        .get("dataB64")
+        .and_then(Value::as_str)
+        .map(|b| String::from_utf8_lossy(&b64_decode(b).unwrap_or_default()).into_owned())
+        .unwrap_or_default();
+    (spool, events_text)
+}
+
+// The values the driven runs register — set per test through this thread-local-ish cell.
+thread_local! {
+    static MASKS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn driven_boxed_masks() -> Vec<Value> {
+    MASKS.with(|m| m.borrow().clone())
+}
+fn set_masks(values: &[&str]) {
+    MASKS.with(|m| *m.borrow_mut() = values.iter().map(|v| s(v)).collect());
+}
+
+#[test]
+fn mask_registered_value_split_across_writes_never_reaches_spool() {
+    set_masks(&["part1rest"]);
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let (spool, events) = driven_boxed(
+        &mut h,
+        "m1",
+        "j1",
+        vec!["sh".into(), "-c".into(), "sleep 0.3; printf part1; sleep 0.05; printf 'rest-end\n'".into()],
+        &fx,
+        box_obj(&fx, &[], vec![]),
+    );
+    assert!(spool.contains("[hidden]-end"), "spool: {spool}");
+    assert!(!spool.contains("part1"), "spool leaks the value: {spool}");
+    assert!(events.contains("[hidden]"), "output events: {events}");
+    assert!(!events.contains("part1rest"), "output events leak the value: {events}");
+}
+
+/// A throwaway GNUPGHOME with one unprotected fixture key and its agent
+/// running. Returns (gnupg_home, primary fingerprint, xdg_dir) where
+/// xdg_dir symlinks gnupg/<agentdir> to the fixture agent's real socket dir
+/// (gnupg 2.4 puts agent sockets under the runtime dir, never in GNUPGHOME),
+/// so the helper under test finds only the fixture agent. The caller keeps
+/// `probe` alive (its Drop removes the dir) and kills the agent at the end.
+fn gpg_fixture(probe: &Helper) -> (PathBuf, String, PathBuf) {
+    let gnupg = probe.dir.join("gnupg");
+    std::fs::create_dir_all(&gnupg).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gnupg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let gpg = |args: &[&str]| {
+        // No XDG_RUNTIME_DIR: gnupg then puts its agent socket in GNUPGHOME
+        // (the classic layout the helper looks for first).
+        let out = Command::new("gpg")
+            .args(args)
+            .env("GNUPGHOME", &gnupg)
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .expect("gpg");
+        assert!(
+            out.status.success(),
+            "gpg {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    gpg(&["--batch", "--passphrase", "", "--quick-gen-key", "Fixture <fix@example.com>", "ed25519", "sign", "never"]);
+    let listed = gpg(&["--batch", "--with-colons", "--list-keys"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let fpr = listed
+        .lines()
+        .find_map(|l| l.strip_prefix("fpr:"))
+        .and_then(|l| l.split(':').nth(9))
+        .expect("key fingerprint")
+        .to_string();
+    // Key generation usually already started the agent; starting it again is
+    // harmless ("already running") — what matters is the socket.
+    let _ = Command::new("gpg-agent")
+        .arg("--daemon")
+        .env("GNUPGHOME", &gnupg)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output();
+    let info = Command::new("gpg-connect-agent")
+        .args(["GETINFO socket_name", "/bye"])
+        .env("GNUPGHOME", &gnupg)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .expect("gpg-connect-agent");
+    let raw = String::from_utf8_lossy(&info.stdout).into_owned();
+    let socket = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("D "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert!(socket.starts_with('/'), "agent socket_name: {raw:?}");
+    let socket_dir = Path::new(&socket).parent().expect("agent socket dir").to_path_buf();
+    let xdg = probe.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("gnupg")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&socket_dir, xdg.join("gnupg").join("agent")).unwrap();
+    (gnupg, fpr, xdg)
+}
+
+fn gpg_agent_stop(gnupg: &Path) {
+    let _ = Command::new("gpg-connect-agent")
+        .args(["killagent", "/bye"])
+        .env("GNUPGHOME", gnupg)
+        .output();
+}
+
+#[test]
+fn svc_gpg_signs_and_verifies_through_proxy() {
+    let probe = Helper::start();
+    let (gnupg, _fpr, xdg) = gpg_fixture(&probe);
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[
+        ("GNUPGHOME", gnupg.to_str().unwrap().to_string()),
+        ("XDG_RUNTIME_DIR", xdg.to_str().unwrap().to_string()),
+    ]);
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf hello > msg.txt; gpg --batch --yes --clearsign --pinentry-mode loopback --passphrase '' -o msg.asc msg.txt; echo SIGN:$?; gpg --verify msg.asc; echo VERIFY:$?".to_string(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    gpg_agent_stop(&gnupg);
+    assert!(run.spool.contains("SIGN:0"), "spool: {}", run.spool);
+    assert!(run.spool.contains("Good signature"), "spool: {}", run.spool);
+    assert!(run.spool.contains("VERIFY:0"), "spool: {}", run.spool);
+}
+
+#[test]
+fn svc_git_commit_signed_through_proxy() {
+    let probe = Helper::start();
+    let (gnupg, fpr, xdg) = gpg_fixture(&probe);
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[
+        ("GNUPGHOME", gnupg.to_str().unwrap().to_string()),
+        ("XDG_RUNTIME_DIR", xdg.to_str().unwrap().to_string()),
+    ]);
+    let fx = fixture(&h);
+    let script = format!(
+        "git init -q; git config user.name Fixture; git config user.email fix@example.com; git config user.signingkey {fpr}; \
+         printf hi > f; git add f; git commit -S -q -m init; echo COMMIT:$?; git log --show-signature -1"
+    );
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec!["sh".to_string(), "-c".to_string(), script],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    gpg_agent_stop(&gnupg);
+    assert!(run.spool.contains("COMMIT:0"), "spool: {}", run.spool);
+    assert!(run.spool.contains("Good signature"), "spool: {}", run.spool);
+}
+
+#[test]
+fn mask_held_prompt_flushes_after_quiet_and_detectors_see_it() {
+    set_masks(&["secret-XYZ"]);
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let argv_v = Value::Arr(vec![
+        s("sh"),
+        s("-c"),
+        s("printf 'answer s'; read x; echo got:$x"),
+    ]);
+    h.send(obj(vec![
+        ("id".into(), s("mp1")),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s("j1")),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join("j1.out").to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), box_obj(&fx, &[], vec![])),
+    ]));
+    let mut output_text = String::new();
+    let mut waiting_seen = false;
+    let mut unblocked = false;
+    let mut lines = 0;
+    loop {
+        lines += 1;
+        assert!(lines < 400, "the held prompt end never flushed (output: {output_text:?}, waiting: {waiting_seen})");
+        let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some("mp1") {
+            h.send(obj(vec![
+                ("id".into(), s("mask1")),
+                ("type".into(), s("register_masks")),
+                ("jobId".into(), s("j1")),
+                ("values".into(), Value::Arr(driven_boxed_masks())),
+            ]));
+            continue;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("output") => {
+                if let Some(b64) = v.get("dataB64").and_then(Value::as_str) {
+                    output_text.push_str(&String::from_utf8_lossy(&b64_decode(b64).unwrap_or_default()));
+                }
+            }
+            Some("waiting_input") => waiting_seen = true,
+            Some("exit") if v.get("jobId").and_then(Value::as_str) == Some("j1") => break,
+            _ => {}
+        }
+        if !unblocked && output_text.contains("answer s") && waiting_seen {
+            unblocked = true;
+            h.send(obj(vec![
+                ("id".into(), s("w1")),
+                ("type".into(), s("write")),
+                ("jobId".into(), s("j1")),
+                ("dataB64".into(), s(&b64_encode(b"\n"))),
+            ]));
+        }
+    }
+    assert!(output_text.contains("answer s"), "output before unblock: {output_text}");
+    assert!(waiting_seen, "waiting_input never fired");
+    assert!(output_text.contains("got:"), "job finished after unblock: {output_text}");
+}
+
+#[test]
+fn mask_longest_wins_and_full_profile_masks_too() {
+    set_masks(&["abc", "abcd"]);
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let mut full = box_obj(&fx, &[], vec![]);
+    if let Value::Obj(fields) = &mut full {
+        for (k, v) in fields.iter_mut() {
+            if k == "profile" {
+                *v = s("full");
+            }
+        }
+    }
+    let (spool, _events) = driven_boxed(
+        &mut h,
+        "m1",
+        "j1",
+        vec!["sh".into(), "-c".into(), "sleep 0.3; printf 'xabcdy abc\n'".into()],
+        &fx,
+        full,
+    );
+    assert!(spool.contains("x[hidden]y [hidden]"), "spool: {spool}");
+    assert!(!spool.contains("abcd") && !spool.contains("[hidden]d"), "spool: {spool}");
+}
+
+#[test]
+fn mask_secret_write_is_masked_in_echo() {
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let argv_v = Value::Arr(vec![s("cat")]);
+    h.send(obj(vec![
+        ("id".into(), s("sw1")),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s("j1")),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join("j1.out").to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), box_obj(&fx, &[], vec![])),
+    ]));
+    let mut saw_hidden = false;
+    let mut stopped = false;
+    let mut lines = 0;
+    loop {
+        lines += 1;
+        assert!(lines < 400, "the secret echo never arrived masked");
+        let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some("sw1") {
+            h.send(obj(vec![
+                ("id".into(), s("w1")),
+                ("type".into(), s("write")),
+                ("jobId".into(), s("j1")),
+                ("dataB64".into(), s(&b64_encode(b"hunter2\n"))),
+                ("secret".into(), Value::Bool(true)),
+            ]));
+            continue;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("output") => {
+                if let Some(b64) = v.get("dataB64").and_then(Value::as_str) {
+                    let text = String::from_utf8_lossy(&b64_decode(b64).unwrap_or_default()).into_owned();
+                    assert!(!text.contains("hunter2"), "output event leaks the secret: {text}");
+                    if text.contains("[hidden]") {
+                        saw_hidden = true;
+                    }
+                }
+                if saw_hidden && !stopped {
+                    stopped = true;
+                    h.send(obj(vec![
+                        ("id".into(), s("stop1")),
+                        ("type".into(), s("stop")),
+                        ("jobId".into(), s("j1")),
+                    ]));
+                    let _ = h.recv();
+                }
+            }
+            Some("exit") if v.get("jobId").and_then(Value::as_str) == Some("j1") => break,
+            _ => {}
+        }
+    }
+    let snap = h.request(obj(vec![
+        ("id".into(), s("snap1")),
+        ("type".into(), s("snapshot")),
+        ("jobId".into(), s("j1")),
+        ("maxBytes".into(), n(1_000_000)),
+    ]));
+    let spool = snap
+        .get("dataB64")
+        .and_then(Value::as_str)
+        .map(|b| String::from_utf8_lossy(&b64_decode(b).unwrap_or_default()).into_owned())
+        .unwrap_or_default();
+    assert!(!spool.contains("hunter2"), "spool leaks the secret: {spool}");
+    assert!(spool.contains("[hidden]"), "spool: {spool}");
 }

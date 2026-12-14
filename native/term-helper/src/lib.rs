@@ -9,4 +9,6 @@ pub mod protocol;
 pub mod gate;
 #[cfg(unix)]
 pub mod sandbox;
+#[cfg(unix)]
+pub mod svc;
 pub mod spool;

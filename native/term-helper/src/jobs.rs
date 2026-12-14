@@ -67,6 +67,111 @@ impl JobShared {
     }
 }
 
+/// What a masked value is replaced with in output (design §15).
+pub const MASK_REPLACEMENT: &[u8] = b"[hidden]";
+
+/// One job's mask registry: exact byte values replaced in its output before
+/// the spool and before any `output` event (design §7: every mode, Full too).
+pub struct MaskRegistry {
+    values: Vec<Vec<u8>>,
+}
+
+impl MaskRegistry {
+    pub fn new() -> Self {
+        MaskRegistry { values: Vec::new() }
+    }
+
+    pub fn register(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.values.iter().any(|v| v == bytes) {
+            return;
+        }
+        self.values.push(bytes.to_vec());
+        self.values.sort_by(|a, b| b.len().cmp(&a.len()));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Streaming masking over one job's output: bytes are held back only while
+/// they could still be the start of a value arriving in a later read (a
+/// suffix that is a proper prefix of some registered value); everything
+/// before that point is emitted, with full matches replaced longest-first
+/// at the earliest start.
+#[derive(Default)]
+pub struct Masker {
+    pending: Vec<u8>,
+}
+
+impl Masker {
+    pub fn feed(&mut self, chunk: &[u8], values: &[Vec<u8>]) -> Vec<u8> {
+        if values.is_empty() {
+            return chunk.to_vec();
+        }
+        self.pending.extend_from_slice(chunk);
+        self.process(false, values)
+    }
+
+    pub fn finish(&mut self, values: &[Vec<u8>]) -> Vec<u8> {
+        if values.is_empty() {
+            return std::mem::take(&mut self.pending);
+        }
+        self.process(true, values)
+    }
+
+    fn process(&mut self, flush: bool, values: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for v in values {
+                if let Some(pos) = find_subslice(&self.pending, v) {
+                    let better = match best {
+                        None => true,
+                        Some((bp, bl)) => pos < bp || (pos == bp && v.len() > bl),
+                    };
+                    if better {
+                        best = Some((pos, v.len()));
+                    }
+                }
+            }
+            let partial = if flush {
+                self.pending.len()
+            } else {
+                (0..self.pending.len())
+                    .find(|&i| {
+                        let suffix = &self.pending[i..];
+                        values.iter().any(|v| v.len() > suffix.len() && v.starts_with(suffix))
+                    })
+                    .unwrap_or(self.pending.len())
+            };
+            match best {
+                Some((pos, len)) if pos < partial => {
+                    out.extend_from_slice(&self.pending[..pos]);
+                    out.extend_from_slice(MASK_REPLACEMENT);
+                    self.pending.drain(..pos + len);
+                }
+                _ => {
+                    out.extend_from_slice(&self.pending[..partial]);
+                    self.pending.drain(..partial);
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
 pub struct Job {
     pub job_id: String,
     pub kind: String,
@@ -80,6 +185,11 @@ pub struct Job {
     pub spool: Arc<Mutex<Spool>>,
     seq: AtomicU64,
     pub shared: Arc<JobShared>,
+    pub masks: Arc<Mutex<MaskRegistry>>,
+    /// This job's service socket proxies (boxed jobs on Unix); closed when
+    /// the job ends.
+    #[cfg(unix)]
+    pub svc: Option<Arc<crate::svc::Proxies>>,
     /// Linux cgroup mode: this job's cgroup directory.
     pub cgroup_path: Option<PathBuf>,
     /// Boxed (safe workspace) state on Unix; None for unboxed jobs.
@@ -285,6 +395,8 @@ impl Registry {
         #[cfg(unix)]
         let mut box_unavailable = false;
         #[cfg(unix)]
+        let mut svc_proxies: Option<Arc<crate::svc::Proxies>> = None;
+        #[cfg(unix)]
         if let Some(bs) = &spec.box_spec {
             if bs.profile != "none" {
                 match prepare_box(self, &shared_early, bs, &spec.env)? {
@@ -299,6 +411,15 @@ impl Registry {
                                     tmp.join("xdg").to_str().unwrap_or("/tmp").to_string(),
                                 ));
                             }
+                            // Service proxies (design §6): bound before the fork under the job's
+                            // own dirs; the env entries join the child's unless the harness set them.
+                            let proxies = Arc::new(crate::svc::Proxies::create(tmp));
+                            for (k, v) in proxies.env_additions() {
+                                if !spec.env.iter().any(|(ek, _)| ek == k) && !child_env.iter().any(|(ek, _)| ek == k) {
+                                    child_env.push((k.clone(), v.clone()));
+                                }
+                            }
+                            svc_proxies = Some(proxies);
                         }
                         // Network gate wiring (ask profile only): proxy env
                         // for the gate, the ssh shim first in PATH, and the
@@ -435,9 +556,19 @@ impl Registry {
                     if bp.eff.gate_port != 0 {
                         self.gate_state().register(bp.eff.gate_port, Arc::clone(&sup));
                     }
+                    let sup_thread = Arc::clone(&sup);
                     let _ = std::thread::Builder::new()
                         .name(format!("box-sup-{}", spec.job_id))
-                        .spawn(move || crate::sandbox::supervise_loop(listener, sup));
+                        .spawn(move || crate::sandbox::supervise_loop(listener, sup_thread));
+                    // Service proxies accept now that the leader pid and the supervisor exist.
+                    if let Some(proxies) = &svc_proxies {
+                        proxies.start(
+                            pid,
+                            Arc::clone(&sup),
+                            Arc::clone(&state),
+                            matches!(bp.eff.profile, crate::sandbox::Profile::Full),
+                        );
+                    }
                     unsafe {
                         libc::close(bp.parent_sock);
                         if bp.ruleset_fd >= 0 {
@@ -461,6 +592,9 @@ impl Registry {
                     }
                     if let Some(dir) = &cgroup_path {
                         let _ = std::fs::remove_dir_all(dir);
+                    }
+                    if let Some(proxies) = &svc_proxies {
+                        proxies.close();
                     }
                     return Err(format!("safe workspace failed to start: {e}"));
                 }
@@ -487,6 +621,9 @@ impl Registry {
             spool: Arc::new(Mutex::new(spool)),
             seq: AtomicU64::new(0),
             shared: Arc::clone(&shared_early),
+            masks: Arc::new(Mutex::new(MaskRegistry::new())),
+            #[cfg(unix)]
+            svc: svc_proxies,
             cgroup_path,
             #[cfg(unix)]
             box_state,
@@ -525,32 +662,79 @@ impl Registry {
                 .unwrap()
                 .try_clone_reader()
                 .map_err(|e| format!("try_clone_reader failed: {e}"))?;
+            // A forwarder thread does the blocking reads; the reader thread
+            // below waits with a timeout so a held-back mask tail flushes
+            // after a short quiet time (a prompt that ends on a mask prefix
+            // must reach the spool, the events and the detectors while the
+            // program is still waiting for its answer).
+            let (chunks_tx, chunks_rx) = mpsc::channel::<Vec<u8>>();
+            let pump_name = format!("job-pump-{}", spec.job_id);
             std::thread::Builder::new()
-                .name(format!("job-reader-{}", spec.job_id))
+                .name(pump_name)
                 .spawn(move || {
                     let mut buf = [0u8; 8192];
                     loop {
                         match reader.read(&mut buf) {
-                            Ok(0) => break,
+                            Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                let chunk = &buf[..n];
-                                {
-                                    let mut spool = job.spool.lock().unwrap();
-                                    let _ = spool.append(chunk);
+                                if chunks_tx.send(buf[..n].to_vec()).is_err() {
+                                    break;
                                 }
-                                job.shared.note_output(chunk);
-                                let seq = job.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                                let event = Value::Obj(vec![
-                                    ("type".to_string(), Value::Str("output".to_string())),
-                                    ("jobId".to_string(), Value::Str(job.job_id.clone())),
-                                    ("seq".to_string(), Value::Num(seq as f64)),
-                                    ("dataB64".to_string(), Value::Str(b64_encode(chunk))),
-                                ]);
-                                let _ = events.send(serialize(&event));
                             }
-                            Err(_) => break,
                         }
                     }
+                })
+                .map_err(|e| format!("reader pump thread spawn failed: {e}"))?;
+            std::thread::Builder::new()
+                .name(format!("job-reader-{}", spec.job_id))
+                .spawn(move || {
+                    // Masking (design §7) runs here, before the spool and before output events:
+                    // a registered value never leaves the helper in either.
+                    let mut masker = Masker::default();
+                    let emit = |bytes: &[u8]| {
+                        if bytes.is_empty() {
+                            return;
+                        }
+                        {
+                            let mut spool = job.spool.lock().unwrap();
+                            let _ = spool.append(bytes);
+                        }
+                        job.shared.note_output(bytes);
+                        let seq = job.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let event = Value::Obj(vec![
+                            ("type".to_string(), Value::Str("output".to_string())),
+                            ("jobId".to_string(), Value::Str(job.job_id.clone())),
+                            ("seq".to_string(), Value::Num(seq as f64)),
+                            ("dataB64".to_string(), Value::Str(b64_encode(bytes))),
+                        ]);
+                        let _ = events.send(serialize(&event));
+                    };
+                    loop {
+                        match chunks_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                            Ok(chunk) => {
+                                let emitted = {
+                                    let reg = job.masks.lock().unwrap();
+                                    masker.feed(&chunk, &reg.values)
+                                };
+                                emit(&emitted);
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Quiet for 100 ms: flush the held tail as-is
+                                // (complete masks inside it are still replaced).
+                                let tail = {
+                                    let reg = job.masks.lock().unwrap();
+                                    masker.finish(&reg.values)
+                                };
+                                emit(&tail);
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    let tail = {
+                        let reg = job.masks.lock().unwrap();
+                        masker.finish(&reg.values)
+                    };
+                    emit(&tail);
                 })
                 .map_err(|e| format!("reader thread spawn failed: {e}"))?;
         }
@@ -619,6 +803,10 @@ impl Registry {
                         let _ = writeln!(f, "{line}");
                     }
                     platform.cleanup(&job);
+                    #[cfg(unix)]
+                    if let Some(proxies) = &job.svc {
+                        proxies.close();
+                    }
                     let mut fields = vec![
                         ("type".to_string(), Value::Str("exit".to_string())),
                         ("jobId".to_string(), Value::Str(job.job_id.clone())),
@@ -667,16 +855,49 @@ impl Registry {
             .ok_or_else(|| format!("unknown job {job_id:?}"))
     }
 
-    pub fn write(&self, job_id: &str, data_b64: &str) -> Result<Value, String> {
+    pub fn write(&self, job_id: &str, data_b64: &str, secret: bool) -> Result<Value, String> {
         let job = self.job(job_id)?;
         if job.shared.exited.lock().unwrap().is_some() {
             return Err(format!("job {job_id:?} has already exited"));
         }
         let bytes = b64_decode(data_b64)?;
+        if secret {
+            // A secret write registers its value for masking before it reaches the PTY
+            // (design §7), so neither the echo nor any later output carries it. The
+            // line-ending-trimmed form is registered too: terminals echo the value
+            // without the trailing CR/LF the fill appends.
+            let mut reg = job.masks.lock().unwrap();
+            reg.register(&bytes);
+            let trimmed: &[u8] = {
+                let mut b = bytes.as_slice();
+                while matches!(b.last(), Some(b'\n' | b'\r')) {
+                    b = &b[..b.len() - 1];
+                }
+                b
+            };
+            if trimmed != bytes.as_slice() {
+                reg.register(trimmed);
+            }
+        }
         let mut writer = job.writer.lock().unwrap();
         writer.write_all(&bytes).map_err(|e| format!("write failed: {e}"))?;
         writer.flush().ok();
         Ok(Value::Obj(vec![("written".to_string(), Value::Num(bytes.len() as f64))]))
+    }
+
+    /// Registers mask values for a job (design §7): its output is masked from
+    /// the next byte on. Empty values are ignored.
+    pub fn register_masks(&self, job_id: &str, values: &[String]) -> Result<Value, String> {
+        let job = self.job(job_id)?;
+        let mut reg = job.masks.lock().unwrap();
+        let mut count = 0;
+        for v in values {
+            if !v.is_empty() {
+                reg.register(v.as_bytes());
+                count += 1;
+            }
+        }
+        Ok(Value::Obj(vec![("masked".to_string(), Value::Num(count as f64))]))
     }
 
     pub fn resize(&self, job_id: &str, cols: u16, rows: u16) -> Result<Value, String> {

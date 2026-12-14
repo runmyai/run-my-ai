@@ -485,6 +485,7 @@ pub enum Request {
         box_spec: Option<BoxSpec>,
     },
     Write { job_id: String, data_b64: String, secret: bool },
+    RegisterMasks { job_id: String, values: Vec<String> },
     Resize { job_id: String, cols: u16, rows: u16 },
     Snapshot { job_id: String, max_bytes: u64, from_offset: Option<u64> },
     List,
@@ -557,11 +558,24 @@ pub fn parse_request(value: &Value) -> Result<ParsedRequest, String> {
         "write" => Request::Write {
             job_id: req_str(value, "jobId")?.to_string(),
             data_b64: req_str(value, "dataB64")?.to_string(),
-            // `secret: true` marks a password fill: the value is masked in
-            // output and never logged (masking itself lands with the
-            // service-proxy task; the flag is parsed and carried now).
+            // `secret: true` marks a password fill: the helper registers the
+            // value for masking before writing it to the PTY (design §7).
             secret: value.get("secret").and_then(Value::as_bool).unwrap_or(false),
         },
+        "register_masks" => {
+            let mut values = Vec::new();
+            if let Some(items) = value.get("values").and_then(Value::as_seq) {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        values.push(text.to_string());
+                    }
+                }
+            }
+            Request::RegisterMasks {
+                job_id: req_str(value, "jobId")?.to_string(),
+                values,
+            }
+        }
         "permission_reply" => Request::PermissionReply {
             permission_id: req_str(value, "permissionId")?.to_string(),
             decision: Decision::from_wire(value.get("decision").and_then(Value::as_str).unwrap_or("deny")),
