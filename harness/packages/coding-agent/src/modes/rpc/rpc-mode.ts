@@ -1068,6 +1068,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (command.thinking !== undefined && typeof command.thinking.enabled !== "boolean") {
 					return error(id, "set_engine", "set_engine thinking.enabled must be a boolean");
 				}
+				if (
+					command.maxOutputTokens !== undefined &&
+					!(
+						typeof command.maxOutputTokens === "number" &&
+						Number.isFinite(command.maxOutputTokens) &&
+						command.maxOutputTokens > 0
+					)
+				) {
+					return error(id, "set_engine", "set_engine maxOutputTokens must be a positive number");
+				}
 				setTokenWingEngine(session.sessionId, {
 					baseUrl: baseUrl.replace(/\/+$/, ""),
 					conversationId,
@@ -1079,6 +1089,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 								},
 							}
 						: {}),
+					...(command.maxOutputTokens !== undefined ? { maxOutputTokens: command.maxOutputTokens } : {}),
 				});
 				await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 				const models = session.modelRuntime

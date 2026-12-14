@@ -38,6 +38,7 @@ function toTokenWingModel(
 	settings: TokenWingEngineSettings,
 ): Model<"openai-completions"> {
 	const id = entry.id ?? "model";
+	const contextWindow = entry.max_model_len ?? entry.context_length ?? 32768;
 	return {
 		id,
 		name: entry.name ?? id,
@@ -47,8 +48,11 @@ function toTokenWingModel(
 		reasoning: true,
 		input: entry.capabilities?.includes("vision") ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: entry.max_model_len ?? entry.context_length ?? 32768,
-		maxTokens: 8192,
+		contextWindow,
+		// No fixed reply cap: the most this model can ever emit is its context
+		// window. The wire cap is governed by set_engine's maxOutputTokens
+		// (see createEngineFetch), not by this field.
+		maxTokens: contextWindow,
 	};
 }
 
@@ -106,6 +110,17 @@ function createEngineFetch(
 				const json = JSON.parse(body) as Record<string, unknown>;
 				json.timings_per_token = true;
 				json.return_progress = true;
+				// Reply-length cap: only the app's explicit maxOutputTokens is
+				// sent. Pi's completions layer fills max_completion_tokens from
+				// the model's maxTokens (openai-completions buildBaseOptions);
+				// without an app cap the engine decides, so strip both fields.
+				if (settings.maxOutputTokens === undefined) {
+					delete json.max_completion_tokens;
+					delete json.max_tokens;
+				} else {
+					json.max_completion_tokens = settings.maxOutputTokens;
+					delete json.max_tokens;
+				}
 				const kwargs = tokenWingChatTemplateKwargs(settings);
 				if (kwargs) json.chat_template_kwargs = kwargs;
 				if (sideRequest) json.cache_disk_save = false;
@@ -241,6 +256,9 @@ export function createTokenWingProvider(): Provider {
 			signal?.addEventListener("abort", onAbort, { once: true });
 			const requestOptions = {
 				...options,
+				// The app's cap (if any) replaces whatever the caller carried;
+				// createEngineFetch enforces it exactly on the wire.
+				maxTokens: settings.maxOutputTokens,
 				fetch: engineFetch,
 				headers: { ...options?.headers, "X-Conversation-Id": settings.conversationId },
 			};

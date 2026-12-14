@@ -80,6 +80,8 @@ export type RpcCommand =
 			baseUrl: string;
 			conversationId: string;
 			thinking?: { enabled: boolean; effort?: string };
+			/** Reply-length cap in tokens; absent means no cap is sent to the engine. */
+			maxOutputTokens?: number;
 	  };
 
 // ============================================================================

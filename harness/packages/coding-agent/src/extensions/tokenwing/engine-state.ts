@@ -15,6 +15,8 @@ export interface TokenWingEngineSettings {
 	baseUrl: string;
 	conversationId: string;
 	thinking?: TokenWingThinking;
+	/** Reply-length cap in tokens, only when the app set one; absent means the engine decides (no cap sent). */
+	maxOutputTokens?: number;
 }
 
 export type TokenWingEngineEvent =

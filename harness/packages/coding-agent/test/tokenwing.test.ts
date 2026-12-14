@@ -95,7 +95,36 @@ function sseBody(): string {
 	);
 }
 
-function makeFakeEngine(captured: CapturedRequest[]) {
+function longSseBody(text: string): string {
+	const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+	let body = chunk({
+		id: "chatcmpl-long",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: "flint-40b",
+		choices: [{ index: 0, delta: { role: "assistant" } }],
+	});
+	for (let i = 0; i < text.length; i += 2000) {
+		body += chunk({
+			id: "chatcmpl-long",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: { content: text.slice(i, i + 2000) } }],
+		});
+	}
+	body += chunk({
+		id: "chatcmpl-long",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: "flint-40b",
+		choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		usage: { prompt_tokens: 10, completion_tokens: 9000, total_tokens: 9010 },
+	});
+	return body + "data: [DONE]\n\n";
+}
+
+function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody()) {
 	return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		const method = (init?.method ?? "GET").toUpperCase();
@@ -141,7 +170,7 @@ function makeFakeEngine(captured: CapturedRequest[]) {
 		if (method === "DELETE") {
 			return new Response(null, { status: 200 });
 		}
-		return new Response(sseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		return new Response(replyBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 	};
 }
 
@@ -227,6 +256,48 @@ describe("tokenwing engine provider", () => {
 		await runtime.streamSimple(flint, context, { sessionId: "sess-1" }).result();
 		const flintPost = captured.find((r) => r.method === "POST")!;
 		expect(flintPost.body?.chat_template_kwargs).toBeUndefined();
+	});
+
+	it("sends no reply-length cap by default and exactly maxOutputTokens when set_engine gave one", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		// The model itself no longer carries Pi's old fixed 8192 ceiling.
+		expect(model.maxTokens).toBe(model.contextWindow);
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		let post = captured.find((r) => r.method === "POST")!;
+		expect(post.body).not.toHaveProperty("max_completion_tokens");
+		expect(post.body).not.toHaveProperty("max_tokens");
+
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			maxOutputTokens: 1234,
+		});
+		captured.length = 0;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		post = captured.find((r) => r.method === "POST")!;
+		expect(post.body?.max_completion_tokens).toBe(1234);
+		expect(post.body).not.toHaveProperty("max_tokens");
+	});
+
+	it("streams a reply longer than the old 8192 cap without stopping early", async () => {
+		const longText = "abcd ".repeat(9000); // ~45k chars, well over 8192 tokens
+		globalThis.fetch = makeFakeEngine(captured, longSseBody(longText)) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const result = await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		expect(result.stopReason).toBe("stop");
+		const text = result.content
+			.filter((c): c is Extract<typeof c, { type: "text" }> => c.type === "text")
+			.map((c) => c.text)
+			.join("");
+		expect(text).toBe(longText);
+		const post = captured.find((r) => r.method === "POST")!;
+		expect(post.body).not.toHaveProperty("max_completion_tokens");
 	});
 
 	it("emits progress and final timings engine events", async () => {
@@ -384,6 +455,7 @@ describe("tokenwing engine provider", () => {
 					baseUrl: "http://engine.test",
 					conversationId: "rpc-chat",
 					thinking: { enabled: true, effort: "low" },
+					maxOutputTokens: 4096,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -394,6 +466,28 @@ describe("tokenwing engine provider", () => {
 			});
 			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat");
 			expect(getTokenWingEngine(session.sessionId)?.thinking).toEqual({ enabled: true, effort: "low" });
+			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
+			// A non-positive cap is refused and the previous settings stay.
+			const before = rpcIo.outputLines.length;
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-bad",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat",
+					maxOutputTokens: -5,
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines
+					.slice(before)
+					.flatMap((l) => l.split("\n"))
+					.filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-bad");
+				expect(response?.success).toBe(false);
+				expect(response?.error).toContain("maxOutputTokens");
+			});
+			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
 		} finally {
 			session.dispose();
 			rmSync(tempDir, { recursive: true, force: true });

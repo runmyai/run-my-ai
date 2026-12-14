@@ -260,6 +260,7 @@ export class RpcClient {
 		baseUrl: string;
 		conversationId: string;
 		thinking?: { enabled: boolean; effort?: string };
+		maxOutputTokens?: number;
 	}): Promise<{ conversationId: string; models: string[] }> {
 		const response = await this.send({ type: "set_engine", ...settings });
 		return this.getData(response);
