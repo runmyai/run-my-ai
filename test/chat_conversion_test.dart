@@ -1,0 +1,268 @@
+// Converting old-format chats (lib/data/chat_conversion.dart): every old chat becomes one chat.jsonl in its new
+// folder, read back through the Dart reader (lib/data/chat_file.dart) and compared field by field before the old
+// file goes. A chat that cannot be converted stays exactly as it was and is reported.
+// Run: flutter test test/chat_conversion_test.dart
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/data/chat_conversion.dart';
+import 'package:runmyai/data/chat_file.dart';
+import 'package:runmyai/data/models.dart';
+
+/// Copies the hand-made old chats (test/fixtures/old_chats/) into a fresh chats folder and returns it.
+Directory _chatsCopy() {
+  final dir = Directory.systemTemp.createTempSync('runmyai-convert-');
+  addTearDown(() => dir.deleteSync(recursive: true));
+  final from = Directory('test/fixtures/old_chats');
+  for (final entity in from.listSync(recursive: true)) {
+    if (entity is File) {
+      final to = File('${dir.path}${entity.path.substring(from.path.length)}');
+      to.parent.createSync(recursive: true);
+      entity.copySync(to.path);
+    }
+  }
+  return dir;
+}
+
+ChatFile _converted(Directory chats, String folder, String id) =>
+    ChatFile.parse(
+      File('${chats.path}/$folder/$id/chat.jsonl').readAsStringSync(),
+    );
+
+void main() {
+  group('converting old chats', () {
+    test('a branched chat converts whole: edits, shown choices, convs, bookmark, stats, stopped', () {
+      final chats = _chatsCopy();
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+      expect(
+        report.convertedIds,
+        containsAll(<String>['1001', '1002', '1003', '1004', '2001']),
+      );
+
+      final chat = _converted(chats, 'Chat', '1001');
+      expect(chat.pcId, 'pc-test');
+      expect(chat.formatVersion, 1);
+      expect(chat.info.title, 'Branched chat');
+      expect(chat.info.kind, ChatKind.chat);
+      expect(
+        chat.info.createdAt.millisecondsSinceEpoch,
+        DateTime.utc(2026, 1, 1, 10).millisecondsSinceEpoch,
+      );
+      expect(
+        chat.info.updatedAt.millisecondsSinceEpoch,
+        DateTime.utc(2026, 1, 3, 10).millisecondsSinceEpoch,
+        reason: 'the old updated time is preserved',
+      );
+      expect(chat.messages.map((m) => m.text), [
+        'question one',
+        'answer one',
+        'question two',
+        'answer two, cut off',
+        'question two, edited',
+        'answer to the edit',
+        'answer two, again',
+      ]);
+      expect(chat.messages.map((m) => m.conv), [
+        null,
+        null,
+        null,
+        null,
+        '1001-b1',
+        '1001-b1',
+        '1001-b2',
+      ]);
+      expect(chat.messages.map((m) => m.bookmark), [
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+      ]);
+      expect(chat.messages[1].thinking, 'thinking one');
+      expect(chat.messages[1].thinkingMillis, 1200);
+      expect(chat.messages[1].stats?.wordsPerSecond, 9.5);
+      expect(chat.messages[3].stopped, isTrue);
+      expect(chat.messages[3].stats?.replyTokens, 3);
+      expect(chat.messages[5].thinkingMillis, 300);
+      expect(
+        chat.messages[5].stats,
+        isNull,
+        reason: 'thinking time alone is not a stats entry',
+      );
+      expect(chat.messages[6].stats?.modelName, 'Model X');
+      // The shown choices (original question two, its first reply) are the path the reader computes.
+      expect(chat.path.messages.map((m) => m.node), [0, 1, 2, 3]);
+      expect(chat.path.nextNode, 7);
+
+      // The old file is gone, the new folder holds the chat and its (empty) files folder.
+      expect(File('${chats.path}/Chat/Branched.json').existsSync(), isFalse);
+      expect(File('${chats.path}/Chat/1001/chat.jsonl').existsSync(), isTrue);
+      expect(Directory('${chats.path}/Chat/1001/files').existsSync(), isTrue);
+      final header = (jsonDecode(
+        File('${chats.path}/Chat/1001/chat.jsonl')
+            .readAsStringSync()
+            .split('\n')
+            .first,
+      ) as Map);
+      expect(header['cwd'], '${chats.path}/Chat/1001/files');
+    });
+
+    test('images inline their bytes; a text attachment stays text; the folder of stored images goes', () {
+      final chats = _chatsCopy();
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+
+      final chat = _converted(chats, 'Chat', '1002');
+      final sent = chat.messages[0];
+      expect(sent.text, 'look at these');
+      expect(sent.attachments.map((a) => a.name), ['photo.png', 'notes.txt']);
+      final photo = sent.attachments[0];
+      expect(photo.imageParts.single.data, utf8.encode('png-bytes'));
+      expect(photo.imageParts.single.detail, 'high');
+      expect(photo.imageParts.single.maxTokens, 1024);
+      expect(photo.imageParts.single.storagePath, '1002/photo_0.png');
+      expect(sent.attachments[1].extractedText, 'hello file');
+      expect(File('${chats.path}/Chat/With Images.json').existsSync(), isFalse);
+      expect(
+        Directory('${chats.path}/attachments/1002').existsSync(),
+        isFalse,
+        reason: 'the bytes live in the chat file now',
+      );
+    });
+
+    test('a PDF sent as page images and one sent as text both survive', () {
+      final chats = _chatsCopy();
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+
+      final chat = _converted(chats, 'Chat', '1003');
+      final sent = chat.messages[0];
+      expect(sent.text, 'read this');
+      final pages = sent.attachments[0];
+      expect(pages.pdfAsImages, isTrue);
+      expect(
+        [for (final p in pages.imageParts) utf8.decode(p.data!)],
+        ['page0', 'page1x'],
+      );
+      expect(sent.attachments[1].extractedText, 'pdf text');
+      expect(Directory('${chats.path}/attachments/1003').existsSync(), isFalse);
+    });
+
+    test('a Code chat lands in Projects/Default with the shared files folder and its snapshot whole', () {
+      final chats = _chatsCopy();
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+
+      final chat = _converted(chats, 'Projects/Default', '2001');
+      expect(chat.info.kind, ChatKind.code);
+      expect(chat.pin, 7);
+      expect(chat.info.sort, 2.5);
+      expect(chat.info.modelId, 'model-y');
+      expect(chat.info.contextLength, 64000);
+      expect(
+        chat.info.archivedAt?.millisecondsSinceEpoch,
+        DateTime.utc(2026, 1, 2, 15).millisecondsSinceEpoch,
+      );
+      expect(chat.path.messages.map((m) => m.text), ['fix it', 'fixed']);
+      expect(
+        Directory('${chats.path}/Projects/Default/files').existsSync(),
+        isTrue,
+      );
+      expect(File('${chats.path}/Code/Code Chat.json').existsSync(), isFalse);
+      final header = (jsonDecode(
+        File('${chats.path}/Projects/Default/2001/chat.jsonl')
+            .readAsStringSync()
+            .split('\n')
+            .first,
+      ) as Map);
+      expect(header['cwd'], '${chats.path}/Projects/Default/files');
+    });
+
+    test('updated is the old updated time, unless the synthesized message times pass it', () {
+      final chats = _chatsCopy();
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+      // Fast.json was last updated 1 s after it was made, with three messages: the synthesized times
+      // (created + node seconds) pass the old updated time, and the derived updated is theirs.
+      final chat = _converted(chats, 'Chat', '1004');
+      expect(
+        chat.info.updatedAt.millisecondsSinceEpoch,
+        DateTime.utc(2026, 1, 1, 13, 0, 2).millisecondsSinceEpoch,
+      );
+      expect(chat.path.messages.map((m) => m.text), ['one', 'two', 'three']);
+    });
+
+    test(
+      'a chat that cannot be converted is left exactly as it was and reported',
+      () {
+        final chats = _chatsCopy();
+        // A newer-format file, and a chat whose stored image is gone.
+        File('${chats.path}/Chat/Broken.json').writeAsStringSync(
+          '{"format": 2, "id": "3001", "title": "Broken", "kind": "chat",'
+          ' "created": "2026-01-01T10:00:00.000Z", "updated": "2026-01-01T10:00:00.000Z", "messages": []}',
+        );
+        File('${chats.path}/Chat/Missing Image.json').writeAsStringSync(
+          jsonEncode({
+            'format': 1,
+            'id': '3002',
+            'title': 'Missing image',
+            'kind': 'chat',
+            'created': '2026-01-01T10:00:00.000Z',
+            'updated': '2026-01-01T10:00:00.000Z',
+            'messages': [
+              {
+                'node': 0,
+                'role': 'user',
+                'text': 'see',
+                'attachments': [
+                  {
+                    'id': 'a',
+                    'name': 'gone.png',
+                    'kind': 'image',
+                    'mimeType': 'image/png',
+                    'sizeBytes': 3,
+                    'imageParts': [
+                      {
+                        'mimeType': 'image/png',
+                        'width': 1,
+                        'height': 1,
+                        'estimatedTokens': 1,
+                        'storagePath': '3002/gone.png',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+
+        final report = convertOldChats(chats, pcId: 'pc-test');
+        expect(
+          report.convertedIds,
+          containsAll(<String>['1001', '1002', '1003', '1004', '2001']),
+        );
+        expect(
+          report.failures.map((f) => f.path),
+          containsAll([
+            '${chats.path}/Chat/Broken.json',
+            '${chats.path}/Chat/Missing Image.json',
+          ]),
+        );
+        expect(report.failures.every((f) => f.reason.isNotEmpty), isTrue);
+        // Left as they were: old files there, no new folders.
+        expect(File('${chats.path}/Chat/Broken.json').existsSync(), isTrue);
+        expect(
+          File('${chats.path}/Chat/Missing Image.json').existsSync(),
+          isTrue,
+        );
+        expect(Directory('${chats.path}/Chat/3001').existsSync(), isFalse);
+        expect(Directory('${chats.path}/Chat/3002').existsSync(), isFalse);
+      },
+    );
+  });
+}

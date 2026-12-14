@@ -1,0 +1,26 @@
+{
+ "format": 1,
+ "id": "2001",
+ "title": "Code chat",
+ "kind": "code",
+ "created": "2026-01-01T14:00:00.000Z",
+ "updated": "2026-01-02T14:00:00.000Z",
+ "archived": "2026-01-02T15:00:00.000Z",
+ "pin": 7,
+ "sort": 2.5,
+ "model": "model-y",
+ "context": 64000,
+ "messages": [
+  {
+   "node": 0,
+   "role": "user",
+   "text": "fix it"
+  },
+  {
+   "node": 1,
+   "parent": 0,
+   "role": "assistant",
+   "text": "fixed"
+  }
+ ]
+}
