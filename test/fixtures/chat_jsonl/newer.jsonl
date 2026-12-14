@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"chat-newer","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/chats/chat-newer/files"}
+{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","customType":"runmyai-header","data":{"formatVersion":2,"pcId":"pc-1"}}
+{"type":"message","id":"u1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z","message":{"role":"user","content":"from the future","timestamp":1767266402000}}

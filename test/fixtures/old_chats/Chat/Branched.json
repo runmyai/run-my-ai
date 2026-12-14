@@ -1,0 +1,72 @@
+{
+ "format": 1,
+ "id": "1001",
+ "title": "Branched chat",
+ "kind": "chat",
+ "created": "2026-01-01T10:00:00.000Z",
+ "updated": "2026-01-03T10:00:00.000Z",
+ "messages": [
+  {
+   "node": 0,
+   "role": "user",
+   "text": "question one"
+  },
+  {
+   "node": 1,
+   "parent": 0,
+   "shown": 2,
+   "role": "assistant",
+   "text": "answer one",
+   "thinking": "thinking one",
+   "thinkingMillis": 1200,
+   "stats": {
+    "wordsPerSecond": 9.5,
+    "replyTokens": 11
+   }
+  },
+  {
+   "node": 2,
+   "parent": 1,
+   "shown": 3,
+   "role": "user",
+   "text": "question two",
+   "bookmark": true
+  },
+  {
+   "node": 3,
+   "parent": 2,
+   "role": "assistant",
+   "text": "answer two, cut off",
+   "stopped": true,
+   "stats": {
+    "replyTokens": 3
+   }
+  },
+  {
+   "node": 4,
+   "parent": 1,
+   "role": "user",
+   "text": "question two, edited",
+   "conv": "1001-b1"
+  },
+  {
+   "node": 5,
+   "parent": 4,
+   "role": "assistant",
+   "text": "answer to the edit",
+   "thinkingMillis": 300,
+   "conv": "1001-b1"
+  },
+  {
+   "node": 6,
+   "parent": 2,
+   "role": "assistant",
+   "text": "answer two, again",
+   "conv": "1001-b2",
+   "stats": {
+    "wordsPerSecond": 20.0,
+    "modelName": "Model X"
+   }
+  }
+ ]
+}
