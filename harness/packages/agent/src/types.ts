@@ -324,6 +324,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	onSteeringTextCut?: (message: AssistantMessage) => void | Promise<void>;
 
 	/**
+	 * Called when a steering message's text is replaced by the steering note
+	 * (the persisted user entry keeps the note the model saw). Receives the
+	 * noted message about to be delivered and the user's own text, so the
+	 * session layer can record what was typed for the screen.
+	 */
+	onSteeringNote?: (info: { message: AgentMessage; userText: string }) => void | Promise<void>;
+
+	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages.

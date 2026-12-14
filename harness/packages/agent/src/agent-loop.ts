@@ -276,11 +276,13 @@ async function runLoop(
 					await emit({ type: "agent_end", messages: newMessages });
 					return;
 				}
+				const cutFirst = outcome.textCutSteering[0];
 				pendingMessages = withSteeringNote(
 					outcome.textCutSteering,
 					executedNotes,
 					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
 				);
+				await noteSteeringText(config, pendingMessages, cutFirst);
 				continue;
 			}
 
@@ -409,11 +411,13 @@ async function runLoop(
 			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
 			if (pendingMessages.length > 0 && sawSteeringThisTurn) {
+				const boundaryFirst = pendingMessages[0];
 				pendingMessages = withSteeringNote(
 					pendingMessages,
 					executedNotes,
 					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
 				);
+				await noteSteeringText(config, pendingMessages, boundaryFirst);
 			}
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
 				explicitContinuation = false;
@@ -601,6 +605,16 @@ function withSteeringNote(messages: AgentMessage[], done: string[], planned: str
 	});
 	const nextContent = replaced ? content : [{ type: "text" as const, text: note }, ...content];
 	return [{ ...first, content: nextContent }, ...rest];
+}
+
+/** Tells the session layer what the user typed for a note-carrying steering entry (registered message). */
+async function noteSteeringText(
+	config: AgentLoopConfig,
+	noted: AgentMessage[],
+	originalFirst: AgentMessage | undefined,
+): Promise<void> {
+	if (!config.onSteeringNote || !originalFirst || originalFirst.role !== "user" || noted.length === 0) return;
+	await config.onSteeringNote({ message: noted[0], userText: textOfMessage(originalFirst) });
 }
 
 function thinkingInsertText(steering: AgentMessage[]): string {
