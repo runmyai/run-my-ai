@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{b64_decode, b64_encode, serialize, ExitInfo, JobInfo, Value};
 use crate::spool::Spool;
@@ -24,6 +24,8 @@ pub struct JobShared {
     /// Last bytes of output (ring, newest at the end) for the detectors.
     pub tail: Mutex<Vec<u8>>,
     pub listening_ports: Mutex<Vec<u16>>,
+    /// Set when the reader thread reached EOF (all output spooled/sent).
+    pub reader_done: Mutex<bool>,
     /// Set when a detector has fired for the current quiet stretch.
     pub waiting_fired: Mutex<bool>,
     pub quiet_fired: Mutex<bool>,
@@ -47,6 +49,7 @@ impl JobShared {
             last_output_at: Mutex::new(Instant::now()),
             tail: Mutex::new(Vec::new()),
             listening_ports: Mutex::new(Vec::new()),
+            reader_done: Mutex::new(false),
             waiting_fired: Mutex::new(false),
             quiet_fired: Mutex::new(false),
             echo_on: Mutex::new(true),
@@ -524,6 +527,7 @@ impl Registry {
                             Err(_) => break,
                         }
                     }
+                    *job.shared.reader_done.lock().unwrap() = true;
                 })
                 .map_err(|e| format!("reader thread spawn failed: {e}"))?;
         }
@@ -602,6 +606,16 @@ impl Registry {
                     }
                     if let Some(s) = &info.signal {
                         fields.push(("signal".to_string(), Value::Str(s.clone())));
+                    }
+                    // The exit event must not overtake the final output
+                    // chunks: give the reader a bounded moment to drain
+                    // (descendants holding the PTY open past the bound
+                    // still get their exit reported).
+                    let drain_start = Instant::now();
+                    while !*job.shared.reader_done.lock().unwrap()
+                        && drain_start.elapsed() < Duration::from_millis(250)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     let _ = events.send(serialize(&Value::Obj(fields)));
                 })
