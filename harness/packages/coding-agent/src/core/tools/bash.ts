@@ -558,7 +558,11 @@ export function createShellToolDefinition(
 					const outcome = await registry.waitForJob(record.jobId, waitMs, { signal, onData: handleData });
 					if (outcome.status === "background") {
 						const snapshot = await finishOutput();
-						const { text, details } = formatOutput(snapshot, undefined, "Full output is kept with this chat (the newest 5 MB).");
+						const { text, details } = formatOutput(
+							snapshot,
+							undefined,
+							"Full output is kept with this chat (the newest 5 MB).",
+						);
 						const secs = Math.round(outcome.elapsedMs / 100) / 10;
 						const header =
 							outcome.reason === "aborted"
