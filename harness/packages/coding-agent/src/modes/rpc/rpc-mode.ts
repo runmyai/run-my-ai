@@ -108,7 +108,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	// --- Component transport for ui.custom/widgets/footers over RPC ---
 	// Components render to text lines (with ANSI colours); the client draws
-	// them and sends key presses back. Width is fixed; the client reflows.
+	// them and sends key presses back. Custom screens render at the app's
+	// width (sent with its responses; 100 is only the fallback before the
+	// first width arrives). Widgets/footers keep the fixed width for now.
 	const RPC_RENDER_WIDTH = 100;
 	const rpcKeybindings = KeybindingsManager.create();
 	const widgetComponents = new Map<string, Component>();
@@ -126,10 +128,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		return host.mainHidden ? undefined : host.main;
 	}
 
-	function renderRpcComponent(component: Component | undefined): string[] {
+	function renderRpcComponent(component: Component | undefined, width: number = RPC_RENDER_WIDTH): string[] {
 		if (!component) return [];
 		try {
-			return [...component.render(RPC_RENDER_WIDTH)];
+			return [...component.render(width)];
 		} catch {
 			return [];
 		}
@@ -485,6 +487,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				resolveDone?.(result);
 			};
 			openCustomScreens.set(id, () => done(undefined as never));
+			// The app's width for this screen in characters; fallback until sent.
+			let screenWidth = RPC_RENDER_WIDTH;
 			let queued = false;
 			const sendLines = () => {
 				if (closed) return;
@@ -492,7 +496,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					type: "extension_ui_request",
 					id,
 					method: "custom",
-					lines: renderRpcComponent(rpcTargetComponent(host)),
+					lines: renderRpcComponent(rpcTargetComponent(host), screenWidth),
 				} as RpcExtensionUIRequest);
 			};
 			const requestRender = () => {
@@ -542,6 +546,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						disposeRpcComponent(host.overlay);
 						disposeRpcComponent(component);
 						return undefined as never;
+					}
+					// App width (with a key, or resize-only): re-render at it below.
+					// Like a terminal resize, invalidate first: components may cache
+					// lines rendered at the old width.
+					if ("width" in response && response.width !== undefined) {
+						const width = Math.floor(response.width);
+						if (Number.isFinite(width) && width >= 1 && width <= 10000 && width !== screenWidth) {
+							screenWidth = width;
+							try {
+								rpcTargetComponent(host)?.invalidate?.();
+							} catch {
+								// A throwing invalidate must not kill the RPC loop.
+							}
+						}
 					}
 					const key = "key" in response ? response.key : undefined;
 					if (key) {

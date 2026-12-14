@@ -375,8 +375,11 @@ export interface RpcEngineTimingsEvent {
 export type RpcExtensionUIResponse =
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }
-	| { type: "extension_ui_response"; id: string; key: string }
-	| { type: "extension_ui_response"; id: string; cancelled: true };
+	| { type: "extension_ui_response"; id: string; key: string; width?: number }
+	| { type: "extension_ui_response"; id: string; cancelled: true }
+	// ui.custom resize: the app's current width in characters for this screen
+	// (no key). The screen re-renders at the new width and keeps waiting.
+	| { type: "extension_ui_response"; id: string; width: number };
 
 // ============================================================================
 // Helper type for extracting command types

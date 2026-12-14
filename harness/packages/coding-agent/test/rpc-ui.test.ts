@@ -159,6 +159,68 @@ describe("RPC extension UI transport", () => {
 		}
 	});
 
+	it("renders ui.custom at the app width and re-renders on resize", async () => {
+		const seen: { custom?: string } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("widthtest", {
+					handler: async (_args: string, ctx: any) => {
+						const result = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => {
+								// Cached like real components (e.g. the question example):
+								// a resize only shows when the transport invalidates.
+								let cached: string[] | undefined;
+								return {
+									render: (width: number) => {
+										if (!cached) cached = [`width-${width}`];
+										return cached;
+									},
+									invalidate: () => {
+										cached = undefined;
+									},
+									handleInput: (data: string) => {
+										if (data === "q") done("done");
+									},
+								};
+							},
+						);
+						seen.custom = result;
+					},
+				});
+			},
+		});
+		try {
+			const latestCustom = () =>
+				harness
+					.records()
+					.filter((r) => r.method === "custom")
+					.at(-1);
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/widthtest" }));
+			// Fallback width before the app sends any width.
+			await vi.waitFor(() => expect(latestCustom()?.lines).toContain("width-100"));
+			const id = latestCustom()!.id as string;
+			// The app passes its width with the screen...
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, width: 60 }));
+			await vi.waitFor(() => expect(latestCustom()?.lines).toContain("width-60"));
+			// ...and a new width on resize (no key).
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, width: 120 }));
+			await vi.waitFor(() => expect(latestCustom()?.lines).toContain("width-120"));
+			// An invalid width is ignored; the last good width renders again.
+			const before = harness.records().filter((r) => r.method === "custom").length;
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, width: 0 }));
+			await vi.waitFor(() => {
+				const customs = harness.records().filter((r) => r.method === "custom");
+				expect(customs.length).toBeGreaterThan(before);
+				expect(customs.at(-1)?.lines).toContain("width-120");
+			});
+			// Keys still work after resizes.
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, key: "q" }));
+			await vi.waitFor(() => expect(seen.custom).toBe("done"));
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("tells the app when a custom screen closes, however it ends", async () => {
 		const seen: { byKey?: string; byTimer?: string; byStop?: string } = {};
 		const harness = await startRpc({
