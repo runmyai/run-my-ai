@@ -271,10 +271,6 @@ fn fixture(h: &Helper) -> Fixture {
     }
 }
 
-fn sarr(items: &[&str]) -> Value {
-    Value::Arr(items.iter().map(|i| s(i)).collect())
-}
-
 fn box_obj(fx: &Fixture, deny: &[&str], preallowed: Vec<Value>) -> Value {
     obj(vec![
         ("version".into(), n(1)),
@@ -703,6 +699,213 @@ fn box_cp_tree_timing() {
     assert!(elapsed < Duration::from_secs(60), "cp tree took {elapsed:?}");
     let copied = std::fs::read_dir(fx.project.join("tree-copy")).map(|r| r.count()).unwrap_or(0);
     assert_eq!(copied, 30);
+}
+
+// ---- Box mutations + backup-before-write (H10 T2) ----
+
+fn manifest_lines(fx: &Fixture) -> Vec<Value> {
+    let path = fx.backups.join("manifest.jsonl");
+    let Ok(content) = std::fs::read_to_string(&path) else { return Vec::new() };
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| term_helper::protocol::parse(l).expect("manifest line is JSON"))
+        .collect()
+}
+
+#[test]
+fn box_rm_outside_denied_then_allowed_with_backup() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let victim = fx.outside.join("victim.txt");
+    std::fs::write(&victim, "ORIGINAL\n").unwrap();
+    let denied = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["rm".into(), victim.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(victim.exists(), "denied rm must keep the file; spool: {}", denied.spool);
+    assert_eq!(denied.permissions.len(), 1);
+    assert_eq!(denied.permissions[0].get("kind").and_then(Value::as_str), Some("write"));
+
+    let allowed = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["rm".into(), victim.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(!victim.exists(), "allowed rm must remove; spool: {}", allowed.spool);
+    let lines = manifest_lines(&fx);
+    let line = lines
+        .iter()
+        .find(|l| l.get("path").and_then(Value::as_str) == Some(victim.to_str().unwrap()))
+        .expect("manifest line for victim");
+    assert_eq!(line.get("existed").and_then(Value::as_bool), Some(true));
+    let backup_rel = line.get("backup").and_then(Value::as_str).expect("backup path recorded");
+    let backup_bytes = std::fs::read(fx.backups.join(backup_rel)).expect("backup copy exists");
+    assert_eq!(backup_bytes, b"ORIGINAL\n");
+}
+
+#[test]
+fn box_rename_over_outside_backs_up_destination() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let src = fx.project.join("new.txt");
+    let dst = fx.outside.join("dst.txt");
+    std::fs::write(&src, "NEW\n").unwrap();
+    std::fs::write(&dst, "OLD\n").unwrap();
+    let cmd = format!("mv {} {}", src.display(), dst.display());
+    let denied = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["sh".into(), "-c".into(), cmd.clone()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert_eq!(std::fs::read_to_string(&dst).unwrap(), "OLD\n", "spool: {}", denied.spool);
+    assert!(src.exists());
+
+    let allowed = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["sh".into(), "-c".into(), cmd],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(std::fs::read_to_string(&dst).unwrap(), "NEW\n", "spool: {}", allowed.spool);
+    assert!(!src.exists());
+    let lines = manifest_lines(&fx);
+    let line = lines
+        .iter()
+        .find(|l| l.get("path").and_then(Value::as_str) == Some(dst.to_str().unwrap()))
+        .expect("manifest line for destination");
+    let backup_rel = line.get("backup").and_then(Value::as_str).expect("destination backed up");
+    assert_eq!(std::fs::read(fx.backups.join(backup_rel)).unwrap(), b"OLD\n");
+}
+
+#[test]
+fn box_mkdir_and_chmod_outside_with_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let dir = fx.outside.join("newdir");
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["mkdir".into(), dir.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(dir.is_dir(), "spool: {}", run.spool);
+
+    let f = fx.outside.join("mode.txt");
+    std::fs::write(&f, "M\n").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let run2 = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["chmod".into(), "600".into(), f.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(run2.spool.contains("chmod"), false, "spool: {}", run2.spool);
+    let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "spool: {}", run2.spool);
+    let lines = manifest_lines(&fx);
+    assert!(lines.iter().any(|l| l.get("path").and_then(Value::as_str) == Some(f.to_str().unwrap())));
+}
+
+#[test]
+fn box_truncate_backup_and_big_file_skipped() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let small = fx.outside.join("small.txt");
+    std::fs::write(&small, "keep-me\n").unwrap();
+    let trunc = fx.project.join("trunc.py");
+    std::fs::write(
+        &trunc,
+        format!("import os\nos.truncate({:?}, 0)\n", small.to_str().unwrap()),
+    )
+    .unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), trunc.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(std::fs::read(&small).unwrap(), b"", "spool: {}", run.spool);
+    let lines = manifest_lines(&fx);
+    let line = lines
+        .iter()
+        .find(|l| l.get("path").and_then(Value::as_str) == Some(small.to_str().unwrap()))
+        .expect("manifest line for truncated file");
+    let rel = line.get("backup").and_then(Value::as_str).expect("backup recorded");
+    assert_eq!(std::fs::read(fx.backups.join(rel)).unwrap(), b"keep-me\n");
+
+    // Over the 2 MB backup limit: operation proceeds, manifest records the skip.
+    let big = fx.outside.join("big.bin");
+    std::fs::write(&big, vec![b'x'; 3_000_000]).unwrap();
+    let trunc2 = fx.project.join("trunc2.py");
+    std::fs::write(
+        &trunc2,
+        format!("import os\nos.truncate({:?}, 4)\n", big.to_str().unwrap()),
+    )
+    .unwrap();
+    let run2 = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["python3".into(), trunc2.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(std::fs::metadata(&big).unwrap().len(), 4, "spool: {}", run2.spool);
+    let lines = manifest_lines(&fx);
+    let line = lines
+        .iter()
+        .find(|l| l.get("path").and_then(Value::as_str) == Some(big.to_str().unwrap()))
+        .expect("manifest line for big file");
+    assert_eq!(line.get("backup").and_then(Value::as_str), None);
+    assert_eq!(line.get("skipped").and_then(Value::as_str), Some("too-large"));
+}
+
+#[test]
+fn box_project_rm_needs_no_card_and_no_backup() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let f = fx.project.join("gone.txt");
+    std::fs::write(&f, "x\n").unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["rm".into(), f.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(!f.exists(), "spool: {}", run.spool);
+    assert!(run.permissions.is_empty(), "project rm must not ask: {:?}", run.permissions);
+    assert!(manifest_lines(&fx).is_empty(), "project writes are not backed up here");
 }
 
 #[test]

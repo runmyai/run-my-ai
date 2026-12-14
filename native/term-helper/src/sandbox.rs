@@ -699,6 +699,7 @@ enum Action {
     Error(i32),
     AddFd(i32, bool),
     SetFd(i32, i32),
+    Done(i32),
 }
 
 pub struct Supervisor {
@@ -978,8 +979,83 @@ impl Supervisor {
         notif_valid(self.listener, id)
     }
 
-    fn backup_before_modify(&self, _path: &Path) {
-        // Filled in by the mutations task (backup-before-write, design §8).
+    /// Copies [path] (once per job, before its first modifying access) into
+    /// the chat's backup store and appends a manifest line (design §8).
+    /// Project and tmp writes are not backed up here (project undo is
+    /// H14's Git snapshots; tmp is scratch). Files over 2 MB are recorded
+    /// as skipped, never copied.
+    fn backup_before_modify(&self, path: &Path) {
+        let Some(dir) = &self.spec.backup_dir else { return };
+        if self.spec.is_project(path) {
+            return;
+        }
+        if let Some(tmp) = &self.spec.tmp_dir {
+            if path.starts_with(tmp) {
+                return;
+            }
+        }
+        {
+            let mut seen = self.state.backed_up.lock().unwrap();
+            if !seen.insert(path.to_path_buf()) {
+                return;
+            }
+        }
+        let seq = self.state.backup_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut fields: Vec<(String, Value)> = vec![
+            ("path".to_string(), Value::Str(path.to_string_lossy().into_owned())),
+            ("jobId".to_string(), Value::Str(self.job_id.clone())),
+            ("at".to_string(), Value::Num(now_ms as f64)),
+            ("seq".to_string(), Value::Num(seq as f64)),
+        ];
+        match std::fs::metadata(path) {
+            Err(_) => {
+                fields.push(("existed".to_string(), Value::Bool(false)));
+                fields.push(("backup".to_string(), Value::Null));
+                fields.push(("sizeBytes".to_string(), Value::Num(0.0)));
+            }
+            Ok(md) => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = md.permissions().mode() & 0o7777;
+                fields.push(("existed".to_string(), Value::Bool(true)));
+                fields.push(("mode".to_string(), Value::Num(mode as f64)));
+                fields.push(("sizeBytes".to_string(), Value::Num(md.len() as f64)));
+                if !md.is_file() {
+                    fields.push(("backup".to_string(), Value::Null));
+                } else if md.len() > 2_000_000 {
+                    fields.push(("backup".to_string(), Value::Null));
+                    fields.push(("skipped".to_string(), Value::Str("too-large".to_string())));
+                } else {
+                    let base = path
+                        .file_name()
+                        .map(|n| {
+                            n.to_string_lossy()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                                .collect::<String>()
+                        })
+                        .unwrap_or_else(|| "file".to_string());
+                    let dest = dir.join(&self.job_id).join(format!("{seq}-{base}"));
+                    match std::fs::create_dir_all(dest.parent().unwrap()).and_then(|_| std::fs::copy(path, &dest)) {
+                        Ok(_) => {
+                            let rel = dest.strip_prefix(dir).unwrap_or(&dest).to_string_lossy().into_owned();
+                            fields.push(("backup".to_string(), Value::Str(rel)));
+                        }
+                        Err(_) => {
+                            fields.push(("backup".to_string(), Value::Null));
+                            fields.push(("skipped".to_string(), Value::Str("copy-failed".to_string())));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("manifest.jsonl")) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}", serialize(&Value::Obj(fields)));
+        }
     }
 
     fn sup_open(&self, resolved: &Path, flags: i32, mode: u32) -> Action {
@@ -1098,35 +1174,213 @@ impl Supervisor {
     }
 
     fn judge_mutation(&self, req: &libc::seccomp_notif) -> Action {
-        // Filled in by the mutations task: free places continue, everything
-        // else is supervisor-performed after classification + backup.
-        // Until then outside mutations are refused and recorded.
         let pid = req.pid;
         let args = req.data.args;
-        let nr = req.data.nr;
-        let (dirfd, path_ptr) = match nr {
-            x if x as i64 == libc::SYS_unlinkat || x as i64 == libc::SYS_renameat || x as i64 == libc::SYS_renameat2 || x as i64 == libc::SYS_mkdirat
-                || x as i64 == libc::SYS_fchmodat || x as i64 == libc::SYS_fchownat || x as i64 == libc::SYS_mknodat || x as i64 == libc::SYS_utimensat => {
-                (args[0] as i32, args[1])
-            }
-            x if x as i64 == libc::SYS_linkat => (args[2] as i32, args[3]),
-            x if x as i64 == libc::SYS_symlinkat => (args[1] as i32, args[2]),
-            _ => (AT_FDCWD, args[0]),
+        let nr = req.data.nr as i64;
+        // Resolve the path argument(s) this syscall touches, in order.
+        let spec: Vec<(i32, u64)> = if nr == libc::SYS_unlink || nr == libc::SYS_rmdir || nr == libc::SYS_chmod || nr == libc::SYS_chown || nr == libc::SYS_lchown || nr == libc::SYS_truncate {
+            vec![(AT_FDCWD, args[0])]
+        } else if nr == libc::SYS_unlinkat || nr == libc::SYS_mkdirat || nr == libc::SYS_fchmodat || nr == libc::SYS_fchownat || nr == libc::SYS_utimensat || nr == libc::SYS_mknodat {
+            vec![(args[0] as i32, args[1])]
+        } else if nr == libc::SYS_mkdir || nr == libc::SYS_mknod {
+            vec![(AT_FDCWD, args[0])]
+        } else if nr == libc::SYS_rename || nr == libc::SYS_link {
+            vec![(AT_FDCWD, args[0]), (AT_FDCWD, args[1])]
+        } else if nr == libc::SYS_renameat || nr == libc::SYS_renameat2 || nr == libc::SYS_linkat {
+            vec![(args[0] as i32, args[1]), (args[2] as i32, args[3])]
+        } else if nr == libc::SYS_symlink {
+            vec![(AT_FDCWD, args[1])]
+        } else if nr == libc::SYS_symlinkat {
+            vec![(args[1] as i32, args[2])]
+        } else {
+            vec![(AT_FDCWD, args[0])]
         };
-        let Some(path_str) = read_cstring(pid, path_ptr) else {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for (dirfd, ptr) in &spec {
+            let Some(path_str) = read_cstring(pid, *ptr) else {
+                return Action::Error(libc::EACCES);
+            };
+            let resolved = resolve_path(pid, *dirfd, &path_str);
+            paths.push(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+        if paths.iter().any(|p| self.spec.is_denied(p, p)) {
+            let denied = paths.iter().find(|p| self.spec.is_denied(p, p)).unwrap();
+            self.state.record_denied("private", &denied.to_string_lossy());
             return Action::Error(libc::EACCES);
-        };
-        let resolved = resolve_path(pid, dirfd, &path_str);
-        let check = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        }
+        let victims = self.mutation_victims(nr, &paths);
         if self.spec.profile == Profile::Full {
+            for v in &victims {
+                self.backup_before_modify(v);
+            }
             return Action::Continue;
         }
-        if self.spec.free_write(&check) {
+        if paths.iter().all(|p| self.spec.free_write(p)) {
             return Action::Continue;
         }
-        let place = check.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
-        self.state.record_denied("write", &place.to_string_lossy());
-        Action::Error(libc::EACCES)
+        let sensitive = paths.iter().find(|p| self.spec.is_sensitive(p));
+        let (kind, place): (&str, PathBuf) = if let Some(s) = sensitive {
+            ("private", s.clone())
+        } else {
+            let first_outside = paths.iter().find(|p| !self.spec.free_write(p)).unwrap();
+            (
+                "write",
+                first_outside.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| PathBuf::from("/")),
+            )
+        };
+        let check_ref: &Path = sensitive.unwrap_or_else(|| paths.iter().find(|p| !self.spec.free_write(p)).unwrap());
+        let perform = |sup: &Supervisor| -> Action {
+            for v in &victims {
+                sup.backup_before_modify(v);
+            }
+            Action::Done(sup.perform_mutation(nr, &args, pid, &paths))
+        };
+        if self.granted(kind, &place, check_ref) {
+            return perform(self);
+        }
+        let first_path = check_ref.to_string_lossy().into_owned();
+        let decision = self.ask(req.id, kind, &place.to_string_lossy(), Some(&first_path), None, pid);
+        if !decision.allows() {
+            self.state.record_denied(kind, &place.to_string_lossy());
+            return Action::Error(libc::EACCES);
+        }
+        perform(self)
+    }
+
+    /// Paths whose current contents a mutation would destroy (backed up
+    /// before the supervisor performs it, or before a CONTINUE in Full).
+    fn mutation_victims(&self, nr: i64, paths: &[PathBuf]) -> Vec<PathBuf> {
+        if nr == libc::SYS_unlink || nr == libc::SYS_unlinkat || nr == libc::SYS_rmdir || nr == libc::SYS_truncate
+            || nr == libc::SYS_chmod || nr == libc::SYS_fchmodat || nr == libc::SYS_chown || nr == libc::SYS_lchown
+            || nr == libc::SYS_fchownat
+        {
+            return vec![paths[0].clone()];
+        }
+        if nr == libc::SYS_rename || nr == libc::SYS_renameat || nr == libc::SYS_renameat2 {
+            return vec![paths[1].clone()];
+        }
+        Vec::new()
+    }
+
+    /// Performs an outside mutation in the supervisor (the child is frozen
+    /// in the syscall; there is no fd to hand in for these). Returns 0 or
+    /// the errno to answer with.
+    fn perform_mutation(&self, nr: i64, args: &[u64; 6], pid: u32, paths: &[PathBuf]) -> i32 {
+        let cstr = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap_or_default();
+        let errno = |r: i32| -> i32 {
+            if r == 0 {
+                0
+            } else {
+                io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES)
+            }
+        };
+        unsafe {
+            if nr == libc::SYS_unlink || nr == libc::SYS_unlinkat {
+                let removedir = nr == libc::SYS_unlinkat && (args[2] as i32) & 0x200 != 0;
+                let c = cstr(&paths[0]);
+                return errno(if removedir { libc::rmdir(c.as_ptr()) } else { libc::unlink(c.as_ptr()) });
+            }
+            if nr == libc::SYS_rmdir {
+                let c = cstr(&paths[0]);
+                return errno(libc::rmdir(c.as_ptr()));
+            }
+            if nr == libc::SYS_rename || nr == libc::SYS_renameat {
+                let (o, n) = (cstr(&paths[0]), cstr(&paths[1]));
+                return errno(libc::rename(o.as_ptr(), n.as_ptr()));
+            }
+            if nr == libc::SYS_renameat2 {
+                let (o, n) = (cstr(&paths[0]), cstr(&paths[1]));
+                let r = libc::syscall(
+                    libc::SYS_renameat2 as libc::c_long,
+                    AT_FDCWD as libc::c_long,
+                    o.as_ptr(),
+                    AT_FDCWD as libc::c_long,
+                    n.as_ptr(),
+                    args[4] as libc::c_long,
+                );
+                return errno(r as i32);
+            }
+            if nr == libc::SYS_mkdir {
+                let c = cstr(&paths[0]);
+                return errno(libc::mkdir(c.as_ptr(), args[1] as u32));
+            }
+            if nr == libc::SYS_mkdirat {
+                let c = cstr(&paths[0]);
+                return errno(libc::mkdir(c.as_ptr(), args[2] as u32));
+            }
+            if nr == libc::SYS_chmod {
+                let c = cstr(&paths[0]);
+                return errno(libc::chmod(c.as_ptr(), args[1] as u32));
+            }
+            if nr == libc::SYS_fchmodat {
+                let c = cstr(&paths[0]);
+                return errno(libc::fchmodat(AT_FDCWD, c.as_ptr(), args[2] as u32, args[3] as i32));
+            }
+            if nr == libc::SYS_chown {
+                let c = cstr(&paths[0]);
+                return errno(libc::chown(c.as_ptr(), args[1] as u32, args[2] as u32));
+            }
+            if nr == libc::SYS_lchown {
+                let c = cstr(&paths[0]);
+                return errno(libc::lchown(c.as_ptr(), args[1] as u32, args[2] as u32));
+            }
+            if nr == libc::SYS_fchownat {
+                let c = cstr(&paths[0]);
+                return errno(libc::fchownat(AT_FDCWD, c.as_ptr(), args[2] as u32, args[3] as u32, args[4] as i32));
+            }
+            if nr == libc::SYS_link {
+                let (o, n) = (cstr(&paths[0]), cstr(&paths[1]));
+                return errno(libc::link(o.as_ptr(), n.as_ptr()));
+            }
+            if nr == libc::SYS_linkat {
+                let (o, n) = (cstr(&paths[0]), cstr(&paths[1]));
+                return errno(libc::linkat(AT_FDCWD, o.as_ptr(), AT_FDCWD, n.as_ptr(), args[4] as i32));
+            }
+            if nr == libc::SYS_symlink || nr == libc::SYS_symlinkat {
+                let content_ptr = args[0];
+                let Some(target) = read_cstring(pid, content_ptr) else {
+                    return libc::EACCES;
+                };
+                let (tc, pc) = (CString::new(target).unwrap_or_default(), cstr(&paths[0]));
+                return errno(libc::symlink(tc.as_ptr(), pc.as_ptr()));
+            }
+            if nr == libc::SYS_mknod {
+                let c = cstr(&paths[0]);
+                return errno(libc::mknod(c.as_ptr(), args[1] as u32, args[2] as u64 as libc::dev_t));
+            }
+            if nr == libc::SYS_mknodat {
+                let c = cstr(&paths[0]);
+                return errno(libc::mknod(c.as_ptr(), args[2] as u32, args[3] as u64 as libc::dev_t));
+            }
+            if nr == libc::SYS_truncate {
+                let c = cstr(&paths[0]);
+                let fd = libc::open(c.as_ptr(), libc::O_WRONLY);
+                if fd < 0 {
+                    return io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
+                }
+                let r = errno(libc::ftruncate(fd, args[1] as i64));
+                libc::close(fd);
+                return r;
+            }
+            if nr == libc::SYS_utimensat {
+                let c = cstr(&paths[0]);
+                let mut times = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+                let times_ptr: *const libc::timespec = if args[2] == 0 {
+                    std::ptr::null()
+                } else {
+                    let mut raw = [0u8; 32];
+                    if read_mem(pid, args[2], &mut raw) {
+                        times[0].tv_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        times[0].tv_nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                        times[1].tv_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+                        times[1].tv_nsec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+                    }
+                    times.as_ptr()
+                };
+                return errno(libc::utimensat(AT_FDCWD, c.as_ptr(), times_ptr, args[3] as i32));
+            }
+        }
+        libc::ENOSYS
     }
 
     fn own_port(&self, port: u16) -> bool {
@@ -1547,6 +1801,11 @@ pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
                 unsafe { libc::close(fd) };
                 if r != 0 && notif_valid(listener, req.id) {
                     respond(listener, req.id, 0, -libc::EACCES, 0);
+                }
+            }
+            Action::Done(errno) => {
+                if notif_valid(listener, req.id) {
+                    respond(listener, req.id, 0, -errno, 0);
                 }
             }
             Action::SetFd(fd, target) => {
