@@ -381,6 +381,95 @@ pub struct ParsedRequest {
     pub request: Request,
 }
 
+/// A card answer from the harness: allow this once (this job), always
+/// (record it in the app's list too), or deny (the syscall gets EACCES).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    AllowOnce,
+    Always,
+    Deny,
+}
+
+impl Decision {
+    pub fn from_wire(s: &str) -> Decision {
+        match s {
+            "allow_once" => Decision::AllowOnce,
+            "always" => Decision::Always,
+            _ => Decision::Deny,
+        }
+    }
+
+    pub fn allows(self) -> bool {
+        !matches!(self, Decision::Deny)
+    }
+}
+
+/// The per-job safe-workspace spec carried by `spawn` (its `box` field).
+/// Plain data: the sandbox module turns it into Landlock rules and judge state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxSpec {
+    pub version: u64,
+    pub profile: String,
+    pub project_roots: Vec<String>,
+    pub tmp_dir: Option<String>,
+    pub backup_dir: Option<String>,
+    pub deny_paths: Vec<String>,
+    pub preallowed: Vec<(String, String)>,
+    pub gate_port: u16,
+    pub offline: bool,
+    pub admin: bool,
+}
+
+impl Default for BoxSpec {
+    fn default() -> BoxSpec {
+        BoxSpec {
+            version: 1,
+            profile: "none".to_string(),
+            project_roots: Vec::new(),
+            tmp_dir: None,
+            backup_dir: None,
+            deny_paths: Vec::new(),
+            preallowed: Vec::new(),
+            gate_port: 0,
+            offline: false,
+            admin: false,
+        }
+    }
+}
+
+fn parse_box_spec(v: &Value) -> BoxSpec {
+    let mut spec = BoxSpec::default();
+    spec.profile = "ask".to_string();
+    let strs = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Value::as_seq)
+            .map(|items| items.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
+            .unwrap_or_default()
+    };
+    spec.version = v.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if let Some(p) = v.get("profile").and_then(Value::as_str) {
+        spec.profile = p.to_string();
+    }
+    spec.project_roots = strs("projectRoots");
+    spec.tmp_dir = v.get("tmpDir").and_then(Value::as_str).map(|s| s.to_string());
+    spec.backup_dir = v.get("backupDir").and_then(Value::as_str).map(|s| s.to_string());
+    spec.deny_paths = strs("denyPaths");
+    if let Some(items) = v.get("preallowed").and_then(Value::as_seq) {
+        for item in items {
+            if let (Some(kind), Some(path)) = (
+                item.get("kind").and_then(Value::as_str),
+                item.get("path").and_then(Value::as_str),
+            ) {
+                spec.preallowed.push((kind.to_string(), path.to_string()));
+            }
+        }
+    }
+    spec.gate_port = v.get("gate").and_then(|g| g.get("port")).and_then(Value::as_u64).unwrap_or(0) as u16;
+    spec.offline = v.get("offline").and_then(Value::as_bool).unwrap_or(false);
+    spec.admin = v.get("admin").and_then(Value::as_bool).unwrap_or(false);
+    spec
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Request {
     Hello { protocol: i64, harness_pid: i64 },
@@ -393,12 +482,14 @@ pub enum Request {
         spool_path: String,
         cols: u16,
         rows: u16,
+        box_spec: Option<BoxSpec>,
     },
-    Write { job_id: String, data_b64: String },
+    Write { job_id: String, data_b64: String, secret: bool },
     Resize { job_id: String, cols: u16, rows: u16 },
     Snapshot { job_id: String, max_bytes: u64, from_offset: Option<u64> },
     List,
     Stop { job_id: String, grace_ms: Option<u64> },
+    PermissionReply { permission_id: String, decision: Decision },
 }
 
 fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -460,11 +551,20 @@ pub fn parse_request(value: &Value) -> Result<ParsedRequest, String> {
                 spool_path: req_str(value, "spoolPath")?.to_string(),
                 cols: req_i64(value, "cols")? as u16,
                 rows: req_i64(value, "rows")? as u16,
+                box_spec: value.get("box").map(parse_box_spec),
             }
         }
         "write" => Request::Write {
             job_id: req_str(value, "jobId")?.to_string(),
             data_b64: req_str(value, "dataB64")?.to_string(),
+            // `secret: true` marks a password fill: the value is masked in
+            // output and never logged (masking itself lands with the
+            // service-proxy task; the flag is parsed and carried now).
+            secret: value.get("secret").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "permission_reply" => Request::PermissionReply {
+            permission_id: req_str(value, "permissionId")?.to_string(),
+            decision: Decision::from_wire(value.get("decision").and_then(Value::as_str).unwrap_or("deny")),
         },
         "resize" => Request::Resize {
             job_id: req_str(value, "jobId")?.to_string(),
@@ -504,6 +604,8 @@ pub struct JobInfo {
     pub exit: Option<ExitInfo>,
     pub spool_size: u64,
     pub listening_ports: Vec<u16>,
+    /// (kind, place) pairs a boxed job was denied, in order, deduplicated.
+    pub denied_accesses: Vec<(String, String)>,
 }
 
 impl JobInfo {
@@ -523,6 +625,19 @@ impl JobInfo {
                 Value::Arr(self.listening_ports.iter().map(|p| Value::Num(f64::from(*p))).collect()),
             ),
         ];
+        if !self.denied_accesses.is_empty() {
+            let denied = self
+                .denied_accesses
+                .iter()
+                .map(|(kind, place)| {
+                    Value::Obj(vec![
+                        ("kind".to_string(), Value::Str(kind.clone())),
+                        ("place".to_string(), Value::Str(place.clone())),
+                    ])
+                })
+                .collect();
+            fields.push(("deniedAccesses".to_string(), Value::Arr(denied)));
+        }
         if let Some(session_id) = self.session_id {
             fields.push(("sessionId".to_string(), Value::Num(f64::from(session_id))));
         }
@@ -635,6 +750,7 @@ mod tests {
             exit: Some(ExitInfo { code: Some(3), signal: None, duration_ms: 55 }),
             spool_size: 99,
             listening_ports: vec![8080],
+            denied_accesses: vec![],
         };
         let v = info.to_json();
         assert_eq!(v.get("state").and_then(Value::as_str), Some("exited"));
