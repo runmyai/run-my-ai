@@ -13,6 +13,7 @@ import '../state/archive_view.dart';
 import '../state/chats.dart';
 import '../state/delete_guard.dart';
 import '../state/folds.dart';
+import '../state/jobs.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
 import '../state/today.dart';
@@ -800,6 +801,9 @@ class _ChatRowState extends ConsumerState<ChatRow> {
     if (_editing) return _renameBox(c);
 
     final showMenuButton = _hovered || _menuOpen;
+    // Background-job mark for this chat (filled: finished jobs wait
+    // unreported; ring: jobs still running). Chat ids are session ids.
+    final jobsMark = ref.watch(jobsProvider.select((s) => s.markFor(widget.chat.id)));
     final row = Material(
       color: widget.selected || _menuOpen ? c.rowSelected : Colors.transparent,
       borderRadius: BorderRadius.circular(8),
@@ -845,10 +849,32 @@ class _ChatRowState extends ConsumerState<ChatRow> {
                             decoration: BoxDecoration(color: c.text, shape: BoxShape.circle),
                           ),
                         )
-                      : widget.pinMark
-                          ? Icon(Icons.push_pin_outlined,
-                              key: Key('pin-mark-${widget.chat.id}'), size: 13, color: c.sideMuted)
-                          : null,
+                      // Background jobs (see jobsMark above).
+                      : jobsMark == JobMark.pending
+                          ? Center(
+                              child: Container(
+                                key: Key('jobs-mark-${widget.chat.id}'),
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(color: c.mainText, shape: BoxShape.circle),
+                              ),
+                            )
+                          : jobsMark == JobMark.running
+                              ? Center(
+                                  child: Container(
+                                    key: Key('jobs-mark-${widget.chat.id}'),
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: c.sideMuted, width: 1.5),
+                                    ),
+                                  ),
+                                )
+                              : widget.pinMark
+                                  ? Icon(Icons.push_pin_outlined,
+                                      key: Key('pin-mark-${widget.chat.id}'), size: 13, color: c.sideMuted)
+                                  : null,
             ),
           ]),
         ),

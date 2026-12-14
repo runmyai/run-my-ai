@@ -30,6 +30,7 @@ class Prefs {
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.jobsPanelWidth = 300,
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -108,6 +109,9 @@ class Prefs {
   final int starReplies;
   final bool starCardClosed;
 
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
+
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
       VramHeadroom(byCard: vramHeadroom, others: vramHeadroomGiB ?? defaultVramHeadroomGiB);
@@ -133,6 +137,7 @@ class Prefs {
     Map<String, String>? thinkingChoices,
     int? starReplies,
     bool? starCardClosed,
+    double? jobsPanelWidth,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -153,6 +158,7 @@ class Prefs {
     thinkingChoices: thinkingChoices ?? this.thinkingChoices,
     starReplies: starReplies ?? this.starReplies,
     starCardClosed: starCardClosed ?? this.starCardClosed,
+    jobsPanelWidth: jobsPanelWidth ?? this.jobsPanelWidth,
   );
 }
 
@@ -193,6 +199,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       thinkingChoices: saved.thinkingChoices,
       starReplies: saved.starReplies,
       starCardClosed: saved.starCardClosed,
+      jobsPanelWidth: saved.jobsPanelWidth,
     );
   }
 
@@ -232,6 +239,10 @@ class PrefsNotifier extends Notifier<Prefs> {
   }
 
   void closeStarCard() => _save(state.copyWith(starCardClosed: true));
+
+  /// The right panel's width, dragged by its left edge (kept within sane bounds).
+  void setJobsPanelWidth(double width) =>
+      _save(state.copyWith(jobsPanelWidth: width.clamp(180.0, 560.0).toDouble()));
 
   /// [modelId]'s thinking from now on: 'off', 'on', or one of its levels.
   void setThinking(String modelId, String choice) =>
@@ -281,6 +292,7 @@ class PrefsNotifier extends Notifier<Prefs> {
             thinkingChoices: prefs.thinkingChoices,
             starReplies: prefs.starReplies,
             starCardClosed: prefs.starCardClosed,
+            jobsPanelWidth: prefs.jobsPanelWidth,
           ),
         );
   }

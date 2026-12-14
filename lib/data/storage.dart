@@ -33,6 +33,7 @@ class PrefsData {
     this.starReplies = 0,
     this.starCardClosed = false,
     this.harnessBundlePath,
+    this.jobsPanelWidth = 300,
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -90,6 +91,9 @@ class PrefsData {
   /// (see harnessBundleFolder in lib/harness/harness_setup.dart). Release packaging replaces it.
   final String? harnessBundlePath;
 
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -114,6 +118,7 @@ class PrefsData {
     starReplies: starReplies,
     starCardClosed: starCardClosed,
     harnessBundlePath: harnessBundlePath,
+    jobsPanelWidth: jobsPanelWidth,
   );
 }
 
@@ -211,6 +216,7 @@ class Storage {
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
       harnessBundlePath: json['harnessBundlePath'] as String?,
+      jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
     );
   }
 
@@ -233,6 +239,7 @@ class Storage {
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
     if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
+    'jobsPanelWidth': data.jobsPanelWidth,
   });
 
   WindowData? readWindow() {

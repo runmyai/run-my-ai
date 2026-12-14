@@ -529,10 +529,10 @@ export class JobRegistry {
 	async openTerminal(
 		sessionId: string,
 		spec: { argv: string[]; cwd: string },
-	): Promise<{ jobId: string; created: boolean }> {
+	): Promise<{ jobId: string; created: boolean; spoolPath: string }> {
 		const existingId = this.terminals.get(sessionId);
 		const existing = existingId ? this.jobs.get(existingId) : undefined;
-		if (existing && !existing.exit) return { jobId: existing.jobId, created: false };
+		if (existing && !existing.exit) return { jobId: existing.jobId, created: false, spoolPath: existing.spoolPath };
 		const handle = this.handle(sessionId);
 		const chatDir = handle?.getSessionFile() ? dirname(handle.getSessionFile()!) : join(this.agentDir, "jobs");
 		const spoolPath = join(chatDir, "jobs", "terminal.out");
@@ -546,7 +546,7 @@ export class JobRegistry {
 			spoolPath,
 		});
 		this.terminals.set(sessionId, record.jobId);
-		return { jobId: record.jobId, created: true };
+		return { jobId: record.jobId, created: true, spoolPath: record.spoolPath };
 	}
 
 	terminalJobId(sessionId: string): string | undefined {

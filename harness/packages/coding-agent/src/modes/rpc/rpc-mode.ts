@@ -1738,11 +1738,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "terminal_open": {
 				const shell = getShellConfig();
-				const { jobId, created } = await jobRegistry.openTerminal(session.sessionId, {
+				const { jobId, created, spoolPath } = await jobRegistry.openTerminal(session.sessionId, {
 					argv: [shell.shell],
 					cwd: session.sessionManager.getCwd(),
 				});
-				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30 });
+				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30, spoolPath });
 			}
 
 			case "terminal_write": {

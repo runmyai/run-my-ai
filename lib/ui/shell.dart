@@ -7,6 +7,7 @@ import '../state/serve.dart';
 import '../theme.dart';
 import '../window/app_window.dart';
 import 'buttons.dart';
+import 'jobs_panel.dart';
 import '../dev/dev_build.dart';
 import 'dev_speed_control.dart';
 import 'model_picker.dart';
@@ -94,6 +95,8 @@ class Shell extends ConsumerWidget {
                     ),
                   ),
                 ),
+                // The jobs panel (always open beside a chat; GUI checks are Harin's).
+                if (section == Section.chat || section == Section.code) const JobsPanelFrame(),
               ],
             ),
             if (isMacLook && lookIsPreview) const Positioned(left: 0, top: 0, child: MacButtonsPreview()),
