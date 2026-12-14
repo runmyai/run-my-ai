@@ -394,7 +394,7 @@ export function createShellToolDefinition(
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Run a ${config.shellName} command here and show its output. How long to wait before carrying on without it is wait_seconds (default 10, at most 600; 0 starts it in the background at once). A command that outlives the wait keeps running as a background job: you are told when it finishes, fails, or needs input — do not poll for it. To look at a background job, write to it, or stop it, use the job tool. Set admin: true only for commands that need administrator rights. Set ready_text to be told when a long-running command shows a text you are waiting for (for example a server's "ready" line). Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file.`,
+		description: `Run a ${config.shellName} command here and show its output. How long to wait before carrying on without it is wait_seconds (default 10, at most 600; 0 starts it in the background at once). A command that outlives the wait keeps running as a background job: you are told when it finishes, fails, or needs input — do not poll for it. To look at a background job, write to it, or stop it, use the job tool. Set admin: true only for commands that need administrator rights. Set ready_text to be told when a long-running command shows a text you are waiting for (for example a server's "ready" line). Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, ${config.name === "bash" ? "the full output is kept with this chat (the newest 5 MB)" : "full output is saved to a temp file"}.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -485,17 +485,20 @@ export function createShellToolDefinition(
 				return output.snapshot({ persistIfTruncated: true });
 			};
 
-			const formatOutput = (snapshot: OutputSnapshot, emptyText = "(no output)") => {
+			const formatOutput = (snapshot: OutputSnapshot, emptyText = "(no output)", fullOutputNote?: string) => {
 				const truncation = snapshot.truncation;
 				let text = snapshot.content || emptyText;
 				let details: BashToolDetails | undefined;
 				if (truncation.truncated) {
 					details = { truncation, ...outputFileDetails(snapshot) };
 					const file = snapshot.fullOutputFile;
+					// On the helper path the full output lives in the job spool
+					// with the chat, not in the accumulator's temp file.
 					const fullOutput =
-						file?.kind === "failed"
+						fullOutputNote ??
+						(file?.kind === "failed"
 							? `Could not save the full output: ${file.error}`
-							: `Full output: ${file?.path}`;
+							: `Full output: ${file?.path}`);
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
 					if (truncation.lastLinePartial) {
@@ -561,7 +564,11 @@ export function createShellToolDefinition(
 					const outcome = await registry.waitForJob(record.jobId, waitMs, { signal, onData: handleData });
 					if (outcome.status === "background") {
 						const snapshot = await finishOutput();
-						const { text, details } = formatOutput(snapshot);
+						const { text, details } = formatOutput(
+							snapshot,
+							undefined,
+							"Full output is kept with this chat (the newest 5 MB).",
+						);
 						const secs = Math.round(outcome.elapsedMs / 100) / 10;
 						const header =
 							outcome.reason === "aborted"
@@ -611,7 +618,11 @@ export function createShellToolDefinition(
 				}
 
 				const snapshot = await finishOutput();
-				const { text: outputText, details } = formatOutput(snapshot);
+				const { text: outputText, details } = formatOutput(
+					snapshot,
+					undefined,
+					useHelper ? "Full output is kept with this chat (the newest 5 MB)." : undefined,
+				);
 				if (exitCode === null) {
 					throw new Error(appendStatus(outputText, "Command terminated without an exit code"));
 				}

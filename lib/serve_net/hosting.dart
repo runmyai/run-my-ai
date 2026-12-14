@@ -35,7 +35,7 @@ class ServeNet {
   const ServeNet({
     this.doors = RouterDoors.new,
     this.fetch = fetchCertificate,
-    this.keepAwake = keepPcAwake,
+    this.keepAwake = KeepAwakeGate.acquireForHosting,
     this.readNetwork = readHomeNetwork,
     this.localAddresses = homeAddresses,
     this.vpnOnly = onlyVpnConnected,

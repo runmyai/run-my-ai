@@ -130,6 +130,25 @@ void main() {
     expect(manager.state.phase, TermHelperPhase.stopped);
   });
 
+  test('forceEndRecordedJobs kills recorded cgroups and skips ended or stale entries', () async {
+    final tmp = await Directory.systemTemp.createTemp('runmyai-term-force-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final agentDir = Directory('${tmp.path}/agent')..createSync(recursive: true);
+    final cg = Directory('${tmp.path}/cg1')..createSync();
+    File('${tmp.path}/cg1/cgroup.kill').writeAsStringSync('');
+    File('${agentDir.path}/term-jobs.json').writeAsStringSync(
+      [
+        '{"jobId":"j1","pid":111,"startTime":5,"cgroupPath":"${cg.path}"}',
+        '{"jobId":"j2","ended":true}',
+        '{"jobId":"j3","pid":999999,"startTime":5,"sessionId":999999}',
+        '',
+      ].join('\n'),
+    );
+    final ended = await forceEndRecordedJobs(agentDir.path);
+    expect(ended, 1);
+    expect(File('${cg.path}/cgroup.kill').readAsStringSync().trim(), '1');
+  });
+
   test('the 4th crash within an hour stops restarting with an error state', () async {
     final tmp = await Directory.systemTemp.createTemp('runmyai-term-helper-crash-');
     addTearDown(() => tmp.deleteSync(recursive: true));
