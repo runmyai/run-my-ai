@@ -520,6 +520,76 @@ describe("tokenwing engine provider", () => {
 		await iterator.return?.();
 	});
 
+	it("keeps sending the stop DELETE until a late-registering engine request is cancelled", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-late" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+
+		// Stand-in engine: registers the request 400ms after the POST, so a
+		// DELETE sent on an immediate abort arrives before registration and
+		// cancels nothing. Only a DELETE after registration cancels it.
+		let registered = false;
+		let cancelled = false;
+		let missedDeletes = 0;
+		let deleteCount = 0;
+		let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const lateFetch: typeof globalThis.fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			const method = (init?.method ?? "GET").toUpperCase();
+			if (method === "DELETE") {
+				deleteCount++;
+				if (!registered) missedDeletes++;
+				else {
+					cancelled = true;
+					try {
+						streamController?.error(new Error("cancelled by DELETE"));
+					} catch {
+						// Already closed.
+					}
+				}
+				return new Response(null, { status: 200 });
+			}
+			if (url.includes("/v1/models")) {
+				return Response.json({ data: [{ id: "flint-40b", meta: { n_ctx: 32768, n_ctx_train: 131072 } }] });
+			}
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					streamController = controller;
+					controller.enqueue(
+						new TextEncoder().encode(
+							`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, delta: { content: "partial" } }] })}\n\n`,
+						),
+					);
+					setTimeout(() => {
+						registered = true;
+					}, 400);
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: lateFetch,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		const first = await iterator.next();
+		expect(first.done).toBe(false);
+		// Abort long before the engine registers the request (~400ms).
+		controller.abort();
+		await vi.waitFor(() => expect(cancelled).toBe(true), { timeout: 5000, interval: 50 });
+		expect(missedDeletes).toBeGreaterThanOrEqual(1);
+		expect(deleteCount).toBeGreaterThanOrEqual(2);
+		// Drain to completion so nothing dangles.
+		for (let i = 0; i < 10; i++) {
+			const next = await iterator.next();
+			if (next.done) break;
+		}
+	});
+
 	it("continues from written text via /apply-template + /completion", async () => {
 		const result = await continueFromWrittenText({
 			baseUrl: "http://engine.test",

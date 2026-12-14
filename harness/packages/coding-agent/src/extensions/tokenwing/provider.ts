@@ -294,8 +294,38 @@ export function createTokenWingProvider(): Provider {
 				emitTimings,
 			);
 			const signal = options?.signal;
+			// Stop must land: with X-Conversation-Id the engine ignores a closed
+			// connection, and a DELETE arriving before the engine registered the
+			// request cancels nothing (with no reply cap it would run to the end
+			// of the context). The client fetch settles as soon as the abort
+			// closes it — possibly before the engine registers the request — so
+			// keep repeating the DELETE for a bounded window after the abort
+			// (and through settle), not just until the fetch ends.
+			let stopTimer: ReturnType<typeof setInterval> | undefined;
+			let deleteInFlight = false;
+			let fetchSettled = false;
+			let stopDeadline = 0;
+			const sendStopDelete = () => {
+				if (deleteInFlight) return;
+				deleteInFlight = true;
+				void stopTokenWingStream(settings, baseFetch).finally(() => {
+					deleteInFlight = false;
+				});
+			};
+			const stopTick = () => {
+				sendStopDelete();
+				if (fetchSettled && Date.now() >= stopDeadline && stopTimer) {
+					clearInterval(stopTimer);
+					stopTimer = undefined;
+				}
+			};
 			const onAbort = () => {
-				void stopTokenWingStream(settings, baseFetch);
+				stopDeadline = Date.now() + 5000;
+				sendStopDelete();
+				if (!stopTimer) {
+					stopTimer = setInterval(stopTick, 250);
+					(stopTimer as { unref?: () => void }).unref?.();
+				}
 			};
 			signal?.addEventListener("abort", onAbort, { once: true });
 			const requestOptions = {
@@ -313,7 +343,15 @@ export function createTokenWingProvider(): Provider {
 			void result
 				.result()
 				.catch(() => undefined)
-				.finally(() => signal?.removeEventListener("abort", onAbort));
+				.finally(() => {
+					signal?.removeEventListener("abort", onAbort);
+					fetchSettled = true;
+					if (stopTimer && Date.now() >= stopDeadline) {
+						clearInterval(stopTimer);
+						stopTimer = undefined;
+						sendStopDelete();
+					}
+				});
 			return result;
 		}) as StreamFunction<TApi>;
 	};
