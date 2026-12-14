@@ -53,6 +53,9 @@ class FakeHarnessClient extends HarnessChatClient {
   final registeredBranches =
       <({String entryId, String conversationId, String? forkedFrom})>[];
   final selectedVersions = <String>[];
+  /// The model ids passed to setModel, in order.
+  final selectedModels = <String>[];
+
   final setEngineCalls =
       <
         ({
@@ -221,7 +224,13 @@ class FakeHarnessClient extends HarnessChatClient {
       maxOutputTokens: maxOutputTokens,
       vision: vision,
     ));
-    return (conversationId: conversationId, models: const <String>[]);
+    return (conversationId: conversationId, models: const ['standin-model']);
+  }
+
+  @override
+  Future<void> setModel(String modelId) async {
+    commands.add('set_model');
+    selectedModels.add(modelId);
   }
 
   @override

@@ -364,6 +364,12 @@ class HarnessChatClient {
     );
   }
 
+  /// Selects the engine's model ([modelId], as `set_engine` listed it) for the session; the harness skips it when that
+  /// model is already the session's.
+  Future<void> setModel(String modelId) async {
+    _dataOf(await _command('set_model', {'provider': 'tokenwing', 'modelId': modelId}));
+  }
+
   /// The session's entries, for finding a message's entry id by its place in the file (message entries in file
   /// order are the chat's messages in order, so an entry's index among them is its node number).
   Future<List<({String id, String type, String? role})>> getEntries() async {

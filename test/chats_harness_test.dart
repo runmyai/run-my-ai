@@ -180,6 +180,9 @@ void main() {
     final id = state().openId!;
     expect(client.newSessionPaths, ['${dir.path}/chats/Chat/$id/chat.jsonl']);
     expect(client.setEngineCalls.single.conversationId, id);
+    // The engine's model is selected for the session (Pi refuses to send without a selected model).
+    expect(client.selectedModels, ['standin-model']);
+    expect(client.commands.indexOf('set_model'), greaterThan(client.commands.indexOf('set_engine')));
     expect(client.promptTexts, ['hello']);
     expect(backend.started, ['m/f']);
     expect(

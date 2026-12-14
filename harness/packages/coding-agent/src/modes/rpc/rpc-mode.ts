@@ -1373,7 +1373,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model);
+				// Re-selecting the current model is a no-op: setModel appends a model-change entry to the chat file,
+				// and the app re-sends set_model with every send.
+				if (session.model?.provider !== model.provider || session.model?.id !== model.id) {
+					await session.setModel(model);
+				}
 				return success(id, "set_model", model);
 			}
 

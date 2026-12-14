@@ -850,13 +850,15 @@ class ChatsNotifier extends Notifier<ChatsState> {
         vision = null;
       }
     }
-    await client.setEngine(
+    final bound = await client.setEngine(
       baseUrl: baseUrl,
       conversationId: conversationId,
       thinking: thinking,
       effort: effort,
       vision: vision,
     );
+    // The engine serves one model: select it for the session (set_engine only refreshes the list).
+    if (bound.models.isNotEmpty) await client.setModel(bound.models.first);
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
