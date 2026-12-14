@@ -1020,6 +1020,20 @@ impl Supervisor {
     }
 
     fn ask(&self, notif_id: u64, kind: &str, place: &str, path: Option<&str>, host: Option<&str>, pid: u32) -> Decision {
+        self.ask_while(kind, place, path, host, pid, || self.notif_valid(notif_id))
+    }
+
+    /// A permission question with no seccomp notification behind it (the network gate, the service proxies):
+    /// the same channel as [`Self::ask`]; it stops waiting (Deny) when the job exits or `still_wanted` turns false.
+    pub fn ask_while(
+        &self,
+        kind: &str,
+        place: &str,
+        path: Option<&str>,
+        host: Option<&str>,
+        pid: u32,
+        still_wanted: impl Fn() -> bool,
+    ) -> Decision {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("{}:{}", self.job_id, seq);
         let program = program_of(pid);
@@ -1049,7 +1063,7 @@ impl Supervisor {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(d) => break d,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.shared.exited.lock().unwrap().is_some() || !self.notif_valid(notif_id) {
+                    if self.shared.exited.lock().unwrap().is_some() || !still_wanted() {
                         break Decision::Deny;
                     }
                 }
