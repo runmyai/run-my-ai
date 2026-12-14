@@ -1634,7 +1634,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
   static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
 
-  /// Computes context- and VRAM-aware budgets for incoming attachments in the current draft.
+  /// Computes context-aware budgets for incoming attachments in the current draft.
   AttachmentBudget _attachmentBudget({
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
     String? excludeAttachmentId,
@@ -1644,12 +1644,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     int extraImageTokens = 0,
   }) {
     final contextLength = ref.read(shownContextProvider)?.value ?? ref.read(libraryProvider).contextLength;
-    final backend = ref.read(backendProvider);
-    final cards = backend is TuneControl ? (backend as TuneControl).cards : const <({String key, String name, String desc, int mib})>[];
-    final usableVramMiB = AttachmentBudget.usableVramMiBFor(
-      [for (final c in cards) (key: c.key, mib: c.mib)],
-      ref.read(prefsProvider).vramHeadroomSetting,
-    );
     var existingTokens = extraTokens;
     var existingImageTokens = extraImageTokens;
     for (final a in ref.read(draftAttachmentsProvider.notifier).of(_draft)) {
@@ -1659,7 +1653,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     return AttachmentBudget.compute(
       contextLength: contextLength,
-      usableVramMiB: usableVramMiB,
       modelMaxTokens: modelMaxTokens,
       existingDraftTokens: existingTokens,
       existingDraftImageTokens: existingImageTokens,

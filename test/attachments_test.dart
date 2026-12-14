@@ -941,13 +941,13 @@ void main() {
     });
   });
 
-  group('Context- and VRAM-aware attachment budgets', () {
+  group('Context-aware attachment budgets', () {
     test('text char and PDF page caps scale cleanly across 8k, 16k, 32k, 128k, and 256k contexts', () {
-      final b8k = AttachmentBudget.compute(contextLength: 8192, usableVramMiB: 15360);
-      final b16k = AttachmentBudget.compute(contextLength: 16384, usableVramMiB: 15360);
-      final b32k = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 15360);
-      final b128k = AttachmentBudget.compute(contextLength: 131072, usableVramMiB: 23552);
-      final b256k = AttachmentBudget.compute(contextLength: 262144, usableVramMiB: 23552);
+      final b8k = AttachmentBudget.compute(contextLength: 8192);
+      final b16k = AttachmentBudget.compute(contextLength: 16384);
+      final b32k = AttachmentBudget.compute(contextLength: 32768);
+      final b128k = AttachmentBudget.compute(contextLength: 131072);
+      final b256k = AttachmentBudget.compute(contextLength: 262144);
 
       // 8k & 16k must stay well below the context window (never overflowing with a static 120k-char cap).
       expect(b8k.maxTextChars, lessThan(30000));
@@ -966,38 +966,31 @@ void main() {
       }
     });
 
-    test('vision budgets tighten on low-VRAM GPUs and CPU-only machines', () {
-      const headroom = VramHeadroom(byCard: {'0': 1.0}, others: 1.0);
-      expect(AttachmentBudget.usableVramMiBFor(const [], headroom), isNull);
-      expect(AttachmentBudget.usableVramMiBFor(const [(key: '0', mib: 8192)], headroom), 7168);
-
-      final b8g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 7168);
-      final b12g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 11264);
-      final b16g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 15360);
-      final b24g = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: 23552);
-      final bCpu = AttachmentBudget.compute(contextLength: 32768, usableVramMiB: null);
-
-      expect(b8g.maxImageTokens, lessThanOrEqualTo(1024));
-      expect(b8g.maxTiles, lessThanOrEqualTo(3));
-      expect(b8g.pdfPageMaxTokens, lessThanOrEqualTo(768));
-      expect(b12g.maxImageTokens, greaterThan(b8g.maxImageTokens));
-      expect(b16g.maxImageTokens, greaterThan(b12g.maxImageTokens));
-      expect(b24g.maxImageTokens, greaterThanOrEqualTo(b16g.maxImageTokens));
-      expect(b24g.maxTiles, greaterThanOrEqualTo(b16g.maxTiles));
-      expect(bCpu.maxImageTokens, lessThanOrEqualTo(2048));
+    test('vision budgets are the same on every PC (no graphics-card tiers)', () {
+      // At 32k: turn room 32768 - 4096 reply - 1024 reserve = 27648; vision
+      // room is 3/4 of that, a single image may use the whole model cap, and
+      // PDF pages share the vision room up to 16 pages.
+      final b32k = AttachmentBudget.compute(contextLength: 32768);
+      expect(b32k.maxImageTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b32k.maxTiles, SmartImageProcessor.maxTiles);
+      expect(b32k.pdfPageMaxTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b32k.maxPdfImagePages, 5);
+      // At 128k the room fits all 16 PDF pages at the per-page cap.
+      final b128k = AttachmentBudget.compute(contextLength: 131072);
+      expect(b128k.maxPdfImagePages, 16);
+      expect(b128k.maxPdfImagePages * b128k.pdfPageMaxTokens, lessThanOrEqualTo(b128k.maxTotalImageTokens));
+      // At 8k there is room for one full-size page image.
+      final b8k = AttachmentBudget.compute(contextLength: 8192);
+      expect(b8k.maxImageTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b8k.maxPdfImagePages, 1);
     });
 
     test('multi-attachment batches and existing drafts share the turn token budget', () {
-      final batch5 = AttachmentBudget.compute(
-        contextLength: 16384,
-        usableVramMiB: 15360,
-        incomingCount: 5,
-      );
+      final batch5 = AttachmentBudget.compute(contextLength: 16384, incomingCount: 5);
       expect(batch5.maxTotalImageTokens * 5, lessThanOrEqualTo(batch5.turnVisionTokenCap));
 
       final crowded = AttachmentBudget.compute(
         contextLength: 8192,
-        usableVramMiB: 15360,
         existingDraftTokens: 5000,
         existingDraftImageTokens: 2000,
       );
