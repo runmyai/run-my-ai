@@ -44,6 +44,7 @@ const SYS_LANDLOCK_ADD_RULE: i64 = 445;
 const SYS_LANDLOCK_RESTRICT: i64 = 446;
 
 const LANDLOCK_CREATE_VERSION: u64 = 1 << 0;
+const SYS_FCHMODAT2_NR: i64 = 452; // asm-generic (x86_64 and aarch64); libc has no const yet
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
 // Landlock access rights (linux/landlock.h bit positions).
@@ -87,6 +88,7 @@ pub fn effective_abi() -> u32 {
     let probed = probe_abi();
     match std::env::var("RUNMYAI_TEST_LANDLOCK_ABI") {
         Ok(v) => match v.trim().parse::<u32>() {
+            Ok(0) => 0,
             Ok(forced) if forced >= 1 && forced < probed => forced,
             _ => probed,
         },
@@ -466,13 +468,20 @@ fn sf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
 /// are refused outright, everything else is allowed.
 pub fn build_filter() -> Vec<libc::sock_filter> {
     use libc::*;
-    let notify: &[i64] = &[
+    const SYS_FCHMODAT2: i64 = 452; // asm-generic, x86_64 and aarch64 alike; libc has no const yet
+    let mut notify: Vec<i64> = vec![
         SYS_open, SYS_openat, SYS_openat2, SYS_creat, SYS_unlink, SYS_unlinkat, SYS_rename, SYS_renameat,
         SYS_renameat2, SYS_mkdir, SYS_mkdirat, SYS_rmdir, SYS_chmod, SYS_fchmodat, SYS_chown, SYS_lchown,
         SYS_fchownat, SYS_link, SYS_linkat, SYS_symlink, SYS_symlinkat, SYS_mknod, SYS_mknodat, SYS_truncate,
         SYS_utimensat, SYS_connect, SYS_bind, SYS_sendto, SYS_sendmsg, SYS_execve, SYS_execveat, SYS_kill,
-        SYS_tkill, SYS_tgkill,
+        SYS_tkill, SYS_tgkill, SYS_FCHMODAT2, SYS_utimes, SYS_setxattr, SYS_lsetxattr, SYS_removexattr,
+        SYS_lremovexattr,
     ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        notify.push(SYS_utime);
+        notify.push(SYS_futimesat);
+    }
     let deny: &[i64] = &[
         SYS_io_uring_setup,
         SYS_ptrace,
@@ -500,9 +509,12 @@ pub fn build_filter() -> Vec<libc::sock_filter> {
     let ret_notif = SECCOMP_RET_USER_NOTIF as u32;
     let ret_errno = (SECCOMP_RET_ERRNO as u32) | (libc::EPERM as u32);
     let checks = notify.len() + deny.len();
-    // Layout: LD arch(0), JEQ arch(1), RET EPERM(2), LD nr(3), checks(4..4+checks),
-    // RET ALLOW, RET NOTIF, RET ERRNO.
-    let idx_allow = 4 + checks;
+    // Layout: LD arch(0), JEQ arch(1), RET EPERM(2), LD nr(3),
+    // JGE x32(4), RET EPERM(5), checks(HDR..HDR+checks), RET ALLOW, RET NOTIF, RET ERRNO.
+    // The x32 check matters: nr | 0x40000000 reports the native arch but
+    // skips every equality check below, so it must die here.
+    const HDR: usize = 6;
+    let idx_allow = HDR + checks;
     let idx_notif = idx_allow + 1;
     let idx_errno = idx_notif + 1;
     let mut prog: Vec<libc::sock_filter> = Vec::with_capacity(idx_errno + 1);
@@ -510,14 +522,16 @@ pub fn build_filter() -> Vec<libc::sock_filter> {
     prog.push(sf(BPF_JMP_CONST | BPF_JEQ_CONST, 1, 0, native_arch()));
     prog.push(sf(BPF_RET_CONST, 0, 0, ret_errno));
     prog.push(sf(BPF_LD_CONST | BPF_W_CONST | BPF_ABS_CONST, 0, 0, 0)); // offsetof(seccomp_data, nr)
+    prog.push(sf(BPF_JMP_CONST | 0x30, 0, 1, 0x4000_0000)); // BPF_JGE: x32 numbers -> EPERM below
+    prog.push(sf(BPF_RET_CONST, 0, 0, ret_errno));
     let n = notify.len();
     for (i, nr) in notify.iter().enumerate() {
-        let idx = 4 + i;
+        let idx = HDR + i;
         let jt = (idx_notif - idx - 1) as u8;
         prog.push(sf(BPF_JMP_CONST | BPF_JEQ_CONST, jt, 0, *nr as u32));
     }
     for (i, nr) in deny.iter().enumerate() {
-        let idx = 4 + n + i;
+        let idx = HDR + n + i;
         let jt = (idx_errno - idx - 1) as u32;
         prog.push(sf(BPF_JMP_CONST | BPF_JEQ_CONST, jt as u8, 0, *nr as u32));
     }
@@ -1203,9 +1217,14 @@ impl Supervisor {
         let args = req.data.args;
         let nr = req.data.nr as i64;
         // Resolve the path argument(s) this syscall touches, in order.
-        let spec: Vec<(i32, u64)> = if nr == libc::SYS_unlink || nr == libc::SYS_rmdir || nr == libc::SYS_chmod || nr == libc::SYS_chown || nr == libc::SYS_lchown || nr == libc::SYS_truncate {
+        let spec: Vec<(i32, u64)> = if nr == libc::SYS_unlink || nr == libc::SYS_rmdir || nr == libc::SYS_chmod || nr == libc::SYS_chown || nr == libc::SYS_lchown || nr == libc::SYS_truncate
+            || nr == libc::SYS_utime || nr == libc::SYS_utimes
+            || nr == libc::SYS_setxattr || nr == libc::SYS_lsetxattr || nr == libc::SYS_removexattr || nr == libc::SYS_lremovexattr
+        {
             vec![(AT_FDCWD, args[0])]
-        } else if nr == libc::SYS_unlinkat || nr == libc::SYS_mkdirat || nr == libc::SYS_fchmodat || nr == libc::SYS_fchownat || nr == libc::SYS_utimensat || nr == libc::SYS_mknodat {
+        } else if nr == libc::SYS_unlinkat || nr == libc::SYS_mkdirat || nr == libc::SYS_fchmodat || nr == libc::SYS_fchownat || nr == libc::SYS_utimensat || nr == libc::SYS_mknodat || nr == SYS_FCHMODAT2_NR
+            || (cfg!(target_arch = "x86_64") && nr == libc::SYS_futimesat)
+        {
             vec![(args[0] as i32, args[1])]
         } else if nr == libc::SYS_mkdir || nr == libc::SYS_mknod {
             vec![(AT_FDCWD, args[0])]
@@ -1386,6 +1405,73 @@ impl Supervisor {
                 let r = errno(libc::ftruncate(fd, args[1] as i64));
                 libc::close(fd);
                 return r;
+            }
+            if nr == SYS_FCHMODAT2_NR {
+                let c = cstr(&paths[0]);
+                let r = libc::syscall(
+                    SYS_FCHMODAT2_NR as libc::c_long,
+                    AT_FDCWD as libc::c_long,
+                    c.as_ptr(),
+                    args[2] as libc::c_long,
+                    args[3] as libc::c_long,
+                );
+                return errno(r as i32);
+            }
+            if nr == libc::SYS_utime || nr == libc::SYS_utimes {
+                let want = if nr == libc::SYS_utime { 16 } else { 32 };
+                let mut times = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+                let mut raw = [0u8; 32];
+                if args[1] != 0 {
+                    if !read_mem(pid, args[1], &mut raw[..want]) {
+                        return libc::EACCES;
+                    }
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), times.as_mut_ptr() as *mut u8, want);
+                }
+                let c = cstr(&paths[0]);
+                let times_ptr: *const libc::timespec = if args[1] == 0 { std::ptr::null() } else { times.as_ptr() };
+                return errno(if nr == libc::SYS_utime {
+                    libc::utime(c.as_ptr(), times_ptr as *const libc::utimbuf)
+                } else {
+                    libc::utimes(c.as_ptr(), times_ptr as *const libc::timeval)
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            if nr == libc::SYS_futimesat {
+                let mut times = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+                if args[2] != 0 {
+                    let mut raw = [0u8; 32];
+                    if !read_mem(pid, args[2], &mut raw) {
+                        return libc::EACCES;
+                    }
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), times.as_mut_ptr() as *mut u8, 32);
+                }
+                let c = cstr(&paths[0]);
+                let times_ptr: *const libc::timespec = if args[2] == 0 { std::ptr::null() } else { times.as_ptr() };
+                let r = libc::syscall(libc::SYS_futimesat as libc::c_long, AT_FDCWD as libc::c_long, c.as_ptr(), times_ptr);
+                return errno(r as i32);
+            }
+            if nr == libc::SYS_setxattr || nr == libc::SYS_lsetxattr {
+                let Some(name) = read_cstring(pid, args[1]) else { return libc::EACCES };
+                let size = args[3] as usize;
+                if size > 1_048_576 {
+                    return libc::EINVAL;
+                }
+                let Some(value) = read_mem_vec(pid, args[2], size) else { return libc::EACCES };
+                let (nc, c) = (CString::new(name).unwrap_or_default(), cstr(&paths[0]));
+                return errno(if nr == libc::SYS_setxattr {
+                    libc::setxattr(c.as_ptr(), nc.as_ptr(), value.as_ptr() as *const libc::c_void, value.len(), args[4] as i32)
+                } else {
+                    libc::lsetxattr(c.as_ptr(), nc.as_ptr(), value.as_ptr() as *const libc::c_void, value.len(), args[4] as i32)
+                });
+            }
+            if nr == libc::SYS_removexattr || nr == libc::SYS_lremovexattr {
+                let Some(name) = read_cstring(pid, args[1]) else { return libc::EACCES };
+                let (nc, c) = (CString::new(name).unwrap_or_default(), cstr(&paths[0]));
+                return errno(if nr == libc::SYS_removexattr {
+                    libc::removexattr(c.as_ptr(), nc.as_ptr())
+                } else {
+                    libc::lremovexattr(c.as_ptr(), nc.as_ptr())
+                });
             }
             if nr == libc::SYS_utimensat {
                 let c = cstr(&paths[0]);
@@ -1840,7 +1926,7 @@ impl Supervisor {
             return Action::Error(libc::EACCES);
         };
         let flags = args[3] as i32;
-        let perform = |sup: &Supervisor| -> Action {
+        let perform = |_sup: &Supervisor| -> Action {
             Action::UdpSend(UdpJob {
                 payload: payload.clone(),
                 addr: raw.clone(),

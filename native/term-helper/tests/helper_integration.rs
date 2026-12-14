@@ -291,6 +291,7 @@ struct JobRun {
     exit: Value,
     permissions: Vec<Value>,
     spool: String,
+    spawn_reply: Value,
 }
 
 /// Send a boxed spawn; answer every permission_request with `answer`
@@ -319,9 +320,13 @@ fn run_boxed<F: FnMut(&Value) -> String>(
         ("box".into(), boxv),
     ]));
     let mut permissions = Vec::new();
+    let mut spawn_reply = Value::Null;
     let exit;
     loop {
         let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some(req_id) {
+            spawn_reply = v.clone();
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("permission_request") => {
                 let decision = answer(&v);
@@ -355,6 +360,7 @@ fn run_boxed<F: FnMut(&Value) -> String>(
         exit,
         permissions,
         spool,
+        spawn_reply,
     }
 }
 
@@ -924,7 +930,6 @@ fn compile_c(fx: &Fixture, name: &str, src: &str) -> PathBuf {
 
 #[test]
 fn box_connect_swap_race_connects_judged_address() {
-    use std::io::Read as _;
     let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
     let fx = fixture(&h);
     let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1111,6 +1116,130 @@ fn box_proc_helper_environ_closed() {
     );
     assert!(!run.spool.contains("LEAKED"), "helper environ must stay closed; spool: {}", run.spool);
     assert!(run.spool.contains("ERR"), "spool: {}", run.spool);
+}
+
+
+// ---- Review-fix tests: x32, metadata syscalls, abi=0 (items 1, 5, 6) ----
+
+#[test]
+fn box_x32_syscalls_refused() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let f = fx.outside.join("x32.txt");
+    std::fs::write(&f, "X32
+").unwrap();
+    let script = fx.project.join("x32.py");
+    let py = format!("import ctypes, os\nlibc = ctypes.CDLL(None, use_errno=True)\nlibc.syscall.restype = ctypes.c_long\nfd = libc.syscall(0x40000000 | 257, -100, b'{}', 0, 0)\nprint('X32OPENAT', fd, ctypes.get_errno())\nif fd >= 0: os.close(fd)\n", f.to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(run.spool.contains("X32OPENAT -1 1"), "x32 openat must be EPERM; spool: {}", run.spool);
+}
+
+#[test]
+fn box_metadata_syscalls_judged() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+
+    // fchmodat2 (syscall 452) outside: deny keeps the mode, allow changes it.
+    let f = fx.outside.join("meta.txt");
+    std::fs::write(&f, "M\n").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let script = fx.project.join("fchmod2.py");
+    let py = format!("import ctypes\nlibc = ctypes.CDLL(None, use_errno=True)\nlibc.syscall.restype = ctypes.c_long\nr = libc.syscall(452, -100, b'{}', 0o600, 0)\nprint('FCHMODAT2', r, ctypes.get_errno())\n", f.to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let denied = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(denied.spool.contains("FCHMODAT2 -1 13"), "spool: {}", denied.spool);
+    assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o644);
+    let allowed = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(allowed.spool.contains("FCHMODAT2 0 0"), "spool: {}", allowed.spool);
+    assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // setxattr outside: deny refuses, allow sets.
+    let xf = fx.outside.join("xattr.txt");
+    std::fs::write(&xf, "X\n").unwrap();
+    let xscript = fx.project.join("xattr.py");
+    let py = format!(
+        "import os, sys\ntry:\n    os.setxattr(b'{}', 'user.review', b'v1')\n    print('SETXATTR-OK', os.getxattr(b'{}', 'user.review'))\nexcept OSError as e:\n    print('SETXATTR-ERR', e.errno)\n",
+        xf.to_str().unwrap(),
+        xf.to_str().unwrap()
+    );
+    std::fs::write(&xscript, py).unwrap();
+    let xdenied = run_boxed(
+        &mut h,
+        "b3",
+        "j3",
+        vec!["python3".into(), xscript.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(xdenied.spool.contains("SETXATTR-ERR 13"), "spool: {}", xdenied.spool);
+    let xallowed = run_boxed(
+        &mut h,
+        "b4",
+        "j4",
+        vec!["python3".into(), xscript.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(xallowed.spool.contains("SETXATTR-OK"), "spool: {}", xallowed.spool);
+}
+
+#[test]
+fn box_no_landlock_marked_unboxed() {
+    let mut h = Helper::start_with_env(&[
+        ("HOME", "{DIR}/home".into()),
+        ("RUNMYAI_TEST_LANDLOCK_ABI", "0".into()),
+    ]);
+    let hello = h.request(obj(vec![
+        ("id".into(), s("h1")),
+        ("type".into(), s("hello")),
+        ("protocol".into(), n(1)),
+    ]));
+    assert_eq!(hello.get("landlockAbi").and_then(Value::as_i64), Some(0));
+    let fx = fixture(&h);
+    std::fs::write(fx.outside.join("free.txt"), "FREE
+").unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), "-1".into(), fx.outside.join("free.txt").to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    // No notify-only supervision: the command runs unboxed and says so.
+    assert!(run.spool.contains("FREE"), "spool: {}", run.spool);
+    assert!(run.permissions.is_empty(), "unboxed must not ask: {:?}", run.permissions);
+    assert_eq!(run.spawn_reply.get("boxUnavailable").and_then(Value::as_bool), Some(true));
+    assert_ne!(run.spawn_reply.get("boxed").and_then(Value::as_bool), Some(true));
 }
 
 #[test]

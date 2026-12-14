@@ -271,21 +271,27 @@ impl Registry {
         #[cfg(unix)]
         let mut box_prep: Option<BoxPrep> = None;
         #[cfg(unix)]
+        let mut box_unavailable = false;
+        #[cfg(unix)]
         if let Some(bs) = &spec.box_spec {
             if bs.profile != "none" {
-                let prep = prepare_box(bs, &spec.env)?;
-                if let Some(tmp) = &prep.eff.tmp_dir {
-                    if !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
-                        child_env.push(("TMPDIR".to_string(), tmp.to_str().unwrap_or("/tmp").to_string()));
+                match prepare_box(bs, &spec.env)? {
+                    Some(prep) => {
+                        if let Some(tmp) = &prep.eff.tmp_dir {
+                            if !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
+                                child_env.push(("TMPDIR".to_string(), tmp.to_str().unwrap_or("/tmp").to_string()));
+                            }
+                            if !spec.env.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
+                                child_env.push((
+                                    "XDG_RUNTIME_DIR".to_string(),
+                                    tmp.join("xdg").to_str().unwrap_or("/tmp").to_string(),
+                                ));
+                            }
+                        }
+                        box_prep = Some(prep);
                     }
-                    if !spec.env.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
-                        child_env.push((
-                            "XDG_RUNTIME_DIR".to_string(),
-                            tmp.join("xdg").to_str().unwrap_or("/tmp").to_string(),
-                        ));
-                    }
+                    None => box_unavailable = true,
                 }
-                box_prep = Some(prep);
             }
         }
         #[cfg(not(unix))]
@@ -374,7 +380,7 @@ impl Registry {
                 libc::close(bp.child_sock);
             }
             let grabbed = crate::sandbox::recv_listener_number(bp.parent_sock)
-                .and_then(|target| crate::sandbox::grab_listener_fd(pid, target).map_err(|e| e.to_string()));
+                .and_then(|target| crate::sandbox::grab_fd(pid, target).map_err(|e| e.to_string()));
             match grabbed {
                 Ok(listener) => {
                     let state = Arc::new(crate::sandbox::JobBoxState::new());
@@ -598,6 +604,12 @@ impl Registry {
             fields.push(("boxed".to_string(), Value::Bool(true)));
             fields.push(("landlockAbi".to_string(), Value::Num(abi as f64)));
         }
+        #[cfg(unix)]
+        if box_unavailable {
+            fields.push(("boxed".to_string(), Value::Bool(false)));
+            fields.push(("boxUnavailable".to_string(), Value::Bool(true)));
+            fields.push(("landlockAbi".to_string(), Value::Num(0.0)));
+        }
         Ok(Value::Obj(fields))
     }
 
@@ -715,7 +727,7 @@ struct BoxPrep {
 /// job dirs, the Landlock ruleset fd, the seccomp program, and the hand-off
 /// socketpair. A ruleset build failure degrades to notify-only (-1).
 #[cfg(unix)]
-fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Result<BoxPrep, String> {
+fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Result<Option<BoxPrep>, String> {
     if let Some(tmp) = &bs.tmp_dir {
         let _ = std::fs::create_dir_all(Path::new(tmp).join("xdg"));
         let _ = std::fs::create_dir_all(tmp);
@@ -729,7 +741,17 @@ fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Resul
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var("PATH").ok());
     let eff = crate::sandbox::build_effective(bs, path_env.as_deref());
-    let ruleset_fd = crate::sandbox::build_ruleset(&eff).unwrap_or(-1);
+    // No Landlock on this kernel (or the ruleset cannot be built): there is
+    // no notify-only fallback (every judged Continue would be re-read by
+    // the kernel). The job spawns unboxed and says so in its reply; the
+    // harness asks per command (design review item 6).
+    if eff.abi == 0 {
+        return Ok(None);
+    }
+    let ruleset_fd = match crate::sandbox::build_ruleset(&eff) {
+        Ok(fd) if fd >= 0 => fd,
+        _ => return Ok(None),
+    };
     let mut socks = [0i32; 2];
     let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, socks.as_mut_ptr()) };
     if r != 0 {
@@ -741,13 +763,13 @@ fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Resul
     unsafe {
         libc::fcntl(socks[1], libc::F_SETFD, 0);
     }
-    Ok(BoxPrep {
+    Ok(Some(BoxPrep {
         eff,
         ruleset_fd,
         prog: Arc::new(crate::sandbox::build_filter()),
         parent_sock: socks[0],
         child_sock: socks[1],
-    })
+    }))
 }
 
 /// Finds the PTY slave fd belonging to [master] by matching /proc/self/fd
