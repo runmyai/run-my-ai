@@ -240,6 +240,14 @@ void main() {
       },
     );
 
+    test('only the latest run of partial deltas is joined: a restarted seq drops the earlier crashing attempt', () {
+      final chat = _read('partial-two-runs.jsonl');
+      final half = chat.path.messages.last;
+      expect(half.text, 'second try');
+      expect(half.thinking, 'two again');
+      expect(half.stopped, isTrue);
+    });
+
     test('partials of a finished turn add nothing, stopped or not', () {
       final chat = _read('partial-finished.jsonl');
       expect(chat.messages, hasLength(4));

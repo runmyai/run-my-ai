@@ -211,6 +211,7 @@ class ChatFile {
     final shownOf = <String?, String>{};
     final convAt = <String, String>{};
     final partialOf = <String, (String, String)>{};
+    final partialSeqOf = <String, int>{};
     for (final e in entries) {
       final data = dataOf(e);
       if (e['type'] == 'custom' && data != null) {
@@ -256,7 +257,18 @@ class ChatFile {
                 ? null
                 : nearestMessageAncestor(idOf(e)!);
             if (place != null) {
-              final (text, thinking) = partialOf[place] ?? ('', '');
+              // Only the latest run counts: a delta whose seq restarts (0, or not greater than the one before
+              // it at this place) is a new attempt at the same reply after a crash, and the earlier attempt's
+              // text is dropped rather than glued onto it.
+              final seq = numberOf(data['seq'])?.toInt();
+              final previous = partialSeqOf[place];
+              final restart =
+                  seq != null &&
+                  (seq == 0 || (previous != null && seq <= previous));
+              final (text, thinking) = restart
+                  ? ('', '')
+                  : partialOf[place] ?? ('', '');
+              if (seq != null) partialSeqOf[place] = seq;
               partialOf[place] = (
                 text + (stringOf(data['textDelta']) ?? ''),
                 thinking + (stringOf(data['thinkingDelta']) ?? ''),
