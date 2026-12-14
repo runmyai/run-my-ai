@@ -941,6 +941,73 @@ void main() {
     });
   });
 
+  group('password-protected PDFs', () {
+    test('a restricted-only PDF opens with the empty password and never asks', () async {
+      var asks = 0;
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/restricted.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong) async {
+          asks++;
+          return 'should-not-be-used';
+        },
+      );
+      expect(asks, 0);
+      expect(att.extractedText, contains('quick brown fox'));
+    });
+
+    test('a locked PDF asks once and reads with the right password', () async {
+      final wrongFlags = <bool>[];
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong) async {
+          wrongFlags.add(wrong);
+          return 'secret123';
+        },
+      );
+      expect(wrongFlags, [false]);
+      expect(att.extractedText, contains('quick brown fox'));
+      // The password appears nowhere in what the attachment carries onward.
+      expect(att.toJson().toString(), isNot(contains('secret123')));
+      expect(att.extractedText, isNot(contains('secret123')));
+    });
+
+    test('a wrong password asks again flagged as wrong', () async {
+      final wrongFlags = <bool>[];
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong) async {
+          wrongFlags.add(wrong);
+          return wrongFlags.length == 1 ? 'nope' : 'secret123';
+        },
+      );
+      expect(wrongFlags, [false, true]);
+      expect(att.extractedText, contains('quick brown fox'));
+    });
+
+    test('Cancel attaches nothing', () async {
+      await expectLater(
+        FileAttachmentExtractor.fromFile(
+          File('test/fixtures/locked.pdf'),
+          modelSupportsVision: false,
+          passwordAsker: (wrong) async => null,
+        ),
+        throwsA(isA<PdfPasswordCancelled>()),
+      );
+    });
+
+    test('a locked PDF with no way to ask keeps the password-protected message', () async {
+      await expectLater(
+        FileAttachmentExtractor.fromFile(File('test/fixtures/locked.pdf'), modelSupportsVision: false),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('password-protected')),
+        ),
+      );
+    });
+  });
+
   group('Context-aware attachment budgets', () {
     test('text char and PDF page caps scale cleanly across 8k, 16k, 32k, 128k, and 256k contexts', () {
       final b8k = AttachmentBudget.compute(contextLength: 8192);

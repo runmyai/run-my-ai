@@ -34,6 +34,19 @@ class PdfTextExtraction {
   final bool isEncrypted;
 }
 
+/// Asks the user for a PDF's password: [wrongPassword] is true on a retry after a wrong entry.
+/// Returning null means cancel — the PDF is then simply not attached. The password is used only to open
+/// the file on this PC; it is never stored by the extractor.
+typedef PdfPasswordAsker = Future<String?> Function(bool wrongPassword);
+
+/// The user cancelled the PDF password prompt.
+class PdfPasswordCancelled implements Exception {
+  const PdfPasswordCancelled();
+
+  @override
+  String toString() => 'PdfPasswordCancelled';
+}
+
 /// Converts attached files (images, PDFs, Office docs, plain text/code) into [ChatAttachment]s ready for
 /// OpenAI `/v1/chat/completions`.
 class FileAttachmentExtractor {
@@ -154,6 +167,7 @@ class FileAttachmentExtractor {
     int? maxTotalImageTokens,
     int maxTiles = SmartImageProcessor.maxTiles,
     int? maxTextTokens,
+    PdfPasswordAsker? passwordAsker,
   }) async {
     final name = SupportedFormats.baseNameOf(file.path);
     final fileLength = await file.length();
@@ -193,6 +207,7 @@ class FileAttachmentExtractor {
           pdfPageMaxTokens: pdfPageMaxTokens,
           maxTotalImageTokens: maxTotalImageTokens,
           maxTextTokens: maxTextTokens,
+          passwordAsker: passwordAsker,
         );
       case SupportedFileCategory.plainText when fileLength > maxTextChars * 4:
         // Stream head + tail directly off disk on the background isolate instead of allocating a multi-megabyte buffer.
@@ -218,6 +233,7 @@ class FileAttachmentExtractor {
     int? maxTotalImageTokens,
     int maxTiles = SmartImageProcessor.maxTiles,
     int? maxTextTokens,
+    PdfPasswordAsker? passwordAsker,
   }) async {
     _checkSize(name, bytes.length);
     final id = _newId();
@@ -252,6 +268,7 @@ class FileAttachmentExtractor {
           pdfPageMaxTokens: pdfPageMaxTokens,
           maxTotalImageTokens: maxTotalImageTokens,
           maxTextTokens: maxTextTokens,
+          passwordAsker: passwordAsker,
         );
       default:
         return Isolate.run(() => textAttachment(id, name, category, bytes, maxTextChars, sourcePath, maxTextTokens: maxTextTokens));
@@ -438,6 +455,7 @@ class FileAttachmentExtractor {
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
     int? maxTextTokens,
+    PdfPasswordAsker? passwordAsker,
   }) async {
     final path = pdf.sourcePath;
     if (path == null || !await File(path).exists()) {
@@ -459,6 +477,7 @@ class FileAttachmentExtractor {
       pdfPageMaxTokens: pdfPageMaxTokens,
       maxTotalImageTokens: maxTotalImageTokens,
       maxTextTokens: maxTextTokens,
+      passwordAsker: passwordAsker,
     );
   }
 
@@ -557,11 +576,49 @@ class FileAttachmentExtractor {
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
     int? maxTextTokens,
+    PdfPasswordAsker? passwordAsker,
   }) async {
-    final (textResult, size) = await Isolate.run(() {
+    // The password for this one attach operation: asked through [passwordAsker], cached in this local
+    // across the (at most two) PDFium opens below, and dropped when this call returns. PDFium
+    // first tries the empty password, so restricted-only PDFs never prompt.
+    String? enteredPassword;
+    var passwordCancelled = false;
+    PdfPasswordProvider providerForOpen() {
+      var askedThisOpen = false;
+      return () async {
+        if (enteredPassword != null && !askedThisOpen) return enteredPassword;
+        final asker = passwordAsker;
+        if (asker == null) return null;
+        final entered = await asker(askedThisOpen);
+        askedThisOpen = true;
+        if (entered == null) {
+          passwordCancelled = true;
+          return null;
+        }
+        enteredPassword = entered;
+        return entered;
+      };
+    }
+
+    final (ownText, size) = await Isolate.run(() {
       final bytes = read();
       return (extractPdfText(bytes, maxChars: maxTextChars), bytes.length);
     });
+    var textResult = ownText;
+    if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
+      // The own reader cannot read encrypted streams: open with PDFium instead (empty password first,
+      // the asker only when the PDF really needs one).
+      final pdfiumText = await _extractPdfTextViaPdfium(
+        sourcePath: sourcePath,
+        read: read,
+        passwordProvider: providerForOpen(),
+      );
+      if (pdfiumText != null && pdfiumText.text.trim().isNotEmpty) {
+        textResult = pdfiumText;
+      } else if (passwordCancelled) {
+        throw const PdfPasswordCancelled();
+      }
+    }
     final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
     // Token-aware bound on the extracted text (CJK PDFs especially), shared by both modes below.
     final (boundedText, tokenTruncated) =
@@ -570,8 +627,9 @@ class FileAttachmentExtractor {
     if (wantImages) {
       var rendered = const <ui.Image>[];
       try {
-        rendered = await renderPdfPages(path: sourcePath, read: read, maxPages: maxPdfImagePages);
+        rendered = await renderPdfPages(path: sourcePath, read: read, maxPages: maxPdfImagePages, passwordProvider: providerForOpen());
       } on Exception catch (e) {
+        if (passwordCancelled) throw const PdfPasswordCancelled();
         if (textResult.isEncrypted) {
           throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
         }
@@ -630,6 +688,7 @@ class FileAttachmentExtractor {
           imageParts: parts,
         );
       }
+      if (passwordCancelled) throw const PdfPasswordCancelled();
       if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
         throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
       }
@@ -638,6 +697,7 @@ class FileAttachmentExtractor {
       }
     }
 
+    if (passwordCancelled) throw const PdfPasswordCancelled();
     if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
       throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
     }
@@ -932,15 +992,58 @@ class FileAttachmentExtractor {
 
   /// Draws up to [maxPages] pages of the PDF at [path] (else from [read]) with PDFium, which comes with the app, at
   /// [dpi] and at most [maxSide] pixels on a page's long side. The caller disposes the images.
+  /// Reads a PDF's text with PDFium (`page.loadText`), opening it with the empty password first and
+  /// [passwordProvider] when it really needs one. Null when PDFium cannot open or read it.
+  static Future<PdfTextExtraction?> _extractPdfTextViaPdfium({
+    required String? sourcePath,
+    required Uint8List Function() read,
+    required PdfPasswordProvider passwordProvider,
+  }) async {
+    await pdfrxInitialize(tmpPath: Directory.systemTemp.path);
+    final PdfDocument doc;
+    try {
+      doc = sourcePath != null
+          ? await PdfDocument.openFile(sourcePath, passwordProvider: passwordProvider, firstAttemptByEmptyPassword: true)
+          : await PdfDocument.openData(read(), passwordProvider: passwordProvider, firstAttemptByEmptyPassword: true);
+    } catch (_) {
+      return null;
+    }
+    try {
+      final buf = StringBuffer();
+      for (final page in doc.pages) {
+        final t = await page.loadText();
+        if (t == null || t.fullText.isEmpty) continue;
+        if (buf.isNotEmpty) buf.writeln();
+        buf.write(t.fullText);
+      }
+      final text = buf.toString();
+      final pages = max(1, doc.pages.length);
+      return PdfTextExtraction(
+        text: text,
+        pageCount: pages,
+        likelyScanned: text.isEmpty || text.length / pages < 40,
+        truncated: false,
+        isEncrypted: true,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      await doc.dispose();
+    }
+  }
+
   static Future<List<ui.Image>> renderPdfPages({
     String? path,
     required Uint8List Function() read,
     int maxPages = defaultMaxPdfImagePages,
     int dpi = 150,
     int maxSide = 2048,
+    PdfPasswordProvider? passwordProvider,
   }) async {
     await pdfrxInitialize(tmpPath: Directory.systemTemp.path);
-    final doc = path != null ? await PdfDocument.openFile(path) : await PdfDocument.openData(read());
+    final doc = path != null
+        ? await PdfDocument.openFile(path, passwordProvider: passwordProvider, firstAttemptByEmptyPassword: true)
+        : await PdfDocument.openData(read(), passwordProvider: passwordProvider, firstAttemptByEmptyPassword: true);
     final images = <ui.Image>[];
     try {
       for (final page in doc.pages.take(maxPages)) {

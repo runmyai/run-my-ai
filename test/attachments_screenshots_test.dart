@@ -3,7 +3,6 @@
 // RUNMYAI_SCREENSHOT_DIR (created if needed).
 // Run: RUNMYAI_SCREENSHOTS=1 RUNMYAI_SCREENSHOT_DIR=/tmp/shots flutter test test/attachments_screenshots_test.dart
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -13,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
+import 'package:runmyai/ui/pdf_password_dialog.dart';
 
 const _enabled = bool.fromEnvironment('RUNMYAI_SCREENSHOTS');
 const _dir = String.fromEnvironment('RUNMYAI_SCREENSHOT_DIR', defaultValue: '/tmp/opencode/att84-shots');
@@ -94,6 +94,33 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await _shoot(tester, 'maximum-quality.png');
+    },
+    skip: !_enabled,
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+
+  testWidgets(
+    'screenshot: PDF password box (wrong attempt)',
+    (tester) async {
+      await tester.runAsync(_loadFont);
+      tester.view.physicalSize = const Size(760, 420);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: Scaffold(
+            backgroundColor: Colors.white,
+            body: RepaintBoundary(
+              key: const Key('shot'),
+              child: const Center(child: PdfPasswordBox(wrongPassword: true)),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await _shoot(tester, 'pdf-password.png');
     },
     skip: !_enabled,
     timeout: const Timeout(Duration(seconds: 90)),

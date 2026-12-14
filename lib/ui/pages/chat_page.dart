@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../attachments/attachment_budget.dart';
+import '../pdf_password_dialog.dart';
 import '../../attachments/clipboard_and_drop.dart';
 import '../../attachments/file_extractor.dart';
 import '../../attachments/image_processor.dart';
@@ -1634,6 +1635,12 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
   static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
 
+  /// Asks for a locked PDF's password in a small box; null (cancel) attaches nothing.
+  Future<String?> _askPdfPassword(bool wrongPassword) {
+    if (!mounted) return Future<String?>.value(null);
+    return showPdfPasswordDialog(context, wrongPassword: wrongPassword);
+  }
+
   /// Computes context-aware budgets for incoming attachments in the current draft.
   AttachmentBudget _attachmentBudget({
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
@@ -1708,11 +1715,13 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           maxTotalImageTokens: budget.maxTotalImageTokens,
           maxTiles: budget.maxTiles,
           maxTextTokens: budget.maxTextTokens,
+          passwordAsker: _askPdfPassword,
         );
         added.add(att);
         batchTokens += att.estimatedTokens;
         if (att.sendsImages) batchImageTokens += att.estimatedTokens;
       } catch (e) {
+        if (e is PdfPasswordCancelled) continue; // Cancelled at the prompt: not attached, nothing else changes.
         errors.add(e is FormatException ? e.message : 'Could not attach "$name": $e');
       }
     }
@@ -1772,6 +1781,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             maxTotalImageTokens: budget.maxTotalImageTokens,
             maxTiles: budget.maxTiles,
             maxTextTokens: budget.maxTextTokens,
+            passwordAsker: _askPdfPassword,
           );
           if (_editing) throw const FormatException(_noFilesWhileEditing);
           if (mounted) {
@@ -1780,7 +1790,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             drafts.addAll(key, [att]);
           }
         } catch (e) {
-          if (mounted) {
+          if (mounted && e is! PdfPasswordCancelled) {
             setState(() => _attachError = e is FormatException ? e.message : 'Could not paste image: $e');
           }
         } finally {
@@ -1875,10 +1885,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         pdfPageMaxTokens: budget.pdfPageMaxTokens,
         maxTotalImageTokens: budget.maxTotalImageTokens,
         maxTextTokens: budget.maxTextTokens,
+        passwordAsker: _askPdfPassword,
       );
       if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
     } catch (e) {
-      if (mounted) {
+      if (mounted && e is! PdfPasswordCancelled) {
         setState(() => _attachError = e is FormatException ? e.message : 'Could not re-process PDF: $e');
       }
     } finally {
