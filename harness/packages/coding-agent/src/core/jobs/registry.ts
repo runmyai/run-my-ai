@@ -41,6 +41,7 @@ export interface JobRecord {
 	admin?: boolean;
 	exit?: HelperExitInfo;
 	newestLine?: string;
+	listeningPorts?: number[];
 }
 
 export interface PendingNotice {
@@ -518,6 +519,11 @@ export class JobRegistry {
 		return running.map((j) => j.jobId);
 	}
 
+	/** Type into a job's terminal (job tool `write`). */
+	async writeJob(jobId: string, text: string): Promise<void> {
+		await this.client.write(jobId, Buffer.from(text, "utf8").toString("base64"));
+	}
+
 	// -- terminal -------------------------------------------------------------
 
 	async openTerminal(
@@ -754,6 +760,8 @@ export class JobRegistry {
 			}
 			case "listening": {
 				if (record.kind === "terminal") break;
+				record.listeningPorts ??= [];
+				if (!record.listeningPorts.includes(event.port)) record.listeningPorts.push(event.port);
 				this.createNotice(
 					record.sessionId,
 					"listening",
