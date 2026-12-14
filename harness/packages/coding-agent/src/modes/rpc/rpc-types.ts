@@ -126,9 +126,9 @@ export type RpcCommand =
 	| { id?: string; type: "deliver_notices"; sessionId?: string }
 	| { id?: string; type: "set_focused"; sessionId: string | null }
 	| { id?: string; type: "set_hosting"; active: boolean }
-	| { id?: string; type: "terminal_open" }
-	| { id?: string; type: "terminal_write"; dataB64: string }
-	| { id?: string; type: "terminal_resize"; cols: number; rows: number }
+	| { id?: string; type: "terminal_open"; sessionId: string; cwd: string; spoolPath?: string }
+	| { id?: string; type: "terminal_write"; sessionId: string; dataB64: string }
+	| { id?: string; type: "terminal_resize"; sessionId: string; cols: number; rows: number }
 
 	// Safety policy (the safe workspace): the app pushes its snapshot (mode
 	// per chat, the sixteen switches, offline, the Always-allow list) at
@@ -543,6 +543,10 @@ export interface RpcJobInfo {
 	/** Spool file with the job's full output (newest 5 MB); read directly. */
 	spoolPath: string;
 	newestLine?: string;
+	/** True only once the job carried on past its wait (a background job). */
+	backgrounded: boolean;
+	/** Waiting for input or a password right now. */
+	waiting: boolean;
 }
 
 /** A job notice waiting for the model (the "Let the model continue" bar). */
@@ -560,6 +564,15 @@ export interface RpcJobStartedEvent {
 	sessionId: string;
 	kind: string;
 	command: string;
+	spoolPath: string;
+	startedAt: number;
+	backgrounded: boolean;
+}
+
+export interface RpcJobBackgroundedEvent {
+	type: "job_backgrounded";
+	jobId: string;
+	sessionId: string;
 }
 
 export interface RpcJobUpdatedEvent {

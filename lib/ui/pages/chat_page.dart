@@ -25,6 +25,7 @@ import '../../state/benchmark.dart';
 import '../../state/chats.dart';
 import '../../state/drafts.dart';
 import '../../state/first_run.dart';
+import '../jobs_panel.dart';
 import '../../state/library.dart';
 import '../../state/motion.dart';
 import '../../state/prefs.dart';
@@ -661,7 +662,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
               // The lines take the room under the box that was empty, so the box stays where it was.
-              child: const Column(mainAxisSize: MainAxisSize.min, children: [_MessageBox(), ChatLineStrip()]),
+              child: const Column(mainAxisSize: MainAxisSize.min, children: [JobsNoticeBar(), _MessageBox(), ChatLineStrip()]),
             ),
           ),
         ),

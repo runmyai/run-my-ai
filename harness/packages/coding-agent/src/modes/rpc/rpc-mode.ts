@@ -17,6 +17,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { type ChatMetaData, chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -768,48 +769,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		return undefined;
 	};
 
-	interface ChatMetaData {
-		kind: "chat" | "code" | null;
-		pin: number | null;
-		archivedAt: string | null;
-		sort: number | null;
-		modelFileId: string | null;
-		contextLength: number | null;
-		mainFolder: string | null;
-		extraFolders: string[];
-	}
-
-	const readChatMetaData = (): ChatMetaData => {
-		const data: ChatMetaData = {
-			kind: null,
-			pin: null,
-			archivedAt: null,
-			sort: null,
-			modelFileId: null,
-			contextLength: null,
-			mainFolder: null,
-			extraFolders: [],
-		};
-		const entries = session.sessionManager.getEntries();
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const entry = entries[i];
-			if (entry.type !== "custom" || entry.customType !== "runmyai-chat") continue;
-			const raw = entry.data as Record<string, unknown> | undefined;
-			if (!raw || typeof raw !== "object") return data;
-			if (raw.kind === "chat" || raw.kind === "code") data.kind = raw.kind;
-			if (typeof raw.pin === "number") data.pin = raw.pin;
-			if (typeof raw.archivedAt === "string") data.archivedAt = raw.archivedAt;
-			if (typeof raw.sort === "number") data.sort = raw.sort;
-			if (typeof raw.modelFileId === "string") data.modelFileId = raw.modelFileId;
-			if (typeof raw.contextLength === "number") data.contextLength = raw.contextLength;
-			if (typeof raw.mainFolder === "string") data.mainFolder = raw.mainFolder;
-			if (Array.isArray(raw.extraFolders)) {
-				data.extraFolders = raw.extraFolders.filter((f): f is string => typeof f === "string");
-			}
-			return data;
-		}
-		return data;
-	};
+	const readChatMetaData = (): ChatMetaData => chatMetaFromEntries(session.sessionManager.getEntries());
 
 	const chatMetaSnapshot = (): RpcChatMeta => {
 		const entries = session.sessionManager.getEntries();
@@ -1827,6 +1787,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					pid: j.pid,
 					spoolPath: j.spoolPath,
 					newestLine: j.newestLine,
+					backgrounded: j.backgrounded,
+					waiting: j.waiting,
 				}));
 				return success(id, "get_jobs", { jobs });
 			}
@@ -1871,21 +1833,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "terminal_open": {
+				// The terminal belongs to the chat the app names (its session
+				// id + main folder), not to whichever session the harness is
+				// currently on — the app switches sessions for replies.
+				if (!command.sessionId) return error(id, "terminal_open", "terminal_open requires a sessionId");
 				const shell = getShellConfig();
-				const { jobId, created } = await jobRegistry.openTerminal(session.sessionId, {
+				const { jobId, created, spoolPath } = await jobRegistry.openTerminal(command.sessionId, {
 					argv: [shell.shell],
-					cwd: session.sessionManager.getCwd(),
+					cwd: command.cwd || session.sessionManager.getCwd(),
+					spoolPath: command.spoolPath,
 				});
-				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30 });
+				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30, spoolPath });
 			}
 
 			case "terminal_write": {
-				await jobRegistry.terminalWrite(session.sessionId, command.dataB64);
+				if (!command.sessionId) return error(id, "terminal_write", "terminal_write requires a sessionId");
+				await jobRegistry.terminalWrite(command.sessionId, command.dataB64);
 				return success(id, "terminal_write", {});
 			}
 
 			case "terminal_resize": {
-				await jobRegistry.terminalResize(session.sessionId, command.cols, command.rows);
+				if (!command.sessionId) return error(id, "terminal_resize", "terminal_resize requires a sessionId");
+				await jobRegistry.terminalResize(command.sessionId, command.cols, command.rows);
 				return success(id, "terminal_resize", {});
 			}
 

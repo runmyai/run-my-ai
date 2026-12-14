@@ -26,6 +26,9 @@ export interface HelperJobInfo {
 	listeningPorts: number[];
 	/** (kind, place) pairs a boxed job was denied, helper-side record. */
 	deniedAccesses?: Array<{ kind: string; place: string }>;
+	lastOutputAtMs?: number;
+	cpuPercent?: number;
+	waiting?: boolean;
 }
 
 export interface HelperWelcome {
@@ -57,7 +60,7 @@ export type HelperEvent =
 	| { type: "waiting_input"; jobId: string; tailText: string }
 	| { type: "echo_off" | "echo_on"; jobId: string; tailText: string }
 	| { type: "listening"; jobId: string; port: number }
-	| { type: "quiet"; jobId: string; cpuPercent: number }
+	| { type: "quiet"; jobId: string; cpuPercent: number; lastOutputAtMs?: number }
 	| ({ type: "permission_request" } & HelperPermissionRequest);
 
 /** The per-job safe-workspace spec carried by `spawn` (its `box` field). */

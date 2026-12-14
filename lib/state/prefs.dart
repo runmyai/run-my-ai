@@ -32,6 +32,7 @@ class Prefs {
     this.starCardClosed = false,
     this.keepAwake = true,
     this.backgroundNotifications = true,
+    this.jobsPanelWidth = 300,
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -115,6 +116,8 @@ class Prefs {
 
   /// Show system pop-ups and sidebar dots for finished/needs-you moments while the app is in the background.
   final bool backgroundNotifications;
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
 
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
@@ -143,6 +146,7 @@ class Prefs {
     bool? starCardClosed,
     bool? keepAwake,
     bool? backgroundNotifications,
+    double? jobsPanelWidth,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -165,6 +169,7 @@ class Prefs {
     starCardClosed: starCardClosed ?? this.starCardClosed,
     keepAwake: keepAwake ?? this.keepAwake,
     backgroundNotifications: backgroundNotifications ?? this.backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth ?? this.jobsPanelWidth,
   );
 }
 
@@ -207,6 +212,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       starCardClosed: saved.starCardClosed,
       keepAwake: saved.keepAwake,
       backgroundNotifications: saved.backgroundNotifications,
+      jobsPanelWidth: saved.jobsPanelWidth,
     );
   }
 
@@ -250,6 +256,10 @@ class PrefsNotifier extends Notifier<Prefs> {
   }
 
   void closeStarCard() => _save(state.copyWith(starCardClosed: true));
+
+  /// The right panel's width, dragged by its left edge (kept within sane bounds).
+  void setJobsPanelWidth(double width) =>
+      _save(state.copyWith(jobsPanelWidth: width.clamp(180.0, 560.0).toDouble()));
 
   /// [modelId]'s thinking from now on: 'off', 'on', or one of its levels.
   void setThinking(String modelId, String choice) =>
@@ -301,6 +311,7 @@ class PrefsNotifier extends Notifier<Prefs> {
             starCardClosed: prefs.starCardClosed,
             keepAwake: prefs.keepAwake,
             backgroundNotifications: prefs.backgroundNotifications,
+            jobsPanelWidth: prefs.jobsPanelWidth,
           ),
         );
   }

@@ -1,8 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
+import { assembleProjectNotesText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
 
 /**
@@ -38,7 +40,8 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
-		const entryIds = alignedEntryIds(manager.buildContextEntries(), event.messages);
+		const contextEntries = manager.buildContextEntries();
+		const entryIds = alignedEntryIds(contextEntries, event.messages);
 		const restored = restoreUnfinishedReply(event.messages, entries, entryIds, ctx.model);
 		const restoreChanged = restored !== event.messages;
 
@@ -47,10 +50,23 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		const settings = getTokenWingEngine(manager.getSessionId());
 		const contextLength = ctx.model?.contextWindow;
 		if (settings && contextLength) {
+			// The project notes are added after this fit (context_with_system
+			// below): assemble them first (cheap; file reads are cached) and
+			// reserve their estimated size, so fitted history plus the notes
+			// stays under the real context length — and a chat with no notes
+			// reserves nothing and fits exactly as before.
+			const meta = chatMetaFromEntries(entries);
+			const reserve = notesReserveTokens({
+				mainFolder: meta.mainFolder,
+				kind: meta.kind,
+				cwd: manager.getCwd(),
+				entries: contextEntries,
+				contextWindow: contextLength,
+			});
 			const fitted = await applyContextFit(
 				messages,
 				restoreChanged ? undefined : entryIds,
-				contextLength,
+				reserve > 0 && reserve < contextLength ? contextLength - reserve : contextLength,
 				manager.getSessionId(),
 				settings.baseUrl,
 			);
@@ -60,5 +76,30 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			}
 		}
 		return restoreChanged || fitChanged ? { messages } : undefined;
+	});
+
+	// After the fit, with the full transcript: the project notes as one
+	// system message right after the existing system messages. Pi's own
+	// loader never loads notes for our sessions (--no-context-files); this
+	// extension is the only notes source, rebuilt per call from disk.
+	pi.on("context_with_system", (event, ctx) => {
+		const manager = ctx.sessionManager;
+		let entries: ReturnType<typeof manager.getEntries>;
+		try {
+			entries = manager.getEntries();
+		} catch {
+			return undefined;
+		}
+		const meta = chatMetaFromEntries(entries);
+		if (!meta.mainFolder) return undefined;
+		const text = assembleProjectNotesText({
+			mainFolder: meta.mainFolder,
+			kind: meta.kind,
+			cwd: manager.getCwd(),
+			entries: manager.buildContextEntries(),
+			contextWindow: ctx.model?.contextWindow,
+		});
+		if (!text) return undefined;
+		return { messages: insertProjectNotes(event.messages, text) };
 	});
 }
