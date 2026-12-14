@@ -1598,7 +1598,7 @@ impl Supervisor {
         libc::ENOSYS
     }
 
-    fn own_port(&self, port: u16) -> bool {
+    pub(crate) fn own_port(&self, port: u16) -> bool {
         if self.bind_ports.lock().unwrap().contains(&port) {
             return true;
         }

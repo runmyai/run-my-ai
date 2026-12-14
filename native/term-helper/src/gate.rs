@@ -27,6 +27,10 @@ use crate::sandbox::Supervisor;
 pub struct GateState {
     supervisors: Mutex<HashMap<u16, Arc<Supervisor>>>,
     log: Mutex<Option<std::fs::File>>,
+    /// Test-only hostname pins (`RUNMYAI_GATE_TEST_HOSTS=a=127.0.0.1,...`):
+    /// integration tests resolve fake names to local addresses without
+    /// touching /etc/hosts. Unset in production.
+    test_hosts: HashMap<String, std::net::IpAddr>,
 }
 
 impl GateState {
@@ -36,14 +40,29 @@ impl GateState {
             .append(true)
             .open(agent_dir.join("gate.log"))
             .ok();
+        let test_hosts = std::env::var("RUNMYAI_GATE_TEST_HOSTS")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|kv| {
+                        let (name, ip) = kv.split_once('=')?;
+                        Some((name.trim().to_ascii_lowercase(), ip.trim().parse::<std::net::IpAddr>().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Arc::new(GateState {
             supervisors: Mutex::new(HashMap::new()),
             log: Mutex::new(log),
+            test_hosts,
         })
     }
 
     pub fn register(&self, port: u16, sup: Arc<Supervisor>) {
         self.supervisors.lock().unwrap().insert(port, sup);
+    }
+
+    pub fn test_host(&self, host: &str) -> Option<std::net::IpAddr> {
+        self.test_hosts.get(&host.to_ascii_lowercase()).copied()
     }
 
     pub fn for_port(&self, port: u16) -> Option<Arc<Supervisor>> {
@@ -68,10 +87,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host == "localhost" || host == "::1" || host == "[::1]" || host.starts_with("127.")
 }
 
 fn host_of(authority: &str) -> (String, Option<u16>) {
@@ -215,6 +230,9 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
     };
     let leftover = buf[head_end..].to_vec();
 
+    // Resolve the target ONCE (test-host map or IP literal or system DNS):
+    // classification and dialing both use these exact addresses — no second
+    // lookup between decision and dial (DNS rebinding cannot swap targets).
     let (host, target_port, is_connect, send_head): (String, u16, bool, Vec<u8>) = if req.method == "CONNECT" {
         let (h, p) = host_of(&req.target);
         (h, p.unwrap_or(443), true, Vec::new())
@@ -230,6 +248,8 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         let (h, p) = host_of(authority);
         let default_port = if req.target.starts_with("https://") { 443 } else { 80 };
         let mut head = format!("{} {} HTTP/1.1\r\n", req.method, path).into_bytes();
+        // Everything after the first line, verbatim (connection headers are
+        // stripped below when the head is finalized).
         if let Some(pos) = buf[..head_end].windows(2).position(|w| w == b"\r\n") {
             head.extend_from_slice(&buf[pos + 2..head_end]);
         }
@@ -243,6 +263,7 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         return;
     };
     let host_lc = host.to_ascii_lowercase();
+    let is_ip_literal = host.parse::<std::net::IpAddr>().is_ok();
 
     // Attribution is by listener port (this listener belongs to exactly one
     // job). The supervisor registers itself at spawn handshake, moments
@@ -262,47 +283,118 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
     } else {
         "website"
     };
-    let log = |decision: &str, up: u64, down: u64, state: &GateState| {
+    let log = |decision: &str, uploaded: u64, downloaded: u64, state: &GateState| {
         state.log(&format!(
-            "{} job={job_id} host={host}:{target_port} decision={decision} up={down} down={up} kind={kind}",
+            "{} job={job_id} host={host}:{target_port} decision={decision} up={uploaded} down={downloaded} kind={kind}",
             now_ms()
         ));
     };
 
+    let addrs: Vec<std::net::SocketAddr> = resolve_gate(&state, &host, target_port);
+    if addrs.is_empty() {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        log("resolve-failed", 0, 0, &state);
+        return;
+    }
+    let loopback_addr = addrs.iter().find(|a| classify_addr(a.ip()) == AddrClass::Loopback).copied();
+    let nonpublic_addr = addrs
+        .iter()
+        .find(|a| classify_addr(a.ip()) == AddrClass::NonPublic)
+        .copied();
+
+    // Dial candidates are pinned at decision time: only addresses judged
+    // here are ever dialed, and never via a second lookup.
     let mut decision = "deny";
     let mut allow = false;
-    if is_loopback_host(&host_lc) {
-        allow = true;
-        decision = "loopback";
+    let mut dial_candidates: Vec<std::net::SocketAddr> = Vec::new();
+    if let Some(addr) = loopback_addr {
+        // Loopback through the gate gets the connect judge's own rule: the
+        // job's own ports pass, the gate port itself is refused (no proxy
+        // loops), anything else asks as `other`.
+        let place = if is_ip_literal {
+            format!("{host}:{target_port} (this PC)")
+        } else {
+            format!("{host} -> {} (this PC)", addr.ip())
+        };
+        if target_port == port {
+            if let Some(s) = &sup {
+                s.record_denied("other", &place);
+            }
+        } else if let Some(s) = &sup {
+            if s.own_port(target_port) {
+                allow = true;
+                decision = "loopback";
+                dial_candidates = vec![addr];
+            } else if s.spec_ref().offline {
+                // Loopback stays reachable offline, but still asks like the judge.
+                let d = s.ask_while("other", &place, None, Some(&host), peer_pid.unwrap_or(0) as u32, still_open(&client));
+                if d.allows() {
+                    allow = true;
+                    decision = "allow";
+                    dial_candidates = vec![addr];
+                } else {
+                    s.record_denied("other", &place);
+                }
+            } else if s.spec_ref().profile == crate::sandbox::Profile::Full {
+                allow = true;
+                decision = "allow";
+                dial_candidates = vec![addr];
+            } else {
+                let d = s.ask_while("other", &place, None, Some(&host), peer_pid.unwrap_or(0) as u32, still_open(&client));
+                if d.allows() {
+                    allow = true;
+                    decision = "allow";
+                    dial_candidates = vec![addr];
+                } else {
+                    s.record_denied("other", &place);
+                }
+            }
+        }
+    } else if let Some(addr) = nonpublic_addr {
+        // A public name resolving to this PC / the local network: judged by
+        // its resolved address, never by name alone.
+        let place = if is_ip_literal {
+            format!("{host}:{target_port} (your local network)")
+        } else {
+            format!("{host} -> {} (your local network)", addr.ip())
+        };
+        if let Some(s) = &sup {
+            if s.spec_ref().offline {
+                s.record_denied("other", &place);
+            } else if s.host_preallowed("other", &host_lc) {
+                allow = true;
+                decision = "preallowed";
+                dial_candidates = vec![addr];
+            } else {
+                let d = s.ask_while("other", &place, None, Some(&host), peer_pid.unwrap_or(0) as u32, still_open(&client));
+                if d.allows() {
+                    allow = true;
+                    decision = "allow";
+                    dial_candidates = vec![addr];
+                } else {
+                    s.record_denied("other", &place);
+                }
+            }
+        }
     } else if let Some(s) = &sup {
+        // All-public target: the normal website/send flow.
         if s.spec_ref().offline {
             decision = "offline";
             s.record_denied(kind, &host);
+        } else if s.spec_ref().profile == crate::sandbox::Profile::Full {
+            allow = true;
+            decision = "allow";
+            dial_candidates = addrs.clone();
         } else if s.host_preallowed(kind, &host_lc) {
             allow = true;
             decision = "preallowed";
+            dial_candidates = addrs.clone();
         } else {
-            let still_open = {
-                use std::os::unix::io::AsRawFd;
-                let fd = client.as_raw_fd();
-                let open = Arc::new(AtomicBool::new(true));
-                move || {
-                    if !open.load(Ordering::SeqCst) {
-                        return false;
-                    }
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-                    r <= 0 || pfd.revents & (libc::POLLHUP | libc::POLLERR) == 0
-                }
-            };
-            let d = s.ask_while(kind, &host, None, Some(&host), peer_pid.unwrap_or(0) as u32, still_open);
+            let d = s.ask_while(kind, &host, None, Some(&host), peer_pid.unwrap_or(0) as u32, still_open(&client));
             if d.allows() {
                 allow = true;
                 decision = "allow";
+                dial_candidates = addrs.clone();
             } else {
                 s.record_denied(kind, &host);
             }
@@ -315,14 +407,12 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
     }
 
     let mut upstream: Option<TcpStream> = None;
-    if let Ok(addrs) = (host.as_str(), target_port).to_socket_addrs() {
-        for addr in addrs {
-            if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
-                upstream = Some(s);
-                break;
-            }
+    for addr in &dial_candidates {
+        if let Ok(s) = TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
+            upstream = Some(s);
+            break;
         }
-    };
+    }
     let Some(mut up) = upstream else {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
         log("dial-failed", 0, 0, &state);
@@ -332,14 +422,14 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
             return;
         }
-    } else if up.write_all(&send_head).is_err() {
+    } else if up.write_all(&close_head(&send_head)).is_err() {
         return;
     }
     if !leftover.is_empty() && up.write_all(&leftover).is_err() {
         return;
     }
-    let up_count = Arc::new(AtomicU64::new(0));
-    let down_count = Arc::new(AtomicU64::new(0));
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let uploaded = Arc::new(AtomicU64::new(0));
     let mut up_read = match up.try_clone() {
         Ok(u) => u,
         Err(_) => return,
@@ -348,14 +438,14 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         Ok(c) => c,
         Err(_) => return,
     };
-    let up_count_c = Arc::clone(&up_count);
-    let pump_up = std::thread::spawn(move || {
+    let downloaded_c = Arc::clone(&downloaded);
+    let pump_down = std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
         loop {
             match up_read.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    up_count_c.fetch_add(n as u64, Ordering::SeqCst);
+                    downloaded_c.fetch_add(n as u64, Ordering::SeqCst);
                     if client_write.write_all(&buf[..n]).is_err() {
                         break;
                     }
@@ -370,7 +460,7 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         match client.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                down_count.fetch_add(n as u64, Ordering::SeqCst);
+                uploaded.fetch_add(n as u64, Ordering::SeqCst);
                 if up.write_all(&buf[..n]).is_err() {
                     break;
                 }
@@ -379,18 +469,162 @@ fn handle_client(mut client: TcpStream, state: Arc<GateState>, port: u16) {
         }
     }
     let _ = up.shutdown(std::net::Shutdown::Write);
-    let _ = pump_up.join();
+    let _ = pump_down.join();
     log(
         decision,
-        up_count.load(Ordering::SeqCst),
-        down_count.load(Ordering::SeqCst),
+        uploaded.load(Ordering::SeqCst),
+        downloaded.load(Ordering::SeqCst),
         &state,
     );
 }
 
-/// The `term-helper connect --host H --port P` subcommand: dial the gate,
-/// speak CONNECT, then splice stdin/stdout to the tunnel. Exit 0 when the
-/// tunnel closes cleanly both ways, 1 on any failure.
+fn still_open(client: &TcpStream) -> impl Fn() -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = client.as_raw_fd();
+    let open = Arc::new(AtomicBool::new(true));
+    move || {
+        if !open.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+        r <= 0 || pfd.revents & (libc::POLLHUP | libc::POLLERR) == 0
+    }
+}
+
+/// Strips Connection / Proxy-Connection / Keep-Alive headers from a plain
+/// HTTP head and appends `Connection: close`, so every plain request is
+/// its own judged connection (no keep-alive reuse to a second, unjudged
+/// host on the same client socket).
+fn close_head(head: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines: Vec<String> = Vec::new();
+    for (i, line) in text.split("\r\n").enumerate() {
+        if i == 0 {
+            lines.push(line.to_string());
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        if name == "connection" || name == "proxy-connection" || name == "keep-alive" {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    lines.push("Connection: close".to_string());
+    lines.push(String::new());
+    lines.push(String::new());
+    lines.join("\r\n").into_bytes()
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum AddrClass {
+    Loopback,
+    NonPublic,
+    Public,
+}
+
+// Address classification ranges ported from openai/codex
+// codex-rs/network-proxy/src/policy.rs `is_non_public_ip` (Apache-2.0):
+// std helpers for loopback/private/link-local/unspecified/multicast/
+// broadcast, plus the CIDR ranges std does not cover (0/8, CGNAT
+// 100.64/10, 192.0.0/24, TEST-NETs, benchmarking 198.18/15, reserved
+// 240/4; IPv6 unique-local/link-local and 64:ff9b:1::/48). NAT64
+// well-known-prefix embeddings (64:ff9b::/96) are unwrapped to their
+// embedded IPv4 first, as Codex's `canonical_ip_for_restrictions` does.
+fn classify_addr(ip: std::net::IpAddr) -> AddrClass {
+    use std::net::IpAddr;
+    let ip = canonical_ip(ip);
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => AddrClass::Loopback,
+        IpAddr::V6(v6) if v6.is_loopback() => AddrClass::Loopback,
+        _ if is_non_public_ip(ip) => AddrClass::NonPublic,
+        _ => AddrClass::Public,
+    }
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V6(v6) => {
+            if v6.segments().starts_with(&[0x64, 0xff9b, 0, 0, 0, 0]) {
+                let o = v6.octets();
+                return IpAddr::V4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            }
+            match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            }
+        }
+        v4 => v4,
+    }
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ipv4_in_cidr(ip, [0, 0, 0, 0], 8)
+        || ipv4_in_cidr(ip, [100, 64, 0, 0], 10)
+        || ipv4_in_cidr(ip, [192, 0, 0, 0], 24)
+        || ipv4_in_cidr(ip, [192, 0, 2, 0], 24)
+        || ipv4_in_cidr(ip, [198, 18, 0, 0], 15)
+        || ipv4_in_cidr(ip, [198, 51, 100, 0], 24)
+        || ipv4_in_cidr(ip, [203, 0, 113, 0], 24)
+        || ipv4_in_cidr(ip, [240, 0, 0, 0], 4)
+}
+
+fn ipv4_in_cidr(ip: std::net::Ipv4Addr, base: [u8; 4], prefix: u8) -> bool {
+    let ip = u32::from(ip);
+    let base = u32::from(std::net::Ipv4Addr::from(base));
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    (ip & mask) == (base & mask)
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4() {
+        return is_non_public_ipv4(v4) || ip.is_loopback();
+    }
+    if ip.segments().starts_with(&[0x64, 0xff9b, 1]) {
+        return true;
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+}
+
+fn resolve_gate(state: &GateState, host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    if let Some(ip) = state.test_host(host) {
+        return vec![std::net::SocketAddr::new(ip, port)];
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![std::net::SocketAddr::new(ip, port)];
+    }
+    match (host, port).to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub fn run_connect() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let mut host: Option<String> = None;
