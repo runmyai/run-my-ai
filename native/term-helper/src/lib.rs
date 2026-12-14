@@ -1,0 +1,6 @@
+//! Run My AI terminal helper library: jobs, spool and wire protocol.
+//! The binary in main.rs is a thin socket front-end over these modules.
+
+pub mod jobs;
+pub mod protocol;
+pub mod spool;
