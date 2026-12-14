@@ -86,7 +86,7 @@ Future<int> cleanupRecordedCommandGroups(
   String agentDir, {
   GroupKillRunner run = _defaultKill,
   int? Function(int pid)? startTimeOf,
-  bool force = true,
+  Duration termGrace = const Duration(milliseconds: 500),
 }) async {
   if (Platform.isWindows) return 0;
   final file = commandGroupsFile(agentDir);
@@ -100,19 +100,47 @@ Future<int> cleanupRecordedCommandGroups(
   final same = startTimeOf ?? readProcessStartTime;
   var ended = 0;
   final handled = <int>[];
+  final targets = <CommandGroupRecord>[];
   for (final r in records) {
     if (same(r.pid) != r.startTime) {
       handled.add(r.pid); // gone, or a reused pid: stale entry, drop it from the record
-      continue;
+    } else {
+      targets.add(r);
     }
+  }
+  // Polite first: TERM lets a command finish cleanly (e.g. git removes its
+  // lock file). Only survivors of the grace get KILL.
+  for (final r in targets) {
     try {
-      final result = await run('/bin/kill', [force ? '-KILL' : '-TERM', '-${r.pid}']);
+      await run('/bin/kill', ['-TERM', '-${r.pid}']);
+    } on ProcessException {
+      // The kill itself failed to run; the KILL phase below still tries.
+    }
+  }
+  final deadline = DateTime.now().add(termGrace);
+  final survivors = <CommandGroupRecord>[];
+  for (final r in targets) {
+    var gone = same(r.pid) != r.startTime;
+    while (!gone && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      gone = same(r.pid) != r.startTime;
+    }
+    if (gone) {
+      ended++;
+      handled.add(r.pid);
+    } else {
+      survivors.add(r);
+    }
+  }
+  for (final r in survivors) {
+    try {
+      final result = await run('/bin/kill', ['-KILL', '-${r.pid}']);
       if (result.exitCode == 0) {
         ended++;
         handled.add(r.pid);
       }
     } on ProcessException {
-      // The kill itself failed to run: leave the entry for the next cleanup.
+      // Leave the entry for the next cleanup.
     }
   }
   if (handled.isNotEmpty) {

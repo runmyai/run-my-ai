@@ -167,6 +167,50 @@ void main() {
     }
   }, timeout: const Timeout(Duration(seconds: 60)));
 
+  test('stop force-kills when the process ignores TERM past the timeout', () async {
+    if (!Platform.isLinux) return;
+    final tmp = await Directory.systemTemp.createTemp('runmyai-harness-force-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    late final Process proc;
+    final manager = HarnessManager(
+      bundleCli: 'unused-cli.js',
+      nodePath: 'node',
+      agentDir: '${tmp.path}/agent',
+      homeDir: '${tmp.path}/home',
+      // Shorter than the watchdog's own 3s grace, so only the manager's
+      // timeout force-kill can end this process promptly after stop().
+      stopTimeout: const Duration(seconds: 1),
+      starter: (exe, args, {environment, workingDirectory}) async {
+        proc = await startInOwnProcessGroup('/bin/sh', [
+          '-c',
+          'printf "%s\\n" \'{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{}}\'; '
+              "trap '' TERM; while true; do sleep 0.05; done",
+        ], environment: environment);
+        return proc;
+      },
+    );
+    addTearDown(() async {
+      proc.kill(ProcessSignal.sigkill);
+      await manager.stop();
+      await manager.dispose();
+    });
+    await manager.start();
+    expect(manager.state.phase, HarnessPhase.running);
+    final watch = Stopwatch()..start();
+    await manager.stop();
+    watch.stop();
+    expect(manager.state.phase, HarnessPhase.stopped);
+    // Gone promptly after stop() returns — the manager's force-kill ran at
+    // its 1s timeout (the watchdog would not KILL until ~3s).
+    var gone = false;
+    for (var i = 0; i < 5 && !gone; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      gone = (await Process.run('/bin/kill', ['-0', '${proc.pid}'])).exitCode != 0;
+    }
+    expect(gone, isTrue, reason: 'force-kill after the timeout ended the TERM-ignoring process');
+    expect(watch.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 800)), reason: 'stop waited out its timeout first');
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
   test('stopping the manager ends a long command it started (process group)', () async {
     if (!Platform.isLinux) return;
     final tmp = await Directory.systemTemp.createTemp('runmyai-harness-group-');

@@ -106,6 +106,48 @@ void main() {
     expect(parseCommandGroups(commandGroupsFile(dir.path).readAsStringSync()), isEmpty);
   });
 
+  test('cleanup asks politely (TERM) first and only KILLs after the grace', () async {
+    if (!Platform.isLinux) return;
+    final tmp = await Directory.systemTemp.createTemp('runmyai-cmdgroups-term-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final marker = File('${tmp.path}/termed.txt');
+    // Cooperative: exits through its TERM trap, leaving a marker (a KILL
+    // would leave none).
+    final polite = await startInOwnProcessGroup('/bin/sh', [
+      '-c',
+      "trap 'echo termed > ${marker.path}; exit 0' TERM; while true; do sleep 0.05; done",
+    ]);
+    addTearDown(() => polite.kill(ProcessSignal.sigkill));
+    // Stubborn: ignores TERM, only KILL ends it (after the grace).
+    final stubborn = await startInOwnProcessGroup('/bin/sh', [
+      '-c',
+      "trap '' TERM; while true; do sleep 0.05; done",
+    ]);
+    addTearDown(() => stubborn.kill(ProcessSignal.sigkill));
+    final file = commandGroupsFile(tmp.path)
+      ..writeAsStringSync(
+        [
+          '{"pid":${polite.pid},"startTime":${readProcessStartTime(polite.pid)}}',
+          '{"pid":${stubborn.pid},"startTime":${readProcessStartTime(stubborn.pid)}}',
+        ].join('\n'),
+      );
+    final watch = Stopwatch()..start();
+    final ended = await cleanupRecordedCommandGroups(tmp.path);
+    watch.stop();
+    expect(ended, 2);
+    expect(marker.readAsStringSync(), contains('termed'), reason: 'the cooperative command got TERM, not KILL');
+    expect(parseCommandGroups(file.readAsStringSync()), isEmpty);
+    for (final p in [polite, stubborn]) {
+      var gone = false;
+      for (var i = 0; i < 50 && !gone; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        gone = (await Process.run('/bin/kill', ['-0', '${p.pid}'])).exitCode != 0;
+      }
+      expect(gone, isTrue, reason: 'pid ${p.pid} ended');
+    }
+    expect(watch.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 400)), reason: 'KILL waited out the TERM grace');
+  });
+
   test('cleanup keeps entries recorded while it runs', () async {
     if (!Platform.isLinux) return;
     final tmp = await Directory.systemTemp.createTemp('runmyai-cmdgroups-race-');

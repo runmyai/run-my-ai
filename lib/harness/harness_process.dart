@@ -103,6 +103,7 @@ class HarnessManager {
     DateTime Function()? clock,
     this.restartDelay = const Duration(seconds: 1),
     this.readyTimeout = const Duration(seconds: 30),
+    this.stopTimeout = const Duration(seconds: 5),
     this.logFile,
     String? bridgeDir,
   }) : _starter = starter ?? startInOwnProcessGroup,
@@ -132,6 +133,9 @@ class HarnessManager {
   final String? workingDirectory;
   final Duration restartDelay;
   final Duration readyTimeout;
+
+  /// How long [stop] waits for a graceful exit before force-killing.
+  final Duration stopTimeout;
   final File? logFile;
 
   /// Dev/test bridge (debug builds only; the constructor drops it in
@@ -435,9 +439,16 @@ class HarnessManager {
     }
     await _endGroup(process);
     try {
-      await process.exitCode.timeout(const Duration(seconds: 5), onTimeout: () => -1);
+      await process.exitCode.timeout(stopTimeout);
     } on TimeoutException {
+      // Still alive after the graceful wait: force-kill its group for real
+      // (an onTimeout callback would swallow the timeout and never get here).
       await killProcessGroup(process.pid, force: true);
+      try {
+        await process.exitCode.timeout(const Duration(seconds: 1));
+      } catch (_) {
+        // Still not gone; the watchdog/reporting paths take it from here.
+      }
     }
     await cleanupRecordedCommandGroups(agentDir);
     _setState(const HarnessState.stopped());
