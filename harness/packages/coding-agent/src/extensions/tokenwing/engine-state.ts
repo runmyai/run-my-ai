@@ -20,6 +20,12 @@ export interface TokenWingEngineSettings {
 	thinking?: TokenWingThinking;
 	/** Reply-length cap in tokens, only when the app set one; absent means the engine decides (no cap sent). */
 	maxOutputTokens?: number;
+	/**
+	 * Whether the engine takes images for this chat, decided by the app (it
+	 * knows how it started the engine). Absent means the provider falls back
+	 * to the `/v1/models` capability list.
+	 */
+	vision?: boolean;
 }
 
 export type TokenWingEngineEvent =
@@ -65,7 +71,7 @@ export const tokenWingEngineEntryType = "tokenwing-engine";
  */
 export function tokenWingEngineFromEntryData(data: unknown): TokenWingEngineSettings | undefined {
 	if (typeof data !== "object" || data === null) return undefined;
-	const { baseUrl, conversationId, thinking, maxOutputTokens } = data as Record<string, unknown>;
+	const { baseUrl, conversationId, thinking, maxOutputTokens, vision } = data as Record<string, unknown>;
 	if (typeof baseUrl !== "string" || !baseUrl.trim()) return undefined;
 	if (typeof conversationId !== "string" || !conversationId.trim()) return undefined;
 	const settings: TokenWingEngineSettings = {
@@ -84,6 +90,10 @@ export function tokenWingEngineFromEntryData(data: unknown): TokenWingEngineSett
 			return undefined;
 		settings.maxOutputTokens = maxOutputTokens;
 	}
+	if (vision !== undefined) {
+		if (typeof vision !== "boolean") return undefined;
+		settings.vision = vision;
+	}
 	return settings;
 }
 
@@ -93,6 +103,7 @@ export function tokenWingEngineSettingsEqual(a: TokenWingEngineSettings, b: Toke
 		a.baseUrl === b.baseUrl &&
 		a.conversationId === b.conversationId &&
 		a.maxOutputTokens === b.maxOutputTokens &&
+		a.vision === b.vision &&
 		a.thinking?.enabled === b.thinking?.enabled &&
 		a.thinking?.effort === b.thinking?.effort
 	);

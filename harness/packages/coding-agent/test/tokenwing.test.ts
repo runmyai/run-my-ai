@@ -22,6 +22,7 @@ import {
 	tokenWingChatTemplateKwargs,
 	tokenWingEngineEntryType,
 	tokenWingEngineFromEntryData,
+	tokenWingEngineSettingsEqual,
 } from "../src/extensions/tokenwing/engine-state.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
@@ -128,7 +129,7 @@ function longSseBody(text: string): string {
 	return `${body}data: [DONE]\n\n`;
 }
 
-function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody()) {
+function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody(), capabilities?: string[]) {
 	return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		const method = (init?.method ?? "GET").toUpperCase();
@@ -166,6 +167,7 @@ function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody
 				architecture: { input_modalities: ["text"], output_modalities: ["text"] },
 				created: 0,
 				owned_by: "llamacpp",
+				...(capabilities ? { capabilities } : {}),
 				meta: {
 					vocab_type: 2,
 					n_vocab: 151936,
@@ -457,6 +459,98 @@ describe("tokenwing engine provider", () => {
 		post = captured.find((r) => r.method === "POST")!;
 		expect(post.body?.max_completion_tokens).toBe(1234);
 		expect(post.body).not.toHaveProperty("max_tokens");
+	});
+
+	it("set_engine vision overrides the /v1/models capability rule for image input", async () => {
+		const imageContext = {
+			messages: [
+				{
+					role: "user" as const,
+					content: [
+						{ type: "text" as const, text: "look at this" },
+						{ type: "image" as const, data: "ZmFrZQ==", mimeType: "image/png" },
+					],
+					timestamp: 0,
+				},
+			],
+		};
+		const userParts = (body: Record<string, unknown> | undefined): Array<{ type?: string; text?: string }> => {
+			const messages = (body?.messages ?? []) as Array<{ content?: unknown }>;
+			const parts: Array<{ type?: string; text?: string }> = [];
+			for (const message of messages) {
+				if (Array.isArray(message.content)) parts.push(...(message.content as Array<{ type?: string }>));
+				else if (typeof message.content === "string") parts.push({ type: "text", text: message.content });
+			}
+			return parts;
+		};
+		const sentImage = (body: Record<string, unknown> | undefined): boolean =>
+			userParts(body).some((part) => part.type === "image_url");
+		const sentPlaceholder = (body: Record<string, unknown> | undefined): boolean =>
+			userParts(body).some((part) => part.text?.includes("image omitted: model does not support images") ?? false);
+
+		// vision: true, and /v1/models lists no vision capability: images pass.
+		globalThis.fetch = makeFakeEngine(captured, sseBody()) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			vision: true,
+		});
+		let runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		let model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text", "image"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		expect(sentImage(captured.find((r) => r.method === "POST")?.body)).toBe(true);
+
+		// vision: false, and /v1/models lists vision: images are replaced.
+		globalThis.fetch = makeFakeEngine(captured, sseBody(), ["vision"]) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			vision: false,
+		});
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		const replacedPost = captured.find((r) => r.method === "POST")!;
+		expect(sentImage(replacedPost.body)).toBe(false);
+		expect(sentPlaceholder(replacedPost.body)).toBe(true);
+
+		// vision absent: the /v1/models capability rule decides, both ways.
+		globalThis.fetch = makeFakeEngine(captured, sseBody(), ["vision"]) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text", "image"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		expect(sentImage(captured.find((r) => r.method === "POST")?.body)).toBe(true);
+
+		globalThis.fetch = makeFakeEngine(captured, sseBody()) as typeof globalThis.fetch;
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		const plainPost = captured.find((r) => r.method === "POST")!;
+		expect(sentImage(plainPost.body)).toBe(false);
+		expect(sentPlaceholder(plainPost.body)).toBe(true);
+	});
+
+	it("saved engine settings carry vision and reject a damaged vision value", () => {
+		const base = { baseUrl: "http://engine.test", conversationId: "chat-1" };
+		expect(tokenWingEngineFromEntryData({ ...base, vision: true })).toEqual({ ...base, vision: true });
+		expect(tokenWingEngineFromEntryData({ ...base, vision: false })).toEqual({ ...base, vision: false });
+		expect(tokenWingEngineFromEntryData({ ...base, vision: "yes" })).toBeUndefined();
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, { ...base, vision: true })).toBe(true);
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, { ...base, vision: false })).toBe(false);
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, base)).toBe(false);
 	});
 
 	it("streams a reply longer than the old 8192 cap without stopping early", async () => {
@@ -762,6 +856,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -773,6 +868,28 @@ describe("tokenwing engine provider", () => {
 			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat");
 			expect(getTokenWingEngine(session.sessionId)?.thinking).toEqual({ enabled: true, effort: "low" });
 			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
+			// A non-boolean vision is refused and the previous settings stay.
+			const beforeVision = rpcIo.outputLines.length;
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-bad-vision",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat",
+					vision: "yes",
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines
+					.slice(beforeVision)
+					.flatMap((l) => l.split("\n"))
+					.filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-bad-vision");
+				expect(response?.success).toBe(false);
+				expect(response?.error).toContain("vision");
+			});
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
 			// A non-positive cap is refused and the previous settings stay.
 			const before = rpcIo.outputLines.length;
 			rpcIo.lineHandler!(
@@ -809,6 +926,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -825,6 +943,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat-2",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -836,6 +955,7 @@ describe("tokenwing engine provider", () => {
 			resetTokenWingEngineState();
 			expect(restoreTokenWingEngine(session.sessionId, session.sessionManager.getEntries())).toBe(true);
 			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat-2");
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
 		} finally {
 			session.dispose();
 			rmSync(tempDir, { recursive: true, force: true });

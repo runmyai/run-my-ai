@@ -82,6 +82,8 @@ export type RpcCommand =
 			thinking?: { enabled: boolean; effort?: string };
 			/** Reply-length cap in tokens; absent means no cap is sent to the engine. */
 			maxOutputTokens?: number;
+			/** Whether the engine takes images; absent leaves the decision to the engine's reported capabilities. */
+			vision?: boolean;
 	  };
 
 // ============================================================================

@@ -98,7 +98,9 @@ function toTokenWingModel(
 			supportsReasoningEffort: false,
 			supportsThinkingTokenBudget: false,
 		},
-		input: entry.capabilities?.includes("vision") ? ["text", "image"] : ["text"],
+		// The app's set_engine vision decides when given (it knows how it
+		// started the engine); otherwise the /v1/models capability list does.
+		input: (settings.vision ?? entry.capabilities?.includes("vision")) ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		// No fixed reply cap: the most this model can ever emit is its context
