@@ -20,7 +20,9 @@ import {
 	mkdirSync,
 	openSync,
 	readdirSync,
+	readFileSync,
 	readSync,
+	renameSync,
 	type Stats,
 	statSync,
 	writeFileSync,
@@ -433,6 +435,74 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 }
 
 /**
+ * The nearest ancestor of `entry` that is a message entry, walking `parentId`
+ * links (hidden entries — custom, label, session_info, partials — are chain
+ * links that `_appendEntry` moves the leaf through, so they must be skipped
+ * when computing a message's place). Null at the start of the chat.
+ */
+export function nearestMessageAncestorId(byId: ReadonlyMap<string, SessionEntry>, entry: SessionEntry): string | null {
+	const seen = new Set<string>();
+	let currentId = entry.parentId;
+	while (currentId && !seen.has(currentId)) {
+		seen.add(currentId);
+		const parent = byId.get(currentId);
+		if (!parent) return null;
+		if (parent.type === "message") return parent.id;
+		currentId = parent.parentId;
+	}
+	return null;
+}
+
+/**
+ * Message entries grouped by place: the nearest message ancestor's id (or
+ * null for the chat start), each group in file order (= creation order).
+ */
+export function messageVersionsByPlace(entries: readonly FileEntry[]): Map<string | null, SessionEntry[]> {
+	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	const byId = buildEntryIndex(sessionEntries);
+	const groups = new Map<string | null, SessionEntry[]>();
+	for (const entry of sessionEntries) {
+		if (entry.type !== "message") continue;
+		const place = nearestMessageAncestorId(byId, entry);
+		const group = groups.get(place) ?? [];
+		group.push(entry);
+		groups.set(place, group);
+	}
+	return groups;
+}
+
+/**
+ * The shown path: from the chat start, following at each place the child
+ * named by the latest `runmyai-shown` entry for that place over the whole
+ * file (chat-level entries resolve in file order, not only on the path),
+ * or the newest version when none was chosen. Message entries only.
+ */
+export function shownMessagePath(entries: readonly FileEntry[]): SessionEntry[] {
+	const shownByPlace = new Map<string | null, string>();
+	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	for (const entry of sessionEntries) {
+		if (entry.type !== "custom" || entry.customType !== "runmyai-shown") continue;
+		const data = entry.data as { parent?: unknown; child?: unknown } | undefined;
+		if (!data || typeof data.child !== "string") continue;
+		if (data.parent !== null && typeof data.parent !== "string") continue;
+		shownByPlace.set(data.parent as string | null, data.child);
+	}
+	const groups = messageVersionsByPlace(sessionEntries);
+	const path: SessionEntry[] = [];
+	const seenPlaces = new Set<string | null>();
+	let place: string | null = null;
+	while (!seenPlaces.has(place)) {
+		seenPlaces.add(place);
+		const versions = groups.get(place);
+		if (!versions || versions.length === 0) break;
+		const picked = versions.find((v) => v.id === shownByPlace.get(place)) ?? versions[versions.length - 1];
+		path.push(picked);
+		place = picked.id;
+	}
+	return path;
+}
+
+/**
  * Project one selected session entry into LLM/runtime messages.
  * Plain custom entries are display/state entries and do not participate in context.
  */
@@ -672,6 +742,145 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 
 	if (pending) appendFileSync(resolvedFilePath, "\n");
 	return entries;
+}
+
+export interface RepairSessionFileResult {
+	/** Malformed lines dropped during repair. */
+	droppedLines: number;
+	/** True when the session header had to be synthesized. */
+	synthesizedHeader: boolean;
+}
+
+/**
+ * Repairs a session file in place before it is loaded: drops malformed
+ * lines, synthesizes a missing/invalid header, relinks entries whose
+ * parentId points at a dropped entry to their nearest kept ancestor, and
+ * inserts one `runmyai-damaged` note where the first loss happened.
+ * Rewrites the file (tmp + rename) only when something changed — a clean
+ * file stays byte-identical. Refuses (throws, file untouched) a file whose
+ * `runmyai-header` formatVersion is newer than this build understands.
+ */
+export function repairSessionFile(
+	filePath: string,
+	options: { fallbackId: string; fallbackCwd: string },
+): RepairSessionFileResult {
+	const resolved = resolvePath(filePath);
+	if (!existsSync(resolved)) throw new Error(`Session file does not exist: ${resolved}`);
+	assertValidSessionId(options.fallbackId);
+
+	const text = readFileSync(resolved, "utf8");
+	const rawLines = text.split("\n");
+	const parsed: FileEntry[] = [];
+	let droppedLines = 0;
+	let firstDamageIndex = -1; // kept-entry count at the first malformed line
+	for (let i = 0; i < rawLines.length; i++) {
+		const line = rawLines[i];
+		if (i === rawLines.length - 1 && line === "") continue; // trailing newline artifact
+		if (!line.trim()) continue; // blank lines are skipped, not damage
+		const entry = parseSessionEntryLine(line);
+		if (!entry) {
+			droppedLines++;
+			if (firstDamageIndex < 0) firstDamageIndex = parsed.length;
+			continue;
+		}
+		parsed.push(entry);
+	}
+
+	// Format guard: refuse before touching anything.
+	for (const entry of parsed) {
+		if (entry.type !== "custom" || entry.customType !== "runmyai-header") continue;
+		const formatVersion = (entry.data as { formatVersion?: unknown } | undefined)?.formatVersion;
+		if (typeof formatVersion === "number" && formatVersion > 1) {
+			throw new Error(
+				`Session file ${resolved} was saved by a newer format version (${formatVersion}); refusing to repair it`,
+			);
+		}
+	}
+
+	const first = parsed[0];
+	const validHeader = first?.type === "session" && typeof (first as { id?: unknown }).id === "string";
+	const synthesizedHeader = !validHeader;
+	const entries: FileEntry[] = validHeader
+		? [...parsed]
+		: [
+				{
+					type: "session",
+					version: CURRENT_SESSION_VERSION,
+					id: options.fallbackId,
+					timestamp:
+						typeof (first as { timestamp?: unknown } | undefined)?.timestamp === "string"
+							? (first as { timestamp: string }).timestamp
+							: new Date().toISOString(),
+					cwd: options.fallbackCwd,
+				} satisfies SessionHeader,
+				...parsed,
+			];
+
+	// Relink entries whose parent was dropped to their nearest kept ancestor.
+	const originalById = new Map<string, SessionEntry>();
+	for (const entry of parsed) {
+		if (entry.type !== "session") originalById.set(entry.id, entry);
+	}
+	let changed = droppedLines > 0 || synthesizedHeader;
+	const keptIds = new Set<string>();
+	let lastKeptId: string | null = null;
+	for (const entry of entries) {
+		if (entry.type === "session") continue;
+		const sessionEntry = entry as SessionEntry;
+		if (sessionEntry.parentId !== null && !keptIds.has(sessionEntry.parentId)) {
+			let resolvedParent = lastKeptId;
+			let current = originalById.get(sessionEntry.parentId);
+			const seen = new Set<string>();
+			while (current && !keptIds.has(current.id) && !seen.has(current.id)) {
+				seen.add(current.id);
+				current = current.parentId ? originalById.get(current.parentId) : undefined;
+			}
+			if (current && keptIds.has(current.id)) resolvedParent = current.id;
+			if (resolvedParent !== sessionEntry.parentId) {
+				sessionEntry.parentId = resolvedParent;
+				changed = true;
+			}
+		}
+		keptIds.add(sessionEntry.id);
+		lastKeptId = sessionEntry.id;
+	}
+
+	if (droppedLines > 0 || synthesizedHeader) {
+		// Insert the damaged note where the loss happened: after the last kept
+		// entry before the first damaged line (just the header for line 1), and
+		// the following entry chains onto it so it sits in the shown path.
+		const damageAt = firstDamageIndex < 0 ? parsed.length : firstDamageIndex;
+		const insertAt = Math.min(entries.length, synthesizedHeader ? 1 + damageAt : damageAt);
+		const previous = insertAt > 1 ? (entries[insertAt - 1] as SessionEntry) : undefined;
+		const note: CustomMessageEntry = {
+			type: "custom_message",
+			id: generateId(originalById),
+			parentId: previous?.id ?? null,
+			timestamp: new Date().toISOString(),
+			customType: "runmyai-damaged",
+			content: "(one message in this chat was damaged and could not be read)",
+			display: true,
+		};
+		entries.splice(insertAt, 0, note);
+		const following = entries[insertAt + 1];
+		if (following && following.type !== "session") {
+			(following as SessionEntry).parentId = note.id;
+		}
+		changed = true;
+	}
+
+	if (changed) {
+		const body = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+		const tmp = `${resolved}.repair-tmp`;
+		const fd = openSync(tmp, "w");
+		try {
+			writeFileSync(fd, body);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(tmp, resolved);
+	}
+	return { droppedLines, synthesizedHeader };
 }
 
 /**
@@ -1033,7 +1242,7 @@ export class SessionManager {
 		this.persist = persist;
 
 		if (sessionFile) {
-			this._setSessionFile(sessionFile, preloadedFileEntries);
+			this._setSessionFile(sessionFile, preloadedFileEntries, newSessionOptions);
 		} else if (preloadedFileEntries?.length) {
 			this._loadEntries(preloadedFileEntries, newSessionOptions);
 		} else {
@@ -1046,7 +1255,11 @@ export class SessionManager {
 		this._setSessionFile(sessionFile);
 	}
 
-	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+	private _setSessionFile(
+		sessionFile: string,
+		preloadedFileEntries?: FileEntry[],
+		newSessionOptions?: NewSessionOptions,
+	): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
@@ -1058,7 +1271,7 @@ export class SessionManager {
 				if (statSync(explicitPath).size > 0) {
 					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
 				}
-				this.newSession();
+				this.newSession(newSessionOptions);
 				this.sessionFile = explicitPath;
 				this._rewriteFile();
 				this.flushed = true;
@@ -1069,7 +1282,7 @@ export class SessionManager {
 			this.flushed = true;
 		} else {
 			const explicitPath = this.sessionFile;
-			this.newSession();
+			this.newSession(newSessionOptions);
 			this.sessionFile = explicitPath; // preserve explicit path from --session flag
 		}
 	}
@@ -1793,6 +2006,30 @@ export class SessionManager {
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
 		return new SessionManager(cwd, sessionDir, undefined, true, options);
+	}
+
+	/**
+	 * Create a new session persisted at an exact file path (e.g. a chat's
+	 * `chat.jsonl`) under a given id, instead of the generated
+	 * `<sessionDir>/<timestamp>_<id>.jsonl` naming. The first entry after
+	 * the header is `runmyai-header` {formatVersion: 1, pcId}; like every
+	 * Pi session, the file itself is written lazily on the first message
+	 * (an existing empty file is initialized immediately).
+	 */
+	static createAtPath(
+		cwd: string,
+		sessionFile: string,
+		options?: { id?: string; pcId?: string | null },
+	): SessionManager {
+		const resolved = resolvePath(sessionFile);
+		if (existsSync(resolved) && statSync(resolved).size > 0) {
+			throw new Error(`Session file already exists: ${resolved}`);
+		}
+		if (options?.id !== undefined) assertValidSessionId(options.id);
+		mkdirSync(dirname(resolved), { recursive: true });
+		const manager = new SessionManager(cwd, undefined, resolved, true, options?.id ? { id: options.id } : undefined);
+		manager.appendCustomEntry("runmyai-header", { formatVersion: 1, pcId: options?.pcId ?? null });
+		return manager;
 	}
 
 	/**
