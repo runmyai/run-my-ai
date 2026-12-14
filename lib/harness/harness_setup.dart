@@ -52,19 +52,20 @@ HarnessManager startHarnessSetup(Storage storage) {
 }
 
 Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths) async {
-  // Leftovers from an app crash: detached command groups a previous harness
-  // recorded before it (and the app) died are ended before starting fresh.
-  await cleanupRecordedCommandGroups(manager.agentDir);
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   try {
+    // Leftovers from an app crash: detached command groups a previous harness
+    // recorded before it (and the app) died are ended before starting fresh.
+    await cleanupRecordedCommandGroups(manager.agentDir);
     // A refresh staged in the background of an earlier run is applied now,
     // before the harness starts: local work only, never under a running
     // harness and never waiting for the network. A failed apply keeps the
-    // installed build (and the pending record, for the next start).
+    // installed build (applyPendingRuntime drops a broken pending record);
+    // any error here at all must not stop the harness from starting.
     RuntimeStatus? applied;
     try {
       applied = await applyPendingRuntime(folder: paths.folder, os: paths.os, arch: thisArch);
-    } on DownloadFailure {
+    } catch (_) {
       applied = null;
     }
     if (applied != null) writeRuntimeState(storage.dir, applied);
@@ -111,6 +112,10 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     }
   } on Exception catch (e) {
     manager.reportError('The harness could not be started: $e');
+  } catch (e) {
+    // Errors (TypeError and friends) are not Exceptions in Dart: never let
+    // setup die silently without an error state and without a harness.
+    manager.reportError('The harness could not be started: $e');
   } finally {
     client.close(force: true);
   }
@@ -133,7 +138,7 @@ Future<void> _backgroundRefresh(RuntimePaths paths) async {
       os: paths.os,
       arch: thisArch,
     );
-  } on Exception {
+  } catch (_) {
     // Offline or the release is unreachable: the next start checks again.
   } finally {
     client.close(force: true);

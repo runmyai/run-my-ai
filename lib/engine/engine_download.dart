@@ -578,6 +578,17 @@ class EngineDownload {
         if (e is File) have.putIfAbsent(await sha256OfFile(e.path), () => e.path);
       }
     }
+    // Every needed file must be staged or already installed before anything
+    // is assembled (a staged blob can be missing after an interrupted apply
+    // or a cleanup of the staging folder). Fail cleanly, changing nothing.
+    for (final f in files) {
+      if (f.link != null || f.sha256 == null) continue;
+      if (!File('$staging$sep${f.sha256}').existsSync() && !have.containsKey(f.sha256)) {
+        throw DownloadFailure(
+          'A staged file for ${f.path} is missing, so the new build was not put together. Nothing was changed.',
+        );
+      }
+    }
     await beforeInstall?.call();
     final fresh = Directory('$engineFolder.new');
     if (fresh.existsSync()) fresh.deleteSync(recursive: true);
@@ -591,12 +602,9 @@ class EngineDownload {
           continue;
         }
         final stagedFile = File('$staging$sep${f.sha256}');
-        // a file used twice in the build is copied the first time it is placed
-        if (stagedFile.existsSync() && files.where((g) => g.sha256 == f.sha256).length == 1) {
-          stagedFile.renameSync(path);
-        } else {
-          File(stagedFile.existsSync() ? stagedFile.path : have[f.sha256]!).copySync(path);
-        }
+        // Copy, never move: an interrupted assembly must leave the staged
+        // blobs in place so a later retry can still complete.
+        File(stagedFile.existsSync() ? stagedFile.path : have[f.sha256]!).copySync(path);
         if (f.program && !Platform.isWindows) await Process.run('chmod', ['755', path]);
       }
     } on FileSystemException catch (e) {

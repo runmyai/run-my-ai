@@ -494,6 +494,94 @@ void main() {
     });
   });
 
+  group('pending refresh robustness', () {
+    test('a missing staged file drops the pending refresh and keeps the installed runtime', () async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-apply-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final folder = '${tmp.path}/runtime';
+      final sep = Platform.pathSeparator;
+      final paths = RuntimePaths(folder, 'linux');
+      final nodeV1 = _bytes(41, 4000);
+      final nodeV2 = _bytes(42, 5000);
+      final rgBytes = _bytes(43, 2000);
+      final uvBytes = _bytes(44, 3000);
+      final pyBytes = _bytes(45, 6000);
+      Map<String, List<int>> runtimeList(List<int> node) => {
+        'node/bin/node': node,
+        'ripgrep/rg': rgBytes,
+        'uv/uv': uvBytes,
+        runtimePythonRel('linux'): pyBytes,
+      };
+      final server2 = _Server();
+      await server2.start();
+      addTearDown(server2.stop);
+      Future<ProcessResult> fakeRun(String program, List<String> args, {Map<String, String>? environment}) async {
+        if (program == 'git') return ProcessResult(1, 0, 'git version 2.0', '');
+        final bin = Directory('${paths.pythonDir}${sep}cpython-3.14.11-linux-x86_64-gnu${sep}bin')..createSync(recursive: true);
+        File('${bin.path}${sep}python3.14').writeAsBytesSync([9]);
+        return ProcessResult(1, 0, '', '');
+      }
+
+      final client = HttpClient();
+      try {
+        server2.putRuntimeList(runtimeList(nodeV1));
+        final status = await ensureRuntime(
+          client: client,
+          release: server2.release(),
+          folder: folder,
+          os: 'linux',
+          arch: 'x64',
+          runProcess: fakeRun,
+        );
+        expect(status.requiredReady, isTrue);
+        server2.putRuntimeList(runtimeList(nodeV2));
+        expect(
+          await stageRuntimeRefresh(client: client, release: server2.release(), folder: folder, os: 'linux', arch: 'x64'),
+          isTrue,
+        );
+        final pendingFile = File('$folder$sep$runtimePendingFileName');
+        final pending = jsonDecode(pendingFile.readAsStringSync()) as Map<String, dynamic>;
+        // Kill-during-apply simulation: the staged changed blob is gone.
+        final stagedNode = File('${pending['stagingDir']}$sep${sha256.convert(nodeV2)}');
+        expect(stagedNode.existsSync(), isTrue);
+        stagedNode.deleteSync();
+        final applied = await applyPendingRuntime(folder: folder, os: 'linux', arch: 'x64', runProcess: fakeRun);
+        expect(applied, isNull, reason: 'a broken pending refresh is dropped, never thrown');
+        expect(pendingFile.existsSync(), isFalse, reason: 'the pending record is cleared so the next start is clean');
+        expect(await sha256OfFile(paths.node), sha256.convert(nodeV1).toString(), reason: 'installed runtime untouched');
+        expect(Directory('${paths.buildFolder}.new').existsSync(), isFalse);
+      } finally {
+        client.close(force: true);
+      }
+    });
+
+    test('a full disk refuses the install before anything is assembled', () async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-full-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final server2 = _Server();
+      await server2.start();
+      addTearDown(server2.stop);
+      server2.putRuntimeList({'node/bin/node': _bytes(51, 4000), 'ripgrep/rg': _bytes(52, 1000)});
+      final client = HttpClient();
+      try {
+        await expectLater(
+          ensureRuntime(
+            client: client,
+            release: server2.release(),
+            folder: '${tmp.path}/runtime',
+            os: 'linux',
+            arch: 'x64',
+            free: (_) async => 0,
+          ),
+          throwsA(isA<DownloadFailure>()),
+        );
+        expect(File('${tmp.path}/runtime').existsSync(), isFalse);
+      } finally {
+        client.close(force: true);
+      }
+    });
+  });
+
   group('ensureRuntime', () {
     test('python failure records only pythonMissing', () async {
       final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-ensure-');

@@ -540,8 +540,19 @@ Future<RuntimeStatus?> applyPendingRuntime({
   Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
 }) async {
   final paths = RuntimePaths(folder, os);
+  final pendingFile = File('${paths.folder}${Platform.pathSeparator}$runtimePendingFileName');
   final pending = _readPendingRuntime(paths);
-  if (pending == null) return null;
+  if (pending == null) {
+    // A damaged record would be re-read (and fail) on every start: drop it.
+    if (pendingFile.existsSync()) {
+      try {
+        pendingFile.deleteSync();
+      } on FileSystemException {
+        // Best effort: the next start retries.
+      }
+    }
+    return null;
+  }
   final download = EngineDownload(
     release: EngineRelease(pending.tag, const {}),
     asset: runtimeAsset(os, arch),
@@ -550,8 +561,19 @@ Future<RuntimeStatus?> applyPendingRuntime({
     installTop: 'runtime',
     installMarker: runtimeNodeRel(os),
   );
-  await download.applyStaged(pending.staged);
-  File('${paths.folder}${Platform.pathSeparator}$runtimePendingFileName').deleteSync();
+  try {
+    await download.applyStaged(pending.staged);
+  } on DownloadFailure {
+    // A broken staged refresh must never keep the harness from starting:
+    // drop its record and keep the installed runtime.
+    try {
+      pendingFile.deleteSync();
+    } on FileSystemException {
+      // Best effort: the next start retries (and drops it again).
+    }
+    return null;
+  }
+  pendingFile.deleteSync();
   await _makeRunnable(paths);
   return _finishRuntime(paths, runProcess, installPythonFn);
 }
