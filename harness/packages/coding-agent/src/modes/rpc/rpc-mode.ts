@@ -773,6 +773,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		sort: number | null;
 		modelFileId: string | null;
 		contextLength: number | null;
+		mainFolder: string | null;
+		extraFolders: string[];
 	}
 
 	const readChatMetaData = (): ChatMetaData => {
@@ -783,6 +785,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			sort: null,
 			modelFileId: null,
 			contextLength: null,
+			mainFolder: null,
+			extraFolders: [],
 		};
 		const entries = session.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
@@ -796,6 +800,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (typeof raw.sort === "number") data.sort = raw.sort;
 			if (typeof raw.modelFileId === "string") data.modelFileId = raw.modelFileId;
 			if (typeof raw.contextLength === "number") data.contextLength = raw.contextLength;
+			if (typeof raw.mainFolder === "string") data.mainFolder = raw.mainFolder;
+			if (Array.isArray(raw.extraFolders)) {
+				data.extraFolders = raw.extraFolders.filter((f): f is string => typeof f === "string");
+			}
 			return data;
 		}
 		return data;
@@ -1181,6 +1189,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.title !== undefined && typeof patch.title !== "string") {
 					return error(id, "set_chat_meta", "set_chat_meta title must be a string");
 				}
+				if (patch.mainFolder !== undefined && patch.mainFolder !== null && typeof patch.mainFolder !== "string") {
+					return error(id, "set_chat_meta", "set_chat_meta mainFolder must be a string or null");
+				}
+				if (
+					patch.extraFolders !== undefined &&
+					(!Array.isArray(patch.extraFolders) || patch.extraFolders.some((f) => typeof f !== "string"))
+				) {
+					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be a list of strings");
+				}
 				if (patch.bookmark) {
 					if (!session.sessionManager.getEntry(patch.bookmark.entryId)) {
 						return error(id, "set_chat_meta", `Entry not found: ${patch.bookmark.entryId}`);
@@ -1198,13 +1215,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.kind !== undefined) next.kind = patch.kind;
 				if (patch.modelFileId !== undefined) next.modelFileId = patch.modelFileId;
 				if (patch.contextLength !== undefined) next.contextLength = patch.contextLength;
+				if (patch.mainFolder !== undefined) next.mainFolder = patch.mainFolder;
+				if (patch.extraFolders !== undefined) next.extraFolders = [...patch.extraFolders];
 				const changed =
 					next.kind !== current.kind ||
 					next.pin !== current.pin ||
 					next.archivedAt !== current.archivedAt ||
 					next.sort !== current.sort ||
 					next.modelFileId !== current.modelFileId ||
-					next.contextLength !== current.contextLength;
+					next.contextLength !== current.contextLength ||
+					next.mainFolder !== current.mainFolder ||
+					next.extraFolders.length !== current.extraFolders.length ||
+					next.extraFolders.some((f, i) => f !== current.extraFolders[i]);
 				if (changed) session.sessionManager.appendCustomEntry("runmyai-chat", { ...next });
 				if (patch.title !== undefined) session.setSessionName(patch.title);
 				return success(id, "set_chat_meta", { chat: chatMetaSnapshot() });

@@ -248,6 +248,12 @@ class ChatDb {
       _db.execute('ALTER TABLE messages ADD COLUMN attachments TEXT');
       _db.userVersion = 14;
     }
+    // Version 15: each chat's folders (its main folder and the extras it may also work in), from its snapshot.
+    if (_db.userVersion < 15) {
+      _db.execute('ALTER TABLE chats ADD COLUMN main_folder TEXT');
+      _db.execute('ALTER TABLE chats ADD COLUMN extra_folders TEXT');
+      _db.userVersion = 15;
+    }
     _db.execute(
         'CREATE TABLE IF NOT EXISTS files (chat TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER, dirty INTEGER)');
     // The benchmark runs are kept apart from the index, which can be made again from the chat files while they
@@ -273,7 +279,8 @@ class ChatDb {
   /// All chats (of both sections), the most recently used first.
   List<ChatInfo> chats() => [
         for (final r in _db.select(
-            'SELECT id, title, created, updated, kind, sort, archived, model, context FROM chats ORDER BY updated DESC, id DESC'))
+            'SELECT id, title, created, updated, kind, sort, archived, model, context, main_folder, extra_folders '
+            'FROM chats ORDER BY updated DESC, id DESC'))
           ChatInfo(
             id: r['id'] as String,
             title: r['title'] as String,
@@ -284,6 +291,8 @@ class ChatDb {
             archivedAt: r['archived'] == null ? null : DateTime.fromMillisecondsSinceEpoch(r['archived'] as int),
             modelId: r['model'] as String?,
             contextLength: r['context'] as int?,
+            mainFolder: r['main_folder'] as String?,
+            extraFolders: _readFolders(r['extra_folders'] as String?),
           ),
       ];
 
@@ -490,6 +499,17 @@ class ChatDb {
 
   /// How many benchmark runs are kept (each with its graphs).
   static const maxBenchmarks = 60;
+
+  /// The extra folders as the index keeps them (one JSON list); none for a damaged list.
+  static List<String> _readFolders(String? json) {
+    if (json == null || json.isEmpty) return const [];
+    try {
+      final list = jsonDecode(json);
+      return list is List ? [for (final f in list) if (f is String) f] : const [];
+    } on FormatException {
+      return const [];
+    }
+  }
 
   static ReplyStats? _readStats(String? json) {
     if (json == null) return null;
@@ -944,6 +964,9 @@ class ChatDb {
       if (c['sort'] != null) 'sort': c['sort'],
       if (c['model'] != null) 'model': c['model'],
       if (c['context'] != null) 'context': c['context'],
+      if (c['main_folder'] != null) 'mainFolder': c['main_folder'],
+      if (_readFolders(c['extra_folders'] as String?).isNotEmpty)
+        'extraFolders': _readFolders(c['extra_folders'] as String?),
       if (c['sel'] != null) 'shown': (c['sel'] as int) & _placeMask,
       'messages': [
         for (final m in _db.select('SELECT * FROM messages WHERE id BETWEEN ? AND ? ORDER BY id', [_first(num), _last(num)]))
@@ -1153,9 +1176,10 @@ class ChatDb {
       final first = _first(num);
       _db.execute(
           'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
-          'context = ?, sel = ? WHERE id = ?',
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ? WHERE id = ?',
           [title, chat.created, chat.updated, kind.index, chat.pin, chat.sort, chat.archived, chat.model,
-              chat.context, chat.shown == null ? null : first | chat.shown!, id]);
+              chat.context, chat.shown == null ? null : first | chat.shown!, chat.mainFolder,
+              jsonEncode(chat.extraFolders), id]);
       final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
           'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
@@ -1197,7 +1221,7 @@ class ChatDb {
       final first = _first(num);
       _db.execute(
           'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
-          'context = ?, sel = ? WHERE id = ?',
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ? WHERE id = ?',
           [
             info.title,
             info.createdAt.millisecondsSinceEpoch,
@@ -1209,6 +1233,8 @@ class ChatDb {
             info.modelId,
             info.contextLength,
             chat.path.messages.isEmpty ? null : first | chat.path.messages.first.node!,
+            info.mainFolder,
+            jsonEncode(info.extraFolders),
             id
           ]);
       final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
@@ -1343,6 +1369,8 @@ class _ChatFile {
         sort = (json['sort'] as num?)?.toDouble(),
         model = json['model'] as String?,
         context = json['context'] as int?,
+        mainFolder = json['mainFolder'] as String?,
+        extraFolders = [for (final f in json['extraFolders'] as List? ?? const []) f as String],
         shown = _node(json['shown']),
         messages = [for (final m in json['messages'] as List) _FileMessage((m as Map).cast<String, Object?>())];
 
@@ -1358,6 +1386,8 @@ class _ChatFile {
   final double? sort;
   final String? model;
   final int? context;
+  final String? mainFolder;
+  final List<String> extraFolders;
   final int? shown;
   final List<_FileMessage> messages;
 

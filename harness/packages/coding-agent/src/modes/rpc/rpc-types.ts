@@ -139,6 +139,8 @@ export interface RpcChatMeta {
 	sort: number | null;
 	modelFileId: string | null;
 	contextLength: number | null;
+	mainFolder: string | null;
+	extraFolders: string[];
 }
 
 /** A partial update for `set_chat_meta`; absent keys stay unchanged, null clears. */
@@ -150,6 +152,8 @@ export interface RpcChatMetaPatch {
 	kind?: "chat" | "code";
 	modelFileId?: string | null;
 	contextLength?: number | null;
+	mainFolder?: string | null;
+	extraFolders?: string[];
 	bookmark?: { entryId: string; value: boolean };
 }
 

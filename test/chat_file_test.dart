@@ -327,6 +327,27 @@ void main() {
     );
   });
 
+  group('folders in the snapshot', () {
+    test('main and extra folders are read; absent means none (a Default / Chat chat)', () {
+      final chat = ChatFile.parse([
+        '{"type":"session","version":3,"id":"chat-folders","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/files"}',
+        '{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z",'
+          '"customType":"runmyai-header","data":{"formatVersion":1,"pcId":"pc-1"}}',
+        '{"type":"custom","id":"s1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z",'
+          '"customType":"runmyai-chat","data":{"kind":"code","pin":null,"archivedAt":null,"sort":null,'
+          '"modelFileId":null,"contextLength":null,"mainFolder":"/work/proj","extraFolders":["/work/other"]}}',
+        '{"type":"message","id":"u1","parentId":"s1","timestamp":"2026-01-01T10:00:03.000Z",'
+          '"message":{"role":"user","content":"hi","timestamp":0}}',
+      ].join('\n'));
+      expect(chat.info.mainFolder, '/work/proj');
+      expect(chat.info.extraFolders, ['/work/other']);
+
+      final plain = _read('plain.jsonl');
+      expect(plain.info.mainFolder, isNull);
+      expect(plain.info.extraFolders, isEmpty);
+    });
+  });
+
   group('damaged note and format guard', () {
     test('the damaged note is kept with the message it follows', () {
       final chat = _read('damaged.jsonl');

@@ -386,7 +386,14 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 				send({
 					id: "mc1",
 					type: "set_chat_meta",
-					patch: { pin: 3, contextLength: 65536, modelFileId: "m1", sort: 1.5 },
+					patch: {
+						pin: 3,
+						contextLength: 65536,
+						modelFileId: "m1",
+						sort: 1.5,
+						mainFolder: "/work/proj",
+						extraFolders: ["/work/other"],
+					},
 				});
 				return "mc1";
 			})(),
@@ -400,6 +407,8 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		send({ id: "mc3", type: "get_chat_meta" });
 		const got = await waitResponse("mc3");
 		expect(got.data.chat.modelFileId).toBe("m1");
+		expect(got.data.chat.mainFolder).toBe("/work/proj");
+		expect(got.data.chat.extraFolders).toEqual(["/work/other"]);
 		expect(got.data.chat.sort).toBe(1.5);
 		expect(got.data.chat.createdAt).toBeTypeOf("string");
 	});
