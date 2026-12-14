@@ -988,17 +988,6 @@ export class AgentSession {
 	}
 
 	private _installStuckDetector(): void {
-		const previousFinishTurn = this.agent.finishTurn;
-		this.agent.finishTurn = async (turn, signal) => {
-			const previousDecision = await previousFinishTurn?.(turn, signal);
-			if (this._stuck.shouldStopAtTurnEnd()) {
-				this._stuckStop = this._stuck.consumeStop();
-				return { action: "end" };
-			}
-			if (previousDecision?.action === "end") return previousDecision;
-			if (previousDecision?.action === "continue") return { action: "continue" };
-			return undefined;
-		};
 		const previousPrepareNextTurnWithContext = this.agent.prepareNextTurnWithContext;
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
 			const snapshot = await previousPrepareNextTurnWithContext?.(turn, signal);

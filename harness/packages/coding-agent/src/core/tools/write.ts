@@ -10,6 +10,12 @@ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wra
 const writeSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to write (relative or absolute)" }),
 	content: Type.String({ description: "Content to write to the file" }),
+	run_held: Type.Optional(
+		Type.String({
+			description:
+				"`run_held` (optional): id of a held step from an earlier message in this turn (shown in that step's held result). When given, the harness runs that held step exactly as written and ignores your other arguments.",
+		}),
+	),
 });
 
 export const writeToolSystemPromptContribution = {
