@@ -48,6 +48,7 @@ class FakeHarnessClient extends HarnessChatClient {
   /// Every command name, in order.
   final commands = <String>[];
   final openedPaths = <String>[];
+  final openedCwds = <String?>[];
   final newSessionPaths = <String>[];
   final newSessionCwds = <String?>[];
   final metas = <Map<String, Object?>>[];
@@ -169,6 +170,7 @@ class FakeHarnessClient extends HarnessChatClient {
   openSession(String path, {String? cwd}) async {
     commands.add('open_session');
     openedPaths.add(path);
+    openedCwds.add(cwd);
     return (cancelled: false, sessionId: 'sess-fake', repaired: null);
   }
 
