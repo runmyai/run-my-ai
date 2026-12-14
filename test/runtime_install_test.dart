@@ -22,6 +22,7 @@ class _Server {
   final files = <String, List<int>>{};
   final store = <String, List<int>>{};
   final storeRanges = <String?>[];
+  final storeAsked = <String>{};
   Completer<void>? hold;
 
   Uri get origin => Uri.parse('http://127.0.0.1:${server.port}');
@@ -33,6 +34,7 @@ class _Server {
       try {
         if (path.startsWith('/runmyai/tokenwing-files/resolve/main/')) {
           final sha = path.split('/').last;
+          storeAsked.add(sha);
           final bytes = store[sha];
           if (bytes == null) {
             response.statusCode = 404;
@@ -214,6 +216,47 @@ void main() {
       }
     });
 
+    test('a changed runtime file is replaced and unchanged ones are not downloaded again', () async {
+      final nodeV1 = _bytes(11, 4000);
+      final nodeV2 = _bytes(12, 5000);
+      final rgBytes = _bytes(13, 2000);
+      final folder = '${tmp.path}/runtime';
+      final sep = Platform.pathSeparator;
+      // v1 already installed.
+      server.putRuntimeList({'node/bin/node': nodeV1, 'ripgrep/rg': rgBytes});
+      final client = HttpClient();
+      try {
+        EngineDownload v1() => EngineDownload(
+          release: server.release(),
+          asset: runtimeAsset('linux', 'x64'),
+          build: runtimeBuildName('linux', 'x64'),
+          engineFolder: folder,
+          installTop: 'runtime',
+          installMarker: runtimeNodeRel('linux'),
+        );
+        expect(await v1().run(), isTrue);
+        // v2: node changed, ripgrep identical.
+        server.storeAsked.clear();
+        server.putRuntimeList({'node/bin/node': nodeV2, 'ripgrep/rg': rgBytes});
+        EngineDownload v2() => EngineDownload(
+          release: server.release(),
+          asset: runtimeAsset('linux', 'x64'),
+          build: runtimeBuildName('linux', 'x64'),
+          engineFolder: folder,
+          installTop: 'runtime',
+          installMarker: runtimeNodeRel('linux'),
+        );
+        expect(await v2().run(), isTrue);
+        final nodePath = '$folder${sep}node${sep}bin${sep}node';
+        expect(await sha256OfFile(nodePath), sha256.convert(nodeV2).toString());
+        final rgSha = sha256.convert(rgBytes).toString();
+        expect(server.storeAsked.contains(rgSha), isFalse, reason: 'unchanged ripgrep must not be downloaded again');
+        expect(server.storeAsked.contains(sha256.convert(nodeV2).toString()), isTrue);
+      } finally {
+        client.close(force: true);
+      }
+    });
+
     test('a broken checksum is refused and nothing is installed', () async {
       final nodeBytes = _bytes(3, 5000);
       server.putRuntimeList({'node/bin/node': nodeBytes});
@@ -271,6 +314,44 @@ void main() {
     });
   });
 
+  group('installPython from the local archive', () {
+    test('points uv at the local downloads index with confined env', () async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-python-test-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final paths = RuntimePaths('${tmp.path}/runtime', 'linux');
+      File(paths.uv).parent.createSync(recursive: true);
+      File(paths.uv).writeAsBytesSync([0]);
+      File(paths.pythonArchive).parent.createSync(recursive: true);
+      File(paths.pythonArchive).writeAsBytesSync([7, 7, 7]);
+      List<String>? seenArgs;
+      Map<String, String>? seenEnv;
+      final ok = await installPython(
+        paths,
+        run: (program, args, {environment}) async {
+          seenArgs = args;
+          seenEnv = environment;
+          // Simulate uv installing into the expected layout.
+          final bin = Directory('${paths.pythonDir}/cpython-3.14.11-linux-x86_64-gnu/bin')
+            ..createSync(recursive: true);
+          File('${bin.path}/python3.14').writeAsBytesSync([0]);
+          return ProcessResult(1, 0, '', '');
+        },
+      );
+      expect(ok, isTrue);
+      expect(seenArgs, containsAll(<Object?>['python', 'install', '3.14', '--python-downloads-json-url']));
+      expect(seenEnv?['UV_CACHE_DIR'], paths.uvCacheDir);
+      expect(seenEnv?['UV_CONFIG_DIR'], paths.uvConfigDir);
+      expect(seenEnv?['UV_PYTHON_INSTALL_DIR'], paths.pythonDir);
+      final indexPath = seenArgs!.last;
+      final index = jsonDecode(File(indexPath).readAsStringSync()) as Map;
+      expect(index.keys.single, 'cpython-3.14.11-x86_64-linux-gnu');
+      final entry = index.values.single as Map;
+      expect(entry['url'], startsWith('file://'));
+      expect(entry['url'], contains('cpython-3.14.tar.gz'));
+      expect(entry['sha256'], sha256.convert([7, 7, 7]).toString());
+    });
+  });
+
   group('ensureRuntime', () {
     test('python failure records only pythonMissing', () async {
       final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-ensure-');
@@ -306,7 +387,7 @@ void main() {
           return ProcessResult(1, 1, '', 'uv failed'); // python install fails
         },
       );
-      expect(installs, 0);
+      expect(installs, 1, reason: 'the signed list refresh runs even when programs are present');
       expect(status.nodeReady, isTrue);
       expect(status.requiredReady, isTrue);
       expect(status.pythonReady, isFalse);

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'engine_download.dart';
 import '../system/downloads.dart';
+import '../system/signature.dart' show sha256OfFile;
 import '../system/folders.dart' show freeBytes;
 
 /// The runtime files the harness needs beside the engine: our pinned Node, uv (which installs Python), and
@@ -18,6 +19,15 @@ String runtimeAsset(String os, String arch) =>
 String runtimeNodeRel(String os) => os == 'windows' ? 'node/node.exe' : 'node/bin/node';
 String runtimeUvRel(String os) => os == 'windows' ? 'uv/uv.exe' : 'uv/uv';
 String runtimeRipgrepRel(String os) => os == 'windows' ? 'ripgrep/rg.exe' : 'ripgrep/rg';
+
+/// Where the pinned Python build sits inside the runtime folder (installed
+/// from the signed list, then handed to uv as a local file).
+String runtimePythonRel(String os) => os == 'windows' ? 'python/cpython-3.14.zip' : 'python/cpython-3.14.tar.gz';
+
+/// The pinned Python 3.14 build (uv's python-build-standalone release; the
+/// release job updates these together with the archive file).
+const pinnedPythonVersion = '3.14.11';
+const pinnedPythonBuild = '20261211';
 
 /// The runtime folder's programs and Python home.
 class RuntimePaths {
@@ -37,6 +47,28 @@ class RuntimePaths {
 
   /// Where uv installs Python (`UV_PYTHON_INSTALL_DIR`).
   String get pythonDir => '$folder${Platform.pathSeparator}python';
+
+  /// The pinned Python archive uv installs from (a local file, never the network).
+  String get pythonArchive => _join(runtimePythonRel(os));
+
+  /// uv's cache, kept inside our folder (`UV_CACHE_DIR`).
+  String get uvCacheDir => '$folder${Platform.pathSeparator}uv-cache';
+
+  /// uv's config home, kept inside our folder (`UV_CONFIG_DIR`).
+  String get uvConfigDir => '$folder${Platform.pathSeparator}uv-config';
+
+  /// uv's tool/data home, kept inside our folder (`UV_TOOL_DIR`).
+  String get uvToolDir => '$folder${Platform.pathSeparator}uv-tools';
+
+  /// The environment that keeps every uv the harness or this installer runs
+  /// inside our folders: cache, config, tool dir and Python installs.
+  Map<String, String> get uvEnvironment => {
+    'UV_CACHE_DIR': uvCacheDir,
+    'UV_CONFIG_DIR': uvConfigDir,
+    'UV_TOOL_DIR': uvToolDir,
+    'UV_PYTHON_INSTALL_DIR': pythonDir,
+    'UV_NO_PROGRESS': '1',
+  };
 
   /// The folders holding the programs, for the harness's PATH (ripgrep first: the harness looks only there).
   List<String> get pathEntries => [
@@ -185,16 +217,55 @@ Future<void> _makeRunnable(RuntimePaths paths) async {
   }
 }
 
-/// Installs Python 3.14 through uv into [paths.pythonDir]. True when Python is there afterwards.
+/// The local python-downloads index uv reads instead of the network: one
+/// entry for the pinned build, its URL a `file://` pointer at the archive
+/// in the runtime folder. Written next to the archive; returns its path.
+Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
+  final sep = Platform.pathSeparator;
+  final sha = await sha256OfFile(paths.pythonArchive);
+  final parts = pinnedPythonVersion.split('.');
+  final os = paths.os;
+  final libc = os == 'windows' ? '' : 'gnu';
+  // uv's arch families, not the release asset words.
+  final archFamily = switch (thisArch) {
+    'arm64' => 'aarch64',
+    _ => 'x86_64',
+  };
+  final key = 'cpython-$pinnedPythonVersion-$archFamily-$os${libc.isEmpty ? '' : '-$libc'}';
+  final index = {
+    key: {
+      'name': 'cpython',
+      'arch': {'family': archFamily},
+      'os': os,
+      'libc': libc,
+      'major': int.parse(parts[0]),
+      'minor': int.parse(parts[1]),
+      'patch': int.parse(parts[2]),
+      'prerelease': null,
+      'url': File(paths.pythonArchive).uri.toString(),
+      'sha256': sha,
+      'variant': null,
+      'build': pinnedPythonBuild,
+    },
+  };
+  final file = File('${paths.folder}${sep}python-downloads.json');
+  file.parent.createSync(recursive: true);
+  await file.writeAsString(jsonEncode(index));
+  return file.path;
+}
+
+/// Installs the pinned Python 3.14 through uv from the local archive in the
+/// runtime folder (never the network). True when Python is there afterwards.
 Future<bool> installPython(RuntimePaths paths, {ProcessRunner run = _defaultRunner}) async {
   if (paths.pythonReady) return true;
-  if (!paths.uvReady) return false;
+  if (!paths.uvReady || !File(paths.pythonArchive).existsSync()) return false;
   try {
-    final r = await run(paths.uv, ['python', 'install', '3.14'], environment: {
-      ...Platform.environment,
-      'UV_PYTHON_INSTALL_DIR': paths.pythonDir,
-      'UV_NO_PROGRESS': '1',
-    });
+    final indexPath = await writeLocalPythonDownloadsIndex(paths);
+    final r = await run(
+      paths.uv,
+      ['python', 'install', '3.14', '--python-downloads-json-url', indexPath],
+      environment: {...Platform.environment, ...paths.uvEnvironment},
+    );
     return r.exitCode == 0 && paths.pythonReady;
   } on ProcessException {
     return false;
@@ -235,8 +306,9 @@ Future<bool> installGit({ProcessRunner run = _defaultRunner, ProgramProbe hasPro
   return gitPresent(run: run);
 }
 
-/// First setup for the runtime: installs Node, uv and ripgrep when they are missing (required; failures throw
-/// [DownloadFailure] like the engine download, and a later run resumes), then Python through uv (failure only
+/// First setup and refresh for the runtime: installs or updates Node, uv and ripgrep through the signed file
+/// list (required; failures throw [DownloadFailure] like the engine download, and a later run resumes), then
+/// Python through uv (failure only
 /// records [RuntimeStatus.pythonMissing]), then records whether Git is present (missing is a state, with
 /// [installGit] offered through it, never a failure here).
 Future<RuntimeStatus> ensureRuntime({
@@ -253,18 +325,19 @@ Future<RuntimeStatus> ensureRuntime({
   Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
 }) async {
   final paths = RuntimePaths(folder, os);
-  if (!(paths.nodeReady && paths.uvReady && paths.ripgrepReady)) {
-    await installFiles(
-      client: client,
-      release: release,
-      folder: folder,
-      os: os,
-      arch: arch,
-      free: free,
-      onProgress: onProgress,
-    );
-    await _makeRunnable(paths);
-  }
+  // Always refresh through the signed list (like the engine): files whose
+  // checksum is already in the folder are kept, changed ones downloaded.
+  // Callers must not run this under a running harness (the folder is swapped).
+  await installFiles(
+    client: client,
+    release: release,
+    folder: folder,
+    os: os,
+    arch: arch,
+    free: free,
+    onProgress: onProgress,
+  );
+  await _makeRunnable(paths);
   final pythonReady = await (installPythonFn ?? installPython)(paths, run: runProcess);
   return RuntimeStatus(
     nodeReady: paths.nodeReady,
