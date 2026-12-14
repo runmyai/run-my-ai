@@ -1640,6 +1640,10 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// The message box on screen (one at most).
   static _MessageBoxState? _shown;
 
+  /// The chats notifier as first read (for the gate registration's bookkeeping in [dispose],
+  /// where ref is no longer usable).
+  late final ChatsNotifier _chatsNotifier;
+
   /// Whose draft the box holds (see [draftKey]), and where the cursor was in each draft (while the app runs).
   late String _draft;
   static final _cursors = <String, TextSelection>{};
@@ -1662,6 +1666,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   void initState() {
     super.initState();
     _shown = this;
+    // Queued sends gate on a missing main folder through this page's dialog (see the notifier).
+    _chatsNotifier = ref.read(chatsProvider.notifier);
+    _chatsNotifier.missingFolderGate = _askMissingFolder;
     final chats = ref.read(chatsProvider);
     _load(draftKey(chats.openId, chats.kind));
     if (chats.editing != null && chats.editing!.chatId == chats.openId) _loadEdit();
@@ -1671,6 +1678,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   @override
   void dispose() {
     if (_shown == this) _shown = null;
+    if (_chatsNotifier.missingFolderGate == _askMissingFolder) _chatsNotifier.missingFolderGate = null;
     _text.removeListener(_typed);
     _text.dispose();
     _focus.dispose();
@@ -2133,7 +2141,15 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     notifier.pruneMissingExtras(info.id);
     final main = ref.read(chatsProvider).byId(info.id)?.mainFolder;
     if (main == null || Directory(main).existsSync()) return true;
+    return _askMissingFolder(info.id, main);
+  }
+
+  /// The missing-folder dialog itself (shared by the box's gate above and the notifier's gate for
+  /// queued sends): find the folder in a picker, or use a new one beside the chat's files. True
+  /// only when the chat has a main folder afterwards.
+  Future<bool> _askMissingFolder(String chatId, String main) async {
     if (!mounted) return false;
+    final notifier = ref.read(chatsProvider.notifier);
     final choice = await showDialog<_MissingFolderChoice>(context: context, builder: (_) => _MissingFolderDialog(path: main));
     if (choice == _MissingFolderChoice.findIt) {
       String? picked;
@@ -2143,11 +2159,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         debugPrint('Run My AI: picking the moved folder failed: $e');
       }
       if (picked == null || !mounted) return false;
-      await notifier.setMainFolder(info.id, picked, replaceMissing: true);
-      return ref.read(chatsProvider).byId(info.id)?.mainFolder == picked;
+      await notifier.setMainFolder(chatId, picked, replaceMissing: true);
+      return ref.read(chatsProvider).byId(chatId)?.mainFolder == picked;
     }
     if (choice == _MissingFolderChoice.newFolder) {
-      await notifier.useNewMainFolder(info.id);
+      await notifier.useNewMainFolder(chatId);
       return true;
     }
     return false;

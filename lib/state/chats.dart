@@ -289,6 +289,12 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// part, not part of the saved message.
   final _pendingFolderNote = <String, String>{};
 
+  /// The missing-main-folder gate for queued sends (the message box gates its own sends): the page
+  /// shows the dialog (find it / use a new folder) for [chatId] whose [missingMain] is gone and
+  /// reports whether the send may go. Null when no page is up — queued sends then stay queued
+  /// (on hold) instead of reaching a failing open.
+  Future<bool> Function(String chatId, String missingMain)? missingFolderGate;
+
   /// A branch whose conversation id the harness has not been told yet, with the node of its first message.
   ({String chatId, String branch, String forkFrom, int node})? _pendingRegistration;
   final _registeredBranches = <String>{};
@@ -1253,6 +1259,30 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
   }
 
+  /// The gate every queued send passes before it goes out (the message box has its own, before
+  /// the text is even taken): a Projects chat's missing extras are dropped silently, and a
+  /// missing main folder asks through [missingFolderGate]. False — the message stays queued, on
+  /// hold, until a choice lets it through — when no page is up to ask or the choice does not
+  /// leave a folder in place. No queued path reaches the harness with a gone cwd.
+  Future<bool> _queueFolderGate(String chatId) async {
+    final info = state.byId(chatId);
+    if (info == null || info.kind != ChatKind.code) return true;
+    pruneMissingExtras(chatId);
+    final main = state.byId(chatId)?.mainFolder;
+    if (main == null || Directory(main).existsSync()) return true;
+    final gate = missingFolderGate;
+    var allowed = false;
+    if (gate != null) {
+      try {
+        allowed = await gate(chatId, main);
+      } catch (e) {
+        debugPrint('Run My AI: the missing-folder choice for chat $chatId failed: $e');
+      }
+    }
+    if (!allowed) ref.read(queueProvider.notifier).hold(chatId, QueueHold.stopped);
+    return allowed;
+  }
+
   /// Applies a main-folder reopen waiting for [chatId] (see [_pendingCwd]), at its reply's end.
   Future<void> _applyPendingCwd(String chatId) async {
     final cwd = _pendingCwd.remove(chatId);
@@ -1354,6 +1384,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       return;
     }
     final path = await ref.read(chatStoreProvider).path(chatId);
+    if (!ref.mounted || state.replyingId != null) return;
+    if (!await _queueFolderGate(chatId)) return;
     if (!ref.mounted || state.replyingId != null) return;
     final next = queue.take(chatId);
     if (next == null) return;
@@ -1475,20 +1507,33 @@ class ChatsNotifier extends Notifier<ChatsState> {
   }
 
   /// Starts the open chat's waiting messages again: the first goes out now, the rest after it.
+  /// Through the same missing-folder gate as every queued send (see [_queueFolderGate]): the
+  /// message stays queued, on hold, until its folder is sorted out.
   void sendQueued(ModelFile model) {
     final open = state.open;
     if (open == null || state.replyingId != null || _benchmarking) return;
-    final queue = ref.read(queueProvider.notifier)..release(open.id);
-    final next = queue.take(open.id);
+    unawaited(_sendQueuedNow(open.id, model));
+  }
+
+  Future<void> _sendQueuedNow(String chatId, ModelFile model) async {
+    if (!await _queueFolderGate(chatId)) return;
+    if (!ref.mounted || state.replyingId != null || _benchmarking || state.openId != chatId) return;
+    final open = state.open;
+    if (open == null || open.id != chatId) return;
+    final queue = ref.read(queueProvider.notifier)..release(chatId);
+    final next = queue.take(chatId);
     if (next != null) _post(open, next.text, model, attachments: next.attachments, isNew: false);
   }
 
-  /// After a reply in [chat] ended by itself: the next waiting message, unless the queue is on hold.
-  void _sendNextQueued(Chat chat) {
+  /// After a reply in [chat] ended by itself: the next waiting message, unless the queue is on hold
+  /// (or its main folder is gone and no choice lets it through yet — see [_queueFolderGate]).
+  Future<void> _sendNextQueued(Chat chat) async {
     final queue = ref.read(queueProvider.notifier);
     if (ref.read(queueProvider)[chat.id]?.hold != null) return;
     final model = ref.read(catalogFilesProvider)[state.byId(chat.id)?.modelId]?.file ?? ref.read(pickedModelProvider)?.file;
     if (model == null) return queue.hold(chat.id, QueueHold.stopped);
+    if (!await _queueFolderGate(chat.id)) return;
+    if (!ref.mounted || state.replyingId != null) return;
     final next = queue.take(chat.id);
     if (next != null) _post(chat, next.text, model, attachments: next.attachments, isNew: false);
   }
@@ -1931,7 +1976,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     unawaited(_fetchEntryIds(chat.id));
     unawaited(_applyPendingFlip(chat.id));
     unawaited(_applyPendingCwd(chat.id));
-    if (finished) _sendNextQueued(done);
+    if (finished) unawaited(_sendNextQueued(done));
     _drainOtherQueues();
   }
 
