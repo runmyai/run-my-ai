@@ -82,6 +82,9 @@ pub struct Job {
     pub shared: Arc<JobShared>,
     /// Linux cgroup mode: this job's cgroup directory.
     pub cgroup_path: Option<PathBuf>,
+    /// Boxed (safe workspace) state on Unix; None for unboxed jobs.
+    #[cfg(unix)]
+    pub box_state: Option<Arc<crate::sandbox::JobBoxState>>,
     #[cfg(windows)]
     pub job_object: Option<usize>,
 }
@@ -101,6 +104,14 @@ impl Job {
             exit: self.shared.exited.lock().unwrap().clone(),
             spool_size: self.spool.lock().unwrap().size(),
             listening_ports: self.shared.listening_ports.lock().unwrap().clone(),
+            #[cfg(unix)]
+            denied_accesses: self
+                .box_state
+                .as_ref()
+                .map(|s| s.denied.lock().unwrap().clone())
+                .unwrap_or_default(),
+            #[cfg(not(unix))]
+            denied_accesses: Vec::new(),
         }
     }
 }
@@ -114,6 +125,7 @@ pub struct SpawnSpec {
     pub spool_path: String,
     pub cols: u16,
     pub rows: u16,
+    pub box_spec: Option<crate::protocol::BoxSpec>,
 }
 
 pub struct Registry {
@@ -122,6 +134,10 @@ pub struct Registry {
     events: mpsc::Sender<String>,
     system: Mutex<Box<dyn PtySystem + Send>>,
     platform: Arc<crate::proc::Platform>,
+    #[cfg(unix)]
+    pending: crate::sandbox::PendingTable,
+    #[cfg(unix)]
+    harness_pid: Arc<Mutex<i64>>,
 }
 
 fn now_ms() -> i64 {
@@ -158,7 +174,39 @@ impl Registry {
             events,
             system: Mutex::new(portable_pty::native_pty_system()),
             platform: Arc::new(crate::proc::Platform::new()),
+            #[cfg(unix)]
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(unix)]
+            harness_pid: Arc::new(Mutex::new(0)),
         }
+    }
+
+    #[cfg(unix)]
+    pub fn set_harness_pid(&self, pid: i64) {
+        *self.harness_pid.lock().unwrap() = pid;
+    }
+
+    /// Answer a pending permission ask. True when the id was known.
+    #[cfg(unix)]
+    pub fn permission_reply(&self, permission_id: &str, decision: crate::protocol::Decision) -> bool {
+        match self.pending.lock().unwrap().remove(permission_id) {
+            Some(entry) => {
+                let _ = entry.tx.send(decision);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Pending asks for the hello reply (reconnect resync, design §4.3).
+    #[cfg(unix)]
+    pub fn pending_list(&self) -> Vec<Value> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| Value::Obj(e.fields.clone()))
+            .collect()
     }
 
     pub fn platform(&self) -> Arc<crate::proc::Platform> {
@@ -208,42 +256,170 @@ impl Registry {
         }
         builder.cwd(&spec.cwd);
         // Hidden-terminal environment (design section 9): pagers off, sane
-        // TERM. Harness-supplied env wins over these defaults.
-        builder.env("TERM", "xterm-256color");
-        builder.env("PAGER", "cat");
-        builder.env("GIT_PAGER", "cat");
-        for (k, v) in &spec.env {
-            builder.env(k, v);
+        // TERM. Harness-supplied env wins over these defaults. Collected in
+        // one list so the raw-fork boxed path applies the identical env.
+        let mut child_env: Vec<(String, String)> = vec![
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("PAGER".to_string(), "cat".to_string()),
+            ("GIT_PAGER".to_string(), "cat".to_string()),
+        ];
+        child_env.extend(spec.env.iter().cloned());
+
+        // Safe workspace (H10 design §1): build the box artifacts before the
+        // fork; the pre-exec hook applies them inside the child, after the
+        // cgroup move and before exec.
+        #[cfg(unix)]
+        let mut box_prep: Option<BoxPrep> = None;
+        #[cfg(unix)]
+        if let Some(bs) = &spec.box_spec {
+            if bs.profile != "none" {
+                let prep = prepare_box(bs, &spec.env)?;
+                if let Some(tmp) = &prep.eff.tmp_dir {
+                    if !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
+                        child_env.push(("TMPDIR".to_string(), tmp.to_str().unwrap_or("/tmp").to_string()));
+                    }
+                    if !spec.env.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
+                        child_env.push((
+                            "XDG_RUNTIME_DIR".to_string(),
+                            tmp.join("xdg").to_str().unwrap_or("/tmp").to_string(),
+                        ));
+                    }
+                }
+                box_prep = Some(prep);
+            }
+        }
+        #[cfg(not(unix))]
+        if let Some(bs) = &spec.box_spec {
+            if bs.profile != "none" {
+                return Err("safe workspace is not supported on Windows yet".to_string());
+            }
         }
 
         // Platform spawn preparation (design section 8): in Linux cgroup
         // mode the job cgroup is created now and the leader moves into it
         // from the vendored pre-exec hook, before its first instruction.
+        // Boxed jobs take the raw-fork path below instead of spawn_command:
+        // std's spawn waits for exec, but the box filter traps execve
+        // itself, so the supervisor must start while the child is frozen
+        // at execve (raw fork returns immediately; pidfd grab follows).
         let prep_procs = self.platform.prepare_spawn(&spec.job_id);
-        #[cfg(unix)]
-        if let Some(procs) = &prep_procs {
-            let procs = procs.clone();
-            builder.set_pre_exec_hook(move || {
-                std::fs::write(&procs, format!("{}\n", std::process::id()))
-            });
-        }
         let cgroup_path = prep_procs.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
-        let mut child = pair
-            .slave
-            .spawn_command(builder)
-            .map_err(|e| format!("spawn failed: {e}"))?;
-        let pid = child.process_id().unwrap_or(0);
+        let shared_early = Arc::new(JobShared::new());
+        #[cfg(unix)]
+        let mut raw_pid: Option<u32> = None;
+        #[cfg(not(unix))]
+        let raw_pid: Option<u32> = None;
+        let mut spawn_child: Option<Box<dyn portable_pty::Child + Send + Sync>> = None;
+        #[cfg(unix)]
+        if box_prep.is_some() {
+            raw_pid = Some(raw_fork_boxed(
+                box_prep.as_ref().unwrap(),
+                &prep_procs,
+                &*pair.master,
+                &spec.cwd,
+                &spec.argv,
+                &child_env,
+            )?);
+        } else {
+            for (k, v) in &child_env {
+                builder.env(k, v);
+            }
+            #[cfg(unix)]
+            if let Some(procs) = &prep_procs {
+                let procs = procs.clone();
+                builder.set_pre_exec_hook(move || {
+                    std::fs::write(&procs, format!("{}\n", std::process::id()))
+                });
+            }
+            match pair.slave.spawn_command(builder) {
+                Ok(c) => spawn_child = Some(c),
+                Err(e) => return Err(format!("spawn failed: {e}")),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for (k, v) in &child_env {
+                builder.env(k, v);
+            }
+            match pair.slave.spawn_command(builder) {
+                Ok(c) => spawn_child = Some(c),
+                Err(e) => return Err(format!("spawn failed: {e}")),
+            }
+        }
+        let pid = raw_pid.unwrap_or_else(|| spawn_child.as_ref().and_then(|c| c.process_id()).unwrap_or(0));
         #[cfg(windows)]
-        let job_object = child
-            .as_raw_handle()
+        let job_object = spawn_child
+            .as_ref()
+            .and_then(|c| c.as_raw_handle())
             .and_then(|h| crate::proc::create_job_for_child(h));
         #[cfg(windows)]
-        if let Some(h) = child.as_raw_handle() {
+        if let Some(h) = spawn_child.as_ref().and_then(|c| c.as_raw_handle()) {
             crate::proc::apply_priority_windows(h);
         }
         #[cfg(not(windows))]
         self.platform.apply_priority(pid);
+
+        // Safe-workspace hand-over: spawn has returned (the child exec'd);
+        // read the listener fd number it reported, grab the fd with
+        // pidfd_getfd, and start the supervisor thread draining it.
+        // Notifications queued before the thread starts wait in the kernel.
+        #[cfg(unix)]
+        let mut boxed_abi: Option<u64> = None;
+        #[cfg(unix)]
+        let mut box_state: Option<Arc<crate::sandbox::JobBoxState>> = None;
+        #[cfg(unix)]
+        if let Some(bp) = &box_prep {
+            unsafe {
+                libc::close(bp.child_sock);
+            }
+            let grabbed = crate::sandbox::recv_listener_number(bp.parent_sock)
+                .and_then(|target| crate::sandbox::grab_listener_fd(pid, target).map_err(|e| e.to_string()));
+            match grabbed {
+                Ok(listener) => {
+                    let state = Arc::new(crate::sandbox::JobBoxState::new());
+                    let sup = Arc::new(crate::sandbox::Supervisor::new(
+                        bp.eff.clone(),
+                        spec.job_id.clone(),
+                        pid,
+                        self.events.clone(),
+                        Arc::clone(&self.pending),
+                        Arc::clone(&shared_early),
+                        Arc::clone(&state),
+                        Arc::clone(&self.harness_pid),
+                        listener,
+                    ));
+                    let _ = std::thread::Builder::new()
+                        .name(format!("box-sup-{}", spec.job_id))
+                        .spawn(move || crate::sandbox::supervise_loop(listener, sup));
+                    unsafe {
+                        libc::close(bp.parent_sock);
+                        if bp.ruleset_fd >= 0 {
+                            libc::close(bp.ruleset_fd);
+                        }
+                    }
+                    boxed_abi = Some(bp.eff.abi as u64);
+                    box_state = Some(state);
+                }
+                Err(e) => {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                    if let Some(c) = &mut spawn_child {
+                        let _ = c.wait();
+                    } else {
+                        let mut status: libc::c_int = 0;
+                        unsafe {
+                            libc::waitpid(pid as i32, &mut status, 0);
+                        }
+                    }
+                    if let Some(dir) = &cgroup_path {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return Err(format!("safe workspace failed to start: {e}"));
+                }
+            }
+        }
 
         let spool = Spool::create(Path::new(&spec.spool_path))
             .map_err(|e| format!("spool create failed: {e}"))?;
@@ -264,8 +440,10 @@ impl Registry {
             writer: Mutex::new(writer),
             spool: Arc::new(Mutex::new(spool)),
             seq: AtomicU64::new(0),
-            shared: Arc::new(JobShared::new()),
+            shared: Arc::clone(&shared_early),
             cgroup_path,
+            #[cfg(unix)]
+            box_state,
             #[cfg(windows)]
             job_object,
         });
@@ -341,12 +519,42 @@ impl Registry {
             std::thread::Builder::new()
                 .name(format!("job-waiter-{}", spec.job_id))
                 .spawn(move || {
-                    let (code, signal) = match child.wait() {
-                        Ok(status) => match status.signal() {
-                            Some(sig) => (None, Some(sig.to_string())),
-                            None => (Some(i64::from(status.exit_code())), None),
+                    let (code, signal) = match (&mut spawn_child, raw_pid) {
+                        (Some(c), _) => match c.wait() {
+                            Ok(status) => match status.signal() {
+                                Some(sig) => (None, Some(sig.to_string())),
+                                None => (Some(i64::from(status.exit_code())), None),
+                            },
+                            Err(_) => (None, Some("unknown".to_string())),
                         },
-                        Err(_) => (None, Some("unknown".to_string())),
+                        (None, Some(rpid)) => {
+                            #[cfg(unix)]
+                            {
+                                let mut status: libc::c_int = 0;
+                                loop {
+                                    let r = unsafe { libc::waitpid(rpid as i32, &mut status, 0) };
+                                    if r >= 0 {
+                                        break;
+                                    }
+                                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                        break;
+                                    }
+                                }
+                                if libc::WIFEXITED(status) {
+                                    (Some(libc::WEXITSTATUS(status) as i64), None)
+                                } else if libc::WIFSIGNALED(status) {
+                                    (None, Some(libc::WTERMSIG(status).to_string()))
+                                } else {
+                                    (None, Some("unknown".to_string()))
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = rpid;
+                                (None, Some("unknown".to_string()))
+                            }
+                        }
+                        (None, None) => (None, Some("unknown".to_string())),
                     };
                     let info = ExitInfo {
                         code,
@@ -385,6 +593,11 @@ impl Registry {
         let mut fields = vec![("pid".to_string(), Value::Num(f64::from(pid)))];
         #[cfg(unix)]
         fields.push(("sessionId".to_string(), Value::Num(f64::from(pid))));
+        #[cfg(unix)]
+        if let Some(abi) = boxed_abi {
+            fields.push(("boxed".to_string(), Value::Bool(true)));
+            fields.push(("landlockAbi".to_string(), Value::Num(abi as f64)));
+        }
         Ok(Value::Obj(fields))
     }
 
@@ -487,4 +700,193 @@ impl Registry {
             .map_err(|e| format!("stop thread spawn failed: {e}"))?;
         Ok(Value::Obj(vec![("stopping".to_string(), Value::Bool(true))]))
     }
+}
+
+#[cfg(unix)]
+struct BoxPrep {
+    eff: crate::sandbox::EffectiveSpec,
+    ruleset_fd: i32,
+    prog: Arc<Vec<libc::sock_filter>>,
+    parent_sock: i32,
+    child_sock: i32,
+}
+
+/// Builds the box artifacts for one spawn (parent side, before the fork):
+/// job dirs, the Landlock ruleset fd, the seccomp program, and the hand-off
+/// socketpair. A ruleset build failure degrades to notify-only (-1).
+#[cfg(unix)]
+fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Result<BoxPrep, String> {
+    if let Some(tmp) = &bs.tmp_dir {
+        let _ = std::fs::create_dir_all(Path::new(tmp).join("xdg"));
+        let _ = std::fs::create_dir_all(tmp);
+    }
+    if let Some(backup) = &bs.backup_dir {
+        let _ = std::fs::create_dir_all(backup);
+    }
+    let path_env = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATH").ok());
+    let eff = crate::sandbox::build_effective(bs, path_env.as_deref());
+    let ruleset_fd = crate::sandbox::build_ruleset(&eff).unwrap_or(-1);
+    let mut socks = [0i32; 2];
+    let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, socks.as_mut_ptr()) };
+    if r != 0 {
+        if ruleset_fd >= 0 {
+            unsafe { libc::close(ruleset_fd) };
+        }
+        return Err(format!("box socketpair failed: {}", std::io::Error::last_os_error()));
+    }
+    unsafe {
+        libc::fcntl(socks[1], libc::F_SETFD, 0);
+    }
+    Ok(BoxPrep {
+        eff,
+        ruleset_fd,
+        prog: Arc::new(crate::sandbox::build_filter()),
+        parent_sock: socks[0],
+        child_sock: socks[1],
+    })
+}
+
+/// Finds the PTY slave fd belonging to [master] by matching /proc/self/fd
+/// links against ptsname(master). At boxed-spawn time the new pair's slave is
+/// the only /dev/pts/* fd the helper holds (earlier jobs' slave ends were
+/// dropped after their spawn), and ptsname makes the match exact anyway.
+#[cfg(unix)]
+fn find_slave_fd(master: &dyn portable_pty::MasterPty) -> Option<i32> {
+    let mfd = master.as_raw_fd()?;
+    let name_ptr = unsafe { libc::ptsname(mfd) };
+    if name_ptr.is_null() {
+        return None;
+    }
+    let target = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_string_lossy().into_owned();
+    for entry in std::fs::read_dir("/proc/self/fd").ok()? {
+        let entry = entry.ok()?;
+        let fd: i32 = entry.file_name().to_string_lossy().parse().ok()?;
+        if let Ok(link) = std::fs::read_link(entry.path()) {
+            if link.to_string_lossy() == target {
+                return Some(fd);
+            }
+        }
+    }
+    None
+}
+
+/// Raw fork for boxed jobs: the child setsid + dup2s the PTY slave onto
+/// 0/1/2, takes its controlling tty, runs the same hook steps as the
+/// vendored pre-exec (cgroup move, then the box), closes every other fd
+/// except the seccomp listener, and execs. The parent returns as soon as
+/// the fork lands, so it can grab the listener with pidfd_getfd and start
+/// the supervisor while the child is frozen at its (trapped) execve.
+#[cfg(unix)]
+fn raw_fork_boxed(
+    bp: &BoxPrep,
+    procs_opt: &Option<PathBuf>,
+    master: &dyn portable_pty::MasterPty,
+    cwd: &str,
+    argv: &[String],
+    env: &[(String, String)],
+) -> Result<u32, String> {
+    let slave_fd = find_slave_fd(master).ok_or("boxed spawn: PTY slave fd not found")?;
+    let hook_data = Arc::new(crate::sandbox::HookData {
+        ruleset_fd: bp.ruleset_fd,
+        prog: Arc::clone(&bp.prog),
+        sock: bp.child_sock,
+    });
+    let parent_end = bp.parent_sock;
+    let procs_for_child = procs_opt.clone();
+    // CString material is built before the fork (the child must not allocate
+    // across the fork/exec boundary beyond what libc itself does).
+    let cwd_c = std::ffi::CString::new(cwd).map_err(|_| "cwd has NUL".to_string())?;
+    let argv_c: Vec<std::ffi::CString> = argv
+        .iter()
+        .map(|a| std::ffi::CString::new(a.as_str()).map_err(|_| "argv has NUL".to_string()))
+        .collect::<Result<_, _>>()?;
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let env_c: Vec<(std::ffi::CString, std::ffi::CString)> = env
+        .iter()
+        .map(|(k, v)| {
+            Ok((
+                std::ffi::CString::new(k.as_str()).map_err(|_| "env key has NUL".to_string())?,
+                std::ffi::CString::new(v.as_str()).map_err(|_| "env value has NUL".to_string())?,
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!("boxed fork failed: {}", std::io::Error::last_os_error()));
+    }
+    if pid == 0 {
+        unsafe {
+            libc::setsid();
+            libc::dup2(slave_fd, 0);
+            libc::dup2(slave_fd, 1);
+            libc::dup2(slave_fd, 2);
+            libc::ioctl(0, libc::TIOCSCTTY, 0);
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+                libc::SIGPIPE,
+                libc::SIGALRM,
+                libc::SIGCHLD,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+
+            let mut lfd: i32 = -1;
+            let mut ok = true;
+            if let Some(procs) = &procs_for_child {
+                ok = std::fs::write(procs, format!("{}\n", libc::getpid())).is_ok();
+            }
+            if ok {
+                libc::close(parent_end);
+                match crate::sandbox::apply_in_hook(&hook_data) {
+                    Ok(fd) => lfd = fd,
+                    Err(_) => ok = false,
+                }
+            }
+            if ok {
+                // Close everything except stdio and the listener fd.
+                if lfd > 3 {
+                    libc::close_range(3, (lfd - 1) as u32, 0);
+                    libc::close_range((lfd + 1) as u32, u32::MAX, 0);
+                } else {
+                    libc::close_range(3, u32::MAX, 0);
+                }
+                if libc::chdir(cwd_c.as_ptr()) == 0 {
+                    for (k, v) in &env_c {
+                        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+                    }
+                    libc::execvp(argv_ptrs[0], argv_ptrs.as_ptr());
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    let mut numbuf = [0u8; 12];
+                    let mut n = errno;
+                    let mut i = numbuf.len();
+                    loop {
+                        i -= 1;
+                        numbuf[i] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    let _ = libc::write(2, b"exec failed (errno ".as_ptr() as *const libc::c_void, 19);
+                    let _ = libc::write(2, numbuf[i..].as_ptr() as *const libc::c_void, numbuf.len() - i);
+                    let _ = libc::write(2, b")\n".as_ptr() as *const libc::c_void, 2);
+                }
+            }
+            libc::_exit(127);
+        }
+    }
+    Ok(pid as u32)
 }

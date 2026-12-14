@@ -30,6 +30,10 @@ struct Helper {
 
 impl Helper {
     fn start() -> Helper {
+        Self::start_with_env(&[])
+    }
+
+    fn start_with_env(extra_env: &[(&str, String)]) -> Helper {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         // Short path on purpose: Unix socket paths are capped (~108 bytes),
         // and spool/socket live here only for the test's lifetime.
@@ -37,6 +41,7 @@ impl Helper {
         let agent = dir.join("agent");
         let socket = dir.join("s.sock");
         std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
         let child = Command::new(helper_bin())
             .arg("--agent-dir")
             .arg(&agent)
@@ -45,6 +50,12 @@ impl Helper {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
+            .env("LD_LIBRARY_PATH", "")
+            .envs(
+                extra_env
+                    .iter()
+                    .map(|(k, v)| (*k, v.replace("{DIR}", &dir.to_str().unwrap()))),
+            )
             .spawn()
             .expect("spawn term-helper");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -230,6 +241,468 @@ fn write_to_cat_and_stop() {
     let jobs = reply.get("jobs").and_then(Value::as_seq).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].get("state").and_then(Value::as_str), Some("exited"));
+}
+
+// ---- Box tests (H10 T1): Landlock + seccomp supervisor + permission cards ----
+
+struct Fixture {
+    home: PathBuf,
+    project: PathBuf,
+    outside: PathBuf,
+    tmp: PathBuf,
+    backups: PathBuf,
+}
+
+fn fixture(h: &Helper) -> Fixture {
+    let home = h.dir.join("home");
+    let project = h.dir.join("project");
+    let outside = h.dir.join("outside");
+    let tmp = h.dir.join("chat").join("tmp");
+    let backups = h.dir.join("chat").join("backups");
+    for d in [&home, &project, &outside, &tmp, &backups] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    Fixture {
+        home,
+        project,
+        outside,
+        tmp,
+        backups,
+    }
+}
+
+fn sarr(items: &[&str]) -> Value {
+    Value::Arr(items.iter().map(|i| s(i)).collect())
+}
+
+fn box_obj(fx: &Fixture, deny: &[&str], preallowed: Vec<Value>) -> Value {
+    obj(vec![
+        ("version".into(), n(1)),
+        ("profile".into(), s("ask")),
+        ("projectRoots".into(), Value::Arr(vec![s(fx.project.to_str().unwrap())])),
+        ("tmpDir".into(), s(fx.tmp.to_str().unwrap())),
+        ("backupDir".into(), s(fx.backups.to_str().unwrap())),
+        (
+            "denyPaths".into(),
+            Value::Arr(deny.iter().map(|d| s(d)).collect()),
+        ),
+        ("preallowed".into(), Value::Arr(preallowed)),
+        ("offline".into(), Value::Bool(false)),
+    ])
+}
+
+struct JobRun {
+    exit: Value,
+    permissions: Vec<Value>,
+    spool: String,
+}
+
+/// Send a boxed spawn; answer every permission_request with `answer`
+/// (a decision string: allow_once | always | deny); collect until exit.
+fn run_boxed<F: FnMut(&Value) -> String>(
+    h: &mut Helper,
+    req_id: &str,
+    job_id: &str,
+    argv: Vec<String>,
+    cwd: &PathBuf,
+    boxv: Value,
+    mut answer: F,
+) -> JobRun {
+    let argv_v = Value::Arr(argv.iter().map(|a| s(a)).collect());
+    h.send(obj(vec![
+        ("id".into(), s(req_id)),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s(job_id)),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(cwd.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join(format!("{job_id}.out")).to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), boxv),
+    ]));
+    let mut permissions = Vec::new();
+    let exit;
+    loop {
+        let v = h.recv();
+        match v.get("type").and_then(Value::as_str) {
+            Some("permission_request") => {
+                let decision = answer(&v);
+                permissions.push(v.clone());
+                let pid = v.get("id").cloned().unwrap_or(Value::Null);
+                h.send(obj(vec![
+                    ("type".into(), s("permission_reply")),
+                    ("permissionId".into(), pid),
+                    ("decision".into(), s(&decision)),
+                ]));
+            }
+            Some("exit") if v.get("jobId").and_then(Value::as_str) == Some(job_id) => {
+                exit = v;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let snap = h.request(obj(vec![
+        ("id".into(), s("snap1")),
+        ("type".into(), s("snapshot")),
+        ("jobId".into(), s(job_id)),
+        ("maxBytes".into(), n(1_000_000)),
+    ]));
+    let spool = snap
+        .get("dataB64")
+        .and_then(Value::as_str)
+        .map(|b| String::from_utf8_lossy(&b64_decode(b).unwrap_or_default()).into_owned())
+        .unwrap_or_default();
+    JobRun {
+        exit,
+        permissions,
+        spool,
+    }
+}
+
+fn denied_of(h: &mut Helper, job_id: &str) -> Value {
+    let reply = h.request(obj(vec![
+        ("id".into(), s("l1")),
+        ("type".into(), s("list")),
+    ]));
+    let jobs = reply.get("jobs").and_then(Value::as_seq).unwrap();
+    let job = jobs
+        .iter()
+        .find(|j| j.get("jobId").and_then(Value::as_str) == Some(job_id))
+        .expect("job in list");
+    job.get("deniedAccesses").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn box_free_project_read_needs_no_card() {
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    std::fs::write(fx.project.join("f.txt"), "PROJ\n").unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), fx.project.join("f.txt").to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(run.permissions.is_empty(), "unexpected asks: {:?}", run.permissions);
+    assert!(run.spool.contains("PROJ"), "spool: {}", run.spool);
+}
+
+#[test]
+fn box_outside_read_denied_then_recorded() {
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let secret = fx.outside.join("s.txt");
+    std::fs::write(&secret, "OUT42\n").unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), secret.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert_eq!(run.permissions.len(), 1);
+    let ev = &run.permissions[0];
+    assert_eq!(ev.get("kind").and_then(Value::as_str), Some("read"));
+    assert_eq!(
+        ev.get("place").and_then(Value::as_str),
+        Some(fx.outside.to_str().unwrap())
+    );
+    assert!(!run.spool.contains("OUT42"), "spool: {}", run.spool);
+    let denied = denied_of(&mut h, "j1");
+    assert_eq!(denied.as_seq().map(|v| v.len()), Some(1));
+}
+
+#[test]
+fn box_allow_once_hands_file_and_covers_rest_of_job() {
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    std::fs::write(fx.outside.join("a.txt"), "AAA\n").unwrap();
+    std::fs::write(fx.outside.join("b.txt"), "BBB\n").unwrap();
+    let cmd = format!(
+        "head -1 {}; head -1 {}",
+        fx.outside.join("a.txt").display(),
+        fx.outside.join("b.txt").display()
+    );
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["sh".into(), "-c".into(), cmd],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(run.permissions.len(), 1, "asks: {:?}", run.permissions);
+    assert!(run.spool.contains("AAA") && run.spool.contains("BBB"), "spool: {}", run.spool);
+}
+
+#[test]
+fn box_preallowed_and_deny_paths_win() {
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let secrets = fx.outside.join("secrets.key");
+    std::fs::write(&secrets, "KEY\n").unwrap();
+    std::fs::write(fx.outside.join("ok.txt"), "OK42\n").unwrap();
+    let pre = vec![obj(vec![
+        ("kind".into(), s("read")),
+        ("path".into(), s(fx.outside.to_str().unwrap())),
+    ])];
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), fx.outside.join("ok.txt").to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[secrets.to_str().unwrap()], pre.clone()),
+        |_| "deny".to_string(),
+    );
+    assert!(run.permissions.is_empty(), "preallowed must not ask: {:?}", run.permissions);
+    assert!(run.spool.contains("OK42"), "spool: {}", run.spool);
+
+    let run2 = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["head".into(), secrets.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[secrets.to_str().unwrap()], pre),
+        |_| "allow_once".to_string(),
+    );
+    assert!(run2.permissions.is_empty(), "deny path must never ask: {:?}", run2.permissions);
+    assert!(!run2.spool.contains("KEY"), "spool: {}", run2.spool);
+}
+
+#[test]
+fn box_python_and_git_work_in_project() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fx.project)
+        .env("HOME", &fx.home)
+        .status()
+        .unwrap();
+    std::fs::write(fx.project.join("f.txt"), "x\n").unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), "-c".into(), "print('PYOK')".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(run.spool.contains("PYOK"), "spool: {}", run.spool);
+    let run2 = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["git".into(), "-C".into(), fx.project.to_str().unwrap().into(), "status".into(), "--porcelain".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert_eq!(run2.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", run2.spool);
+    assert!(run2.spool.contains("f.txt"), "spool: {}", run2.spool);
+}
+
+#[test]
+fn box_exec_outside_binary_asks() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let tool = fx.home.join("tool.sh");
+    std::fs::write(&tool, "#!/bin/sh\necho TOOLOK\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let denied = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![tool.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(!denied.spool.contains("TOOLOK"), "spool: {}", denied.spool);
+    assert_ne!(denied.exit.get("code").and_then(Value::as_i64), Some(0));
+
+    let allowed = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec![tool.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(allowed.spool.contains("TOOLOK"), "spool: {}", allowed.spool);
+}
+
+#[test]
+fn box_connect_judge_loopback_and_inet() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    // Own server: bind + connect inside one job needs no card.
+    let srv = fx.project.join("srv.py");
+    std::fs::write(
+        &srv,
+        "import socket\ns=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1)\n\
+         c=socket.create_connection(s.getsockname(),timeout=5); conn,_=s.accept(); conn.sendall(b'HELLO')\n\
+         print(c.recv(16).decode())\n",
+    )
+    .unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), srv.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(run.spool.contains("HELLO"), "spool: {}", run.spool);
+    assert!(run.permissions.is_empty(), "own loopback must not ask: {:?}", run.permissions);
+
+    // Another program's loopback port: asks, deny refuses, allow connects.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cli = fx.project.join("cli.py");
+    std::fs::write(
+        &cli,
+        format!(
+            "import socket,sys\nc=socket.create_connection(('127.0.0.1',{port}),timeout=5)\nprint(c.recv(16).decode())\n"
+        ),
+    )
+    .unwrap();
+    let denied = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["python3".into(), cli.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert_eq!(denied.permissions.len(), 1, "asks: {:?}", denied.permissions);
+    assert!(!denied.spool.contains("PONG"), "spool: {}", denied.spool);
+
+    let listener2 = listener;
+    let serve = std::thread::spawn(move || {
+        if let Ok((mut st, _)) = listener2.accept() {
+            let _ = st.write_all(b"PONG\n");
+        }
+    });
+    let allowed = run_boxed(
+        &mut h,
+        "b3",
+        "j3",
+        vec!["python3".into(), cli.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(allowed.spool.contains("PONG"), "spool: {}", allowed.spool);
+    let _ = serve.join();
+
+    // Non-loopback: asks kind website; deny is immediate (no dial).
+    let inet = fx.project.join("inet.py");
+    std::fs::write(
+        &inet,
+        "import socket\ntry:\n socket.create_connection(('203.0.113.7',81),timeout=3)\n print('CONNECTED')\nexcept OSError as e:\n print('ERR',e.errno)\n",
+    )
+    .unwrap();
+    let run4 = run_boxed(
+        &mut h,
+        "b4",
+        "j4",
+        vec!["python3".into(), inet.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert_eq!(run4.permissions.len(), 1, "asks: {:?}", run4.permissions);
+    assert_eq!(run4.permissions[0].get("kind").and_then(Value::as_str), Some("website"));
+    assert!(run4.spool.contains("ERR 13"), "spool: {}", run4.spool);
+    let _ = std::io::stdout().flush();
+}
+
+#[test]
+fn box_abi_forced_variants() {
+    let mut seen: Vec<(String, i64)> = Vec::new();
+    for abi in ["4", "6", "10", "999"] {
+        let mut h = Helper::start_with_env(&[
+            ("HOME", "/nonexistent-home-for-abi-test".into()),
+            ("RUNMYAI_TEST_LANDLOCK_ABI", abi.into()),
+        ]);
+        let hello = h.request(obj(vec![
+            ("id".into(), s("h1")),
+            ("type".into(), s("hello")),
+            ("protocol".into(), n(1)),
+        ]));
+        let hello_abi = hello.get("landlockAbi").and_then(Value::as_i64).expect("hello landlockAbi");
+        assert!(hello_abi >= 1, "abi {abi}: hello claimed {hello_abi}");
+        seen.push((abi.to_string(), hello_abi));
+        let fx = fixture(&h);
+        std::fs::write(fx.outside.join("a.txt"), "ABI\n").unwrap();
+        let run = run_boxed(
+            &mut h,
+            "b1",
+            "j1",
+            vec!["head".into(), "-1".into(), fx.outside.join("a.txt").to_str().unwrap().into()],
+            &fx.project,
+            box_obj(&fx, &[], vec![]),
+            |_| "allow_once".to_string(),
+        );
+        assert!(run.spool.contains("ABI"), "abi {abi} spool: {}", run.spool);
+    }
+    let abi10 = seen.iter().find(|(a, _)| a == "10").unwrap().1;
+    let abi999 = seen.iter().find(|(a, _)| a == "999").unwrap().1;
+    assert_eq!(abi999, abi10, "forced 999 must clamp to the probed ABI: {seen:?}");
+}
+
+#[test]
+fn box_cp_tree_timing() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let src = fx.project.join("tree");
+    let mut count = 0usize;
+    for d in 0..30 {
+        let dir = src.join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..50 {
+            std::fs::write(dir.join(format!("f{f}.txt")), "x".repeat(100)).unwrap();
+            count += 1;
+        }
+    }
+    let started = Instant::now();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![
+            "cp".into(),
+            "-r".into(),
+            src.to_str().unwrap().into(),
+            fx.project.join("tree-copy").to_str().unwrap().into(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    let elapsed = started.elapsed();
+    eprintln!("box cp tree: {count} files in {elapsed:?}");
+    assert_eq!(run.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", run.spool);
+    assert!(elapsed < Duration::from_secs(60), "cp tree took {elapsed:?}");
+    let copied = std::fs::read_dir(fx.project.join("tree-copy")).map(|r| r.count()).unwrap_or(0);
+    assert_eq!(copied, 30);
 }
 
 #[test]

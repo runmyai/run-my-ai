@@ -72,13 +72,20 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
     let id = parsed.id;
     let result: Result<Vec<(String, Value)>, String> = (|| {
         match parsed.request {
-            Request::Hello { .. } => {
+            Request::Hello { harness_pid, .. } => {
+                #[cfg(unix)]
+                registry.set_harness_pid(harness_pid);
                 let jobs: Vec<Value> = registry.list().iter().map(JobInfo::to_json).collect();
                 let mut fields = vec![
                     ("protocol".to_string(), Value::Num(1.0)),
                     ("helperPid".to_string(), Value::Num(std::process::id() as f64)),
                     ("jobs".to_string(), Value::Arr(jobs)),
                 ];
+                #[cfg(unix)]
+                {
+                    fields.push(("landlockAbi".to_string(), Value::Num(term_helper::sandbox::effective_abi() as f64)));
+                    fields.push(("pendingPermissions".to_string(), Value::Arr(registry.pending_list())));
+                }
                 if let Some(mode) = registry.platform().mode_str() {
                     fields.push(("linuxMode".to_string(), Value::Str(mode.to_string())));
                 }
@@ -90,7 +97,7 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
                 }
                 Ok(fields)
             }
-            Request::Spawn { job_id, kind, argv, env, cwd, spool_path, cols, rows } => {
+            Request::Spawn { job_id, kind, argv, env, cwd, spool_path, cols, rows, box_spec } => {
                 let fields = registry.spawn(SpawnSpec {
                     job_id,
                     kind,
@@ -100,10 +107,23 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
                     spool_path,
                     cols,
                     rows,
+                    box_spec,
                 })?;
                 Ok(obj_fields(fields))
             }
-            Request::Write { job_id, data_b64 } => Ok(obj_fields(registry.write(&job_id, &data_b64)?)),
+            Request::Write { job_id, data_b64, secret: _ } => Ok(obj_fields(registry.write(&job_id, &data_b64)?)),
+            Request::PermissionReply { permission_id, decision } => {
+                #[cfg(unix)]
+                {
+                    let resolved = registry.permission_reply(&permission_id, decision);
+                    Ok(vec![("resolved".to_string(), Value::Bool(resolved))])
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (permission_id, decision);
+                    Ok(vec![("resolved".to_string(), Value::Bool(false))])
+                }
+            }
             Request::Resize { job_id, cols, rows } => Ok(obj_fields(registry.resize(&job_id, cols, rows)?)),
             Request::Snapshot { job_id, max_bytes, from_offset } => {
                 Ok(obj_fields(registry.snapshot(&job_id, max_bytes, from_offset)?))
