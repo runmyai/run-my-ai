@@ -79,7 +79,7 @@ class _Backend implements Backend, EngineControl {
   @override
   Changes get logChanged => Signal();
   @override
-  Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --a 1', 65536: '-c 65536 --a 1'};
+  Map<int, String> autoCommands(ModelFile file) => const {32768: '-c 32768 --a 1', 65536: '-c 65536 --a 1'};
   @override
   int maxContext(ModelFile file) => 65536;
   @override
@@ -565,28 +565,31 @@ void _tab() {
   testWidgets('the context length lists the preset\'s lengths, each one to be chosen', (tester) async {
     await pump(tester, const BenchmarkState());
     await open(tester, 'benchmark-context');
-    final entries = ['4096', '65536'];
+    final entries = ['32768', '65536'];
     expect([for (final e in entries) chosable(tester, 'benchmark-context-$e')], [true, true]);
     expect(find.byKey(const Key('benchmark-context-100000')), findsNothing, reason: 'not a length of this model');
-    await tester.tap(find.byKey(const Key('benchmark-context-4096')));
+    await tester.tap(find.byKey(const Key('benchmark-context-32768')));
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pump(const Duration(milliseconds: 250));
-    expect(faceText(tester, 'benchmark-context'), '4k');
-    expect(find.byKey(const Key('benchmark-context-4096')), findsNothing, reason: 'the list closed');
-    expect(Storage(dir).readBenchmarkSetup()!['contextLength'], 4096, reason: 'kept for next time');
+    expect(faceText(tester, 'benchmark-context'), '32k');
+    expect(find.byKey(const Key('benchmark-context-32768')), findsNothing, reason: 'the list closed');
+    expect(Storage(dir).readBenchmarkSetup()!['contextLength'], 32768, reason: 'kept for next time');
   });
 
   testWidgets('the tests are five buttons, each on or off; one that does not fit the context length is greyed, with the reason', (tester) async {
-    await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 4096)));
+    await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 32768)));
     // (The test font is wider than the app's: the row wraps here; on screen the five fit on one line.)
-    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, false, false, false, false]);
+    expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, false, false]);
     final reasons = [for (final t in tester.widgetList<Tooltip>(find.ancestor(of: find.byType(OptionPill), matching: find.byType(Tooltip)))) t.message];
-    expect(reasons.where((r) => r == 'Needs a longer context'), hasLength(4));
-    // A greyed test cannot be chosen, and the chosen one that does not fit is not on.
-    await toggleTest(tester, 'prompt-8k');
-    expect(chosenTests(tester), 'Reply speed');
-    expect(find.text('Two warm-up messages, then a long story.'), findsOneWidget);
-    // A longer context, and the tests that fit are open; the 8k chosen by default is back.
+    expect(reasons.where((r) => r == 'Needs a longer context'), hasLength(2));
+    // A greyed test cannot be chosen.
+    await toggleTest(tester, 'prompt-50k');
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
+    expect(
+      find.text('Two warm-up messages, then a long story; a story of 8k tokens and a short review. Each test starts from right after the warm-ups.'),
+      findsOneWidget,
+    );
+    // A longer context, and the tests that fit are open.
     await choose(tester, 'benchmark-context', '65536');
     expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect([for (final t in BenchmarkTest.all) testButton(tester, t.id).onTap != null], [true, true, true, true, false]);
@@ -605,7 +608,7 @@ void _tab() {
   });
 
   testWidgets('a chosen test that no longer fits shows why nothing can start, in the danger colour, and Start waits', (tester) async {
-    await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 4096, tests: [BenchmarkTest.prompts[1]])));
+    await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 32768, tests: [BenchmarkTest.prompts.last])));
     final status = find.byKey(const Key('benchmark-status'));
     expect(tester.widget<Text>(status).data, 'The chosen tests need a longer context length.');
     expect(tester.widget<Text>(status).style!.color, buildTheme(Brightness.dark).extension<AppColors>()!.danger);
@@ -674,7 +677,7 @@ void _tab() {
     expect(focused('benchmark-kv'), isTrue, reason: 'Escape leaves the focus on the box');
   });
 
-  testWidgets('a setup saved by the version before opens on the defaults, with its context length kept', (tester) async {
+  testWidgets('a setup saved by the version before opens on the defaults; its old 4k length reads as 32k', (tester) async {
     Storage(dir).writeBenchmarkSetup(const {
       'profileId': 'test',
       'contextLength': 4096,
@@ -688,8 +691,8 @@ void _tab() {
     // (The notifier of a real app reads the saved setup; the tab is given what it makes of it.)
     await pump(tester, BenchmarkState(setup: BenchmarkSetup.fromJson(Storage(dir).readBenchmarkSetup()!)));
     expect(tester.takeException(), isNull);
-    expect([for (final k in ['benchmark-context', 'benchmark-kv']) faceText(tester, k)], ['4k', 'Balanced (Q8_0)']);
-    expect(chosenTests(tester), 'Reply speed');
+    expect([for (final k in ['benchmark-context', 'benchmark-kv']) faceText(tester, k)], ['32k', 'Balanced (Q8_0)']);
+    expect(chosenTests(tester), 'Reply speed, Prompt 8k');
     expect(tester.widget<MainButton>(find.byKey(const Key('benchmark-start'))).onTap, isNotNull);
   });
 

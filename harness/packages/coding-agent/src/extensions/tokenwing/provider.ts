@@ -90,7 +90,17 @@ function toTokenWingModel(
 		provider: PROVIDER_ID,
 		baseUrl: settings.baseUrl,
 		reasoning: true,
-		input: entry.capabilities?.includes("vision") ? ["text", "image"] : ["text"],
+		// Pi must never send its own reasoning fields to this engine: thinking
+		// reaches it only through set_engine's chat_template_kwargs (see
+		// createEngineFetch). A top-level reasoning_effort makes the engine pass
+		// it into the chat template, where it conflicts with enable_thinking.
+		compat: {
+			supportsReasoningEffort: false,
+			supportsThinkingTokenBudget: false,
+		},
+		// The app's set_engine vision decides when given (it knows how it
+		// started the engine); otherwise the /v1/models capability list does.
+		input: (settings.vision ?? entry.capabilities?.includes("vision")) ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
 		// No fixed reply cap: the most this model can ever emit is its context
@@ -148,12 +158,18 @@ function createEngineFetch(
 	sideRequest: boolean,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
 	onTapDone: () => void,
+	continueFinalMessage?: "content" | "reasoning_content",
 ): typeof globalThis.fetch {
 	return async (input, init) => {
 		let body = init?.body;
 		if (typeof body === "string") {
 			try {
 				const json = JSON.parse(body) as Record<string, unknown>;
+				// Belt and braces: no Pi reasoning field ever reaches the engine,
+				// even from a restored model or a caller-supplied compat.
+				delete json.reasoning_effort;
+				delete json.reasoning;
+				delete json.thinking;
 				json.timings_per_token = true;
 				json.return_progress = true;
 				// Reply-length cap: only the app's explicit maxOutputTokens is
@@ -170,6 +186,13 @@ function createEngineFetch(
 				const kwargs = tokenWingChatTemplateKwargs(settings);
 				if (kwargs) json.chat_template_kwargs = kwargs;
 				if (sideRequest) json.cache_disk_save = false;
+				// Continuation of the trailing assistant message (steering cut into
+				// thinking): the engine rejects both flags together, so the
+				// generation prompt must be off explicitly.
+				if (continueFinalMessage !== undefined) {
+					json.continue_final_message = continueFinalMessage;
+					json.add_generation_prompt = false;
+				}
 				body = JSON.stringify(json);
 			} catch {
 				// Leave non-JSON bodies untouched.
@@ -225,7 +248,18 @@ function tapEngineStream(
 							timeMs: info.progress.time_ms ?? 0,
 						});
 					}
-					if (info?.timings) lastTimings = info.timings;
+					if (info?.timings) {
+						lastTimings = info.timings;
+						// Live speed needs each chunk's timings as it arrives; the
+						// final engine_timings below still carries the last one.
+						emitTokenWingEngineEvent({
+							type: "engine_timings_partial",
+							provider: PROVIDER_ID,
+							model: model.id,
+							sessionId,
+							timings: info.timings,
+						});
+					}
 					idx = buffer.indexOf("\n");
 				}
 			}
@@ -306,6 +340,7 @@ export function createTokenWingProvider(): Provider {
 				isTokenWingSideRequest(options),
 				emitTimings,
 				resolveTapDone,
+				options?.continueFinalMessage,
 			);
 			const signal = options?.signal;
 			// Stop must land: with X-Conversation-Id the engine ignores a closed

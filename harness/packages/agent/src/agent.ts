@@ -309,6 +309,11 @@ export class Agent {
 		this.steeringQueue.enqueue(message);
 	}
 
+	/** Non-draining look at the steering queue (what the next drain would deliver). */
+	peekSteering(): AgentMessage[] {
+		return this.steeringQueue.peek();
+	}
+
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
@@ -503,6 +508,8 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
+			peekSteeringMessages: async () => this.steeringQueue.peek(),
+			steeringMode: this.steeringMode,
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;

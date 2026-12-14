@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 
 import '../engine/win32_job.dart';
 import 'command_groups.dart';
+import 'term_helper.dart';
 
 /// The harness lifecycle phases a screen can show later.
 enum HarnessPhase { idle, starting, running, stopped, error }
@@ -97,6 +98,7 @@ class HarnessManager {
     required this.agentDir,
     required this.homeDir,
     this.pathEntries = const [],
+    this.termHelper,
     this.uvEnvironment,
     this.workingDirectory,
     HarnessStarter? starter,
@@ -124,8 +126,16 @@ class HarnessManager {
   /// The HOME the harness process sees (inside the app's data folder).
   final String homeDir;
 
-  /// Folders put first on the harness's PATH (the runtime's ripgrep folder first).
+  /// The runtime's program folders (ripgrep, node, uv), handed to the
+  /// harness by name as `RUNMYAI_RUNTIME_BIN` for its own tools — never
+  /// prepended to PATH: commands the model runs see the user's normal
+  /// PATH (Topic 2.2).
   final List<String> pathEntries;
+
+  /// The terminal helper's owner, when setup created one. The harness
+  /// process is told its address; stopping the harness does not stop the
+  /// helper (jobs survive harness restarts by design).
+  final TermHelperManager? termHelper;
 
   /// uv environment confined to our folders (cache/config/tools/Python), or null.
   final Map<String, String>? uvEnvironment;
@@ -255,12 +265,20 @@ class HarnessManager {
     final generation = ++_generation;
     _stopping = false;
     _setState(const HarnessState.starting());
-    final existingPath = Platform.environment['PATH'] ?? '';
     final environment = <String, String>{
       ...Platform.environment,
       'PI_CODING_AGENT_DIR': agentDir,
-      'HOME': homeDir,
-      'PATH': [...pathEntries, if (existingPath.isNotEmpty) existingPath].join(Platform.isWindows ? ';' : ':'),
+      // The user's real home (Topic 3.1): the model's commands use it and
+      // its logins, like Claude Code / Codex. Only cache-type folders are
+      // redirected into our own folder (cacheRedirectEnvironment).
+      'HOME': realHomeOf(homeDir),
+      // PATH stays exactly the user's (Topic 2.2): the pinned runtime is
+      // for the harness itself and reaches its own tools by name.
+      'PATH': Platform.environment['PATH'] ?? '',
+      if (pathEntries.isNotEmpty)
+        'RUNMYAI_RUNTIME_BIN': pathEntries.join(Platform.isWindows ? ';' : ':'),
+      'RUNMYAI_TERM_HELPER': termHelperAddress(agentDir),
+      ...cacheRedirectEnvironment(cacheDirOf(agentDir)),
       // uv (run later by skills/the harness) keeps its cache and config in our folders.
       ...?uvEnvironment,
     };

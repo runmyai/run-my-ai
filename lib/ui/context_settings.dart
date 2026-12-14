@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../engine/commands.dart';
+import '../state/library.dart';
 import '../state/prefs.dart';
 import '../state/profiles.dart';
 import '../state/providers.dart';
@@ -10,26 +11,6 @@ import 'buttons.dart';
 import 'clicky.dart';
 import 'menu_panel.dart';
 import 'model_picker.dart';
-
-/// A context length the KV cache picker lists.
-class _ContextNode {
-  const _ContextNode({required this.tokens, required this.label});
-
-  final int tokens;
-  final String label;
-}
-
-const _contextLengths = [
-  _ContextNode(tokens: 4096, label: '4k'),
-  _ContextNode(tokens: 8192, label: '8k'),
-  _ContextNode(tokens: 16384, label: '16k'),
-  _ContextNode(tokens: 32768, label: '32k'),
-  _ContextNode(tokens: 65536, label: '65k'),
-  _ContextNode(tokens: 100000, label: '100k'),
-  _ContextNode(tokens: 131072, label: '131k'),
-  _ContextNode(tokens: 200000, label: '200k'),
-  _ContextNode(tokens: 262144, label: '262k'),
-];
 
 /// The KV cache's size in bytes for a context of [tokens] stored as [quant] ('q4_0', 'q8_0' or 'f16') in the model
 /// [modelId] (its catalogue id), or null when no formula is known for that model. The fixed parts are 32-bit floats
@@ -83,6 +64,21 @@ class ContextSettings extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final kv = ref.watch(profilesProvider)[entry.file.id]?.kv ?? const <int, String>{};
+    // The standard lengths, cut at the longest context of the models present (the shown one and the downloaded
+    // ones): a length no present model can run with gets no column.
+    final backend = ref.watch(backendProvider);
+    final files = ref.watch(catalogFilesProvider);
+    final present = <String, CatalogEntry>{entry.file.id: entry};
+    for (final id in ref.watch(libraryProvider.select((l) => l.downloaded))) {
+      final downloaded = files[id];
+      if (downloaded != null) present[id] = downloaded;
+    }
+    var longest = 0;
+    for (final e in present.values) {
+      final max = backend.maxContext(e.file);
+      if (max > longest) longest = max;
+    }
+    final lengths = contextOptions(longest);
 
     return Container(
       width: double.infinity,
@@ -110,13 +106,13 @@ class ContextSettings extends ConsumerWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (final node in _contextLengths)
+              for (final tokens in lengths)
                 Expanded(
                   child: _ContextColumn(
-                    node: node,
-                    quant: kv[node.tokens] ?? 'q8_0',
+                    tokens: tokens,
+                    quant: kv[tokens] ?? 'q8_0',
                     modelId: entry.model.id,
-                    onSelectQuant: (q) => ref.read(profilesProvider.notifier).setKv(entry.file, node.tokens, q),
+                    onSelectQuant: (q) => ref.read(profilesProvider.notifier).setKv(entry.file, tokens, q),
                   ),
                 ),
             ],
@@ -216,9 +212,9 @@ class _VramHeadroomInputState extends ConsumerState<VramHeadroomInput> {
 
 /// One context length: its name, its KV cache type (a drop-down) and the memory the cache takes at that type.
 class _ContextColumn extends StatelessWidget {
-  const _ContextColumn({required this.node, required this.quant, required this.modelId, required this.onSelectQuant});
+  const _ContextColumn({required this.tokens, required this.quant, required this.modelId, required this.onSelectQuant});
 
-  final _ContextNode node;
+  final int tokens;
   final String quant;
   final String modelId;
   final ValueChanged<String> onSelectQuant;
@@ -232,7 +228,7 @@ class _ContextColumn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final size = _kvSizeLabel(modelId: modelId, tokens: node.tokens, quant: quant);
+    final size = _kvSizeLabel(modelId: modelId, tokens: tokens, quant: quant);
     final quantItem = _quantOptions.firstWhere((q) => q.id == quant, orElse: () => _quantOptions[1]);
 
     return Column(
@@ -241,7 +237,7 @@ class _ContextColumn extends StatelessWidget {
       children: [
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
-          child: Text(node.label, style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+          child: Text(contextLabel(tokens), style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
         ),
         // Dropdown for Quantization
         MenuAnchor(
@@ -277,7 +273,7 @@ class _ContextColumn extends StatelessWidget {
                               ),
                               const SizedBox(width: 10),
                               Text(
-                                _kvSizeLabel(modelId: modelId, tokens: node.tokens, quant: opt.id) ?? '',
+                                _kvSizeLabel(modelId: modelId, tokens: tokens, quant: opt.id) ?? '',
                                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.textSecondary),
                               ),
                             ],
@@ -292,7 +288,7 @@ class _ContextColumn extends StatelessWidget {
             ),
           ],
           builder: (context, menu, _) => Clicky.builder(
-            key: Key('kv-${node.tokens}'),
+            key: Key('kv-$tokens'),
             onTap: () => menu.isOpen ? menu.close() : menu.open(),
             builder: (context, state) {
               final active = state.hovered || menu.isOpen;

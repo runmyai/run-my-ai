@@ -6,6 +6,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { DEFAULT_THINKING_LEVEL } from "../src/core/defaults.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -21,6 +22,7 @@ import {
 	tokenWingChatTemplateKwargs,
 	tokenWingEngineEntryType,
 	tokenWingEngineFromEntryData,
+	tokenWingEngineSettingsEqual,
 } from "../src/extensions/tokenwing/engine-state.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
@@ -127,7 +129,7 @@ function longSseBody(text: string): string {
 	return `${body}data: [DONE]\n\n`;
 }
 
-function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody()) {
+function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody(), capabilities?: string[]) {
 	return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		const method = (init?.method ?? "GET").toUpperCase();
@@ -165,6 +167,7 @@ function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody
 				architecture: { input_modalities: ["text"], output_modalities: ["text"] },
 				created: 0,
 				owned_by: "llamacpp",
+				...(capabilities ? { capabilities } : {}),
 				meta: {
 					vocab_type: 2,
 					n_vocab: 151936,
@@ -343,6 +346,97 @@ describe("tokenwing engine provider", () => {
 		expect(flintPost.body?.chat_template_kwargs).toBeUndefined();
 	});
 
+	it("never sends a top-level Pi reasoning field, whatever the Pi thinking level", async () => {
+		// The engine rejects a top-level reasoning_effort together with
+		// enable_thinking=false in the chat template kwargs. Pi's own thinking
+		// level must never reach the wire; only set_engine's kwargs may.
+		expect(DEFAULT_THINKING_LEVEL).toBe("off");
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			thinking: { enabled: false, effort: "low" },
+		});
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		for (const reasoning of ["off", "minimal", "low", "medium", "high", "xhigh"] as const) {
+			captured.length = 0;
+			// "off" is the absence of a reasoning option at this API.
+			const reasoningOption = reasoning === "off" ? { sessionId: "sess-1" } : { sessionId: "sess-1", reasoning };
+			await runtime.streamSimple(model, context, reasoningOption).result();
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("reasoning_effort");
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("reasoning");
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("thinking");
+			// The set_engine kwargs reach the engine unchanged.
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		}
+
+		// Belt and braces: even if a caller's model compat makes Pi emit thinking
+		// fields (zai: thinking + reasoning_effort, openrouter: reasoning), the
+		// fetch wrapper strips them before the body reaches the engine.
+		for (const thinkingFormat of ["zai", "openrouter"] as const) {
+			captured.length = 0;
+			const oddModel = { ...model, compat: { thinkingFormat } };
+			await runtime.streamSimple(oddModel, context, { sessionId: "sess-1", reasoning: "high" }).result();
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("reasoning_effort");
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("reasoning");
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("thinking");
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		}
+	});
+
+	it("compaction calls carry no top-level Pi reasoning field and keep the set_engine kwargs", async () => {
+		const tempDir = join(
+			tmpdir(),
+			`pi-tokenwing-compact-reasoning-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+		);
+		mkdirSync(tempDir, { recursive: true });
+		const runtime = await createRuntime();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const sm = SessionManager.inMemory();
+		setTokenWingEngine(sm.getSessionId(), {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-a",
+			thinking: { enabled: true, effort: "xhigh" },
+		});
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+			sessionId: sm.getSessionId(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: sm,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: runtime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		try {
+			session.setThinkingLevel("high");
+			await session.prompt("first question");
+			await session.agent.waitForIdle();
+			await session.prompt("second question");
+			await session.agent.waitForIdle();
+			captured.length = 0;
+			const result = await session.compact();
+			expect(result.summary).toContain("hello");
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body).not.toHaveProperty("reasoning_effort");
+			expect(post.body).not.toHaveProperty("reasoning");
+			expect(post.body).not.toHaveProperty("thinking");
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
+		} finally {
+			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("sends no reply-length cap by default and exactly maxOutputTokens when set_engine gave one", async () => {
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
 		const runtime = await createRuntime();
@@ -365,6 +459,98 @@ describe("tokenwing engine provider", () => {
 		post = captured.find((r) => r.method === "POST")!;
 		expect(post.body?.max_completion_tokens).toBe(1234);
 		expect(post.body).not.toHaveProperty("max_tokens");
+	});
+
+	it("set_engine vision overrides the /v1/models capability rule for image input", async () => {
+		const imageContext = {
+			messages: [
+				{
+					role: "user" as const,
+					content: [
+						{ type: "text" as const, text: "look at this" },
+						{ type: "image" as const, data: "ZmFrZQ==", mimeType: "image/png" },
+					],
+					timestamp: 0,
+				},
+			],
+		};
+		const userParts = (body: Record<string, unknown> | undefined): Array<{ type?: string; text?: string }> => {
+			const messages = (body?.messages ?? []) as Array<{ content?: unknown }>;
+			const parts: Array<{ type?: string; text?: string }> = [];
+			for (const message of messages) {
+				if (Array.isArray(message.content)) parts.push(...(message.content as Array<{ type?: string }>));
+				else if (typeof message.content === "string") parts.push({ type: "text", text: message.content });
+			}
+			return parts;
+		};
+		const sentImage = (body: Record<string, unknown> | undefined): boolean =>
+			userParts(body).some((part) => part.type === "image_url");
+		const sentPlaceholder = (body: Record<string, unknown> | undefined): boolean =>
+			userParts(body).some((part) => part.text?.includes("image omitted: model does not support images") ?? false);
+
+		// vision: true, and /v1/models lists no vision capability: images pass.
+		globalThis.fetch = makeFakeEngine(captured, sseBody()) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			vision: true,
+		});
+		let runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		let model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text", "image"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		expect(sentImage(captured.find((r) => r.method === "POST")?.body)).toBe(true);
+
+		// vision: false, and /v1/models lists vision: images are replaced.
+		globalThis.fetch = makeFakeEngine(captured, sseBody(), ["vision"]) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			vision: false,
+		});
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		const replacedPost = captured.find((r) => r.method === "POST")!;
+		expect(sentImage(replacedPost.body)).toBe(false);
+		expect(sentPlaceholder(replacedPost.body)).toBe(true);
+
+		// vision absent: the /v1/models capability rule decides, both ways.
+		globalThis.fetch = makeFakeEngine(captured, sseBody(), ["vision"]) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text", "image"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		expect(sentImage(captured.find((r) => r.method === "POST")?.body)).toBe(true);
+
+		globalThis.fetch = makeFakeEngine(captured, sseBody()) as typeof globalThis.fetch;
+		runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		model = runtime.getModel("tokenwing", "flint-40b")!;
+		expect(model.input).toEqual(["text"]);
+		captured.length = 0;
+		await runtime.streamSimple(model, imageContext, { sessionId: "sess-1" }).result();
+		const plainPost = captured.find((r) => r.method === "POST")!;
+		expect(sentImage(plainPost.body)).toBe(false);
+		expect(sentPlaceholder(plainPost.body)).toBe(true);
+	});
+
+	it("saved engine settings carry vision and reject a damaged vision value", () => {
+		const base = { baseUrl: "http://engine.test", conversationId: "chat-1" };
+		expect(tokenWingEngineFromEntryData({ ...base, vision: true })).toEqual({ ...base, vision: true });
+		expect(tokenWingEngineFromEntryData({ ...base, vision: false })).toEqual({ ...base, vision: false });
+		expect(tokenWingEngineFromEntryData({ ...base, vision: "yes" })).toBeUndefined();
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, { ...base, vision: true })).toBe(true);
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, { ...base, vision: false })).toBe(false);
+		expect(tokenWingEngineSettingsEqual({ ...base, vision: true }, base)).toBe(false);
 	});
 
 	it("streams a reply longer than the old 8192 cap without stopping early", async () => {
@@ -402,6 +588,55 @@ describe("tokenwing engine provider", () => {
 		// Engine events carry the session they belong to.
 		expect(progress[0]).toMatchObject({ sessionId: "sess-1" });
 		expect(timings[0]).toMatchObject({ sessionId: "sess-1" });
+	});
+
+	it("forwards one partial timings event per timed chunk, then the final timings", async () => {
+		const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+		const timed = (i: number) => ({ predicted_n: i + 1, prompt_n: 10, cache_n: 42 });
+		let body = "";
+		for (let i = 0; i < 5; i++) {
+			body += chunk({
+				id: "chatcmpl-1",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: "flint-40b",
+				choices: [{ index: 0, delta: { content: `token${i} ` } }],
+				timings: timed(i),
+			});
+		}
+		body += chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+		});
+		body += "data: [DONE]\n\n";
+		globalThis.fetch = makeFakeEngine(captured, body) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		await vi.waitFor(() => expect(events.some((e) => e.type === "engine_timings")).toBe(true));
+
+		const partials = events.filter((e) => e.type === "engine_timings_partial");
+		expect(partials).toHaveLength(5);
+		for (let i = 0; i < 5; i++) {
+			expect(partials[i]).toMatchObject({
+				provider: "tokenwing",
+				model: "flint-40b",
+				sessionId: "sess-1",
+				timings: timed(i),
+			});
+		}
+		const finals = events.filter((e) => e.type === "engine_timings");
+		expect(finals).toHaveLength(1);
+		expect(finals[0]).toMatchObject({ sessionId: "sess-1", timings: timed(4) });
+		// Every partial lands before the final event.
+		const finalAt = events.indexOf(finals[0]!);
+		for (const partial of partials) expect(events.indexOf(partial)).toBeLessThan(finalAt);
 	});
 
 	it("marks side requests with cache_disk_save: false", async () => {
@@ -620,6 +855,54 @@ describe("tokenwing engine provider", () => {
 		expect(completion.headers["x-conversation-id"]).toBe("chat-1");
 	});
 
+	it("sends continue_final_message only when asked, and keeps a thinking-only trailing assistant", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		const continuationContext = {
+			messages: [
+				{ role: "user" as const, content: "hi", timestamp: 0 },
+				{
+					role: "assistant" as const,
+					content: [
+						{ type: "thinking" as const, thinking: "partial thought", thinkingSignature: "reasoning_content" },
+					],
+					api: "openai-completions",
+					provider: "tokenwing",
+					model: "qwen3.8-flash-next",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop" as const,
+					timestamp: 1,
+				},
+			],
+		};
+		await runtime
+			.streamSimple(model, continuationContext as never, {
+				sessionId: "sess-1",
+				continueFinalMessage: "reasoning_content",
+			})
+			.result();
+		const post = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(post.body?.continue_final_message).toBe("reasoning_content");
+		expect(post.body?.add_generation_prompt).toBe(false);
+		const sentMessages = post.body?.messages as Array<Record<string, unknown>> | undefined;
+		expect(sentMessages?.[sentMessages.length - 1]?.reasoning_content).toContain("partial thought");
+
+		captured.length = 0;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		const plainPost = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(plainPost.body).not.toHaveProperty("continue_final_message");
+		expect(plainPost.body).not.toHaveProperty("add_generation_prompt");
+	});
+
 	it("binds the engine for the current session over RPC set_engine", async () => {
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
 		const tempDir = join(tmpdir(), `pi-tokenwing-rpc-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -670,6 +953,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -681,6 +965,28 @@ describe("tokenwing engine provider", () => {
 			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat");
 			expect(getTokenWingEngine(session.sessionId)?.thinking).toEqual({ enabled: true, effort: "low" });
 			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
+			// A non-boolean vision is refused and the previous settings stay.
+			const beforeVision = rpcIo.outputLines.length;
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-bad-vision",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat",
+					vision: "yes",
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines
+					.slice(beforeVision)
+					.flatMap((l) => l.split("\n"))
+					.filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-bad-vision");
+				expect(response?.success).toBe(false);
+				expect(response?.error).toContain("vision");
+			});
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
 			// A non-positive cap is refused and the previous settings stay.
 			const before = rpcIo.outputLines.length;
 			rpcIo.lineHandler!(
@@ -717,6 +1023,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -733,6 +1040,7 @@ describe("tokenwing engine provider", () => {
 					conversationId: "rpc-chat-2",
 					thinking: { enabled: true, effort: "low" },
 					maxOutputTokens: 4096,
+					vision: true,
 				}),
 			);
 			await vi.waitFor(() => {
@@ -744,6 +1052,7 @@ describe("tokenwing engine provider", () => {
 			resetTokenWingEngineState();
 			expect(restoreTokenWingEngine(session.sessionId, session.sessionManager.getEntries())).toBe(true);
 			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat-2");
+			expect(getTokenWingEngine(session.sessionId)?.vision).toBe(true);
 		} finally {
 			session.dispose();
 			rmSync(tempDir, { recursive: true, force: true });

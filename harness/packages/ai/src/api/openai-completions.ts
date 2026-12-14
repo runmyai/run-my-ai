@@ -1177,6 +1177,8 @@ export function convertMessages(
 								type: "image_url",
 								image_url: {
 									url: `data:${item.mimeType};base64,${item.data}`,
+									...(item.detail ? { detail: item.detail } : {}),
+									...(item.maxTokens !== undefined ? { max_tokens: item.maxTokens } : {}),
 								},
 							} satisfies ChatCompletionContentPartImage;
 						}
@@ -1292,12 +1294,20 @@ export function convertMessages(
 				content !== null &&
 				content !== undefined &&
 				(typeof content === "string" ? content.length > 0 : content.length > 0);
-			if (!hasContent && !assistantMsg.tool_calls) {
+			// A thinking-only assistant message (e.g. one being continued via
+			// continueFinalMessage) still carries content: its reasoning.
+			const hasReasoning =
+				(typeof assistantMsg.reasoning_content === "string" && assistantMsg.reasoning_content.length > 0) ||
+				assistantMsg.reasoning_details !== undefined;
+			if (!hasContent && !hasReasoning && !assistantMsg.tool_calls) {
 				continue;
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			const imageBlocks: Array<{
+				type: "image_url";
+				image_url: { url: string; detail?: ImageContent["detail"]; max_tokens?: number };
+			}> = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -1331,6 +1341,8 @@ export function convertMessages(
 								type: "image_url",
 								image_url: {
 									url: `data:${block.mimeType};base64,${block.data}`,
+									...(block.detail ? { detail: block.detail } : {}),
+									...(block.maxTokens !== undefined ? { max_tokens: block.maxTokens } : {}),
 								},
 							});
 						}
