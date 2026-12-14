@@ -124,7 +124,7 @@ function longSseBody(text: string): string {
 		choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
 		usage: { prompt_tokens: 10, completion_tokens: 9000, total_tokens: 9010 },
 	});
-	return body + "data: [DONE]\n\n";
+	return `${body}data: [DONE]\n\n`;
 }
 
 function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody()) {
