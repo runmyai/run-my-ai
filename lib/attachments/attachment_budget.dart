@@ -2,6 +2,7 @@ import 'dart:math';
 
 import '../data/attachments.dart';
 import '../engine/context_fit.dart';
+import 'file_extractor.dart';
 import 'image_processor.dart';
 
 /// Per-attachment text and vision budgets derived from the chat's active context length (`-c`) and any
@@ -17,6 +18,7 @@ class AttachmentBudget {
     required this.remainingTokens,
     required this.remainingVisionTokens,
     required this.maxTextChars,
+    required this.maxTextTokens,
     required this.maxImageTokens,
     required this.maxTotalImageTokens,
     required this.maxTiles,
@@ -43,8 +45,12 @@ class AttachmentBudget {
   final int remainingTokens;
   final int remainingVisionTokens;
 
-  /// Character budget for one text/code/Office/PDF-text attachment.
+  /// Character budget for one text/code/Office/PDF-text attachment (a memory/UI ceiling derived at the
+  /// English/code rate; the accurate token bound is [maxTextTokens], enforced while extracting).
   final int maxTextChars;
+
+  /// Token budget for one text/code/Office/PDF-text attachment, counted with the script-aware estimator.
+  final int maxTextTokens;
 
   /// Per-image vision token ceiling (single slice): the model limit bounded by this attachment's room share.
   final int maxImageTokens;
@@ -67,7 +73,7 @@ class AttachmentBudget {
     int modelMaxTokens = SmartImageProcessor.defaultModelMaxTokens,
     int existingDraftTokens = 0,
     int existingDraftImageTokens = 0,
-    int draftTextChars = 0,
+    String draftText = '',
     int incomingCount = 1,
     ImageQualityMode imageMode = ImageQualityMode.auto,
   }) {
@@ -84,7 +90,7 @@ class AttachmentBudget {
     final contextVisionCap = max(512, (turnTokenRoom * 3) ~/ 4);
     final turnVisionTokenCap = contextVisionCap;
 
-    final draftTextTokens = draftTextChars <= 0 ? 0 : max(1, (draftTextChars / _charsPerToken).ceil());
+    final draftTextTokens = draftText.isEmpty ? 0 : FileAttachmentExtractor.estimateTextTokens(draftText);
     final usedTokens = max(0, existingDraftTokens) + draftTextTokens;
     final usedVision = max(0, existingDraftImageTokens);
 
@@ -94,6 +100,7 @@ class AttachmentBudget {
     final perFileTokens = max(256, remainingTokens ~/ batch);
     final perAttachVision = max(256, remainingVisionTokens ~/ batch);
 
+    final maxTextTokens = perFileTokens;
     final maxTextChars = (perFileTokens * _charsPerToken).floor().clamp(minTextCharsFloor, maxTextCharsCeiling);
     final maxTotalImageTokens = max(256, perAttachVision);
     // The model's own ceiling, bounded by this attachment's share of the room;
@@ -115,6 +122,7 @@ class AttachmentBudget {
       remainingTokens: remainingTokens,
       remainingVisionTokens: remainingVisionTokens,
       maxTextChars: maxTextChars,
+      maxTextTokens: maxTextTokens,
       maxImageTokens: maxImageTokens,
       maxTotalImageTokens: maxTotalImageTokens,
       maxTiles: maxTiles,

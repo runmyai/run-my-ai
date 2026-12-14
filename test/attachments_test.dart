@@ -966,6 +966,43 @@ void main() {
       }
     });
 
+    test('token estimates count CJK characters at about one token each', () {
+      // English/code: 3.6 characters per token.
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * 3600), 1000);
+      // Han ideographs: about one token per character (the old /4 rule
+      // would call this 1,000 tokens and badly overflow small contexts).
+      expect(FileAttachmentExtractor.estimateTextTokens('\u6f22' * 4000), 4000);
+      // Mixed: 1,800 latin chars (500 tokens) + 1,800 CJK chars (1,800).
+      expect(FileAttachmentExtractor.estimateTextTokens('${'a' * 1800}${'\u6f22' * 1800}'), 2300);
+      expect(FileAttachmentExtractor.estimateTextTokens(''), 0);
+    });
+
+    test('a CJK draft text eats the 8k room at one token per character', () {
+      final b = AttachmentBudget.compute(contextLength: 8192, draftText: '\u6f22' * 4000);
+      // Turn room at 8k is 8192 - 1024 reply - 256 reserve = 6912; the draft
+      // already holds 4,000 tokens of it, not the ~1,112 the old rule saw.
+      expect(b.remainingTokens, 2912);
+      expect(b.maxTextTokens, 2912);
+    });
+
+    test('token-budget truncation keeps a CJK file inside an 8k room', () {
+      final line = '\u6f22' * 50;
+      final cjk = List.filled(200, line).join('\n'); // 10,000 wide chars
+      final att = FileAttachmentExtractor.textAttachment(
+        'att-cjk',
+        'big.txt',
+        SupportedFileCategory.plainText,
+        utf8.encode(cjk),
+        120000,
+        null,
+        maxTextTokens: 1000,
+      );
+      expect(att.truncated, isTrue);
+      expect(att.estimatedTokens, lessThanOrEqualTo(1000));
+      expect(att.extractedText, contains(line));
+      expect(att.extractedText, contains('[Truncated: omitted'));
+    });
+
     test('vision budgets are the same on every PC (no graphics-card tiers)', () {
       // At 32k: turn room 32768 - 4096 reply - 1024 reserve = 27648; vision
       // room is 3/4 of that, a single image may use the whole model cap, and

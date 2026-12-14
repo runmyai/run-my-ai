@@ -53,7 +53,87 @@ class FileAttachmentExtractor {
   /// together), so a small file that unpacks without end fails instead of filling the memory.
   static const maxUnpackedBytes = 200 * 1024 * 1024;
 
-  static int estimateTextTokens(String text) => text.isEmpty ? 0 : max(1, (text.length / 4).ceil());
+  /// Characters per token for English and code. Scripts where one character is about one token (CJK and
+  /// friends, see [_isWideRune]) count 1 each instead — the 3.6 rule is only true for English/code text.
+  static const charsPerToken = 3.6;
+
+  /// Whether [rune] belongs to a script where one character is about one token: Han, Hiragana, Katakana,
+  /// Hangul, Bopomofo, Yi, fullwidth forms and the CJK extension blocks.
+  static bool _isWideRune(int r) =>
+      (r >= 0x1100 && r <= 0x11FF) || // Hangul Jamo
+      (r >= 0x2E80 && r <= 0x9FFF) || // CJK radicals, Kangxi, ideographs (Han), Hiragana, Katakana, Bopomofo
+      (r >= 0xA960 && r <= 0xA97F) || // Hangul Jamo Extended-A
+      (r >= 0xAC00 && r <= 0xD7AF) || // Hangul syllables
+      (r >= 0xF900 && r <= 0xFAFF) || // CJK compatibility ideographs
+      (r >= 0xFF00 && r <= 0xFF60) || // fullwidth forms
+      (r >= 0xFF65 && r <= 0xFF9F) || // halfwidth kana
+      (r >= 0xA000 && r <= 0xA4CF) || // Yi
+      (r >= 0x20000 && r <= 0x2FA1F); // CJK extension B and beyond
+
+  static double _tokenCost(int rune) => _isWideRune(rune) ? 1.0 : 1 / charsPerToken;
+
+  /// Estimated tokens in [text]: wide (CJK etc.) characters count 1 each, everything else at
+  /// [charsPerToken] characters per token. A flat length/4 badly undercounts CJK text.
+  static int estimateTextTokens(String text) {
+    if (text.isEmpty) return 0;
+    var wide = 0;
+    var narrow = 0;
+    for (final rune in text.runes) {
+      if (_isWideRune(rune)) {
+        wide++;
+      } else {
+        narrow++;
+      }
+    }
+    return max(1, (wide + narrow / charsPerToken).ceil());
+  }
+
+  /// Head+tail truncation by estimated tokens (see [estimateTextTokens]): the same 65/35 split and
+  /// line-boundary snapping as [truncateHeadTail], but the cut points are chosen by token cost, so CJK
+  /// text is cut after far fewer characters. A few tokens are reserved for the marker line itself.
+  static (String, bool) truncateHeadTailByTokens(String input, int maxTokens) {
+    if (maxTokens <= 0 || estimateTextTokens(input) <= maxTokens) return (input, false);
+    final effective = maxTokens > 200 ? maxTokens - 32 : maxTokens;
+    final headTokens = max(1, (effective * 0.65).floor());
+    final tailTokens = max(1, effective - headTokens);
+    final head = _prefixWithinTokens(input, headTokens);
+    final tail = _suffixWithinTokens(input, tailTokens);
+    final omitted = max(0, input.length - head.length - tail.length);
+    return (
+      '$head\n\n[Truncated: omitted $omitted of ${input.length} characters '
+      '(showing first ${head.length} and last ${tail.length} to fit context)]\n\n$tail',
+      true,
+    );
+  }
+
+  static String _prefixWithinTokens(String s, int tokenBudget) {
+    var cost = 0.0;
+    var units = 0;
+    for (final rune in s.runes) {
+      final c = _tokenCost(rune);
+      if (cost + c > tokenBudget) break;
+      cost += c;
+      units += rune > 0xFFFF ? 2 : 1;
+    }
+    return _snapHeadBoundary(s, units);
+  }
+
+  static String _suffixWithinTokens(String s, int tokenBudget) {
+    final runes = s.runes.toList();
+    var cost = 0.0;
+    var count = 0;
+    while (count < runes.length) {
+      final c = _tokenCost(runes[runes.length - 1 - count]);
+      if (cost + c > tokenBudget) break;
+      cost += c;
+      count++;
+    }
+    var units = 0;
+    for (var i = runes.length - count; i < runes.length; i++) {
+      units += runes[i] > 0xFFFF ? 2 : 1;
+    }
+    return _snapTailBoundary(s, units);
+  }
 
   static void _checkSize(String name, int bytes) {
     if (bytes > maxFileBytes) throw FormatException('"$name" is larger than 50 MB, too large to attach.');
@@ -73,6 +153,7 @@ class FileAttachmentExtractor {
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
     int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTextTokens,
   }) async {
     final name = SupportedFormats.baseNameOf(file.path);
     final fileLength = await file.length();
@@ -111,12 +192,13 @@ class FileAttachmentExtractor {
           maxPdfImagePages: maxPdfImagePages,
           pdfPageMaxTokens: pdfPageMaxTokens,
           maxTotalImageTokens: maxTotalImageTokens,
+          maxTextTokens: maxTextTokens,
         );
       case SupportedFileCategory.plainText when fileLength > maxTextChars * 4:
         // Stream head + tail directly off disk on the background isolate instead of allocating a multi-megabyte buffer.
-        return Isolate.run(() => largePlainTextAttachment(id, name, path, fileLength, maxTextChars));
+        return Isolate.run(() => largePlainTextAttachment(id, name, path, fileLength, maxTextChars, maxTextTokens: maxTextTokens));
       default:
-        return Isolate.run(() => textAttachment(id, name, category, File(path).readAsBytesSync(), maxTextChars, path));
+        return Isolate.run(() => textAttachment(id, name, category, File(path).readAsBytesSync(), maxTextChars, path, maxTextTokens: maxTextTokens));
     }
   }
 
@@ -135,6 +217,7 @@ class FileAttachmentExtractor {
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
     int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTextTokens,
   }) async {
     _checkSize(name, bytes.length);
     final id = _newId();
@@ -168,9 +251,10 @@ class FileAttachmentExtractor {
           maxPdfImagePages: maxPdfImagePages,
           pdfPageMaxTokens: pdfPageMaxTokens,
           maxTotalImageTokens: maxTotalImageTokens,
+          maxTextTokens: maxTextTokens,
         );
       default:
-        return Isolate.run(() => textAttachment(id, name, category, bytes, maxTextChars, sourcePath));
+        return Isolate.run(() => textAttachment(id, name, category, bytes, maxTextChars, sourcePath, maxTextTokens: maxTextTokens));
     }
   }
 
@@ -181,13 +265,14 @@ class FileAttachmentExtractor {
     String name,
     String path,
     int fileLength,
-    int maxTextChars,
-  ) {
+    int maxTextChars, {
+    int? maxTextTokens,
+  }) {
     final headChars = max(1, (maxTextChars * 0.65).floor());
     final tailChars = max(1, maxTextChars - headChars);
-    // Read up to 2 bytes/char margin so multi-byte UTF-8 still fills the char budget cleanly.
-    final headByteBudget = min(fileLength, max(4096, headChars * 2));
-    final tailByteBudget = min(max(0, fileLength - headByteBudget), max(4096, tailChars * 2));
+    // Read up to 3 bytes/char margin so multi-byte UTF-8 (CJK is 3 bytes/char) still fills the char budget.
+    final headByteBudget = min(fileLength, max(4096, headChars * 3));
+    final tailByteBudget = min(max(0, fileLength - headByteBudget), max(4096, tailChars * 3));
 
     final raf = File(path).openSync(mode: FileMode.read);
     late Uint8List headBytes;
@@ -217,7 +302,19 @@ class FileAttachmentExtractor {
 
     final String text;
     final bool truncated;
-    if (skippedBytes == 0 && headStr.length + tailStr.length <= maxTextChars) {
+    if (maxTextTokens != null &&
+        estimateTextTokens(headStr) + estimateTextTokens(tailStr) > maxTextTokens) {
+      // The char slices hold far more tokens than the room (CJK): cut by tokens inside each slice.
+      final effective = maxTextTokens > 200 ? maxTextTokens - 32 : maxTextTokens;
+      final headTokens = max(1, (effective * 0.65).floor());
+      final cutHead = _prefixWithinTokens(headStr, headTokens);
+      final cutTail = _suffixWithinTokens(tailStr, max(1, effective - headTokens));
+      final omittedBytes = max(0, fileLength - utf8.encode(cutHead).length - utf8.encode(cutTail).length);
+      final marker = '\n\n[Truncated: omitted ~${_formatBytes(omittedBytes)} from the middle of '
+          '${_formatBytes(fileLength)} (showing first ${cutHead.length} and last ${cutTail.length} characters to fit context)]\n\n';
+      text = '$cutHead$marker$cutTail';
+      truncated = true;
+    } else if (skippedBytes == 0 && headStr.length + tailStr.length <= maxTextChars) {
       text = '$headStr$tailStr';
       truncated = false;
     } else {
@@ -293,8 +390,9 @@ class FileAttachmentExtractor {
     SupportedFileCategory category,
     Uint8List bytes,
     int maxTextChars,
-    String? sourcePath,
-  ) {
+    String? sourcePath, {
+    int? maxTextTokens,
+  }) {
     final mime = SupportedFormats.mimeTypeFor(name, category);
     final label = SupportedFormats.formatLabelFor(name, category);
     final (String raw, String format) = switch (category) {
@@ -309,7 +407,8 @@ class FileAttachmentExtractor {
         throw FormatException('"$name" appears to contain binary data rather than readable text.'),
       _ => (const Utf8Decoder(allowMalformed: true).convert(bytes), label),
     };
-    final (text, truncated) = _truncate(raw, maxTextChars);
+    final (text, truncated) =
+        maxTextTokens != null ? truncateHeadTailByTokens(raw, maxTextTokens) : _truncate(raw, maxTextChars);
     if (text.trim().isEmpty) {
       throw FormatException('"$name" contains no readable text.');
     }
@@ -338,6 +437,7 @@ class FileAttachmentExtractor {
     int maxPdfImagePages = defaultMaxPdfImagePages,
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
+    int? maxTextTokens,
   }) async {
     final path = pdf.sourcePath;
     if (path == null || !await File(path).exists()) {
@@ -358,6 +458,7 @@ class FileAttachmentExtractor {
       maxPdfImagePages: maxPdfImagePages,
       pdfPageMaxTokens: pdfPageMaxTokens,
       maxTotalImageTokens: maxTotalImageTokens,
+      maxTextTokens: maxTextTokens,
     );
   }
 
@@ -455,12 +556,16 @@ class FileAttachmentExtractor {
     required int maxPdfImagePages,
     int? pdfPageMaxTokens,
     int? maxTotalImageTokens,
+    int? maxTextTokens,
   }) async {
     final (textResult, size) = await Isolate.run(() {
       final bytes = read();
       return (extractPdfText(bytes, maxChars: maxTextChars), bytes.length);
     });
     final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
+    // Token-aware bound on the extracted text (CJK PDFs especially), shared by both modes below.
+    final (boundedText, tokenTruncated) =
+        maxTextTokens != null ? truncateHeadTailByTokens(textResult.text, maxTextTokens) : (textResult.text, false);
 
     if (wantImages) {
       var rendered = const <ui.Image>[];
@@ -510,8 +615,8 @@ class FileAttachmentExtractor {
           sizeBytes: size,
           formatLabel: 'PDF',
           estimatedTokens: totalTokens,
-          extractedText: textResult.text.isEmpty ? null : textResult.text,
-          truncated: textResult.pageCount > rendered.length,
+          extractedText: boundedText.isEmpty ? null : boundedText,
+          truncated: textResult.pageCount > rendered.length || tokenTruncated,
           sourcePath: sourcePath,
           qualityMode: imageMode,
           detectedTextHeavy: true,
@@ -533,8 +638,8 @@ class FileAttachmentExtractor {
       throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
     }
 
-    final fallbackText = textResult.text.trim().isNotEmpty
-        ? textResult.text
+    final fallbackText = boundedText.trim().isNotEmpty
+        ? boundedText
         : '[PDF "$name" (${textResult.pageCount} page(s)) appears to be scanned or uses embedded fonts that could not be extracted as plain text.]';
 
     return ChatAttachment(
@@ -546,7 +651,7 @@ class FileAttachmentExtractor {
       formatLabel: 'PDF',
       estimatedTokens: estimateTextTokens(fallbackText),
       extractedText: fallbackText,
-      truncated: textResult.truncated,
+      truncated: textResult.truncated || tokenTruncated,
       sourcePath: sourcePath,
       pdfAsImages: false,
       pdfPageCount: textResult.pageCount,

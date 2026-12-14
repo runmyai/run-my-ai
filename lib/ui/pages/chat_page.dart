@@ -1656,7 +1656,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       modelMaxTokens: modelMaxTokens,
       existingDraftTokens: existingTokens,
       existingDraftImageTokens: existingImageTokens,
-      draftTextChars: _text.text.length,
+      draftText: _text.text,
       incomingCount: incomingCount,
       imageMode: imageMode,
     );
@@ -1707,6 +1707,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           pdfPageMaxTokens: budget.pdfPageMaxTokens,
           maxTotalImageTokens: budget.maxTotalImageTokens,
           maxTiles: budget.maxTiles,
+          maxTextTokens: budget.maxTextTokens,
         );
         added.add(att);
         batchTokens += att.estimatedTokens;
@@ -1770,6 +1771,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             pdfPageMaxTokens: budget.pdfPageMaxTokens,
             maxTotalImageTokens: budget.maxTotalImageTokens,
             maxTiles: budget.maxTiles,
+            maxTextTokens: budget.maxTextTokens,
           );
           if (_editing) throw const FormatException(_noFilesWhileEditing);
           if (mounted) {
@@ -1794,7 +1796,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (!_editing && pasted.length >= _largePasteThreshold) {
       final key = _draft;
       final budget = _attachmentBudget();
-      final (body, truncated) = FileAttachmentExtractor.truncateHeadTail(pasted, budget.maxTextChars);
+      final (body, truncated) = FileAttachmentExtractor.truncateHeadTailByTokens(pasted, budget.maxTextTokens);
       final att = ChatAttachment(
         id: 'att_${DateTime.now().microsecondsSinceEpoch}',
         name: 'pasted-text.txt',
@@ -1872,6 +1874,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         maxPdfImagePages: budget.maxPdfImagePages,
         pdfPageMaxTokens: budget.pdfPageMaxTokens,
         maxTotalImageTokens: budget.maxTotalImageTokens,
+        maxTextTokens: budget.maxTextTokens,
       );
       if (mounted) ref.read(draftAttachmentsProvider.notifier).replace(key, attachment.id, updated);
     } catch (e) {
