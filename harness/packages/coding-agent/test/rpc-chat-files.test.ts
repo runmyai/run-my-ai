@@ -6,7 +6,9 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +21,8 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
+import { HelperClient } from "../src/core/jobs/helper-client.ts";
+import { JobRegistry, setJobRegistryForTest } from "../src/core/jobs/registry.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { snapshotRepoName, undoGitAvailable } from "../src/core/undo/snapshots.ts";
@@ -26,6 +30,7 @@ import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import { FakeHelper } from "./fake-helper.ts";
 import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 
 const rpcIo = vi.hoisted(() => ({
@@ -233,6 +238,9 @@ async function makeHost(options?: {
 	await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 	const model = runtime.getModel("tokenwing", "flint-40b")!;
 	const agentDir = join(tempDir, "harness", "agent");
+	// The extension derives the undo store from the agent dir the same way
+	// the app's --agent-dir startup does.
+	process.env.PI_CODING_AGENT_DIR = agentDir;
 	const projectDir = join(tempDir, "project");
 	mkdirSync(projectDir, { recursive: true });
 	const factory: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
@@ -967,5 +975,333 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			messages.some((m) => m.role === "system" && String(m.content).includes("sub-notes-marker"));
 		expect(hasSubNotes(posts[0])).toBe(false);
 		expect(hasSubNotes(posts.at(-1)!)).toBe(true);
+	});
+
+	async function toolTurn(id: string, message: string, name: string, args: Record<string, unknown>): Promise<string> {
+		toolCallPlan = { name, args: JSON.stringify(args) };
+		await promptAndSettle(id, message);
+		const ents = await entries();
+		const users = ents.filter((e) => e.type === "message" && e.message.role === "user");
+		return users.at(-1)!.id as string;
+	}
+
+	it("snapshot_changes lists a step's files with diffs; undo_file puts one back and deletes a creation", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "before\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const at = await toolTurn("p1", "change", "bash", { command: "printf changed > a.txt; printf new > b.txt" });
+
+		send({ id: "sc1", type: "snapshot_changes", at, step: 0 });
+		const changesRes = await waitResponse("sc1");
+		expect(changesRes.success, JSON.stringify(changesRes)).toBe(true);
+		const changes = changesRes.data.changes as ParsedLine[];
+		const byPath = new Map(changes.map((c) => [c.path as string, c]));
+		expect([...byPath.keys()].sort()).toEqual([join(projectDir, "a.txt"), join(projectDir, "b.txt")].sort());
+		expect(byPath.get(join(projectDir, "a.txt"))!.kind).toBe("modified");
+		expect(String(byPath.get(join(projectDir, "a.txt"))!.diff)).toContain("-before");
+		expect(String(byPath.get(join(projectDir, "a.txt"))!.diff)).toContain("+changed");
+		expect(byPath.get(join(projectDir, "b.txt"))!.kind).toBe("added");
+
+		send({ id: "uf1", type: "undo_file", at, step: 0, path: join(projectDir, "a.txt") });
+		expect((await waitResponse("uf1")).success).toBe(true);
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("before\n");
+		send({ id: "uf2", type: "undo_file", at, step: 0, path: join(projectDir, "b.txt") });
+		expect((await waitResponse("uf2")).success).toBe(true);
+		expect(existsSync(join(projectDir, "b.txt"))).toBe(false);
+
+		// An oversized file is never touched by undo.
+		writeFileSync(join(projectDir, "big.bin"), Buffer.alloc(3 * 1024 * 1024, 5));
+		const at2 = await toolTurn("p2", "again", "bash", { command: "true" });
+		send({ id: "uf3", type: "undo_file", at: at2, step: 0, path: join(projectDir, "big.bin") });
+		const bigRes = await waitResponse("uf3");
+		expect(bigRes.success).toBe(false);
+		expect(existsSync(join(projectDir, "big.bin"))).toBe(true);
+	});
+
+	it("undo_file is refused while a reply is in progress", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "before\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const at = await toolTurn("p1", "change", "bash", { command: "printf changed > a.txt" });
+
+		let release!: () => void;
+		hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const before = settledCount();
+		send({ id: "p2", type: "prompt", message: "slow" });
+		await waitResponse("p2");
+		await vi.waitFor(() => expect(captured.some((r) => r.method === "POST")).toBe(true), {
+			timeout: 10000,
+			interval: 25,
+		});
+		send({ id: "uf1", type: "undo_file", at, step: 0, path: join(projectDir, "a.txt") });
+		const res = await waitResponse("uf1");
+		expect(res.success).toBe(false);
+		expect(res.error).toContain("A reply is in progress");
+		release();
+		hold = null;
+		await waitSettledSince(before);
+	});
+
+	it("going back two turns restores only this chat's changes; the user's own edit stays", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "v1\n");
+		writeFileSync(join(projectDir, "c.txt"), "c1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const at1 = await toolTurn("p1", "one", "bash", { command: "printf v2 > a.txt" });
+		await toolTurn("p2", "two", "bash", { command: "printf v3 > a.txt" });
+		writeFileSync(join(projectDir, "c.txt"), "c-user\n");
+
+		send({ id: "fc1", type: "files_changed_since", at: at1 });
+		expect((await waitResponse("fc1")).data.changed).toBe(true);
+
+		send({ id: "rt1", type: "restore_to", at: at1, phase: "before-turn" });
+		expect((await waitResponse("rt1")).success).toBe(true);
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("v1\n");
+		expect(readFileSync(join(projectDir, "c.txt"), "utf8")).toBe("c-user\n");
+	});
+
+	it("flipping restores the after-turn state and keeps the user's own edit in the newer version", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "v1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const at = await toolTurn("p1", "change", "bash", { command: "printf v2 > a.txt" });
+
+		writeFileSync(join(projectDir, "a.txt"), "v2+user\n");
+		send({ id: "rt1", type: "restore_to", at, phase: "after-turn" });
+		expect((await waitResponse("rt1")).success).toBe(true);
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("v2");
+
+		// Flip back: the pre-flip snapshot kept the user's edit with this version.
+		send({ id: "rt2", type: "restore_to", at, phase: "after-turn" });
+		expect((await waitResponse("rt2")).success).toBe(true);
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("v2+user\n");
+	});
+
+	it("going back restores outside files from the helper's backups and leaves too-large ones alone", async () => {
+		if (!undoGitAvailable()) return;
+		const fake = new FakeHelper();
+		const sockPath = join(tempDir, "h.sock");
+		await fake.listen(sockPath);
+		const registry = new JobRegistry({
+			client: new HelperClient(sockPath),
+			agentDir: join(tempDir, "harness", "agent"),
+			bundleWindowMs: 5,
+		});
+		setJobRegistryForTest(registry);
+		await registry.start();
+		try {
+			const { chatPath, chatDir } = await makeHost({ withExtensions: true, withTools: true });
+			const projectDir = join(tempDir, "project");
+			const outside = join(tempDir, "outside");
+			mkdirSync(outside, { recursive: true });
+			const victim = join(outside, "victim.txt");
+			const created = join(outside, "created.txt");
+			const big = join(outside, "big.bin");
+			writeFileSync(victim, "ORIGINAL\n");
+			send({
+				id: "ns1",
+				type: "new_session",
+				sessionId: "chat-1",
+				cwd: projectDir,
+				sessionPath: chatPath,
+				pcId: "pc-1",
+			});
+			expect((await waitResponse("ns1")).success).toBe(true);
+			send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+			expect((await waitResponse("mc1")).success).toBe(true);
+			send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+			await waitResponse("se1");
+			const at = await toolTurn("p1", "job", "bash", {
+				command: `printf CHANGED > ${victim}; printf NEW > ${created}; head -c 3000001 /dev/zero > ${big}`,
+				wait_seconds: 0,
+			});
+			const jobEntry = (await entries()).find((e) => e.customType === "runmyai-job");
+			expect(jobEntry).toBeDefined();
+			const jobId = jobEntry!.data.jobId as string;
+
+			// The job's effects, and the backups the helper wrote before them
+			// (the log the restored-from-box build produces; here written as the
+			// helper writes it, since the box spec is not plumbed through the
+			// TS spawn yet).
+			writeFileSync(victim, "CHANGED\n");
+			writeFileSync(created, "NEW\n");
+			writeFileSync(big, Buffer.alloc(3_000_001, 0));
+			const backupDir = join(chatDir, "backups");
+			mkdirSync(join(backupDir, jobId), { recursive: true });
+			writeFileSync(join(backupDir, jobId, "1-victim.txt"), "ORIGINAL\n");
+			const manifest = [
+				{
+					path: victim,
+					jobId,
+					at: 1,
+					seq: 1,
+					existed: true,
+					mode: 420,
+					sizeBytes: 9,
+					backup: `${jobId}/1-victim.txt`,
+				},
+				{ path: created, jobId, at: 2, seq: 2, existed: false, sizeBytes: 0, backup: null },
+				{
+					path: big,
+					jobId,
+					at: 3,
+					seq: 3,
+					existed: true,
+					sizeBytes: 3_000_001,
+					backup: null,
+					skipped: "too-large",
+				},
+			];
+			writeFileSync(join(backupDir, "manifest.jsonl"), `${manifest.map((l) => JSON.stringify(l)).join("\n")}\n`);
+
+			send({ id: "rt1", type: "restore_to", at, phase: "before-turn" });
+			expect((await waitResponse("rt1")).success).toBe(true);
+			expect(readFileSync(victim, "utf8")).toBe("ORIGINAL\n");
+			expect(existsSync(created)).toBe(false);
+			expect(statSync(big).size).toBe(3_000_001);
+		} finally {
+			registry.dispose();
+			setJobRegistryForTest(undefined);
+			await fake.close();
+		}
+	});
+
+	it("reports an outside change once, again for a new change, folded with the undo line", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const aPath = join(projectDir, "a.txt");
+		const bPath = join(projectDir, "b.txt");
+		writeFileSync(aPath, "a1\n");
+		writeFileSync(bPath, "b1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		expect((await waitResponse("mc1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const at1 = await toolTurn("p1", "change b", "bash", { command: "printf b2 > b.txt" });
+		await toolTurn("p2", "read a", "read", { path: "a.txt" });
+
+		const lineIn = (messages: ParsedLine[], needle: string) =>
+			messages.some(
+				(m) => String(m.content ?? "").includes(needle) || JSON.stringify(m.content ?? "").includes(needle),
+			);
+
+		writeFileSync(aPath, "a2-external\n");
+		await promptAndSettle("p3", "again");
+		let posts = sentMessages();
+		expect(lineIn(posts.at(-1)!, "Changed outside this chat since you last saw them:")).toBe(true);
+		expect(posts.at(-1)!.some((m) => JSON.stringify(m).includes(aPath))).toBe(true);
+
+		await promptAndSettle("p4", "third");
+		posts = sentMessages();
+		expect(lineIn(posts.at(-1)!, "Changed outside this chat")).toBe(false);
+
+		writeFileSync(aPath, "a3-external\n");
+		send({ id: "uf1", type: "undo_file", at: at1, step: 0, path: bPath });
+		expect((await waitResponse("uf1")).success).toBe(true);
+		expect(readFileSync(bPath, "utf8")).toBe("b1\n");
+
+		await promptAndSettle("p5", "fifth");
+		posts = sentMessages();
+		const folded = posts
+			.at(-1)!
+			.filter(
+				(m) =>
+					JSON.stringify(m).includes("The user undid some file changes (") &&
+					JSON.stringify(m).includes("Changed outside this chat since you last saw them:"),
+			);
+		expect(folded).toHaveLength(1);
+
+		await promptAndSettle("p6", "sixth");
+		posts = sentMessages();
+		expect(lineIn(posts.at(-1)!, "The user undid some file changes")).toBe(false);
+		expect(lineIn(posts.at(-1)!, "Changed outside this chat")).toBe(false);
+	});
+
+	it("set_undo_limit prunes the oldest chats' stores, never the open chat's; delete_chat_files removes a chat's stores", async () => {
+		await makeHost();
+		const undoOld = join(tempDir, "undo", "chat-old", "f-x");
+		mkdirSync(undoOld, { recursive: true });
+		writeFileSync(join(undoOld, "objects"), Buffer.alloc(5000, 1));
+		utimesSync(join(undoOld, "objects"), new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+		const backupsOld = join(tempDir, "chats", "Chat", "chat-old", "backups");
+		mkdirSync(backupsOld, { recursive: true });
+		writeFileSync(join(backupsOld, "bk"), Buffer.alloc(5000, 2));
+
+		send({ id: "lim1", type: "set_undo_limit", undoLimitBytes: 100 });
+		const limRes = await waitResponse("lim1");
+		expect(limRes.success, JSON.stringify(limRes)).toBe(true);
+		expect(existsSync(join(tempDir, "undo", "chat-old"))).toBe(false);
+		expect(existsSync(backupsOld)).toBe(false);
+
+		const undoNew = join(tempDir, "undo", "chat-new", "f-x");
+		mkdirSync(undoNew, { recursive: true });
+		writeFileSync(join(undoNew, "objects"), "x");
+		const backupsNew = join(tempDir, "chats", "Code", "chat-new", "backups");
+		mkdirSync(backupsNew, { recursive: true });
+		writeFileSync(join(backupsNew, "bk"), "y");
+		send({ id: "del1", type: "delete_chat_files", chatId: "chat-new" });
+		expect((await waitResponse("del1")).success).toBe(true);
+		expect(existsSync(join(tempDir, "undo", "chat-new"))).toBe(false);
+		expect(existsSync(backupsNew)).toBe(false);
 	});
 });

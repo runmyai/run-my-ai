@@ -55,6 +55,8 @@ export type RpcCommand =
 	| { id?: string; type: "undo_file"; at: string; step: number; path: string }
 	| { id?: string; type: "restore_to"; at: string; phase: "before-turn" | "after-turn" }
 	| { id?: string; type: "files_changed_since"; at: string }
+	| { id?: string; type: "set_undo_limit"; undoLimitBytes?: number | null }
+	| { id?: string; type: "delete_chat_files"; chatId: string }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -164,7 +166,7 @@ export interface RpcChatMetaPatch {
 /** One file a step changed, with its text diff when it has one. */
 export interface RpcFileChange {
 	path: string;
-	kind: "modified" | "created" | "deleted";
+	kind: "added" | "modified" | "deleted";
 	diff?: string;
 }
 
@@ -267,6 +269,8 @@ export type RpcResponse =
 			success: true;
 			data: { changed: boolean };
 	  }
+	| { id?: string; type: "response"; command: "set_undo_limit"; success: true }
+	| { id?: string; type: "response"; command: "delete_chat_files"; success: true }
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
