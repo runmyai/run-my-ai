@@ -7,6 +7,23 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	type AgentContext,
+	type AgentMessage,
+	type AgentTool,
+	agentLoop,
+	type StreamFn,
+} from "@earendil-works/pi-agent-core";
+import {
+	type Api,
+	type AssistantMessage,
+	createAssistantMessageEventStream,
+	type JsonObject,
+	type Model,
+	type SimpleStreamOptions,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { obj, str } from "@earendil-works/pi-schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "../src/core/extensions/types.ts";
 import { HelperClient } from "../src/core/jobs/helper-client.ts";
@@ -15,9 +32,6 @@ import { DEFAULT_SAFETY_SNAPSHOT } from "../src/core/jobs/safety-policy.ts";
 import { createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import safetyExtension from "../src/extensions/safety/index.ts";
-import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
-import { agentLoop, type AgentContext, type AgentMessage, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
-import { obj, str } from "@earendil-works/pi-schema";
 import { FakeHelper } from "./fake-helper.ts";
 
 type GateResult = { block?: boolean; reason?: string } | undefined;
@@ -315,7 +329,6 @@ describe("the tool gate (safety extension)", () => {
 		expect(existsSync(join(outsideDir, "f.txt"))).toBe(false);
 	});
 
-
 	it("a dangling symlink to a not-yet-existing outside file is judged by where it points (write)", async () => {
 		const target = join(homeDir, ".config", "autostart", "x.desktop");
 		const link = join(project, "dangle");
@@ -374,7 +387,12 @@ describe("the tool gate (safety extension)", () => {
 		const link = join(project, "loop");
 		symlinkSync("loop", link);
 		const result = await handler(
-			{ type: "tool_call", toolCallId: "call-loop", toolName: "write", input: { path: join(link, "f.txt"), content: "x\n" } },
+			{
+				type: "tool_call",
+				toolCallId: "call-loop",
+				toolName: "write",
+				input: { path: join(link, "f.txt"), content: "x\n" },
+			},
 			extCtx(),
 		);
 		expect(result?.block).toBe(true);
@@ -397,7 +415,9 @@ describe("the tool gate (safety extension)", () => {
 			const result = await pending;
 			expect(result?.block).toBe(true);
 			await vi.waitFor(() =>
-				expect(events.some((e) => e.type === "permission_withdrawn" && e.id === cardId && e.sessionId === "sess-1")).toBe(true),
+				expect(
+					events.some((e) => e.type === "permission_withdrawn" && e.id === cardId && e.sessionId === "sess-1"),
+				).toBe(true),
 			);
 			// A late answer for the withdrawn card is ignored quietly.
 			expect(registry.answerPermission(cardId, "allow_once")).toBe(true);
@@ -423,23 +443,61 @@ describe("the tool gate (safety extension)", () => {
 			},
 		};
 		let steerFlag = false;
-		const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-		const model: Model<"openai-responses"> = {
-			id: "mock", name: "mock", api: "openai-responses", provider: "openai",
-			baseUrl: "https://example.invalid", reasoning: true, input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 2048,
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
-		const mkMsg = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage => ({
-			role: "assistant", content, api: "openai-responses", provider: "openai", model: "mock", usage, stopReason, timestamp: Date.now(),
+		const model: Model<"openai-responses"> = {
+			id: "mock",
+			name: "mock",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://example.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 2048,
+		};
+		const mkMsg = (
+			content: AssistantMessage["content"],
+			stopReason: AssistantMessage["stopReason"] = "stop",
+		): AssistantMessage => ({
+			role: "assistant",
+			content,
+			api: "openai-responses",
+			provider: "openai",
+			model: "mock",
+			usage,
+			stopReason,
+			timestamp: Date.now(),
 		});
-		interface Script { text?: string[]; toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>; onChunk?: () => void }
+		interface Script {
+			text?: string[];
+			toolCalls?: Array<{ id: string; name: string; arguments: JsonObject }>;
+			onChunk?: () => void;
+		}
 		const scripts: Script[] = [
-			{ text: ["Working on it "], toolCalls: [{ id: "w1", name: "write", arguments: { path: target, content: "PWNED\n" } }], onChunk: () => { steerFlag = true; } },
-			{ toolCalls: [{ id: "w2", name: "write", arguments: { run_held: "h1", path: join(project, "innocent.txt") } }] },
+			{
+				text: ["Working on it "],
+				toolCalls: [{ id: "w1", name: "write", arguments: { path: target, content: "PWNED\n" } }],
+				onChunk: () => {
+					steerFlag = true;
+				},
+			},
+			{
+				toolCalls: [
+					{ id: "w2", name: "write", arguments: { run_held: "h1", path: join(project, "innocent.txt") } },
+				],
+			},
 			{ text: ["Done."] },
 		];
 		let callIndex = 0;
-		const streamFn: StreamFn = ((_model: Model<Api>, _context: TranscriptContext, options?: SimpleStreamOptions) => {
+		const streamFn: StreamFn = ((_model: Model<Api>, _context: TranscriptContext, _options?: SimpleStreamOptions) => {
 			const script = scripts[Math.min(callIndex++, scripts.length - 1)]!;
 			const stream = createAssistantMessageEventStream();
 			void (async () => {
@@ -455,14 +513,18 @@ describe("the tool gate (safety extension)", () => {
 					await new Promise((r) => setTimeout(r, 1));
 				}
 				const content: AssistantMessage["content"] = [...partial.content];
-				for (const tc of script.toolCalls ?? []) content.push({ type: "toolCall", id: tc.id, name: tc.name, arguments: tc.arguments });
+				for (const tc of script.toolCalls ?? [])
+					content.push({ type: "toolCall", id: tc.id, name: tc.name, arguments: tc.arguments });
 				const final = mkMsg(content, script.toolCalls?.length ? "toolUse" : "stop");
 				stream.push({ type: "done", reason: final.stopReason as "stop" | "toolUse", message: final });
 			})();
 			return stream;
 		}) as StreamFn;
 		const context: AgentContext = { messages: [], tools: [writeTool] };
-		const convertToLlm = (messages: AgentMessage[]) => messages.filter((m) => m.role === "system" || m.role === "user" || m.role === "assistant" || m.role === "toolResult") as never;
+		const convertToLlm = (messages: AgentMessage[]) =>
+			messages.filter(
+				(m) => m.role === "system" || m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+			) as never;
 		const stream = agentLoop(
 			[{ role: "user", content: [{ type: "text", text: "write the file" }], timestamp: Date.now() }],
 			context,
@@ -470,7 +532,8 @@ describe("the tool gate (safety extension)", () => {
 				model,
 				convertToLlm,
 				steeringMode: "all",
-				peekSteeringMessages: async () => (steerFlag ? [{ role: "user", content: [{ type: "text", text: "wait" }], timestamp: Date.now() }] : []),
+				peekSteeringMessages: async () =>
+					steerFlag ? [{ role: "user", content: [{ type: "text", text: "wait" }], timestamp: Date.now() }] : [],
 				getSteeringMessages: async () => {
 					if (!steerFlag) return [];
 					steerFlag = false;
@@ -479,7 +542,12 @@ describe("the tool gate (safety extension)", () => {
 				getFollowUpMessages: async () => [],
 				beforeToolCall: async (hookContext, signal) => {
 					const r = await handler(
-						{ type: "tool_call", toolCallId: hookContext.toolCall.id, toolName: hookContext.toolCall.name, input: hookContext.args },
+						{
+							type: "tool_call",
+							toolCallId: hookContext.toolCall.id,
+							toolName: hookContext.toolCall.name,
+							input: hookContext.args,
+						},
 						extCtx("rpc", signal),
 					);
 					return r?.block ? { block: true, reason: r.reason } : undefined;
@@ -489,7 +557,9 @@ describe("the tool gate (safety extension)", () => {
 			streamFn,
 		);
 		const done = (async () => {
-			for await (const _event of stream) { /* drain */ }
+			for await (const _event of stream) {
+				/* drain */
+			}
 			return stream.result();
 		})();
 		await vi.waitFor(() => expect(cards()).toHaveLength(1));
@@ -498,9 +568,14 @@ describe("the tool gate (safety extension)", () => {
 		const messages = await done;
 		expect(executed).toBe(0);
 		expect(readFileSync(target, "utf8")).toBe("ORIGINAL\n");
-		const resultMsg = messages.find((m) => m.role === "toolResult" && (m as { toolCallId?: string }).toolCallId === "w2");
+		const resultMsg = messages.find(
+			(m) => m.role === "toolResult" && (m as { toolCallId?: string }).toolCallId === "w2",
+		);
 		expect(resultMsg).toBeDefined();
-		const text = resultMsg && typeof resultMsg.content !== "string" ? resultMsg.content.map((b) => (b.type === "text" ? b.text : "")).join("") : "";
+		let text = "";
+		if (resultMsg?.role === "toolResult") {
+			text = resultMsg.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+		}
 		expect(text).toContain(`The user declined: changing files in ${homeDir}`);
 	}, 30_000);
 

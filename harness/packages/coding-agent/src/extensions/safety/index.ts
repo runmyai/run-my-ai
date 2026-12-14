@@ -94,7 +94,7 @@ function canonicalPath(target: string): string | null {
 	let current = resolve(target);
 	for (;;) {
 		const parts = current.split(sep).filter((part) => part.length > 0);
-		let rebuilt = sep;
+		let rebuilt: string = sep;
 		let restarted = false;
 		for (let i = 0; i < parts.length; i++) {
 			const part = parts[i]!;

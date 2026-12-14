@@ -327,7 +327,9 @@ describe("safety channel over the fake helper", () => {
 			await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
 			await registry.stopJob(record.jobId, "user");
 			await vi.waitFor(() =>
-				expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1")).toBe(true),
+				expect(
+					events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1"),
+				).toBe(true),
 			);
 			await vi.waitFor(() =>
 				expect(fake.permissionReplies.some((r) => r.permissionId === id && r.decision === "deny")).toBe(true),
@@ -348,9 +350,7 @@ describe("safety channel over the fake helper", () => {
 		const id = fake.emitPermissionRequest(record.jobId, { kind: "read", place: "/outside" });
 		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
 		fake.emitExit(record.jobId, 1);
-		await vi.waitFor(() =>
-			expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id)).toBe(true),
-		);
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id)).toBe(true));
 		expect(events.filter((e) => e.type === "permission_withdrawn" && e.id === id)).toHaveLength(1);
 	});
 
@@ -360,7 +360,9 @@ describe("safety channel over the fake helper", () => {
 		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
 		registry.unregisterSession("sess-1");
 		await vi.waitFor(() =>
-			expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1")).toBe(true),
+			expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1")).toBe(
+				true,
+			),
 		);
 		registry.registerSession(makeHandle(tmp, project));
 	});
