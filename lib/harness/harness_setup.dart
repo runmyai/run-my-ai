@@ -10,15 +10,29 @@ import '../engine/runtime_install.dart';
 import '../system/downloads.dart' show DownloadFailure;
 import 'harness_process.dart';
 
-/// Development path of the harness bundle built in this repository
-/// (`packages/coding-agent/dist/bundle` of the harness checkout). The
-/// `harnessBundlePath` setting overrides it; how the release packages the
-/// bundle comes later.
-const devHarnessBundlePath =
-    '/run/media/Harin/Shared/Projects/MoE_Lab/traces/prs/wt-harness/harness/packages/coding-agent/dist/bundle';
-
 String _join(String folder, String name) =>
     '$folder${Platform.pathSeparator}$name';
+
+/// The folder holding the built harness bundle (`cli.js`): the first of
+/// [setting] (the `harnessBundlePath` setting), the
+/// `RUNMYAI_HARNESS_BUNDLE` environment variable and `harness/` next to the
+/// app's executable ([executableFolder]) that exists; null when none does.
+/// [environment] and [executableFolder] default to this process's own;
+/// [exists] is for tests.
+String? harnessBundleFolder({
+  String? setting,
+  Map<String, String>? environment,
+  String? executableFolder,
+  bool Function(String folder)? exists,
+}) {
+  final env = environment ?? Platform.environment;
+  final exeFolder = executableFolder ?? File(Platform.resolvedExecutable).parent.path;
+  final there = exists ?? (String folder) => Directory(folder).existsSync();
+  for (final folder in [setting, env['RUNMYAI_HARNESS_BUNDLE'], _join(exeFolder, 'harness')]) {
+    if (folder != null && folder.isNotEmpty && there(folder)) return folder;
+  }
+  return null;
+}
 
 /// The folder holding the harness's own data (its agent directory lives in
 /// `agent/` under it): never `~/.pi`.
@@ -27,16 +41,30 @@ String harnessFolderOf(Directory dataDir) => _join(dataDir.path, 'harness');
 /// Creates the harness manager for [storage] and, in the background, installs
 /// the runtime it needs (first setup) and starts the harness once Node is
 /// there. The manager is returned at once so the app can stop it on close
-/// while setup is still running.
-HarnessManager startHarnessSetup(Storage storage) {
+/// while setup is still running. When no bundle folder exists
+/// ([harnessBundleFolder]) the returned manager is in its error state and
+/// nothing is started. [environment], [executableFolder] and [exists] are
+/// passed to [harnessBundleFolder] (for tests).
+HarnessManager startHarnessSetup(
+  Storage storage, {
+  Map<String, String>? environment,
+  String? executableFolder,
+  bool Function(String folder)? exists,
+}) {
   final dataDir = storage.dir;
   final prefs = storage.readPrefs();
-  final bundle = prefs.harnessBundlePath ?? devHarnessBundlePath;
+  final bundle = harnessBundleFolder(
+    setting: prefs.harnessBundlePath,
+    environment: environment,
+    executableFolder: executableFolder,
+    exists: exists,
+  );
   final harnessFolder = harnessFolderOf(dataDir);
   final runtimeFolder = runtimeFolderOf(dataDir);
   final paths = RuntimePaths(runtimeFolder, thisOs);
   final manager = HarnessManager(
-    bundleCli: _join(bundle, 'cli.js'),
+    // No bundle: never started, so the CLI path is never used.
+    bundleCli: bundle == null ? '' : _join(bundle, 'cli.js'),
     nodePath: paths.node,
     agentDir: _join(harnessFolder, 'agent'),
     homeDir: _join(harnessFolder, 'home'),
@@ -47,6 +75,10 @@ HarnessManager startHarnessSetup(Storage storage) {
     bridgeDir: kDebugMode ? Platform.environment['RUNMYAI_HARNESS_BRIDGE_DIR'] : null,
     logFile: File(_join(harnessFolder, 'harness.log')),
   );
+  if (bundle == null) {
+    manager.reportError('The harness bundle was not found, so the harness could not be started.');
+    return manager;
+  }
   unawaited(_setup(storage, manager, paths));
   return manager;
 }

@@ -85,8 +85,9 @@ class PrefsData {
   final int starReplies;
   final bool starCardClosed;
 
-  /// Development setting: the folder holding the built harness bundle (`cli.js`) to run; null: the built-in
-  /// development path (see devHarnessBundlePath in lib/harness/harness_setup.dart). Release packaging replaces it.
+  /// Development setting: the folder holding the built harness bundle (`cli.js`) to run; null: the
+  /// `RUNMYAI_HARNESS_BUNDLE` environment variable, else the `harness/` folder next to the app's executable
+  /// (see harnessBundleFolder in lib/harness/harness_setup.dart). Release packaging replaces it.
   final String? harnessBundlePath;
 
   /// This with the settings the command-line program changes; every other one kept as it is.
