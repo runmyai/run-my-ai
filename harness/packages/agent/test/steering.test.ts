@@ -46,7 +46,10 @@ function createModel(): Model<"openai-responses"> {
 	};
 }
 
-function assistantMsg(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+function assistantMsg(
+	content: AssistantMessage["content"],
+	stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content,
@@ -86,7 +89,11 @@ function clonePartial(message: AssistantMessage): AssistantMessage {
 
 /** A stream function whose attempts emit scripted chunks and honor abort. */
 function scriptedStreamFn(attempts: AttemptScript[], calls: RecordedCall[]) {
-	return (model: Model<any>, context: { messages: AgentMessage[] }, options?: { signal?: AbortSignal; continueFinalMessage?: unknown }) => {
+	return (
+		_model: Model<any>,
+		context: { messages: AgentMessage[] },
+		options?: { signal?: AbortSignal; continueFinalMessage?: unknown },
+	) => {
 		const index = calls.length;
 		calls.push({
 			messages: context.messages.map((m) => JSON.parse(JSON.stringify(m)) as AgentMessage),
@@ -127,7 +134,11 @@ function scriptedStreamFn(attempts: AttemptScript[], calls: RecordedCall[]) {
 				if (!block) {
 					block = { type: "thinking", thinking: "", thinkingSignature: "reasoning_content" };
 					partial.content.push(block);
-					stream.push({ type: "thinking_start", contentIndex: partial.content.length - 1, partial: clonePartial(partial) });
+					stream.push({
+						type: "thinking_start",
+						contentIndex: partial.content.length - 1,
+						partial: clonePartial(partial),
+					});
 				}
 				(block as { thinking: string }).thinking += chunk;
 				stream.push({
@@ -148,7 +159,11 @@ function scriptedStreamFn(attempts: AttemptScript[], calls: RecordedCall[]) {
 				if (!block) {
 					block = { type: "text", text: "" };
 					partial.content.push(block);
-					stream.push({ type: "text_start", contentIndex: partial.content.length - 1, partial: clonePartial(partial) });
+					stream.push({
+						type: "text_start",
+						contentIndex: partial.content.length - 1,
+						partial: clonePartial(partial),
+					});
 				}
 				(block as { text: string }).text += chunk;
 				stream.push({
@@ -241,7 +256,12 @@ describe("steering during thinking", () => {
 		const { events, messages, calls } = await runLoop(
 			[
 				{
-					thinking: ["First thought here. ", "Second thought starts ", "continues and ends. ", "More thinking never lands. "],
+					thinking: [
+						"First thought here. ",
+						"Second thought starts ",
+						"continues and ends. ",
+						"More thinking never lands. ",
+					],
 					onChunk: (i) => {
 						if (i === 1) harness.steerFlag = true;
 					},
@@ -299,7 +319,11 @@ describe("steering during visible text", () => {
 		expect(aborted).toBeDefined();
 		// Cut at the first sentence end after the steer arrived.
 		expect(textOf(aborted!)).toBe("Done first. ");
-		const steerIdx = messages.findIndex((m) => m.role === "user" && textOf(m).startsWith("The user sent a new message while you were working: 'change course'."));
+		const steerIdx = messages.findIndex(
+			(m) =>
+				m.role === "user" &&
+				textOf(m).startsWith("The user sent a new message while you were working: 'change course'."),
+		);
 		expect(steerIdx).toBeGreaterThan(messages.indexOf(aborted!));
 		expect(textOf(messages[steerIdx])).toContain("Already done before it arrived: nothing.");
 		expect(textOf(messages[steerIdx])).toContain("Planned but not run yet: nothing.");

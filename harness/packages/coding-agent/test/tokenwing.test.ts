@@ -865,11 +865,20 @@ describe("tokenwing engine provider", () => {
 				{ role: "user" as const, content: "hi", timestamp: 0 },
 				{
 					role: "assistant" as const,
-					content: [{ type: "thinking" as const, thinking: "partial thought", thinkingSignature: "reasoning_content" }],
+					content: [
+						{ type: "thinking" as const, thinking: "partial thought", thinkingSignature: "reasoning_content" },
+					],
 					api: "openai-completions",
 					provider: "tokenwing",
 					model: "qwen3.8-flash-next",
-					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
 					stopReason: "stop" as const,
 					timestamp: 1,
 				},

@@ -695,9 +695,7 @@ async function streamAssistantResponse(
 		let finalRaw: AssistantMessage | undefined;
 
 		const phaseText = (m: AssistantMessage): string =>
-			phase === "thinking"
-				? thinkingTextOf(m)
-				: m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+			phase === "thinking" ? thinkingTextOf(m) : m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
 		const peekSteering = async (): Promise<AgentMessage[]> =>
 			config.peekSteeringMessages ? await config.peekSteeringMessages() : [];
 		// Mid-turn steering cuts are this host's pinned-"all" behaviour; other
@@ -769,7 +767,11 @@ async function streamAssistantResponse(
 				});
 			}
 
-			if (!cutDecision && steeringCutsEnabled && (phase === "thinking" || phase === "text" || phase === "toolcall")) {
+			if (
+				!cutDecision &&
+				steeringCutsEnabled &&
+				(phase === "thinking" || phase === "text" || phase === "toolcall")
+			) {
 				const steering = await peekSteering();
 				if (steering.length > 0) {
 					sawSteering = true;
@@ -813,7 +815,12 @@ async function streamAssistantResponse(
 			const mergedThinking = `${continuationBase ? thinkingTextOf(continuationBase) : ""}${attemptThinking}`;
 			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
 			const insert = thinkingInsertText(steering);
-			const separator = mergedThinking && !mergedThinking.endsWith("\n\n") ? "\n\n" : mergedThinking.endsWith("\n") && !mergedThinking.endsWith("\n\n") ? "\n" : "";
+			const separator =
+				mergedThinking && !mergedThinking.endsWith("\n\n")
+					? "\n\n"
+					: mergedThinking.endsWith("\n") && !mergedThinking.endsWith("\n\n")
+						? "\n"
+						: "";
 			const merged: AssistantMessage = {
 				...finalRaw,
 				content: [
@@ -822,8 +829,13 @@ async function streamAssistantResponse(
 						thinking: `${mergedThinking}${separator}${insert}\n`,
 						thinkingSignature:
 							finalRaw.content.find((b) => b.type === "thinking")?.type === "thinking"
-								? (finalRaw.content.find((b) => b.type === "thinking") as { thinkingSignature?: string }).thinkingSignature
-								: ((continuationBase?.content.find((b) => b.type === "thinking") as { thinkingSignature?: string } | undefined)?.thinkingSignature ?? "reasoning_content"),
+								? (finalRaw.content.find((b) => b.type === "thinking") as { thinkingSignature?: string })
+										.thinkingSignature
+								: ((
+										continuationBase?.content.find((b) => b.type === "thinking") as
+											| { thinkingSignature?: string }
+											| undefined
+									)?.thinkingSignature ?? "reasoning_content"),
 					},
 				],
 				// The slot is transient (the continuation's final message replaces it
@@ -930,9 +942,25 @@ async function executeToolCalls(
 		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
 	);
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
-		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit, options?.heldCalls);
+		return executeToolCallsSequential(
+			currentContext,
+			assistantMessage,
+			toolCalls,
+			config,
+			signal,
+			emit,
+			options?.heldCalls,
+		);
 	}
-	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit, options?.heldCalls);
+	return executeToolCallsParallel(
+		currentContext,
+		assistantMessage,
+		toolCalls,
+		config,
+		signal,
+		emit,
+		options?.heldCalls,
+	);
 }
 
 /**
@@ -1001,7 +1029,15 @@ async function executeToolCallsSequential(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal, undefined, heldCalls);
+		const preparation = await prepareToolCall(
+			currentContext,
+			assistantMessage,
+			toolCall,
+			config,
+			signal,
+			undefined,
+			heldCalls,
+		);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
 			finalized = {
@@ -1012,7 +1048,11 @@ async function executeToolCallsSequential(
 		} else {
 			const child = steeringChildSignal(preparation.toolCall, config, signal);
 			try {
-				const executed = await executePreparedToolCall(preparation, child.signal, emitToolExecutionUpdate(toolCall, emit));
+				const executed = await executePreparedToolCall(
+					preparation,
+					child.signal,
+					emitToolExecutionUpdate(toolCall, emit),
+				);
 				finalized = await finalizeExecutedToolCall(
 					currentContext,
 					assistantMessage,
@@ -1061,7 +1101,15 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal, undefined, heldCalls);
+		const preparation = await prepareToolCall(
+			currentContext,
+			assistantMessage,
+			toolCall,
+			config,
+			signal,
+			undefined,
+			heldCalls,
+		);
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
@@ -1085,7 +1133,11 @@ async function executeToolCallsParallel(
 			}
 			const child = steeringChildSignal(preparation.toolCall, config, signal);
 			try {
-				const executed = await executePreparedToolCall(preparation, child.signal, emitToolExecutionUpdate(toolCall, emit));
+				const executed = await executePreparedToolCall(
+					preparation,
+					child.signal,
+					emitToolExecutionUpdate(toolCall, emit),
+				);
 				const finalized = await finalizeExecutedToolCall(
 					currentContext,
 					assistantMessage,

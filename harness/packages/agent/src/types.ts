@@ -314,10 +314,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * into its thinking. Receives the drained steering messages and the
 	 * merged partial assistant message about to be continued.
 	 */
-	onThinkingSteer?: (info: {
-		steering: AgentMessage[];
-		assistantMessage: AssistantMessage;
-	}) => void | Promise<void>;
+	onThinkingSteer?: (info: { steering: AgentMessage[]; assistantMessage: AssistantMessage }) => void | Promise<void>;
 
 	/**
 	 * Called after a visible-text steering cut's partial assistant message
