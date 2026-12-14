@@ -180,6 +180,14 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 */
 	sessionId?: string;
 	/**
+	 * Continue the trailing assistant message in the context instead of
+	 * starting a new reply: the last message must be an assistant message
+	 * whose `content` (for "content") or reasoning (for
+	 * "reasoning_content") is the already-written prefix to continue from.
+	 * Providers that cannot continue a final assistant message ignore it.
+	 */
+	continueFinalMessage?: "content" | "reasoning_content";
+	/**
 	 * Do not use or record server-side continuation state for this request (for example
 	 * Anthropic message threads). Set this for replays such as cache warming, which must not
 	 * replace the state of the real conversation. Providers that do not keep continuation
