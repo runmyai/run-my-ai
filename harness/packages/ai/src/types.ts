@@ -369,6 +369,10 @@ export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
 	mimeType: string; // e.g., "image/jpeg", "image/png"
+	/** Vision detail hint, sent by APIs that accept one (e.g. OpenAI `detail`). */
+	detail?: "low" | "high" | "auto";
+	/** Image token budget, sent as `max_tokens` by APIs that accept one. */
+	maxTokens?: number;
 }
 
 export interface ToolCall {

@@ -1177,6 +1177,8 @@ export function convertMessages(
 								type: "image_url",
 								image_url: {
 									url: `data:${item.mimeType};base64,${item.data}`,
+									...(item.detail ? { detail: item.detail } : {}),
+									...(item.maxTokens !== undefined ? { max_tokens: item.maxTokens } : {}),
 								},
 							} satisfies ChatCompletionContentPartImage;
 						}
@@ -1297,7 +1299,10 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			const imageBlocks: Array<{
+				type: "image_url";
+				image_url: { url: string; detail?: ImageContent["detail"]; max_tokens?: number };
+			}> = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -1331,6 +1336,8 @@ export function convertMessages(
 								type: "image_url",
 								image_url: {
 									url: `data:${block.mimeType};base64,${block.data}`,
+									...(block.detail ? { detail: block.detail } : {}),
+									...(block.maxTokens !== undefined ? { max_tokens: block.maxTokens } : {}),
 								},
 							});
 						}

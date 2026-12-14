@@ -107,6 +107,50 @@ describe("openai-completions convertMessages", () => {
 		]);
 	});
 
+	it("writes image detail and maxTokens into image_url only when present", () => {
+		const baseModel = customCompletionsModel({
+			provider: "openai",
+			id: "gpt-4o-mini",
+			baseUrl: "https://api.openai.com/v1",
+		});
+		const model: Model<"openai-completions"> = {
+			...baseModel,
+			api: "openai-completions",
+			input: ["text", "image"],
+		};
+		const context = normalizeContext({
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "image",
+							data: "ZmFrZQ==",
+							mimeType: "image/png",
+							detail: "high",
+							maxTokens: 2048,
+						},
+						{ type: "image", data: "c2Vjb25k", mimeType: "image/png" },
+					],
+					timestamp: Date.now(),
+				},
+			],
+		});
+
+		expect(convertMessages(model, context, compat)).toEqual([
+			{
+				role: "user",
+				content: [
+					{
+						type: "image_url",
+						image_url: { url: "data:image/png;base64,ZmFrZQ==", detail: "high", max_tokens: 2048 },
+					},
+					{ type: "image_url", image_url: { url: "data:image/png;base64,c2Vjb25k" } },
+				],
+			},
+		]);
+	});
+
 	it("batches tool-result images after consecutive tool results", () => {
 		const baseModel = customCompletionsModel({
 			provider: "openai",
