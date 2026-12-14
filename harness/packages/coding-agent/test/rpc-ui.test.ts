@@ -221,6 +221,75 @@ describe("RPC extension UI transport", () => {
 		}
 	});
 
+	it("does not lose a second key sent before the screen re-registers its wait", async () => {
+		const seen: { custom?: string } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("keystest", {
+					handler: async (_args: string, ctx: any) => {
+						const result = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => {
+								const keys: string[] = [];
+								return {
+									render: () => ["keys screen"],
+									handleInput: (data: string) => {
+										keys.push(data);
+										if (keys.join("") === "ab") done("ab");
+									},
+								};
+							},
+						);
+						seen.custom = result;
+					},
+				});
+			},
+		});
+		try {
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/keystest" }));
+			await vi.waitFor(() => expect(harness.records().some((r) => r.method === "custom")).toBe(true));
+			const id = harness.records().find((r) => r.method === "custom")!.id as string;
+			// Two keys in one stdin write: the second arrives before the loop
+			// has re-registered its pending request for the next key.
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, key: "a" }));
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, key: "b" }));
+			await vi.waitFor(() => expect(seen.custom).toBe("ab"));
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
+	it("does not lose a key sent right after a width message in the same write", async () => {
+		const seen: { custom?: string } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("widthkeytest", {
+					handler: async (_args: string, ctx: any) => {
+						const result = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => ({
+								render: (width: number) => [`width-${width}`],
+								handleInput: (data: string) => {
+									if (data === "q") done("done");
+								},
+							}),
+						);
+						seen.custom = result;
+					},
+				});
+			},
+		});
+		try {
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/widthkeytest" }));
+			await vi.waitFor(() => expect(harness.records().some((r) => r.method === "custom")).toBe(true));
+			const id = harness.records().find((r) => r.method === "custom")!.id as string;
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, width: 60 }));
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, key: "q" }));
+			await vi.waitFor(() => expect(seen.custom).toBe("done"));
+			expect(harness.records().some((r) => r.method === "custom" && (r.lines ?? []).includes("width-60"))).toBe(true);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("tells the app when a custom screen closes, however it ends", async () => {
 		const seen: { byKey?: string; byTimer?: string; byStop?: string } = {};
 		const harness = await startRpc({

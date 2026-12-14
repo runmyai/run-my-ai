@@ -94,6 +94,34 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		{ resolve: (value: any) => void; reject: (error: Error) => void }
 	>();
 
+	// Responses that arrive before their waiter (re-)registers — e.g. two keys
+	// in one stdin chunk for a custom screen — are queued per request id until
+	// consumed, never dropped. Bounded so junk responses cannot grow it forever.
+	const queuedExtensionResponses = new Map<string, RpcExtensionUIResponse[]>();
+	const MAX_QUEUED_EXTENSION_RESPONSES = 128;
+
+	function queueExtensionResponse(response: RpcExtensionUIResponse): void {
+		const pending = pendingExtensionRequests.get(response.id);
+		if (pending) {
+			pendingExtensionRequests.delete(response.id);
+			pending.resolve(response);
+			return;
+		}
+		const queued = queuedExtensionResponses.get(response.id) ?? [];
+		if (queued.length < MAX_QUEUED_EXTENSION_RESPONSES) queued.push(response);
+		queuedExtensionResponses.set(response.id, queued);
+	}
+
+	function nextExtensionResponse(id: string): Promise<RpcExtensionUIResponse> {
+		const queued = queuedExtensionResponses.get(id);
+		const first = queued?.shift();
+		if (queued && queued.length === 0) queuedExtensionResponses.delete(id);
+		if (first) return Promise.resolve(first);
+		return new Promise<RpcExtensionUIResponse>((resolve, reject) => {
+			pendingExtensionRequests.set(id, { resolve, reject });
+		});
+	}
+
 	// ui.custom screens currently waiting for a key: done() fires these so the
 	// wait ends at once instead of hanging until the next app key press.
 	const customCloseWaiters = new Map<string, () => void>();
@@ -472,6 +500,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			});
 			const notifyClosed = () => {
 				pendingExtensionRequests.delete(id);
+				queuedExtensionResponses.delete(id);
 				output({
 					type: "extension_ui_request",
 					id,
@@ -531,9 +560,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			});
 			try {
 				while (!closed) {
-					const keyPromise = new Promise<RpcExtensionUIResponse>((resolve, reject) => {
-						pendingExtensionRequests.set(id, { resolve, reject });
-					});
+					const keyPromise = nextExtensionResponse(id);
 					const winner = await Promise.race([
 						keyPromise.then((r) => ({ kind: "key" as const, r })),
 						closeWait.then(() => ({ kind: "closed" as const })),
@@ -1216,11 +1243,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			parsed.type === "extension_ui_response"
 		) {
 			const response = parsed as RpcExtensionUIResponse;
-			const pending = pendingExtensionRequests.get(response.id);
-			if (pending) {
-				pendingExtensionRequests.delete(response.id);
-				pending.resolve(response);
-			}
+			queueExtensionResponse(response);
 			return;
 		}
 
