@@ -5,6 +5,7 @@
 // RUNMYAI_TEST_NODE and RUNMYAI_TEST_HARNESS_CLI are set and the helper
 // binary has been built (cargo build in native/term-helper at the repo
 // root); skipped otherwise.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -83,6 +84,16 @@ void main() {
       nodePath: _node!,
       agentDir: '${tmp.path}/agent',
       homeDir: '${tmp.path}/home',
+      // The app pins M1 plain-chat mode (--no-tools … in plainChatArgs);
+      // this seam test proves the tool path, so it strips those flags and
+      // starts the same real bundle with tools enabled, as the jobs
+      // chunk will when the pin is dropped.
+      starter: (exe, args, {environment, workingDirectory}) => Process.start(
+        exe,
+        args.where((a) => !{'--no-tools', '--no-context-files', '--no-skills', '--no-prompt-templates', '--system-prompt', ''}.contains(a)).toList(),
+        environment: environment,
+        workingDirectory: workingDirectory,
+      ),
     );
     await manager.start();
     final client = HarnessChatClient(manager);
@@ -153,17 +164,44 @@ void main() {
     });
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));
 
-  test('a job started after the state exists shows its output (event spool path)', () async {
+  test('a job that backgrounds shows output; a quick command leaves no row or spool', () async {
     final (_, c, container) = await startStack();
     final jobs = container.read(jobsProvider.notifier);
-    // Notifier is subscribed now; run a command through the harness bash RPC.
-    final reply = await c.request('bash', {'command': 'echo seam-out; sleep 0.2'});
+    Directory('${tmp.path}/chats/Chat/cS/files').createSync(recursive: true);
+    await c.newSession(
+      id: 'cS',
+      cwd: '${tmp.path}/chats/Chat/cS/files',
+      sessionPath: '${tmp.path}/chats/Chat/cS/chat.jsonl',
+    );
+    await bind(c, 'cS');
+
+    // The model runs a command that outlives its 1 s wait (fake engine
+    // tool call): it backgrounds, and its output shows in the panel state.
+    await c.sendPrompt(message: 'runbash: echo seam-out; sleep 2', content: const [
+      HarnessTextPart('runbash: echo seam-out; sleep 2'),
+    ]).toList();
+    await until('backgrounded row', () =>
+        container.read(jobsProvider).rows.any((j) => j.command.contains('seam-out')));
+    final bgRow = container
+        .read(jobsProvider)
+        .rows
+        .firstWhere((j) => j.command.contains('seam-out'));
+    expect(bgRow.spoolPath, isNotEmpty, reason: 'job_started carried the spool path');
+    expect(bgRow.startedAt, greaterThan(0), reason: 'job_started carried the harness start time');
+    await until('seam-out in output', () {
+      unawaited(jobs.loadTail(bgRow.jobId));
+      return container.read(jobsProvider).outputFor(bgRow.jobId).contains('seam-out');
+    });
+
+    // A quick foreground command: never a row, and its spool is gone.
+    final reply = await c.request('bash', {'command': 'echo quick-one'});
     expect(reply['success'], isTrue, reason: '$reply');
-    final row = container.read(jobsProvider).jobs.values.where((j) => j.command.contains('seam-out')).firstOrNull;
-    expect(row, isNotNull, reason: 'job_started row exists');
-    expect(row!.spoolPath, isNotEmpty, reason: 'event carried the spool path');
-    expect(row.startedAt, greaterThan(0), reason: 'event carried the harness start time');
-    await jobs.selectJob(row.jobId);
-    expect(container.read(jobsProvider).outputFor(row.jobId), contains('seam-out'));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    final state = container.read(jobsProvider);
+    expect(state.rows.any((j) => j.command.contains('quick-one')), isFalse);
+    final quickRow = state.jobs.values.where((j) => j.command.contains('quick-one')).firstOrNull;
+    if (quickRow != null) {
+      expect(File(quickRow.spoolPath).existsSync(), isFalse, reason: 'quick spool deleted: ${quickRow.spoolPath}');
+    }
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));
 }

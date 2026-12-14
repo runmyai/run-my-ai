@@ -36,7 +36,7 @@ void main() {
         ..writeAsStringSync('first line\n\x1b[31msecond \x1b[0mline\nthird line\n');
       sentLog = File('${tmp.path}/sent.log')..writeAsStringSync('');
       final jobsJson =
-          '{"jobId":"j1","kind":"command","command":"sleep 30","sessionId":"sess-1","state":"running","startedAt":1000,"spoolPath":"${spool.path}","newestLine":"booting"}';
+          '{"jobId":"j1","kind":"command","command":"sleep 30","sessionId":"sess-1","state":"running","startedAt":1000,"spoolPath":"${spool.path}","newestLine":"booting","backgrounded":true}';
       final noticesJson =
           '[{"noticeId":"n1","kind":"finished","text":"done one","jobId":"j0","createdAt":1},'
           '{"noticeId":"n2","kind":"finished","text":"done two","jobId":"j9","createdAt":2}]';
@@ -45,6 +45,7 @@ void main() {
 printf "%s\\n" '{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{}}'
 printf "%s\\n" '{"type":"job_started","jobId":"j1","sessionId":"sess-1","kind":"command","command":"sleep 30","spoolPath":"${spool.path}","startedAt":1000}'
 printf "%s\\n" '{"type":"job_updated","jobId":"j1","state":"running","newestLine":"booting"}'
+printf "%s\\n" '{"type":"job_backgrounded","jobId":"j1","sessionId":"sess-1"}'
 while IFS= read -r line; do
   printf "%s\\n" "\$line" >> "${sentLog.path}"
   id=\$(printf %s "\$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
@@ -98,6 +99,8 @@ done
       // job_started carries the spool path and the harness's start time.
       expect(fromEvent.spoolPath, spool.path);
       expect(fromEvent.startedAt, 1000);
+      await until(() => container.read(jobsProvider).jobs['j1']!.backgrounded);
+      expect(container.read(jobsProvider).rows.map((j) => j.jobId), ['j1']);
       expect(container.read(jobsProvider).markFor('sess-1'), JobMark.running);
 
       await notifier.refresh();
@@ -146,6 +149,33 @@ done
       final match = RegExp(r'"dataB64":"([^"]+)"').firstMatch(log);
       expect(match, isNotNull);
       expect(utf8.decode(base64Decode(match!.group(1)!)), 'ls -la\n');
+    });
+
+    test('only backgrounded jobs show as rows or marks', () {
+      const quick = JobRow(
+        jobId: 'q1',
+        kind: 'command',
+        command: 'ls',
+        sessionId: 'sess-1',
+        state: 'running',
+        startedAt: 1,
+      );
+      const bg = JobRow(
+        jobId: 'b1',
+        kind: 'command',
+        command: 'sleep 30',
+        sessionId: 'sess-1',
+        state: 'running',
+        startedAt: 2,
+        backgrounded: true,
+      );
+      const quickOnly = JobsState(jobs: {'q1': quick});
+      expect(quickOnly.rows, isEmpty);
+      expect(quickOnly.markFor('sess-1'), JobMark.none);
+
+      const both = JobsState(jobs: {'q1': quick, 'b1': bg});
+      expect(both.rows.map((j) => j.jobId), ['b1']);
+      expect(both.markFor('sess-1'), JobMark.running);
     });
 
     test('readTailText reads only the last 64 KB of a 5 MB spool', () async {

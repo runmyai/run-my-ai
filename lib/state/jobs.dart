@@ -33,6 +33,7 @@ class JobRow {
     this.spoolPath = '',
     this.newestLine,
     this.waiting = false,
+    this.backgrounded = false,
   });
 
   final String jobId;
@@ -50,6 +51,10 @@ class JobRow {
   final String? newestLine;
   final bool waiting;
 
+  /// True only once the job carried on past its wait: quick foreground
+  /// commands are normal results, not background tasks, and never show.
+  final bool backgrounded;
+
   bool get running => state == 'running';
 
   JobRow copyWith({
@@ -60,6 +65,7 @@ class JobRow {
     int? startedAt,
     String? newestLine,
     bool? waiting,
+    bool? backgrounded,
   }) => JobRow(
     jobId: jobId,
     kind: kind,
@@ -73,6 +79,7 @@ class JobRow {
     spoolPath: spoolPath ?? this.spoolPath,
     newestLine: newestLine ?? this.newestLine,
     waiting: waiting ?? this.waiting,
+    backgrounded: backgrounded ?? this.backgrounded,
   );
 
   static JobRow? fromJson(Object? raw) {
@@ -91,6 +98,7 @@ class JobRow {
       signal: raw['signal'] as String?,
       spoolPath: raw['spoolPath'] as String? ?? '',
       newestLine: raw['newestLine'] as String?,
+      backgrounded: raw['backgrounded'] == true,
     );
   }
 }
@@ -150,8 +158,10 @@ class JobsState {
   final Map<String, TerminalState> terminals;
 
   /// Rows in display order: running first (oldest first), then finished.
+  /// Only backgrounded jobs appear: a command that finished inside its
+  /// wait is a normal result, not a background task.
   List<JobRow> get rows {
-    final all = jobs.values.toList()..sort((a, b) => a.startedAt.compareTo(b.startedAt));
+    final all = jobs.values.where((j) => j.backgrounded).toList()..sort((a, b) => a.startedAt.compareTo(b.startedAt));
     return [...all.where((j) => j.running), ...all.where((j) => !j.running).toList().reversed];
   }
 
@@ -159,7 +169,7 @@ class JobsState {
 
   JobMark markFor(String sessionId) {
     if (pendingCountFor(sessionId) > 0) return JobMark.pending;
-    if (jobs.values.any((j) => j.sessionId == sessionId && j.running)) return JobMark.running;
+    if (jobs.values.any((j) => j.sessionId == sessionId && j.running && j.backgrounded)) return JobMark.running;
     return JobMark.none;
   }
 
@@ -272,8 +282,14 @@ class JobsNotifier extends Notifier<JobsState> {
           startedAt: (msg['startedAt'] as num?)?.toInt() ?? existing?.startedAt ?? DateTime.now().millisecondsSinceEpoch,
           spoolPath: msg['spoolPath'] as String? ?? existing?.spoolPath ?? '',
           newestLine: existing?.newestLine,
+          backgrounded: msg['backgrounded'] == true,
         );
         state = state.copyWith(jobs: {...state.jobs, jobId: row});
+      case 'job_backgrounded':
+        final row = state.jobs[jobId];
+        if (row != null) {
+          state = state.copyWith(jobs: {...state.jobs, jobId: row.copyWith(backgrounded: true)});
+        }
       case 'job_updated':
         final row = state.jobs[jobId];
         if (row != null) {

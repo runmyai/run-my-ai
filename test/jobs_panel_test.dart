@@ -71,6 +71,7 @@ void main() {
           state: 'running',
           startedAt: 0,
           newestLine: 'booting',
+          backgrounded: true,
         ),
       },
       noticesBySession: {

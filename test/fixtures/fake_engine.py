@@ -17,6 +17,22 @@ class H(http.server.BaseHTTPRequestHandler):
         if 'fail' in last: self._json({"error":{"code":500,"message":"fake engine failure","type":"server_error"}},500); return
         self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
         def ev(d): self.wfile.write(b'data: '+json.dumps(d).encode()+b'\n\n'); self.wfile.flush()
+        # Scripted tool call: a user text "runbash: <command>" (before any tool
+        # result exists) answers with a bash tool call (wait_seconds 1).
+        utext=[]
+        for m in body.get('messages',[]):
+            if m.get('role')!='user': continue
+            c=m.get('content')
+            if isinstance(c,str): utext.append(c)
+            elif isinstance(c,list): utext.append(''.join(p.get('text','') for p in c if isinstance(p,dict)))
+        has_tool=any(m.get('role')=='tool' for m in body.get('messages',[]))
+        joined='\n'.join(utext)
+        if 'runbash:' in joined and not has_tool:
+            cmd=joined.split('runbash:',1)[1].strip().split('\n')[0]
+            args=json.dumps({"command":cmd,"wait_seconds":1})
+            ev({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":args}}]},"finish_reason":None}]})
+            ev({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+            self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush(); return
         slow = 'slow' in last
         try:
             if (body.get('chat_template_kwargs') or {}).get('enable_thinking'):
