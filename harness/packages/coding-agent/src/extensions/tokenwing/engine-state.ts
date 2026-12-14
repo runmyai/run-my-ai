@@ -39,7 +39,14 @@ export type TokenWingEngineEvent =
 			cache: number;
 			timeMs: number;
 	  }
-	| { type: "engine_timings"; provider: string; model: string; sessionId: string; timings: Record<string, unknown> };
+	| { type: "engine_timings"; provider: string; model: string; sessionId: string; timings: Record<string, unknown> }
+	| {
+			type: "engine_timings_partial";
+			provider: string;
+			model: string;
+			sessionId: string;
+			timings: Record<string, unknown>;
+	  };
 
 type EngineEventHandler = (event: TokenWingEngineEvent) => void;
 

@@ -240,7 +240,18 @@ function tapEngineStream(
 							timeMs: info.progress.time_ms ?? 0,
 						});
 					}
-					if (info?.timings) lastTimings = info.timings;
+					if (info?.timings) {
+						lastTimings = info.timings;
+						// Live speed needs each chunk's timings as it arrives; the
+						// final engine_timings below still carries the last one.
+						emitTokenWingEngineEvent({
+							type: "engine_timings_partial",
+							provider: PROVIDER_ID,
+							model: model.id,
+							sessionId,
+							timings: info.timings,
+						});
+					}
 					idx = buffer.indexOf("\n");
 				}
 			}

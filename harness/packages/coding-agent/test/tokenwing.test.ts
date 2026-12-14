@@ -590,6 +590,55 @@ describe("tokenwing engine provider", () => {
 		expect(timings[0]).toMatchObject({ sessionId: "sess-1" });
 	});
 
+	it("forwards one partial timings event per timed chunk, then the final timings", async () => {
+		const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+		const timed = (i: number) => ({ predicted_n: i + 1, prompt_n: 10, cache_n: 42 });
+		let body = "";
+		for (let i = 0; i < 5; i++) {
+			body += chunk({
+				id: "chatcmpl-1",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: "flint-40b",
+				choices: [{ index: 0, delta: { content: `token${i} ` } }],
+				timings: timed(i),
+			});
+		}
+		body += chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+		});
+		body += "data: [DONE]\n\n";
+		globalThis.fetch = makeFakeEngine(captured, body) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		await vi.waitFor(() => expect(events.some((e) => e.type === "engine_timings")).toBe(true));
+
+		const partials = events.filter((e) => e.type === "engine_timings_partial");
+		expect(partials).toHaveLength(5);
+		for (let i = 0; i < 5; i++) {
+			expect(partials[i]).toMatchObject({
+				provider: "tokenwing",
+				model: "flint-40b",
+				sessionId: "sess-1",
+				timings: timed(i),
+			});
+		}
+		const finals = events.filter((e) => e.type === "engine_timings");
+		expect(finals).toHaveLength(1);
+		expect(finals[0]).toMatchObject({ sessionId: "sess-1", timings: timed(4) });
+		// Every partial lands before the final event.
+		const finalAt = events.indexOf(finals[0]!);
+		for (const partial of partials) expect(events.indexOf(partial)).toBeLessThan(finalAt);
+	});
+
 	it("marks side requests with cache_disk_save: false", async () => {
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
 		const runtime = await createRuntime();

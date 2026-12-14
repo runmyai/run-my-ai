@@ -355,17 +355,28 @@ export interface RpcEngineProgressEvent {
 	type: "engine_progress";
 	provider: string;
 	model: string;
+	sessionId: string;
 	processed: number;
 	total: number;
 	cache: number;
 	timeMs: number;
 }
 
-/** The engine's whole `timings` object for a finished model call, unchanged. */
+/** One streamed chunk's `timings` object from the TokenWing engine, unchanged. */
+export interface RpcEngineTimingsPartialEvent {
+	type: "engine_timings_partial";
+	provider: string;
+	model: string;
+	sessionId: string;
+	timings: Record<string, unknown>;
+}
+
+/** The engine's last `timings` object for a finished model call, unchanged. */
 export interface RpcEngineTimingsEvent {
 	type: "engine_timings";
 	provider: string;
 	model: string;
+	sessionId: string;
 	timings: Record<string, unknown>;
 }
 
