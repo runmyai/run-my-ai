@@ -244,3 +244,10 @@ describe("buildSystemPrompt", () => {
 		});
 	});
 });
+
+describe("explicitly empty custom prompt", () => {
+	test("builds no system prompt at all (no preamble, tools, rules or cwd)", () => {
+		const prompt = buildSystemPrompt({ customPrompt: "", selectedTools: ["read", "bash"], cwd: "/tmp/x" });
+		expect(prompt).toBe("");
+	});
+});

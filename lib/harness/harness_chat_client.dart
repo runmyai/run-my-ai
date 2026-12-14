@@ -541,6 +541,21 @@ class _Turn {
           _thinking = '';
         }
       case 'message_update':
+        // Pi's RPC mode sends each piece as a delta in assistantMessageEvent (no message content on the line).
+        final delta = msg['assistantMessageEvent'];
+        if (delta is Map) {
+          final piece = delta['delta'];
+          if (piece is String && piece.isNotEmpty) {
+            if (delta['type'] == 'text_delta') {
+              _text += piece;
+              _out.add(ReplyText(piece));
+            } else if (delta['type'] == 'thinking_delta') {
+              _thinking += piece;
+              _out.add(ReplyThinking(piece));
+            }
+          }
+          return;
+        }
         final m = msg['message'];
         if (m is Map) {
           final content = m.cast<String, Object?>()['content'];
