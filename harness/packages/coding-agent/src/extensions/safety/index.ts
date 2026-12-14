@@ -6,11 +6,12 @@
 // permission channel. Active in RPC mode only; elsewhere (interactive,
 // Pi's own tests) the tools keep their stock behaviour.
 
-import { appendFileSync, copyFileSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, realpathSync, type Stats, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type { ExtensionAPI, ToolCallEvent } from "../../core/extensions/types.ts";
+import { isToolCallEventType } from "../../core/extensions/types.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
 import {
 	type ClassifiedToolPath,
@@ -29,37 +30,55 @@ interface ToolTarget {
 }
 
 function targetOf(event: ToolCallEvent, cwd: string): ToolTarget | undefined {
-	switch (event.toolName) {
-		case "read":
-			return { rawPath: event.input.path, isWrite: false, targetIsDirectory: false, label: `read ${event.input.path}` };
-		case "write":
-			return { rawPath: event.input.path, isWrite: true, targetIsDirectory: false, label: `write ${event.input.path}` };
-		case "edit":
-			return { rawPath: event.input.path, isWrite: true, targetIsDirectory: false, label: `edit ${event.input.path}` };
-		case "grep":
-			return {
-				rawPath: event.input.path ?? cwd,
-				isWrite: false,
-				targetIsDirectory: true,
-				label: `grep ${event.input.pattern} ${event.input.path ?? "."}`,
-			};
-		case "find":
-			return {
-				rawPath: event.input.path ?? cwd,
-				isWrite: false,
-				targetIsDirectory: true,
-				label: `find ${event.input.pattern} ${event.input.path ?? "."}`,
-			};
-		case "ls":
-			return {
-				rawPath: event.input.path ?? cwd,
-				isWrite: false,
-				targetIsDirectory: true,
-				label: `ls ${event.input.path ?? "."}`,
-			};
-		default:
-			return undefined;
+	if (isToolCallEventType("read", event)) {
+		return {
+			rawPath: event.input.path,
+			isWrite: false,
+			targetIsDirectory: false,
+			label: `read ${event.input.path}`,
+		};
 	}
+	if (isToolCallEventType("write", event)) {
+		return {
+			rawPath: event.input.path,
+			isWrite: true,
+			targetIsDirectory: false,
+			label: `write ${event.input.path}`,
+		};
+	}
+	if (isToolCallEventType("edit", event)) {
+		return {
+			rawPath: event.input.path,
+			isWrite: true,
+			targetIsDirectory: false,
+			label: `edit ${event.input.path}`,
+		};
+	}
+	if (isToolCallEventType("grep", event)) {
+		return {
+			rawPath: event.input.path ?? cwd,
+			isWrite: false,
+			targetIsDirectory: true,
+			label: `grep ${event.input.pattern} ${event.input.path ?? "."}`,
+		};
+	}
+	if (isToolCallEventType("find", event)) {
+		return {
+			rawPath: event.input.path ?? cwd,
+			isWrite: false,
+			targetIsDirectory: true,
+			label: `find ${event.input.pattern} ${event.input.path ?? "."}`,
+		};
+	}
+	if (isToolCallEventType("ls", event)) {
+		return {
+			rawPath: event.input.path ?? cwd,
+			isWrite: false,
+			targetIsDirectory: true,
+			label: `ls ${event.input.path ?? "."}`,
+		};
+	}
+	return undefined;
 }
 
 /**
@@ -97,11 +116,7 @@ function sanitizeSegment(name: string): string {
  * plus one manifest line, so one restore reads both writers' backups.
  * Files over 2 MB are recorded `too-large`, never copied.
  */
-function backupBeforeToolWrite(input: {
-	backupDir: string;
-	canonical: string;
-	toolCallId: string;
-}): void {
+function backupBeforeToolWrite(input: { backupDir: string; canonical: string; toolCallId: string }): void {
 	const { backupDir, canonical, toolCallId } = input;
 	const seq = 1;
 	const fields: Record<string, unknown> = {
@@ -110,7 +125,7 @@ function backupBeforeToolWrite(input: {
 		at: Date.now(),
 		seq,
 	};
-	let stat;
+	let stat: Stats;
 	try {
 		stat = statSync(canonical);
 	} catch {

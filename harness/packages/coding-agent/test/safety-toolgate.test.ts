@@ -185,10 +185,7 @@ describe("the tool gate (safety extension)", () => {
 		const target = join(homeDir, "notes.txt");
 		writeFileSync(target, "hello world\n");
 		const input = { path: target, edits: [{ oldText: "world", newText: "there" }] };
-		const pending = handler(
-			{ type: "tool_call", toolCallId: "call-e1", toolName: "edit", input },
-			extCtx(),
-		);
+		const pending = handler({ type: "tool_call", toolCallId: "call-e1", toolName: "edit", input }, extCtx());
 		await vi.waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", commandLabel: `edit ${target}` });
 		await answerLastCard("allow_once");

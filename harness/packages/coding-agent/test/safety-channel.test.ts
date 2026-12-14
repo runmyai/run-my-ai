@@ -557,42 +557,38 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		expect(existsSync(marker)).toBe(true);
 	}, 30_000);
 
-	it(
-		"admin spawn runs unboxed: the stand-in sudo reads a path the box would card, with no second card",
-		async () => {
-			await startHelper();
-			// A stand-in `sudo` on PATH: execs its arguments, never a real sudo.
-			const binDir = join(tmp, "bin");
-			mkdirSync(binDir, { recursive: true });
-			writeFileSync(join(binDir, "sudo"), "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
-			const savedPath = process.env.PATH;
-			process.env.PATH = `${binDir}:${savedPath ?? ""}`;
-			try {
-				const events: RpcEvent[] = [];
-				const registry = makeRegistry(events);
-				await registry.start();
-				const tool = createBashToolDefinition(project);
-				const running = tool.execute(
-					"s8",
-					{ command: `sudo cat ${outsideFile}`, wait_seconds: 10 },
-					undefined,
-					undefined,
-					ctx(),
-				);
-				await vi.waitFor(() =>
-					expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
-				);
-				const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
-				expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
-				const result = await running;
-				expect((result.content[0] as { text: string }).text).toContain("outside-body");
-				// Only the admin card: no box read card for the outside file.
-				expect(events.filter((e) => e.type === "permission_request")).toHaveLength(1);
-			} finally {
-				if (savedPath === undefined) delete process.env.PATH;
-				else process.env.PATH = savedPath;
-			}
-		},
-		30_000,
-	);
+	it("admin spawn runs unboxed: the stand-in sudo reads a path the box would card, with no second card", async () => {
+		await startHelper();
+		// A stand-in `sudo` on PATH: execs its arguments, never a real sudo.
+		const binDir = join(tmp, "bin");
+		mkdirSync(binDir, { recursive: true });
+		writeFileSync(join(binDir, "sudo"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${binDir}:${savedPath ?? ""}`;
+		try {
+			const events: RpcEvent[] = [];
+			const registry = makeRegistry(events);
+			await registry.start();
+			const tool = createBashToolDefinition(project);
+			const running = tool.execute(
+				"s8",
+				{ command: `sudo cat ${outsideFile}`, wait_seconds: 10 },
+				undefined,
+				undefined,
+				ctx(),
+			);
+			await vi.waitFor(() =>
+				expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+			);
+			const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+			expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
+			const result = await running;
+			expect((result.content[0] as { text: string }).text).toContain("outside-body");
+			// Only the admin card: no box read card for the outside file.
+			expect(events.filter((e) => e.type === "permission_request")).toHaveLength(1);
+		} finally {
+			if (savedPath === undefined) delete process.env.PATH;
+			else process.env.PATH = savedPath;
+		}
+	}, 30_000);
 });
