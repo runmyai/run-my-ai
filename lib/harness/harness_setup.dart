@@ -9,6 +9,7 @@ import 'command_groups.dart';
 import '../engine/runtime_install.dart';
 import '../system/downloads.dart' show DownloadFailure;
 import 'harness_process.dart';
+import 'term_helper.dart';
 
 String _join(String folder, String name) =>
     '$folder${Platform.pathSeparator}$name';
@@ -62,7 +63,13 @@ HarnessManager startHarnessSetup(
   final harnessFolder = harnessFolderOf(dataDir);
   final runtimeFolder = runtimeFolderOf(dataDir);
   final paths = RuntimePaths(runtimeFolder, thisOs);
+  final termHelper = TermHelperManager(
+    helperPath: _join(paths.folder, Platform.isWindows ? 'term-helper.exe' : 'term-helper'),
+    agentDir: _join(harnessFolder, 'agent'),
+    cacheDir: _join(harnessFolder, 'cache'),
+  );
   final manager = HarnessManager(
+    termHelper: termHelper,
     // No bundle: never started, so the CLI path is never used.
     bundleCli: bundle == null ? '' : _join(bundle, 'cli.js'),
     nodePath: paths.node,
@@ -89,6 +96,12 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     // Leftovers from an app crash: detached command groups a previous harness
     // recorded before it (and the app) died are ended before starting fresh.
     await cleanupRecordedCommandGroups(manager.agentDir);
+    // The terminal helper starts before the harness and outlives its
+    // restarts (jobs survive them by design). Best effort here: a missing
+    // or failing helper reports its own error state and never blocks the
+    // harness start (nothing consumes it until the jobs chunk lands).
+    final termHelper = manager.termHelper;
+    if (termHelper != null) unawaited(termHelper.start());
     // A refresh staged in the background of an earlier run is applied now,
     // before the harness starts: local work only, never under a running
     // harness and never waiting for the network. A failed apply keeps the

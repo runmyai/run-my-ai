@@ -71,6 +71,47 @@ void main() {
     expect(manager.state.phase, HarnessPhase.stopped);
   });
 
+  test('the harness env keeps the user PATH and home, and names the runtime and helper', () async {
+    if (Platform.isWindows) return;
+    final tmp = await Directory.systemTemp.createTemp('runmyai-harness-env-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    Map<String, String>? seenEnv;
+    final manager = HarnessManager(
+      bundleCli: 'unused-cli.js',
+      nodePath: 'node',
+      agentDir: '${tmp.path}/agent',
+      homeDir: '${tmp.path}/home',
+      pathEntries: const ['/rt/ripgrep', '/rt/node/bin', '/rt/uv'],
+      starter: (exe, args, {environment, workingDirectory}) async {
+        seenEnv = environment;
+        return _sh(
+          'printf "%s\\n" \'{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{}}\'; sleep 30',
+          environment: environment,
+        );
+      },
+    );
+    addTearDown(() async {
+      await manager.stop();
+      await manager.dispose();
+    });
+    await manager.start();
+    final env = seenEnv!;
+    // Topic 2.2: the pinned runtime is for the harness itself, never
+    // prepended onto PATH for its commands; the runtime folders still
+    // reach the harness's own tools by name.
+    expect(env['PATH'], Platform.environment['PATH']);
+    expect(env['RUNMYAI_RUNTIME_BIN'], '/rt/ripgrep:/rt/node/bin:/rt/uv');
+    expect(env['RUNMYAI_TERM_HELPER'], '${tmp.path}/agent/term-helper.sock');
+    // Topic 3.1: real home like Claude Code / Codex, caches redirected.
+    expect(env['HOME'], Platform.environment['HOME']);
+    expect(env['XDG_CACHE_HOME'], '${tmp.path}/cache');
+    expect(env['npm_config_cache'], '${tmp.path}/cache/npm');
+    expect(env['PIP_CACHE_DIR'], '${tmp.path}/cache/pip');
+    // CARGO_HOME is deliberately not redirected (it holds credentials and
+    // config, not only cache): whatever the user's env has passes through.
+    expect(env['CARGO_HOME'], Platform.environment['CARGO_HOME']);
+  });
+
   test('harness.log keeps only stderr/lifecycle lines, never RPC content, and rotates', () async {
     final tmp = await Directory.systemTemp.createTemp('runmyai-harness-log-');
     addTearDown(() => tmp.deleteSync(recursive: true));
