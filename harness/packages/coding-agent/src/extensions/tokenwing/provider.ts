@@ -90,6 +90,14 @@ function toTokenWingModel(
 		provider: PROVIDER_ID,
 		baseUrl: settings.baseUrl,
 		reasoning: true,
+		// Pi must never send its own reasoning fields to this engine: thinking
+		// reaches it only through set_engine's chat_template_kwargs (see
+		// createEngineFetch). A top-level reasoning_effort makes the engine pass
+		// it into the chat template, where it conflicts with enable_thinking.
+		compat: {
+			supportsReasoningEffort: false,
+			supportsThinkingTokenBudget: false,
+		},
 		input: entry.capabilities?.includes("vision") ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
@@ -154,6 +162,11 @@ function createEngineFetch(
 		if (typeof body === "string") {
 			try {
 				const json = JSON.parse(body) as Record<string, unknown>;
+				// Belt and braces: no Pi reasoning field ever reaches the engine,
+				// even from a restored model or a caller-supplied compat.
+				delete json.reasoning_effort;
+				delete json.reasoning;
+				delete json.thinking;
 				json.timings_per_token = true;
 				json.return_progress = true;
 				// Reply-length cap: only the app's explicit maxOutputTokens is

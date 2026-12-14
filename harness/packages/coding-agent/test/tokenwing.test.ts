@@ -6,6 +6,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { DEFAULT_THINKING_LEVEL } from "../src/core/defaults.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -341,6 +342,97 @@ describe("tokenwing engine provider", () => {
 		await runtime.streamSimple(flint, context, { sessionId: "sess-1" }).result();
 		const flintPost = captured.find((r) => r.method === "POST")!;
 		expect(flintPost.body?.chat_template_kwargs).toBeUndefined();
+	});
+
+	it("never sends a top-level Pi reasoning field, whatever the Pi thinking level", async () => {
+		// The engine rejects a top-level reasoning_effort together with
+		// enable_thinking=false in the chat template kwargs. Pi's own thinking
+		// level must never reach the wire; only set_engine's kwargs may.
+		expect(DEFAULT_THINKING_LEVEL).toBe("off");
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			thinking: { enabled: false, effort: "low" },
+		});
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		for (const reasoning of ["off", "minimal", "low", "medium", "high", "xhigh"] as const) {
+			captured.length = 0;
+			// "off" is the absence of a reasoning option at this API.
+			const reasoningOption = reasoning === "off" ? { sessionId: "sess-1" } : { sessionId: "sess-1", reasoning };
+			await runtime.streamSimple(model, context, reasoningOption).result();
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("reasoning_effort");
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("reasoning");
+			expect(post.body, `reasoning=${reasoning}`).not.toHaveProperty("thinking");
+			// The set_engine kwargs reach the engine unchanged.
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		}
+
+		// Belt and braces: even if a caller's model compat makes Pi emit thinking
+		// fields (zai: thinking + reasoning_effort, openrouter: reasoning), the
+		// fetch wrapper strips them before the body reaches the engine.
+		for (const thinkingFormat of ["zai", "openrouter"] as const) {
+			captured.length = 0;
+			const oddModel = { ...model, compat: { thinkingFormat } };
+			await runtime.streamSimple(oddModel, context, { sessionId: "sess-1", reasoning: "high" }).result();
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("reasoning_effort");
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("reasoning");
+			expect(post.body, `thinkingFormat=${thinkingFormat}`).not.toHaveProperty("thinking");
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: false });
+		}
+	});
+
+	it("compaction calls carry no top-level Pi reasoning field and keep the set_engine kwargs", async () => {
+		const tempDir = join(
+			tmpdir(),
+			`pi-tokenwing-compact-reasoning-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+		);
+		mkdirSync(tempDir, { recursive: true });
+		const runtime = await createRuntime();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const sm = SessionManager.inMemory();
+		setTokenWingEngine(sm.getSessionId(), {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-a",
+			thinking: { enabled: true, effort: "xhigh" },
+		});
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+			sessionId: sm.getSessionId(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: sm,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: runtime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		try {
+			session.setThinkingLevel("high");
+			await session.prompt("first question");
+			await session.agent.waitForIdle();
+			await session.prompt("second question");
+			await session.agent.waitForIdle();
+			captured.length = 0;
+			const result = await session.compact();
+			expect(result.summary).toContain("hello");
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.body).not.toHaveProperty("reasoning_effort");
+			expect(post.body).not.toHaveProperty("reasoning");
+			expect(post.body).not.toHaveProperty("thinking");
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
+		} finally {
+			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("sends no reply-length cap by default and exactly maxOutputTokens when set_engine gave one", async () => {
