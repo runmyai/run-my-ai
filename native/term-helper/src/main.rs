@@ -82,6 +82,12 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
                 if let Some(mode) = registry.platform().mode_str() {
                     fields.push(("linuxMode".to_string(), Value::Str(mode.to_string())));
                 }
+                if let Some(controllers) = registry.platform().controllers() {
+                    fields.push((
+                        "linuxControllers".to_string(),
+                        Value::Arr(controllers.iter().map(|c| Value::Str(c.clone())).collect()),
+                    ));
+                }
                 Ok(fields)
             }
             Request::Spawn { job_id, kind, argv, env, cwd, spool_path, cols, rows } => {

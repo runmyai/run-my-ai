@@ -303,6 +303,38 @@ fn cgroup_mode_kills_double_fork_escapee() {
 }
 
 #[test]
+fn cgroup_mode_enables_memory_controller_for_jobs() {
+    let mut h = Helper::start(&[], true);
+    let hello = h.hello();
+    if hello.get("linuxMode").and_then(Value::as_str) != Some("cgroup") {
+        eprintln!("skipping: helper did not report cgroup mode ({hello:?})");
+        return;
+    }
+    let controllers = hello
+        .get("linuxControllers")
+        .and_then(Value::as_seq)
+        .expect("hello reports linuxControllers in cgroup mode");
+    assert!(
+        controllers.iter().any(|c| c.as_str() == Some("memory")),
+        "memory controller should be enabled at startup: {controllers:?}"
+    );
+    let reply = h.spawn("m1", vec![s("/bin/bash"), s("-c"), s("sleep 30")]);
+    assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true), "spawn: {reply:?}");
+    let list = h.request(obj(vec![("id".into(), s("l1")), ("type".into(), s("list"))]));
+    let jobs = list.get("jobs").and_then(Value::as_seq).unwrap();
+    let job = jobs.iter().find(|j| j.get("jobId").and_then(Value::as_str) == Some("m1")).expect("job listed");
+    let cgroup_path = job
+        .get("cgroupPath")
+        .and_then(Value::as_str)
+        .expect("job reports its cgroupPath");
+    let oom_group = std::fs::read_to_string(format!("{cgroup_path}/memory.oom.group"))
+        .expect("memory.oom.group exists in the job cgroup (memory controller enabled)");
+    assert_eq!(oom_group.trim(), "1");
+    h.stop("m1", 300);
+    h.wait_exit("m1");
+}
+
+#[test]
 fn census_mode_kills_escapee_when_forced() {
     let mut h = Helper::start(&[("RUNMYAI_TERM_HELPER_FORCE_CENSUS", "1")], false);
     let hello = h.hello();

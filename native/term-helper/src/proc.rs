@@ -39,6 +39,11 @@ pub struct Platform {
     /// This helper's own cgroup (absolute /sys/fs path), cgroup mode only.
     #[cfg(target_os = "linux")]
     own_cgroup: Option<PathBuf>,
+    /// Controllers successfully enabled on the parent cgroup at startup
+    /// (cgroup mode): job cgroups only get e.g. `memory.oom.group` when
+    /// the parent's `cgroup.subtree_control` enables `memory` first.
+    #[cfg(target_os = "linux")]
+    controllers: Vec<String>,
 }
 
 impl Platform {
@@ -47,14 +52,31 @@ impl Platform {
         {
             let forced = std::env::var(FORCE_CENSUS_ENV).is_ok();
             let (mode, own) = probe_linux_mode(forced);
+            let controllers = match (mode, &own) {
+                (LinuxMode::Cgroup, Some(own)) => enter_leaf_and_enable_controllers(own),
+                _ => Vec::new(),
+            };
             Platform {
                 mode,
                 own_cgroup: own,
+                controllers,
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
             Platform {}
+        }
+    }
+
+    /// Controllers enabled for job cgroups (Linux only; reported in hello).
+    pub fn controllers(&self) -> Option<Vec<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(self.controllers.clone())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 
@@ -390,6 +412,37 @@ pub fn probe_linux_mode(force_census: bool) -> (LinuxMode, Option<PathBuf>) {
     } else {
         (LinuxMode::Census, None)
     }
+}
+
+/// Move this process into a leaf child cgroup (`<own>/helper`), then enable
+/// the controllers job cgroups need on the parent's `cgroup.subtree_control`.
+///
+/// cgroup v2 forbids enabling controllers on a cgroup that has processes in
+/// it (the no-internal-process rule), and a controller only exists in a
+/// child cgroup (e.g. `memory.oom.group`, `cgroup.kill` accounting,
+/// `cpu.stat`) when the parent enabled it here first. Best effort per
+/// controller; returns the ones that verified by readback.
+#[cfg(target_os = "linux")]
+fn enter_leaf_and_enable_controllers(own: &Path) -> Vec<String> {
+    let leaf = own.join("helper");
+    if std::fs::create_dir_all(&leaf).is_err() {
+        return Vec::new();
+    }
+    let me = format!("{}\n", std::process::id());
+    if std::fs::write(leaf.join("cgroup.procs"), &me).is_err() {
+        return Vec::new();
+    }
+    let mut enabled = Vec::new();
+    for controller in ["memory", "pids", "cpu"] {
+        // Writing uses "+name"; reading back lists enabled controllers bare.
+        if std::fs::write(own.join("cgroup.subtree_control"), format!("+{controller}")).is_ok() {
+            let readback = std::fs::read_to_string(own.join("cgroup.subtree_control")).unwrap_or_default();
+            if readback.split_whitespace().any(|t| t == controller) {
+                enabled.push(controller.to_string());
+            }
+        }
+    }
+    enabled
 }
 
 #[cfg(target_os = "linux")]
