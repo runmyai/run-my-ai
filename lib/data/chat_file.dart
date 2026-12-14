@@ -5,6 +5,22 @@ import 'attachments.dart';
 import 'models.dart';
 import 'reply_stats.dart';
 
+/// The part of a chat file the chat list needs: its [ChatInfo] and pin, without its messages (and without
+/// decoding any image bytes) — what scanning many chat files for the index reads.
+class ChatFileInfo {
+  const ChatFileInfo(
+    this.info, {
+    this.pin,
+    required this.formatVersion,
+    this.pcId,
+  });
+
+  final ChatInfo info;
+  final int? pin;
+  final int formatVersion;
+  final String? pcId;
+}
+
 /// A chat file made by a newer version of the app (its `runmyai-header` format version is higher than this reader
 /// supports): the chat is reported as made by a newer version and is not parsed further.
 class ChatFileTooNewException extends FormatException {
@@ -47,6 +63,8 @@ class ChatFile {
     required this.messages,
     required this.path,
     required this.notes,
+    required this.parents,
+    required this.shownByPlace,
   });
 
   /// The `runmyai-header` format version this reader supports.
@@ -78,11 +96,39 @@ class ChatFile {
   /// The damaged-message notes, in file order.
   final List<ChatFileNote> notes;
 
-  /// Parses [source] (a whole `chat.jsonl`).
+  /// Each message's place, parallel to [messages]: the node of the message it follows (null: it starts the
+  /// chat). The tree the shown path walks, as numbers.
+  final List<int?> parents;
+
+  /// The version chosen at each place that has a choice, by place node (null key: the chat start) to the chosen
+  /// version's node; a place with no choice here shows its newest version.
+  final Map<int?, int> shownByPlace;
+
+  /// Parses [source] (a whole `chat.jsonl`). With [decodeImages] false the image parts keep their records
+  /// (size, tokens, detail) but carry no bytes: what the index needs when it reads a file to index it.
   ///
   /// Throws a [ChatFileTooNewException] when a `runmyai-header` entry says the file was made by a newer version,
   /// and a [FormatException] when the file has no session header at all.
-  factory ChatFile.parse(String source) {
+  factory ChatFile.parse(String source, {bool decodeImages = true}) =>
+      _parse(source, decodeImages: decodeImages, infoOnly: false);
+
+  /// Reads only the [ChatFileInfo] of [source]: the same errors as [ChatFile.parse], without converting its
+  /// messages or decoding any image bytes.
+  static ChatFileInfo parseInfo(String source) {
+    final chat = _parse(source, decodeImages: false, infoOnly: true);
+    return ChatFileInfo(
+      chat.info,
+      pin: chat.pin,
+      formatVersion: chat.formatVersion,
+      pcId: chat.pcId,
+    );
+  }
+
+  static ChatFile _parse(
+    String source, {
+    required bool decodeImages,
+    required bool infoOnly,
+  }) {
     final entries = <Map<String, Object?>>[];
     var formatVersion = supportedFormatVersion;
     String? pcId;
@@ -203,6 +249,19 @@ class ChatFile {
       contextLength: numberOf(snapshot?['contextLength'])?.toInt(),
     );
     final pin = numberOf(snapshot?['pin'])?.toInt();
+    if (infoOnly) {
+      return ChatFile._(
+        info: info,
+        pin: pin,
+        formatVersion: formatVersion,
+        pcId: pcId,
+        messages: const [],
+        path: const ChatPath([], 0),
+        notes: const [],
+        parents: const [],
+        shownByPlace: const {},
+      );
+    }
 
     // Per-message satellites and chat-level choices, all keyed as their writers write them, latest per key wins.
     final statsOf = <String, (ReplyStats?, int?)>{};
@@ -305,6 +364,16 @@ class ChatFile {
     }
     int versionOf(String id) => followers[placeOfMessage[id]]!.indexOf(id);
 
+    // The choices as node numbers, for whoever rebuilds the tree from this file (a choice naming no version
+    // at its place is dropped here, as the shown walk falls back to the newest there).
+    final shownByPlace = <int?, int>{
+      for (final MapEntry(key: placeId, value: childId) in shownOf.entries)
+        if (nodeOf[childId] != null &&
+            placeOfMessage[childId] == placeId &&
+            (placeId == null || nodeOf[placeId] != null))
+          (placeId == null ? null : nodeOf[placeId])!: nodeOf[childId]!,
+    };
+
     String? effectiveConvOf(String id) {
       var at = id;
       final seen = <String>{};
@@ -335,6 +404,7 @@ class ChatFile {
                   _mergedPart(
                     part,
                     taken < imageParts.length ? imageParts[taken++] : null,
+                    decodeImages: decodeImages,
                   ),
               ],
             ),
@@ -343,6 +413,7 @@ class ChatFile {
 
     final converted = <String, ChatMessage>{};
     final messages = <ChatMessage>[];
+    final parents = <int?>[];
     for (final e in messageEntries) {
       final id = idOf(e)!;
       final m = (e['message'] as Map).cast<String, Object?>();
@@ -403,6 +474,7 @@ class ChatFile {
       if (role == Role.assistant) stopped = m['stopReason'] == 'aborted';
       final (stats, thinkingMillis) = statsOf[id] ?? (null, null);
       final place = placeOfMessage[id];
+      parents.add(place == null ? null : nodeOf[place]);
       final message = ChatMessage(
         role,
         text,
@@ -484,6 +556,8 @@ class ChatFile {
       messages: messages,
       path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0)),
       notes: notes,
+      parents: parents,
+      shownByPlace: shownByPlace,
     );
   }
 }
@@ -502,12 +576,13 @@ ChatAttachment? _attachmentOrNull(Map<String, Object?> raw) {
 /// message's own `image` part [from], sitting at the same place in the order.
 AttachmentImagePart _mergedPart(
   AttachmentImagePart part,
-  Map<String, Object?>? from,
-) {
+  Map<String, Object?>? from, {
+  required bool decodeImages,
+}) {
   if (from == null) return part;
   Uint8List? bytes;
   final data = from['data'];
-  if (data is String) {
+  if (decodeImages && data is String) {
     try {
       bytes = Uint8List.fromList(base64Decode(data));
     } on FormatException {

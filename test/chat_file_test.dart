@@ -267,6 +267,50 @@ void main() {
     });
   });
 
+  group('info-only parse and tree edges', () {
+    test('parseInfo reads the chat info and pin without the messages', () {
+      final info = ChatFile.parseInfo(
+        File('test/fixtures/chat_jsonl/plain.jsonl').readAsStringSync(),
+      );
+      expect(info.info.id, 'chat-plain');
+      expect(info.info.title, 'Renamed plain');
+      expect(info.pin, 2);
+      expect(info.formatVersion, 1);
+      expect(info.pcId, 'pc-1');
+      expect(
+        () => ChatFile.parseInfo(
+          File('test/fixtures/chat_jsonl/newer.jsonl').readAsStringSync(),
+        ),
+        throwsA(isA<ChatFileTooNewException>()),
+      );
+    });
+
+    test('parents and shown choices per place are exposed for the index', () {
+      final versions = _read('versions.jsonl');
+      expect(versions.parents, [null, 0, 1, 2, 1, 4, 2]);
+      expect(versions.shownByPlace, isEmpty);
+      final shown = _read('shown.jsonl');
+      expect(shown.parents, [null, 0, 1, 2, 1, 4, 2]);
+      expect(shown.shownByPlace, {1: 2, 2: 3});
+    });
+
+    test(
+      'without decoding images the parts keep their records but carry no bytes',
+      () {
+        final chat = ChatFile.parse(
+          File('test/fixtures/chat_jsonl/images.jsonl').readAsStringSync(),
+          decodeImages: false,
+        );
+        final parts = chat.messages[0].attachments[1].imageParts;
+        expect(parts, hasLength(2));
+        expect(parts.every((p) => p.data == null), isTrue);
+        expect(parts[0].detail, 'high');
+        expect(parts[0].maxTokens, 1024);
+        expect(parts[1].maxTokens, 512);
+      },
+    );
+  });
+
   group('damaged note and format guard', () {
     test('the damaged note is kept with the message it follows', () {
       final chat = _read('damaged.jsonl');
