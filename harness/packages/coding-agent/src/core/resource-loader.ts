@@ -195,6 +195,8 @@ export interface ResourceLoader {
 }
 
 function resolvePromptInput(input: string | undefined, description: string): string | undefined {
+	// An explicitly empty prompt stays empty ("no prompt"), unlike a missing one.
+	if (input === "") return "";
 	if (!input) {
 		return undefined;
 	}

@@ -45,23 +45,25 @@ while IFS= read -r line; do
           echo '{"type":"agent_start"}'
           echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
           echo '{"type":"engine_progress","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","processed":5,"total":10,"cache":2,"timeMs":40}'
-          echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "}]},"assistantMessageEvent":{"type":"thinking_delta","delta":"think "}}'
+          echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"think "}}'
           echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":2,"predicted_ms":100,"predicted_per_second":20}}'
           if [ "$slow" = "1" ]; then
-            echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello "}]},"assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
+            echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
             sleep 0.15
             echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":4,"predicted_ms":200,"predicted_per_second":20}}'
             sleep 0.35
           fi
           case "$line" in
             *failturn*)
-              echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}' ;;
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}'
+              echo '{"type":"agent_settled"}' ;;
             *)
-              echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello "}]},"assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
               echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":5,"predicted_ms":250,"predicted_per_second":20}}'
-              echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello world"}]},"assistantMessageEvent":{"type":"text_delta","delta":"world"}}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"world"}}'
               echo '{"type":"engine_timings","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":6,"predicted_ms":300,"predicted_per_second":20,"prompt_n":10}}'
-              echo '{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello world"}],"stopReason":"stop"}]}' ;;
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello world"}],"stopReason":"stop"}]}'
+              echo '{"type":"agent_settled"}' ;;
           esac ;;
       esac ;;
     *)

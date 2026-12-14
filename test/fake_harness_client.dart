@@ -49,6 +49,7 @@ class FakeHarnessClient extends HarnessChatClient {
   final commands = <String>[];
   final openedPaths = <String>[];
   final newSessionPaths = <String>[];
+  final newSessionCwds = <String?>[];
   final metas = <Map<String, Object?>>[];
   final registeredBranches =
       <({String entryId, String conversationId, String? forkedFrom})>[];
@@ -136,6 +137,7 @@ class FakeHarnessClient extends HarnessChatClient {
   }) async {
     commands.add('new_session');
     if (sessionPath != null) newSessionPaths.add(sessionPath);
+    newSessionCwds.add(cwd);
     return false;
   }
 

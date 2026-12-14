@@ -441,6 +441,14 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
  * links that `_appendEntry` moves the leaf through, so they must be skipped
  * when computing a message's place). Null at the start of the chat.
  */
+/**
+ * A chat message: a user or assistant message (as the app's chat-file reader counts them). System messages and tool
+ * results are message entries too, but never a place or a version.
+ */
+export function isChatMessageEntry(entry: SessionEntry): boolean {
+	return entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant");
+}
+
 export function nearestMessageAncestorId(byId: ReadonlyMap<string, SessionEntry>, entry: SessionEntry): string | null {
 	const seen = new Set<string>();
 	let currentId = entry.parentId;
@@ -448,7 +456,7 @@ export function nearestMessageAncestorId(byId: ReadonlyMap<string, SessionEntry>
 		seen.add(currentId);
 		const parent = byId.get(currentId);
 		if (!parent) return null;
-		if (parent.type === "message") return parent.id;
+		if (isChatMessageEntry(parent)) return parent.id;
 		currentId = parent.parentId;
 	}
 	return null;
@@ -463,7 +471,7 @@ export function messageVersionsByPlace(entries: readonly FileEntry[]): Map<strin
 	const byId = buildEntryIndex(sessionEntries);
 	const groups = new Map<string | null, SessionEntry[]>();
 	for (const entry of sessionEntries) {
-		if (entry.type !== "message") continue;
+		if (!isChatMessageEntry(entry)) continue;
 		const place = nearestMessageAncestorId(byId, entry);
 		const group = groups.get(place) ?? [];
 		group.push(entry);

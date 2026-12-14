@@ -299,6 +299,7 @@ describe("steering during visible text", () => {
 	it("cuts at a sentence end, keeps the cut text interrupted, then delivers steering as a user message", async () => {
 		const harness = steeringConfig("change course");
 		const cuts: AssistantMessage[] = [];
+		const notes: { message: AgentMessage; userText: string }[] = [];
 		const { events, messages, calls } = await runLoop(
 			[
 				{
@@ -313,6 +314,9 @@ describe("steering during visible text", () => {
 				...harness.config,
 				onSteeringTextCut: (m) => {
 					cuts.push(m);
+				},
+				onSteeringNote: (info) => {
+					notes.push(info);
 				},
 			},
 		);
@@ -331,6 +335,11 @@ describe("steering during visible text", () => {
 		expect(steerIdx).toBeGreaterThan(messages.indexOf(aborted!));
 		expect(textOf(messages[steerIdx])).toContain("Already done before it arrived: nothing.");
 		expect(textOf(messages[steerIdx])).toContain("Planned but not run yet: nothing.");
+		// The session layer is told the user's own words for the note-carrying entry (its persisted text
+		// stays the note; the screen shows what was typed, recorded separately).
+		expect(notes).toHaveLength(1);
+		expect(notes[0].userText).toBe("change course");
+		expect(notes[0].message).toBe(messages[steerIdx]);
 		expect(textOf(messages[messages.length - 1])).toContain("Adjusted answer.");
 		expect(events.filter((e) => e.type === "agent_end")).toHaveLength(1);
 	});
