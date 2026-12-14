@@ -33,7 +33,7 @@ ImageProvider? attachmentImage(AttachmentImagePart part, Directory? dir, {int? w
 }
 
 /// Pending attachments displayed above the message box before sending:
-/// - Image thumbnails with tile indicator and 1-click `Auto / High Text / Compact` toggle.
+/// - Image thumbnails with tile indicator and 1-click `Auto / High Text / Maximum / Compact` toggle.
 /// - PDF chips with page count and 1-click `Text / Images` toggle.
 /// - Text/code/Office chips with format label.
 class DraftAttachmentsStrip extends StatelessWidget {
@@ -271,7 +271,7 @@ class _DraftAttachmentChip extends StatelessWidget {
             _ModePill(
               key: Key('attachment-mode-${attachment.id}'),
               label: attachment.modeBadge,
-              tooltip: 'Click to switch image resolution: Auto / High Text / Compact',
+              tooltip: 'Click to switch image resolution: Auto / High Text / Maximum / Compact',
               onTap: onCycleImageMode,
             )
           else if (attachment.kind == AttachmentKind.pdf && (modelSupportsVision || attachment.pdfAsImages))

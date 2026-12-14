@@ -9,22 +9,26 @@ enum AttachmentKind { image, text, pdf }
 ///
 /// - [auto]: picks [highText] for screenshots, documents, receipts, PDF page renders, and high-edge/text-heavy
 ///   images, and a compact budget (~0.8 MP) for natural photos to save context.
-/// - [highText]: preserves small text sharpness (up to model max tokens, lossless PNG, and tiles ultra-tall images).
+/// - [highText]: preserves small text sharpness (up to 3,600 tokens, lossless PNG, and tiles ultra-tall images).
+/// - [maximum]: the model's own maximum vision tokens (still bounded by the chat's room).
 /// - [compact]: downscales aggressively (~512 vision tokens, OpenAI `detail: "low"`) to save context.
 enum ImageQualityMode {
   auto,
   highText,
+  maximum,
   compact;
 
   String get label => switch (this) {
     ImageQualityMode.auto => 'Auto',
     ImageQualityMode.highText => 'High Text',
+    ImageQualityMode.maximum => 'Maximum',
     ImageQualityMode.compact => 'Compact',
   };
 
   ImageQualityMode get next => switch (this) {
     ImageQualityMode.auto => ImageQualityMode.highText,
-    ImageQualityMode.highText => ImageQualityMode.compact,
+    ImageQualityMode.highText => ImageQualityMode.maximum,
+    ImageQualityMode.maximum => ImageQualityMode.compact,
     ImageQualityMode.compact => ImageQualityMode.auto,
   };
 }

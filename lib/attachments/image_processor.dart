@@ -189,6 +189,9 @@ class SmartImageProcessor {
   }
 
   /// Pure-Dart Qwen-aligned dimension + optional tiling planner (zero platform dependencies, fully unit-tested).
+  ///
+  /// [maxTotalTokens], when given, caps the combined vision tokens across all slices of this image (including tiled
+  /// ultra-tall captures) so the attachment stays inside the active context & VRAM budget.
   static SmartImagePlan computeSmartImagePlan({
     required int width,
     required int height,
@@ -196,33 +199,42 @@ class SmartImageProcessor {
     required bool detectedTextHeavy,
     int patchAlign = defaultPatchAlign,
     int modelMaxTokens = defaultModelMaxTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTotalTokens,
   }) {
     final align = patchAlign > 0 ? patchAlign : defaultPatchAlign;
     final capModel = modelMaxTokens > 0 ? modelMaxTokens : defaultModelMaxTokens;
+    final totalBudget = maxTotalTokens != null && maxTotalTokens > 0 ? maxTotalTokens : null;
+    final singleCap = totalBudget != null ? min(capModel, totalBudget) : capModel;
     final effectiveHighText = switch (mode) {
       ImageQualityMode.highText => true,
+      ImageQualityMode.maximum => true,
       ImageQualityMode.compact => false,
       ImageQualityMode.auto => detectedTextHeavy,
     };
 
     final targetMaxTokens = switch (mode) {
-      ImageQualityMode.compact => min(compactMaxTokens, capModel),
-      ImageQualityMode.highText => min(highTextMaxTokens, capModel),
-      ImageQualityMode.auto => effectiveHighText ? min(highTextMaxTokens, capModel) : min(autoPhotoMaxTokens, capModel),
+      ImageQualityMode.compact => min(compactMaxTokens, singleCap),
+      ImageQualityMode.highText => min(highTextMaxTokens, singleCap),
+      // Maximum: the model's own ceiling (already bounded by the room via singleCap).
+      ImageQualityMode.maximum => singleCap,
+      ImageQualityMode.auto => effectiveHighText ? min(highTextMaxTokens, singleCap) : min(autoPhotoMaxTokens, singleCap),
     };
 
     final detail = switch (mode) {
       ImageQualityMode.compact => 'low',
       ImageQualityMode.highText => 'high',
+      ImageQualityMode.maximum => 'high',
       ImageQualityMode.auto => effectiveHighText ? 'high' : 'auto',
     };
 
     final longEdge = max(width, height);
     final shortEdge = max(1, min(width, height));
     final aspect = longEdge / shortEdge;
+    final tileLimit = totalBudget != null ? min(maxTiles, max(1, totalBudget ~/ 256)) : max(1, maxTiles);
 
     // Ultra-tall or ultra-wide text-heavy captures: slice into overlapping tiles instead of crushing tiny fonts.
-    if (effectiveHighText && longEdge >= tileTriggerLongEdge && aspect >= tileTriggerAspectRatio) {
+    if (effectiveHighText && tileLimit > 1 && longEdge >= tileTriggerLongEdge && aspect >= tileTriggerAspectRatio) {
       final vertical = height >= width;
       final crossSpan = vertical ? width : height;
       // Keep each tile well within high-text sharpness (~1536..1792 px long side).
@@ -230,18 +242,32 @@ class SmartImageProcessor {
       final overlap = max(align * 2, (sliceSpan * tileOverlapFraction).round());
       final step = max(align * 8, sliceSpan - overlap);
 
-      final slices = <PlannedImageSlice>[];
+      final rects = <(int sx, int sy, int sw, int sh)>[];
       var pos = 0;
-      while (pos < longEdge && slices.length < maxTiles) {
+      while (pos < longEdge && rects.length < tileLimit) {
         final remaining = longEdge - pos;
-        final isLast = slices.length == maxTiles - 1 || remaining <= sliceSpan;
+        final isLast = rects.length == tileLimit - 1 || remaining <= sliceSpan;
         final span = isLast ? remaining : sliceSpan;
         final sx = vertical ? 0 : pos;
         final sy = vertical ? pos : 0;
         final sw = vertical ? width : span;
         final sh = vertical ? span : height;
-        // Per-tile budget so 4-6 tiles fit comfortably without blowing context.
-        final perTileCap = min(capModel, max(512, min(1600, targetMaxTokens)));
+        rects.add((sx, sy, sw, sh));
+        if (isLast) break;
+        pos += step;
+      }
+
+      // Per-tile budget so all slices together stay comfortably inside totalBudget (and context).
+      // Maximum lifts the usual 1,600 tile sharpness cap (the total still binds).
+      var perTileCap = mode == ImageQualityMode.maximum
+          ? min(capModel, targetMaxTokens)
+          : min(capModel, max(512, min(1600, targetMaxTokens)));
+      if (totalBudget != null && rects.isNotEmpty) {
+        perTileCap = min(perTileCap, max(256, totalBudget ~/ rects.length));
+      }
+
+      final slices = <PlannedImageSlice>[];
+      for (final (sx, sy, sw, sh) in rects) {
         final (dw, dh, toks) = _smartFitSize(sw, sh, align: align, maxTokens: perTileCap);
         slices.add(
           PlannedImageSlice(
@@ -253,11 +279,9 @@ class SmartImageProcessor {
             dstHeight: dh,
             estimatedTokens: toks,
             detail: 'high',
-            maxTokens: null,
+            maxTokens: totalBudget != null ? perTileCap : null,
           ),
         );
-        if (isLast) break;
-        pos += step;
       }
       final total = slices.fold<int>(0, (sum, s) => sum + s.estimatedTokens);
       return SmartImagePlan(slices: slices, effectiveHighText: true, totalEstimatedTokens: total);
@@ -275,7 +299,7 @@ class SmartImageProcessor {
           dstHeight: dh,
           estimatedTokens: toks,
           detail: detail,
-          maxTokens: mode == ImageQualityMode.compact ? targetMaxTokens : null,
+          maxTokens: mode == ImageQualityMode.compact || (totalBudget != null && targetMaxTokens < capModel) ? targetMaxTokens : null,
         ),
       ],
       effectiveHighText: effectiveHighText,
@@ -336,6 +360,8 @@ class SmartImageProcessor {
     ImageQualityMode mode = ImageQualityMode.auto,
     int patchAlign = defaultPatchAlign,
     int modelMaxTokens = defaultModelMaxTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTotalTokens,
     bool forceDocumentHint = false,
   }) async {
     var decoded = await _decode(bytes);
@@ -364,6 +390,8 @@ class SmartImageProcessor {
         mode: mode,
         patchAlign: patchAlign,
         modelMaxTokens: modelMaxTokens,
+        maxTiles: maxTiles,
+        maxTotalTokens: maxTotalTokens,
         losslessHint: losslessHint,
         forceDocumentHint: forceDocumentHint,
       );
@@ -384,6 +412,8 @@ class SmartImageProcessor {
     ImageQualityMode mode = ImageQualityMode.auto,
     int patchAlign = defaultPatchAlign,
     int modelMaxTokens = defaultModelMaxTokens,
+    int maxTiles = SmartImageProcessor.maxTiles,
+    int? maxTotalTokens,
     bool losslessHint = true,
     bool forceDocumentHint = false,
   }) async {
@@ -397,6 +427,8 @@ class SmartImageProcessor {
       detectedTextHeavy: analysis.isTextHeavy,
       patchAlign: patchAlign,
       modelMaxTokens: modelMaxTokens,
+      maxTiles: maxTiles,
+      maxTotalTokens: maxTotalTokens,
     );
 
     final parts = <AttachmentImagePart>[];
