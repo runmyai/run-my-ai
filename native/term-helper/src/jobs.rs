@@ -32,6 +32,12 @@ pub struct JobShared {
     /// while the job runs, so self-detaching descendants are still found
     /// at stop time. Empty in cgroup mode.
     pub census_pids: Mutex<Vec<(u32, u64)>>,
+    /// Wall-clock time of the last output (epoch ms), for snapshots/takeover.
+    pub last_output_at_ms: Mutex<i64>,
+    /// CPU use over the last minute (percent of one core), updated by the
+    /// detector; snapshots report it so the registry's quiet reminders can
+    /// quote it without asking the helper again.
+    pub cpu_percent: Mutex<f64>,
 }
 
 impl JobShared {
@@ -45,11 +51,14 @@ impl JobShared {
             quiet_fired: Mutex::new(false),
             echo_on: Mutex::new(true),
             census_pids: Mutex::new(Vec::new()),
+            last_output_at_ms: Mutex::new(now_ms()),
+            cpu_percent: Mutex::new(0.0),
         }
     }
 
     pub fn note_output(&self, chunk: &[u8]) {
         *self.last_output_at.lock().unwrap() = Instant::now();
+        *self.last_output_at_ms.lock().unwrap() = now_ms();
         let mut tail = self.tail.lock().unwrap();
         tail.extend_from_slice(chunk);
         const KEEP: usize = 8192;
@@ -112,6 +121,10 @@ impl Job {
                 .unwrap_or_default(),
             #[cfg(not(unix))]
             denied_accesses: Vec::new(),
+            last_output_at_ms: *self.shared.last_output_at_ms.lock().unwrap(),
+            cpu_percent: *self.shared.cpu_percent.lock().unwrap(),
+            waiting: *self.shared.waiting_fired.lock().unwrap()
+                || !*self.shared.echo_on.lock().unwrap(),
         }
     }
 }

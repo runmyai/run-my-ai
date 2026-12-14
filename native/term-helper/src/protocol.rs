@@ -606,6 +606,12 @@ pub struct JobInfo {
     pub listening_ports: Vec<u16>,
     /// (kind, place) pairs a boxed job was denied, in order, deduplicated.
     pub denied_accesses: Vec<(String, String)>,
+    /// Wall-clock time of the last output (epoch ms).
+    pub last_output_at_ms: i64,
+    /// CPU use over the last minute (percent of one core).
+    pub cpu_percent: f64,
+    /// Waiting for input or a password right now (detector state).
+    pub waiting: bool,
 }
 
 impl JobInfo {
@@ -624,6 +630,9 @@ impl JobInfo {
                 "listeningPorts".to_string(),
                 Value::Arr(self.listening_ports.iter().map(|p| Value::Num(f64::from(*p))).collect()),
             ),
+            ("lastOutputAtMs".to_string(), Value::Num(self.last_output_at_ms as f64)),
+            ("cpuPercent".to_string(), Value::Num(self.cpu_percent)),
+            ("waiting".to_string(), Value::Bool(self.waiting)),
         ];
         if !self.denied_accesses.is_empty() {
             let denied = self
@@ -751,12 +760,17 @@ mod tests {
             spool_size: 99,
             listening_ports: vec![8080],
             denied_accesses: vec![],
+            last_output_at_ms: 456,
+            cpu_percent: 12.5,
+            waiting: true,
         };
         let v = info.to_json();
         assert_eq!(v.get("state").and_then(Value::as_str), Some("exited"));
         assert_eq!(v.get("exitCode").and_then(Value::as_i64), Some(3));
         assert_eq!(v.get("durationMs").and_then(Value::as_i64), Some(55));
         assert!(v.get("sessionId").is_none());
+        assert_eq!(v.get("lastOutputAtMs").and_then(Value::as_i64), Some(456));
+        assert_eq!(v.get("waiting").and_then(Value::as_bool), Some(true));
         let reparsed = parse(&serialize(&v)).unwrap();
         assert_eq!(reparsed, v);
     }
