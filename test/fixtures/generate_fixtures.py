@@ -114,5 +114,10 @@ locked = pikepdf.open(src)
 locked.save(str(OUT / "locked.pdf"), encryption=pikepdf.Encryption(owner="ownerpw", user="secret123"))
 locked.close()
 
+# Flate-only re-save of plain.pdf: the own reader's home turf (single FlateDecode, no object streams).
+plain_doc = pikepdf.open(src)
+plain_doc.save(str(OUT / "plain_flate.pdf"), compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+plain_doc.close()
+
 for f in sorted(OUT.glob("*.pdf")):
     print(f.name, f.stat().st_size)

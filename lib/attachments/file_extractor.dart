@@ -600,29 +600,34 @@ class FileAttachmentExtractor {
       };
     }
 
-    final (ownText, size) = await Isolate.run(() {
-      final bytes = read();
-      return (extractPdfText(bytes, maxChars: maxTextChars), bytes.length);
-    });
-    var textResult = ownText;
-    if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
-      // The own reader cannot read encrypted streams: open with PDFium instead (empty password first,
-      // the asker only when the PDF really needs one).
-      final pdfiumText = await _extractPdfTextViaPdfium(
-        sourcePath: sourcePath,
-        read: read,
-        passwordProvider: providerForOpen(),
-      );
-      if (pdfiumText != null && pdfiumText.text.trim().isNotEmpty) {
-        textResult = pdfiumText;
-      } else if (passwordCancelled) {
-        throw const PdfPasswordCancelled();
-      }
+    // PDFium is the main text reader; the own pure-Dart reader is the fallback when PDFium cannot
+    // open the file or returns no text (scanned pages then go to images below, as before).
+    final pdfiumText = await _extractPdfTextViaPdfium(
+      sourcePath: sourcePath,
+      read: read,
+      passwordProvider: providerForOpen(),
+      maxChars: maxTextChars,
+    );
+    if (passwordCancelled) throw const PdfPasswordCancelled();
+    final PdfTextExtraction textResult;
+    final int size;
+    if (pdfiumText != null && pdfiumText.text.trim().isNotEmpty) {
+      textResult = pdfiumText;
+      size = sourcePath != null ? await File(sourcePath).length() : read().length;
+    } else {
+      final (ownText, ownSize) = await Isolate.run(() {
+        final bytes = read();
+        return (extractPdfText(bytes, maxChars: maxTextChars), bytes.length);
+      });
+      textResult = ownText;
+      size = ownSize;
     }
     final wantImages = modelSupportsVision && (preferImages || (!forceMode && textResult.likelyScanned));
-    // Token-aware bound on the extracted text (CJK PDFs especially), shared by both modes below.
-    final (boundedText, tokenTruncated) =
-        maxTextTokens != null ? truncateHeadTailByTokens(textResult.text, maxTextTokens) : (textResult.text, false);
+    // Bound the extracted text: by tokens when a token budget was given (CJK PDFs especially),
+    // otherwise by characters, shared by both modes below.
+    final (boundedText, boundTruncated) = maxTextTokens != null
+        ? truncateHeadTailByTokens(textResult.text, maxTextTokens)
+        : _truncate(textResult.text, maxTextChars);
 
     if (wantImages) {
       var rendered = const <ui.Image>[];
@@ -678,7 +683,7 @@ class FileAttachmentExtractor {
           formatLabel: 'PDF',
           estimatedTokens: totalTokens,
           extractedText: boundedText.isEmpty ? null : boundedText,
-          truncated: textResult.pageCount > rendered.length || tokenTruncated,
+          truncated: textResult.pageCount > rendered.length || boundTruncated,
           sourcePath: sourcePath,
           qualityMode: imageMode,
           detectedTextHeavy: true,
@@ -715,7 +720,7 @@ class FileAttachmentExtractor {
       formatLabel: 'PDF',
       estimatedTokens: estimateTextTokens(fallbackText),
       extractedText: fallbackText,
-      truncated: textResult.truncated || tokenTruncated,
+      truncated: textResult.truncated || boundTruncated,
       sourcePath: sourcePath,
       pdfAsImages: false,
       pdfPageCount: textResult.pageCount,
@@ -998,6 +1003,7 @@ class FileAttachmentExtractor {
     required String? sourcePath,
     required Uint8List Function() read,
     required PdfPasswordProvider passwordProvider,
+    required int maxChars,
   }) async {
     await pdfrxInitialize(tmpPath: Directory.systemTemp.path);
     final PdfDocument doc;
@@ -1009,21 +1015,34 @@ class FileAttachmentExtractor {
       return null;
     }
     try {
-      final buf = StringBuffer();
+      // Bounded accumulation: keep the head in full and a rolling tail, so a huge PDF's text
+      // never has to sit in memory whole (the caller cuts head+tail again to fit).
+      final head = StringBuffer();
+      var tail = '';
+      var totalChars = 0;
+      var overflow = false;
       for (final page in doc.pages) {
         final t = await page.loadText();
         if (t == null || t.fullText.isEmpty) continue;
-        if (buf.isNotEmpty) buf.writeln();
-        buf.write(t.fullText);
+        totalChars += t.fullText.length + (totalChars > 0 ? 1 : 0);
+        if (!overflow) {
+          if (head.isNotEmpty) head.writeln();
+          head.write(t.fullText);
+          if (head.length > maxChars) overflow = true;
+        }
+        if (overflow) {
+          tail = tail.isEmpty ? t.fullText : '$tail\n${t.fullText}';
+          if (tail.length > maxChars) tail = tail.substring(tail.length - maxChars);
+        }
       }
-      final text = buf.toString();
       final pages = max(1, doc.pages.length);
+      final text = overflow ? '${head.toString()}\n$tail' : head.toString();
       return PdfTextExtraction(
         text: text,
         pageCount: pages,
-        likelyScanned: text.isEmpty || text.length / pages < 40,
-        truncated: false,
-        isEncrypted: true,
+        likelyScanned: totalChars == 0 || totalChars / pages < 40,
+        truncated: overflow,
+        isEncrypted: doc.isEncrypted,
       );
     } catch (_) {
       return null;
