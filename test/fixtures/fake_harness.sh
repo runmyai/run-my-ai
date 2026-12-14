@@ -1,0 +1,68 @@
+echo fake-stderr-marker >&2
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$FAKE_LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -n 1)
+  resp() { printf '{"id":"%s","type":"response","command":"%s","success":true%s}\n' "$id" "$1" "$2"; }
+  case "$line" in
+    *harness-boot*)
+      printf '{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{"sessionId":"sess-1","thinkingLevel":"off","isStreaming":false,"isCompacting":false,"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time","messageCount":0,"pendingMessageCount":0}}\n' ;;
+    *'"type":"get_state"'*)
+      resp get_state ',"data":{"sessionId":"sess-1","thinkingLevel":"off","isStreaming":false,"isCompacting":false,"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time","messageCount":2,"pendingMessageCount":0}' ;;
+    *'"type":"open_session"'*)
+      case "$line" in
+        *badpath*) printf '{"id":"%s","type":"response","command":"open_session","success":false,"error":"no such file"}\n' "$id" ;;
+        *) resp open_session ',"data":{"cancelled":false,"sessionId":"sess-1","repaired":{"droppedLines":2,"synthesizedHeader":false}}' ;;
+      esac ;;
+    *'"type":"new_session"'*)
+      resp new_session ',"data":{"cancelled":false}' ;;
+    *'"type":"set_chat_meta"'*|*'"type":"get_chat_meta"'*)
+      resp set_chat_meta ',"data":{"chat":{"title":"A chat","createdAt":"2026-01-01T10:00:00.000Z","updatedAt":"2026-01-02T10:00:00.000Z","kind":"code","pin":3,"archivedAt":null,"sort":1.5,"modelFileId":"model-y","contextLength":64000}}' ;;
+    *'"type":"register_branch"'*)
+      resp register_branch '' ;;
+    *'"type":"select_version"'*)
+      resp select_version ',"data":{"leafId":"m5","pathEntryIds":["m1","m5"]}' ;;
+    *'"type":"set_engine"'*)
+      resp set_engine ',"data":{"conversationId":"conv-1","models":["standin-model"]}' ;;
+    *'"type":"abort"'*)
+      resp abort '' ;;
+    *'"type":"clear_queue"'*)
+      resp clear_queue ',"data":{"steering":[],"followUp":[]}' ;;
+    *'"type":"prompt"'*|*'"type":"regenerate"'*|*'"type":"retry"'*)
+      cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p' | head -n 1)
+      case "$line" in
+        *boom*)
+          printf '{"id":"%s","type":"response","command":"%s","success":false,"error":"engine exploded"}\n' "$id" "$cmd" ;;
+        *)
+          if [ "$cmd" = "prompt" ]; then
+            resp prompt ',"data":{"disposition":"started"}'
+          else
+            resp "$cmd" ''
+          fi
+          slow=0
+          case "$line" in *slowturn*) slow=1 ;; esac
+          echo '{"type":"agent_start"}'
+          echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+          echo '{"type":"engine_progress","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","processed":5,"total":10,"cache":2,"timeMs":40}'
+          echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "}]},"assistantMessageEvent":{"type":"thinking_delta","delta":"think "}}'
+          echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":2,"predicted_ms":100,"predicted_per_second":20}}'
+          if [ "$slow" = "1" ]; then
+            echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello "}]},"assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
+            sleep 0.15
+            echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":4,"predicted_ms":200,"predicted_per_second":20}}'
+            sleep 0.35
+          fi
+          case "$line" in
+            *failturn*)
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}' ;;
+            *)
+              echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello "}]},"assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
+              echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":5,"predicted_ms":250,"predicted_per_second":20}}'
+              echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think "},{"type":"text","text":"Hello world"}]},"assistantMessageEvent":{"type":"text_delta","delta":"world"}}'
+              echo '{"type":"engine_timings","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":6,"predicted_ms":300,"predicted_per_second":20,"prompt_n":10}}'
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hello world"}],"stopReason":"stop"}]}' ;;
+          esac ;;
+      esac ;;
+    *)
+      resp unknown '' ;;
+  esac
+done
