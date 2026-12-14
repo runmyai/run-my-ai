@@ -1,0 +1,883 @@
+// Job registry: who owns which background job, the notices log, and the
+// delivery rules that tell the model when jobs finish, fail, or wait.
+// The helper (Rust) owns the processes; this owns the meaning. One live
+// instance per harness process (the tokenwing engine-state pattern):
+// rpc-mode wires the RPC event sink and session handles into it.
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { getAgentDir } from "../../config.ts";
+import { sanitizeBinaryOutput } from "../../utils/shell.ts";
+import { HelperClient, type HelperEvent, type HelperExitInfo, type HelperJobInfo } from "./helper-client.ts";
+
+export type JobKind = "command" | "user" | "terminal";
+export type StopBy = "user" | "model" | "system";
+
+export interface SessionHandle {
+	sessionId: string;
+	getSessionFile(): string | null;
+	getCwd(): string;
+	isStreaming(): boolean;
+	appendJobEntry(data: Record<string, unknown>): void;
+	sendNotice(
+		content: string,
+		opts: { deliverAs?: "followUp" | "nextTurn"; triggerTurn?: boolean; noticeIds: string[] },
+	): Promise<void>;
+}
+
+export interface JobRecord {
+	jobId: string;
+	sessionId: string;
+	kind: JobKind;
+	command: string;
+	startedAt: number;
+	spoolPath: string;
+	pid?: number;
+	helperPid?: number;
+	backgrounded: boolean;
+	stopBy?: StopBy;
+	readyText?: string;
+	exit?: HelperExitInfo;
+	newestLine?: string;
+}
+
+export interface PendingNotice {
+	noticeId: string;
+	sessionId: string;
+	kind: string;
+	text: string;
+	jobId?: string;
+	createdAt: number;
+}
+
+export type WaitOutcome =
+	| { status: "exited"; exit: HelperExitInfo }
+	| { status: "background"; reason: "timeout" | "aborted" | "waiting" | "password"; elapsedMs: number };
+
+interface Waiter {
+	resolve: (outcome: WaitOutcome) => void;
+	onData?: (chunk: Buffer) => void;
+	timer?: ReturnType<typeof setTimeout>;
+	onAbort?: () => void;
+}
+
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+
+/** Raw terminal bytes → model-readable text: ANSI stripped, carriage-return
+ * overwrites collapsed to the last segment per line, controls sanitised. */
+export function toModelText(bytes: Buffer | string): string {
+	let text = typeof bytes === "string" ? bytes : bytes.toString("utf8");
+	text = text.replace(/\r\n/g, "\n").replace(ANSI_RE, "");
+	text = sanitizeBinaryOutput(text);
+	return text
+		.split("\n")
+		.map((line) => {
+			const idx = line.lastIndexOf("\r");
+			return idx >= 0 ? line.slice(idx + 1) : line;
+		})
+		.join("\n");
+}
+
+/** One-line command preview for notices (~120 chars, newlines flattened). */
+export function commandPreview(command: string): string {
+	const flat = command.replace(/\s+/g, " ").trim();
+	return flat.length > 120 ? `${flat.slice(0, 117)}...` : flat;
+}
+
+export function formatDuration(ms: number): string {
+	const totalSec = Math.round(ms / 1000);
+	if (totalSec < 60) return `${totalSec} s`;
+	const min = Math.floor(totalSec / 60);
+	const sec = totalSec % 60;
+	if (min < 60) return sec === 0 ? `${min} min` : `${min} min ${sec} s`;
+	const hours = Math.floor(min / 60);
+	return `${hours} h ${min % 60} min`;
+}
+
+function tailLines(text: string, count: number): string {
+	const lines = text.replace(/\n+$/, "").split("\n");
+	return lines.slice(-count).join("\n");
+}
+
+export function finishedNoticeText(command: string, exit: HelperExitInfo, tail: string): string {
+	return `Background job finished: ${commandPreview(command)}\nExit code 0, ran ${formatDuration(exit.durationMs ?? 0)}.\nLast output:\n${tail.trim() ? tailLines(tail, 20) : "(no output)"}`;
+}
+
+export function failedNoticeText(command: string, exit: HelperExitInfo, tail: string): string {
+	const head =
+		exit.signal !== undefined
+			? `Terminated by signal ${exit.signal}, ran ${formatDuration(exit.durationMs ?? 0)}.`
+			: `Exit code ${exit.code ?? "?"}, ran ${formatDuration(exit.durationMs ?? 0)}.`;
+	return `Background job failed: ${commandPreview(command)}\n${head} Its full output is kept with this chat.\nLast 20 lines:\n${tailLines(tail, 20)}`;
+}
+
+export function stoppedByUserNoticeText(command: string): string {
+	return `Background job stopped by the user: ${commandPreview(command)}\nIt did not finish. Do not start it again unless the user asks.`;
+}
+
+export function waitingInputNoticeText(jobId: string, command: string, tail: string): string {
+	return `Background job ${jobId} (${commandPreview(command)}) is waiting for input. Last output:\n${tail}\nType the answer with the job tool, or leave it running.`;
+}
+
+export function passwordNoticeText(command: string): string {
+	return `Command ${commandPreview(command)} is waiting for the user to type a password. Go on with work that doesn't need it; if nothing else can be done, tell the user you are waiting for the password and stop.`;
+}
+
+export function listeningNoticeText(jobId: string, command: string, port: number): string {
+	return `Background job ${jobId} (${commandPreview(command)}) is now listening on port ${port}.`;
+}
+
+export function readyTextNoticeText(jobId: string, command: string, readyText: string): string {
+	return `Background job ${jobId} (${commandPreview(command)}) now shows the text you asked for: "${readyText}".`;
+}
+
+export function quietNoticeText(jobId: string, command: string, cpuPercent: number): string {
+	return `Background job ${jobId} (${commandPreview(command)}) has produced no output for 10 minutes. CPU use in the last minute: ${cpuPercent}%. It may be stuck, or simply waiting. Check it with the job tool if you need it.`;
+}
+
+export function takeoverNoticeText(jobs: { jobId: string; command: string; startedAt: number }[], now: number): string {
+	const lines = jobs.map(
+		(j) =>
+			`- ${j.jobId} — ${commandPreview(j.command)} — still running (started ${formatDuration(now - j.startedAt)} ago)`,
+	);
+	return `The harness restarted; your background jobs kept running:\n${lines.join("\n")}\nNothing was lost. Jobs that finished while the harness was down are reported separately, as usual.`;
+}
+
+export function helperCrashedNoticeText(jobs: { jobId: string; command: string }[]): string {
+	const lines = jobs.map((j) => `- ${j.jobId} — ${commandPreview(j.command)}`);
+	return `The terminal helper crashed, so these background jobs ended:\n${lines.join("\n")}\nTheir saved output is kept with this chat. Starting them again is up to you.`;
+}
+
+export function bundleNoticeTexts(texts: string[]): string {
+	if (texts.length === 1) return texts[0]!;
+	return `Some background jobs changed state:\n${texts.join("\n\n")}`;
+}
+
+export interface RegistryOptions {
+	client: HelperClient;
+	agentDir?: string;
+	bundleWindowMs?: number;
+	now?: () => number;
+}
+
+export class JobRegistry {
+	private readonly client: HelperClient;
+	private readonly agentDir: string;
+	private readonly bundleWindowMs: number;
+	private readonly now: () => number;
+	private rpcEventSink: (event: Record<string, unknown>) => void = () => {};
+	private readonly handles = new Map<string, SessionHandle>();
+	private readonly jobs = new Map<string, JobRecord>();
+	private readonly waiters = new Map<string, Waiter>();
+	private readonly terminals = new Map<string, string>();
+	private notices: PendingNotice[] = [];
+	private readonly bundleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	private readonly updatedAt = new Map<string, number>();
+	private readonly readySeen = new Set<string>();
+	private readonly takeoverNoticed = new Set<string>();
+	private focusedSessionId: string | null = null;
+	private hosting = false;
+	private started = false;
+	private unsubscribers: Array<() => void> = [];
+
+	constructor(opts: RegistryOptions) {
+		this.client = opts.client;
+		this.agentDir = opts.agentDir ?? getAgentDir();
+		this.bundleWindowMs = opts.bundleWindowMs ?? 1500;
+		this.now = opts.now ?? Date.now;
+	}
+
+	get helperClient(): HelperClient {
+		return this.client;
+	}
+
+	get isConfigured(): boolean {
+		return this.client.configured;
+	}
+
+	setRpcEventSink(sink: (event: Record<string, unknown>) => void): void {
+		this.rpcEventSink = sink;
+	}
+
+	private rpcEvent(event: Record<string, unknown>): void {
+		try {
+			this.rpcEventSink(event);
+		} catch {
+			// A broken listener must not fail the job bookkeeping.
+		}
+	}
+
+	/** Load persisted records, subscribe to helper events, connect + take over. Best effort. */
+	async start(): Promise<void> {
+		if (this.started) return;
+		this.started = true;
+		this.loadLogs();
+		this.unsubscribers.push(
+			this.client.onEvent((event) => {
+				void this.onHelperEvent(event).catch(() => {});
+			}),
+		);
+		this.unsubscribers.push(
+			this.client.onWelcome((welcome) => {
+				void this.takeover(welcome.jobs, welcome.helperPid).catch(() => {});
+			}),
+		);
+		try {
+			await this.client.ensureConnected();
+		} catch {
+			// Helper down at startup: the next spawn/command reconnects and
+			// the welcome takeover runs then.
+		}
+	}
+
+	dispose(): void {
+		for (const timer of this.bundleTimers.values()) clearTimeout(timer);
+		this.bundleTimers.clear();
+		for (const off of this.unsubscribers) off();
+		this.unsubscribers = [];
+		this.client.close();
+		this.started = false;
+	}
+
+	// -- session handles -----------------------------------------------------
+
+	registerSession(handle: SessionHandle): void {
+		this.handles.set(handle.sessionId, handle);
+	}
+
+	unregisterSession(sessionId: string): void {
+		this.handles.delete(sessionId);
+	}
+
+	setFocused(sessionId: string | null): void {
+		this.focusedSessionId = sessionId;
+	}
+
+	setHosting(active: boolean): void {
+		this.hosting = active;
+		if (!active && this.focusedSessionId) this.scheduleBundle(this.focusedSessionId);
+	}
+
+	private handle(sessionId: string): SessionHandle | undefined {
+		return this.handles.get(sessionId);
+	}
+
+	// -- persistence ----------------------------------------------------------
+
+	private get jobsLogPath(): string {
+		return join(this.agentDir, "job-registry.jsonl");
+	}
+
+	private get noticesLogPath(): string {
+		return join(this.agentDir, "job-notices.jsonl");
+	}
+
+	private appendLine(path: string, value: unknown): void {
+		try {
+			mkdirSync(dirname(path), { recursive: true });
+			appendFileSync(path, `${JSON.stringify(value)}\n`, "utf8");
+		} catch {
+			// Best effort: in-memory state still covers this process.
+		}
+	}
+
+	private loadLogs(): void {
+		this.jobs.clear();
+		if (existsSync(this.jobsLogPath)) {
+			for (const line of readFileSync(this.jobsLogPath, "utf8").split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					const rec = JSON.parse(line) as Record<string, unknown>;
+					const jobId = rec.jobId as string;
+					if (rec.ended === true && this.jobs.has(jobId)) {
+						const existing = this.jobs.get(jobId)!;
+						existing.exit = {
+							code: rec.exitCode as number | undefined,
+							signal: rec.signal as string | undefined,
+							durationMs: rec.durationMs as number | undefined,
+						};
+						continue;
+					}
+					if (typeof jobId === "string" && !this.jobs.has(jobId)) {
+						this.jobs.set(jobId, {
+							jobId,
+							sessionId: String(rec.sessionId ?? ""),
+							kind: (rec.kind as JobKind) ?? "command",
+							command: String(rec.command ?? ""),
+							startedAt: Number(rec.startedAt ?? 0),
+							spoolPath: String(rec.spoolPath ?? ""),
+							pid: rec.pid as number | undefined,
+							helperPid: rec.helperPid as number | undefined,
+							backgrounded: true,
+						});
+					}
+				} catch {
+					// Damaged line: skip it, keep the rest.
+				}
+			}
+		}
+		this.notices = [];
+		const delivered = new Set<string>();
+		const pending = new Map<string, PendingNotice>();
+		if (existsSync(this.noticesLogPath)) {
+			for (const line of readFileSync(this.noticesLogPath, "utf8").split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					const rec = JSON.parse(line) as Record<string, unknown>;
+					if (rec.delivered === true && typeof rec.noticeId === "string") delivered.add(rec.noticeId);
+					else if (typeof rec.noticeId === "string" && typeof rec.text === "string") {
+						pending.set(rec.noticeId, {
+							noticeId: rec.noticeId,
+							sessionId: String(rec.sessionId ?? ""),
+							kind: String(rec.kind ?? ""),
+							text: rec.text,
+							jobId: rec.jobId as string | undefined,
+							createdAt: Number(rec.createdAt ?? 0),
+						});
+					}
+				} catch {
+					// Damaged line: skip.
+				}
+			}
+		}
+		this.notices = [...pending.values()].filter((n) => !delivered.has(n.noticeId));
+	}
+
+	private mintJobId(): string {
+		const rand = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+		return `j${this.now().toString(36)}-${rand}`;
+	}
+
+	private mintNoticeId(): string {
+		const rand = Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+		return `n${this.now().toString(36)}-${rand}`;
+	}
+
+	spoolPathFor(sessionId: string, jobId: string): string {
+		const file = this.handle(sessionId)?.getSessionFile();
+		const dir = file ? join(dirname(file), "jobs") : join(this.agentDir, "jobs");
+		return join(dir, `${jobId}.out`);
+	}
+
+	// -- spawning -------------------------------------------------------------
+
+	async spawnJob(opts: {
+		sessionId: string;
+		kind: JobKind;
+		command: string;
+		argv: string[];
+		env: Record<string, string>;
+		cwd: string;
+		cols?: number;
+		rows?: number;
+		readyText?: string;
+		spoolPath?: string;
+	}): Promise<JobRecord> {
+		await this.client.ensureConnected();
+		const jobId = this.mintJobId();
+		const spoolPath = opts.spoolPath ?? this.spoolPathFor(opts.sessionId, jobId);
+		mkdirSync(dirname(spoolPath), { recursive: true });
+		const { pid } = await this.client.spawn({
+			jobId,
+			kind: opts.kind,
+			argv: opts.argv,
+			env: opts.env,
+			cwd: opts.cwd,
+			spoolPath,
+			cols: opts.cols ?? 120,
+			rows: opts.rows ?? 30,
+		});
+		const record: JobRecord = {
+			jobId,
+			sessionId: opts.sessionId,
+			kind: opts.kind,
+			command: opts.command,
+			startedAt: this.now(),
+			spoolPath,
+			pid,
+			helperPid: this.client.helperPid,
+			backgrounded: false,
+			readyText: opts.readyText,
+		};
+		this.jobs.set(jobId, record);
+		this.appendLine(this.jobsLogPath, {
+			jobId,
+			sessionId: opts.sessionId,
+			kind: opts.kind,
+			command: opts.command,
+			startedAt: record.startedAt,
+			spoolPath,
+			pid,
+			helperPid: record.helperPid,
+		});
+		try {
+			this.handle(opts.sessionId)?.appendJobEntry({
+				jobId,
+				kind: opts.kind,
+				command: opts.command,
+				startedAt: record.startedAt,
+			});
+		} catch {
+			// The registry log still carries ownership.
+		}
+		this.rpcEvent({
+			type: "job_started",
+			jobId,
+			sessionId: opts.sessionId,
+			kind: opts.kind,
+			command: opts.command,
+		});
+		return record;
+	}
+
+	markBackgrounded(jobId: string): void {
+		const record = this.jobs.get(jobId);
+		if (record) record.backgrounded = true;
+	}
+
+	getJob(jobId: string): JobRecord | undefined {
+		return this.jobs.get(jobId);
+	}
+
+	listJobs(sessionId?: string): JobRecord[] {
+		return [...this.jobs.values()]
+			.filter((j) => j.kind !== "terminal")
+			.filter((j) => sessionId === undefined || j.sessionId === sessionId)
+			.sort((a, b) => a.startedAt - b.startedAt);
+	}
+
+	// -- waiting (bash tool foreground) --------------------------------------
+
+	waitForJob(
+		jobId: string,
+		waitMs: number,
+		opts: { signal?: AbortSignal; onData?: (chunk: Buffer) => void } = {},
+	): Promise<WaitOutcome> {
+		const record = this.jobs.get(jobId);
+		if (record?.exit) {
+			return Promise.resolve({ status: "exited", exit: record.exit });
+		}
+		return new Promise<WaitOutcome>((resolve) => {
+			const previous = this.waiters.get(jobId);
+			if (previous) this.settleWaiter(jobId, { status: "background", reason: "timeout", elapsedMs: waitMs });
+			const waiter: Waiter = { resolve, onData: opts.onData };
+			const startedAt = this.now();
+			const settle = (outcome: WaitOutcome) => this.settleWaiter(jobId, outcome);
+			if (Number.isFinite(waitMs)) {
+				waiter.timer = setTimeout(
+					() => settle({ status: "background", reason: "timeout", elapsedMs: this.now() - startedAt }),
+					waitMs,
+				);
+			}
+			if (opts.signal) {
+				if (opts.signal.aborted) {
+					settle({ status: "background", reason: "aborted", elapsedMs: this.now() - startedAt });
+					return;
+				}
+				waiter.onAbort = () =>
+					settle({ status: "background", reason: "aborted", elapsedMs: this.now() - startedAt });
+				opts.signal.addEventListener("abort", waiter.onAbort, { once: true });
+			}
+			this.waiters.set(jobId, waiter);
+		});
+	}
+
+	private settleWaiter(jobId: string, outcome: WaitOutcome): void {
+		const waiter = this.waiters.get(jobId);
+		if (!waiter) return;
+		this.waiters.delete(jobId);
+		if (waiter.timer) clearTimeout(waiter.timer);
+		if (outcome.status === "background") {
+			const record = this.jobs.get(jobId);
+			if (record) record.backgrounded = true;
+		}
+		waiter.resolve(outcome);
+	}
+
+	// -- stopping -------------------------------------------------------------
+
+	async stopJob(jobId: string, by: StopBy, graceMs?: number): Promise<void> {
+		const record = this.jobs.get(jobId);
+		if (!record || record.exit) return;
+		record.stopBy ??= by;
+		try {
+			await this.client.stop(jobId, graceMs);
+		} catch {
+			// Helper unreachable: the exit path (or takeover) reports it.
+		}
+	}
+
+	async stopAllJobs(by: StopBy = "user"): Promise<string[]> {
+		const running = [...this.jobs.values()].filter((j) => !j.exit && j.kind !== "terminal");
+		await Promise.all(running.map((j) => this.stopJob(j.jobId, by)));
+		return running.map((j) => j.jobId);
+	}
+
+	// -- terminal -------------------------------------------------------------
+
+	async openTerminal(
+		sessionId: string,
+		spec: { argv: string[]; cwd: string },
+	): Promise<{ jobId: string; created: boolean }> {
+		const existingId = this.terminals.get(sessionId);
+		const existing = existingId ? this.jobs.get(existingId) : undefined;
+		if (existing && !existing.exit) return { jobId: existing.jobId, created: false };
+		const handle = this.handle(sessionId);
+		const chatDir = handle?.getSessionFile() ? dirname(handle.getSessionFile()!) : join(this.agentDir, "jobs");
+		const spoolPath = join(chatDir, "jobs", "terminal.out");
+		const record = await this.spawnJob({
+			sessionId,
+			kind: "terminal",
+			command: spec.argv.join(" "),
+			argv: spec.argv,
+			env: {},
+			cwd: spec.cwd,
+			spoolPath,
+		});
+		this.terminals.set(sessionId, record.jobId);
+		return { jobId: record.jobId, created: true };
+	}
+
+	terminalJobId(sessionId: string): string | undefined {
+		const id = this.terminals.get(sessionId);
+		const record = id ? this.jobs.get(id) : undefined;
+		return record && !record.exit ? id : undefined;
+	}
+
+	async terminalWrite(sessionId: string, dataB64: string): Promise<void> {
+		const jobId = this.terminalJobId(sessionId);
+		if (!jobId) throw new Error("no terminal is open for this chat");
+		await this.client.write(jobId, dataB64);
+	}
+
+	async terminalResize(sessionId: string, cols: number, rows: number): Promise<void> {
+		const jobId = this.terminalJobId(sessionId);
+		if (!jobId) throw new Error("no terminal is open for this chat");
+		await this.client.resize(jobId, cols, rows);
+	}
+
+	// -- notices --------------------------------------------------------------
+
+	pendingNotices(sessionId?: string): PendingNotice[] {
+		return this.notices.filter((n) => sessionId === undefined || n.sessionId === sessionId);
+	}
+
+	createNotice(sessionId: string, kind: string, text: string, jobId?: string): PendingNotice {
+		const notice: PendingNotice = {
+			noticeId: this.mintNoticeId(),
+			sessionId,
+			kind,
+			text,
+			jobId,
+			createdAt: this.now(),
+		};
+		this.notices.push(notice);
+		this.appendLine(this.noticesLogPath, notice);
+		this.tryDeliver(sessionId);
+		return notice;
+	}
+
+	private tryDeliver(sessionId: string): void {
+		const handle = this.handle(sessionId);
+		if (!handle || this.hosting) return;
+		if (handle.isStreaming()) {
+			void this.flushNotices(sessionId, "followUp");
+		} else if (this.focusedSessionId === sessionId) {
+			this.scheduleBundle(sessionId);
+		}
+		// Not focused: stays pending for the app bar / next message.
+	}
+
+	private scheduleBundle(sessionId: string): void {
+		const existing = this.bundleTimers.get(sessionId);
+		if (existing) clearTimeout(existing);
+		const timer = setTimeout(() => {
+			this.bundleTimers.delete(sessionId);
+			const handle = this.handle(sessionId);
+			if (!handle || this.hosting) return;
+			if (handle.isStreaming()) void this.flushNotices(sessionId, "followUp");
+			else if (this.focusedSessionId === sessionId) void this.flushNotices(sessionId, "trigger");
+		}, this.bundleWindowMs);
+		this.bundleTimers.set(sessionId, timer);
+	}
+
+	/** Deliver every pending notice for a session. Returns how many were sent. */
+	async flushNotices(sessionId: string, mode: "followUp" | "nextTurn" | "trigger"): Promise<number> {
+		const handle = this.handle(sessionId);
+		const pending = this.notices.filter((n) => n.sessionId === sessionId);
+		if (!handle || pending.length === 0) return 0;
+		const text = bundleNoticeTexts(pending.map((n) => n.text));
+		try {
+			await handle.sendNotice(text, {
+				deliverAs: mode === "trigger" ? undefined : mode,
+				triggerTurn: mode === "trigger",
+				noticeIds: pending.map((n) => n.noticeId),
+			});
+		} catch {
+			return 0;
+		}
+		for (const notice of pending) {
+			this.appendLine(this.noticesLogPath, { noticeId: notice.noticeId, delivered: true });
+		}
+		const sent = new Set(pending.map((n) => n.noticeId));
+		this.notices = this.notices.filter((n) => !sent.has(n.noticeId));
+		return pending.length;
+	}
+
+	/** App bar button: deliver now (trigger when idle, followUp when busy). */
+	async deliverNotices(sessionId: string): Promise<number> {
+		const handle = this.handle(sessionId);
+		if (!handle) return 0;
+		return this.flushNotices(sessionId, handle.isStreaming() ? "followUp" : "trigger");
+	}
+
+	/** Before a user prompt: pending notices ride along as nextTurn. */
+	async flushNextTurn(sessionId: string): Promise<number> {
+		return this.flushNotices(sessionId, "nextTurn");
+	}
+
+	// -- helper events ----------------------------------------------------------
+
+	private async onHelperEvent(event: HelperEvent): Promise<void> {
+		const record = this.jobs.get(event.jobId);
+		if (!record) return;
+		switch (event.type) {
+			case "output": {
+				const chunk = Buffer.from(event.dataB64, "base64");
+				const text = toModelText(chunk);
+				const lines = text.split("\n").filter((l) => l.length > 0);
+				if (lines.length) record.newestLine = lines[lines.length - 1];
+				this.waiters.get(event.jobId)?.onData?.(chunk);
+				if (record.readyText && !this.waiters.has(event.jobId)) {
+					const key = `${event.jobId}:${record.readyText}`;
+					if (!this.readySeen.has(key) && text.includes(record.readyText)) {
+						this.readySeen.add(key);
+						this.createNotice(
+							record.sessionId,
+							"ready_text",
+							readyTextNoticeText(event.jobId, record.command, record.readyText),
+							event.jobId,
+						);
+					}
+				}
+				if (!this.waiters.has(event.jobId) && record.kind !== "terminal") {
+					const now = this.now();
+					if (now - (this.updatedAt.get(event.jobId) ?? 0) >= 500) {
+						this.updatedAt.set(event.jobId, now);
+						this.rpcEvent({
+							type: "job_updated",
+							jobId: event.jobId,
+							state: "running",
+							newestLine: record.newestLine ?? "",
+						});
+					}
+				}
+				break;
+			}
+			case "exit": {
+				const exit: HelperExitInfo = { code: event.code, signal: event.signal, durationMs: event.durationMs };
+				const hadWaiter = this.waiters.has(event.jobId);
+				record.exit = exit;
+				this.appendLine(this.jobsLogPath, {
+					jobId: event.jobId,
+					ended: true,
+					exitCode: exit.code,
+					signal: exit.signal,
+					durationMs: exit.durationMs,
+				});
+				this.settleWaiter(event.jobId, { status: "exited", exit });
+				this.rpcEvent({
+					type: "job_finished",
+					jobId: event.jobId,
+					...(exit.code !== undefined ? { exitCode: exit.code } : {}),
+					...(exit.signal !== undefined ? { signal: exit.signal } : {}),
+				});
+				if (record.stopBy) {
+					this.rpcEvent({ type: "job_stopped", jobId: event.jobId });
+				}
+				if (record.kind === "terminal" || hadWaiter || !record.backgrounded) break;
+				const tail = await this.tailText(event.jobId).catch(() => "");
+				if (record.stopBy === "user") {
+					this.createNotice(record.sessionId, "stopped", stoppedByUserNoticeText(record.command), event.jobId);
+				} else if (record.stopBy === "model") {
+					// The model asked for the stop; it already knows.
+				} else if (exit.signal === undefined && exit.code === 0) {
+					this.createNotice(
+						record.sessionId,
+						"finished",
+						finishedNoticeText(record.command, exit, tail),
+						event.jobId,
+					);
+				} else {
+					this.createNotice(record.sessionId, "failed", failedNoticeText(record.command, exit, tail), event.jobId);
+				}
+				break;
+			}
+			case "waiting_input": {
+				if (record.kind === "terminal") break;
+				this.rpcEvent({ type: "job_waiting_input", jobId: event.jobId, tailText: event.tailText });
+				if (this.waiters.has(event.jobId)) {
+					this.settleWaiter(event.jobId, {
+						status: "background",
+						reason: "waiting",
+						elapsedMs: this.now() - record.startedAt,
+					});
+				}
+				this.createNotice(
+					record.sessionId,
+					"waiting_input",
+					waitingInputNoticeText(event.jobId, record.command, event.tailText),
+					event.jobId,
+				);
+				break;
+			}
+			case "echo_off": {
+				if (record.kind === "terminal") break;
+				this.rpcEvent({ type: "job_password_wait", jobId: event.jobId, promptTail: event.tailText });
+				if (this.waiters.has(event.jobId)) {
+					this.settleWaiter(event.jobId, {
+						status: "background",
+						reason: "password",
+						elapsedMs: this.now() - record.startedAt,
+					});
+				}
+				this.createNotice(record.sessionId, "password", passwordNoticeText(record.command), event.jobId);
+				break;
+			}
+			case "echo_on": {
+				break;
+			}
+			case "listening": {
+				if (record.kind === "terminal") break;
+				this.createNotice(
+					record.sessionId,
+					"listening",
+					listeningNoticeText(event.jobId, record.command, event.port),
+					event.jobId,
+				);
+				break;
+			}
+			case "quiet": {
+				if (record.kind === "terminal") break;
+				this.createNotice(
+					record.sessionId,
+					"quiet",
+					quietNoticeText(event.jobId, record.command, event.cpuPercent),
+					event.jobId,
+				);
+				break;
+			}
+		}
+	}
+
+	private async tailText(jobId: string): Promise<string> {
+		const snap = await this.client.snapshot(jobId, 64 * 1024);
+		return toModelText(Buffer.from(snap.dataB64, "base64"));
+	}
+
+	/** Model-facing tail of a job's output (job tool `output`). */
+	async snapshotText(jobId: string, maxLines: number): Promise<string> {
+		const snap = await this.client.snapshot(jobId, 1024 * 1024);
+		const text = toModelText(Buffer.from(snap.dataB64, "base64"));
+		return tailLines(text, Math.max(1, maxLines));
+	}
+
+	// -- takeover ---------------------------------------------------------------
+
+	private async takeover(liveJobs: HelperJobInfo[], helperPid: number): Promise<void> {
+		const liveById = new Map(liveJobs.map((j) => [j.jobId, j]));
+		const takeoverBySession = new Map<string, JobRecord[]>();
+		const crashedBySession = new Map<string, JobRecord[]>();
+		for (const record of this.jobs.values()) {
+			if (record.exit || record.kind === "terminal") continue;
+			const live = liveById.get(record.jobId);
+			if (live) {
+				record.pid = live.pid;
+				record.helperPid = helperPid;
+				if (!this.takeoverNoticed.has(record.jobId)) {
+					this.takeoverNoticed.add(record.jobId);
+					const list = takeoverBySession.get(record.sessionId) ?? [];
+					list.push(record);
+					takeoverBySession.set(record.sessionId, list);
+				}
+				continue;
+			}
+			// Not live in the helper: exited while we were down, or the
+			// helper itself restarted (different pid) and its jobs ended.
+			try {
+				const snap = await this.client.snapshot(record.jobId, 1024);
+				const info = snap.job;
+				if (info.state === "exited") {
+					record.exit = { code: info.exitCode, signal: info.signal, durationMs: info.durationMs };
+					this.appendLine(this.jobsLogPath, {
+						jobId: record.jobId,
+						ended: true,
+						exitCode: info.exitCode,
+						signal: info.signal,
+						durationMs: info.durationMs,
+					});
+					const tail = toModelText(Buffer.from(snap.dataB64, "base64"));
+					if (record.stopBy === "user") {
+						this.createNotice(record.sessionId, "stopped", stoppedByUserNoticeText(record.command), record.jobId);
+					} else if (info.signal === undefined && info.exitCode === 0) {
+						this.createNotice(
+							record.sessionId,
+							"finished",
+							finishedNoticeText(record.command, record.exit, tail),
+							record.jobId,
+						);
+					} else {
+						this.createNotice(
+							record.sessionId,
+							"failed",
+							failedNoticeText(record.command, record.exit, tail),
+							record.jobId,
+						);
+					}
+					continue;
+				}
+			} catch {
+				// Snapshot failed: fall through to the ended-by-helper path.
+			}
+			record.exit = { signal: "unknown", durationMs: this.now() - record.startedAt };
+			const list = crashedBySession.get(record.sessionId) ?? [];
+			list.push(record);
+			crashedBySession.set(record.sessionId, list);
+		}
+		for (const [sessionId, jobs] of takeoverBySession) {
+			this.createNotice(
+				sessionId,
+				"takeover",
+				takeoverNoticeText(
+					jobs.map((j) => ({ jobId: j.jobId, command: j.command, startedAt: j.startedAt })),
+					this.now(),
+				),
+			);
+		}
+		for (const [sessionId, jobs] of crashedBySession) {
+			this.createNotice(
+				sessionId,
+				"helper_crashed",
+				helperCrashedNoticeText(jobs.map((j) => ({ jobId: j.jobId, command: j.command }))),
+			);
+		}
+	}
+}
+
+let instance: JobRegistry | undefined;
+
+/** The process-wide registry (created lazily from the environment). */
+export function getJobRegistry(): JobRegistry {
+	if (!instance) {
+		instance = new JobRegistry({
+			client: new HelperClient(process.env.RUNMYAI_TERM_HELPER ?? ""),
+		});
+	}
+	return instance;
+}
+
+/** Test hook: install (or clear, with undefined) the process-wide registry. */
+export function setJobRegistryForTest(registry: JobRegistry | undefined): void {
+	instance?.dispose();
+	instance = registry;
+}

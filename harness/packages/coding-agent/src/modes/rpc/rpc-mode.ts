@@ -24,6 +24,7 @@ import type {
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
 import type { ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
+import { getJobRegistry } from "../../core/jobs/registry.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
@@ -43,7 +44,7 @@ import {
 	tokenWingEngineSettingsEqual,
 } from "../../extensions/tokenwing/engine-state.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
-import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+import { getShellConfig, killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
@@ -915,8 +916,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	});
 
 	const rebindSession = async (): Promise<void> => {
+		const previousJobSessionId = session.sessionId;
 		session = runtimeHost.session;
 		partialTurn = undefined;
+		// Background jobs: point the registry at the live session (notices,
+		// job entries, spool paths). The previous session's handle is dropped.
+		if (previousJobSessionId && previousJobSessionId !== session.sessionId) {
+			jobRegistry.unregisterSession(previousJobSessionId);
+		}
+		jobRegistry.registerSession({
+			sessionId: session.sessionId,
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getCwd: () => session.sessionManager.getCwd(),
+			isStreaming: () => session.isStreaming,
+			appendJobEntry: (data) => {
+				session.sessionManager.appendCustomEntry("runmyai-job", data);
+			},
+			sendNotice: (content, opts) =>
+				session.sendCustomMessage(
+					{ customType: "runmyai-job-notice", content, display: false, details: { noticeIds: opts.noticeIds } },
+					{ deliverAs: opts.deliverAs, triggerTurn: opts.triggerTurn },
+				),
+		});
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
@@ -1008,6 +1029,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		output(event);
 	});
 
+	// Background jobs: helper events become RPC events; the registry (core/jobs)
+	// is shared with the bash/job tools and delivers notices into sessions.
+	const jobRegistry = getJobRegistry();
+	jobRegistry.setRpcEventSink((event) => output(event));
+	void jobRegistry.start();
+
 	await rebindSession();
 	registerSignalHandlers();
 
@@ -1040,6 +1067,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				let preflightSucceeded = false;
 				// Extension commands run inside prompt(); defer shutdown requests until it settles.
 				activeCommands++;
+				// Pending job notices ride along ahead of this message.
+				void jobRegistry.flushNextTurn(session.sessionId);
 				void session
 					.prompt(command.message ?? "", {
 						images: command.images,
@@ -1642,6 +1671,86 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "set_engine", { conversationId, models });
 			}
 
+			// =================================================================
+			// Background jobs (terminal helper)
+			// =================================================================
+
+			case "get_jobs": {
+				const jobs = jobRegistry.listJobs().map((j) => ({
+					jobId: j.jobId,
+					kind: j.kind,
+					command: j.command,
+					sessionId: j.sessionId,
+					state: j.exit ? "exited" : "running",
+					startedAt: j.startedAt,
+					durationMs: j.exit?.durationMs,
+					exitCode: j.exit?.code,
+					signal: j.exit?.signal,
+					pid: j.pid,
+					spoolPath: j.spoolPath,
+					newestLine: j.newestLine,
+				}));
+				return success(id, "get_jobs", { jobs });
+			}
+
+			case "stop_job": {
+				if (!jobRegistry.getJob(command.jobId)) {
+					return error(id, "stop_job", `Unknown job: ${command.jobId}`);
+				}
+				await jobRegistry.stopJob(command.jobId, "user", command.graceMs);
+				return success(id, "stop_job", { jobId: command.jobId, stopping: true });
+			}
+
+			case "stop_all_jobs": {
+				const stopping = await jobRegistry.stopAllJobs("user");
+				return success(id, "stop_all_jobs", { stopping });
+			}
+
+			case "get_job_notices": {
+				const notices = jobRegistry.pendingNotices(command.sessionId ?? session.sessionId).map((n) => ({
+					noticeId: n.noticeId,
+					kind: n.kind,
+					text: n.text,
+					jobId: n.jobId,
+					createdAt: n.createdAt,
+				}));
+				return success(id, "get_job_notices", { notices });
+			}
+
+			case "deliver_notices": {
+				const delivered = await jobRegistry.deliverNotices(command.sessionId ?? session.sessionId);
+				return success(id, "deliver_notices", { delivered });
+			}
+
+			case "set_focused": {
+				jobRegistry.setFocused(command.sessionId);
+				return success(id, "set_focused", { sessionId: command.sessionId });
+			}
+
+			case "set_hosting": {
+				jobRegistry.setHosting(command.active);
+				return success(id, "set_hosting", { active: command.active });
+			}
+
+			case "terminal_open": {
+				const shell = getShellConfig();
+				const { jobId, created } = await jobRegistry.openTerminal(session.sessionId, {
+					argv: [shell.shell],
+					cwd: session.sessionManager.getCwd(),
+				});
+				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30 });
+			}
+
+			case "terminal_write": {
+				await jobRegistry.terminalWrite(session.sessionId, command.dataB64);
+				return success(id, "terminal_write", {});
+			}
+
+			case "terminal_resize": {
+				await jobRegistry.terminalResize(session.sessionId, command.cols, command.rows);
+				return success(id, "terminal_resize", {});
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -1657,6 +1766,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		shuttingDown = true;
 		flushPartialTurn(true);
 		cancelOpenCustomScreens();
+		jobRegistry.dispose();
 		unsubscribeEngineEvents();
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
