@@ -23,11 +23,18 @@ Future<Future<void> Function()> keepPcAwake() async {
       ]);
       return () async {
         try {
-          await child.stdin.close();
+          unawaited(child.stdin.close().catchError((Object _) => null));
         } on Object {
           // It ended by itself already (the system would not hold the lock): nothing to let go.
         }
-        await child.exitCode.timeout(const Duration(seconds: 2), onTimeout: () => child.kill() ? -1 : -1);
+        // End it now rather than waiting on its exit: releasing the lock must not
+        // block on the child, and no timer may be left pending (widget tests count those).
+        try {
+          child.kill();
+        } on Object {
+          // Already gone.
+        }
+        unawaited(child.exitCode.then((_) {}, onError: (Object _) {}));
       };
     } on ProcessException {
       return () async {};

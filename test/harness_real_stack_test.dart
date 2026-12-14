@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/data/chat_conversion.dart';
 import 'package:runmyai/data/chat_file.dart';
+import 'package:runmyai/data/models.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
 
@@ -246,5 +247,69 @@ void main() {
       if (f.readAsStringSync().contains('"type":"image"')) expect(last, contains('image_url'), reason: f.path);
     }
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 4)));
+
+  // H09-T4 review (real harness): with both queue modes pinned to "all", a mid-reply steer cuts the
+  // reply at the sentence end and a follow-up queues behind it; the app's stream breaks at the user
+  // message and the next reply, and the file's shown steering text is the user's own words.
+  for (final followUp in [false, true]) {
+    test('review: ${followUp ? 'follow-up' : 'steer'} mid-reply breaks the stream and the file in order', () async {
+      final (_, c) = await start();
+      final id = followUp ? 'p2' : 'p1';
+      final path = '${tmp.path}/chats/Chat/$id/chat.jsonl';
+      Directory('${tmp.path}/chats/Chat/$id/files').createSync(recursive: true);
+      await c.newSession(id: id, cwd: '${tmp.path}/chats/Chat/$id/files', sessionPath: path);
+      await bind(c, id);
+      await c.setSteeringMode('all');
+      await c.setFollowUpMode('all');
+
+      final events = <ReplyEvent>[];
+      Object? error;
+      final drained = () async {
+        try {
+          await for (final e in c.sendPrompt(
+            message: 'slow spaced story',
+            content: [const HarnessTextPart('slow spaced story')],
+          )) {
+            events.add(e);
+          }
+        } catch (e) {
+          error = e;
+        }
+      }();
+      await Future<void>.delayed(const Duration(milliseconds: 2500));
+      final disp = followUp ? await c.followUp('and then a second one') : await c.steer('please also add a line');
+      await drained;
+      expect(error, isNull);
+      expect(disp, 'queued');
+
+      // The stream: one user break and one next-reply break, texts kept apart (never joined).
+      final userBreaks = events.whereType<ReplyUserMessage>().toList();
+      final nextBreaks = events.whereType<ReplyNextMessage>().toList();
+      expect(userBreaks, hasLength(1));
+      expect(nextBreaks, hasLength(1));
+      expect(nextBreaks.single.interrupted, !followUp, reason: 'only the steered (cut) reply is interrupted');
+      final segments = <String>[];
+      var current = '';
+      for (final e in events) {
+        if (e is ReplyText) current += e.text;
+        if (e is ReplyUserMessage || e is ReplyNextMessage) {
+          segments.add(current);
+          current = '';
+        }
+      }
+      segments.add(current);
+      final texts = segments.where((s) => s.isNotEmpty).toList();
+      expect(texts, hasLength(2), reason: 'the two replies are separate segments, not one joined text');
+
+      // The file: user / assistant / user (the user's own words) / assistant, in that order.
+      final shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
+      expect(shown.map((m) => m.role), [Role.user, Role.assistant, Role.user, Role.assistant]);
+      expect(shown[0].text, 'slow spaced story');
+      expect(shown[1].interrupted, !followUp);
+      expect(shown[2].text, followUp ? 'and then a second one' : 'please also add a line');
+      expect(shown[3].text, isNotEmpty);
+      expect(shown[3].interrupted, isFalse);
+    }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+  }
 }
 

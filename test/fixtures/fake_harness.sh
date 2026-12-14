@@ -23,8 +23,16 @@ while IFS= read -r line; do
       resp select_version ',"data":{"leafId":"m5","pathEntryIds":["m1","m5"]}' ;;
     *'"type":"set_engine"'*)
       resp set_engine ',"data":{"conversationId":"conv-1","models":["standin-model"]}' ;;
+    *'"type":"steer"'*)
+      resp steer ',"data":{"disposition":"queued"}' ;;
+    *'"type":"follow_up"'*)
+      resp follow_up ',"data":{"disposition":"queued"}' ;;
     *'"type":"set_model"'*)
       resp set_model ',"data":{"id":"standin-model","provider":"tokenwing"}' ;;
+    *'"type":"set_steering_mode"'*)
+      resp set_steering_mode '' ;;
+    *'"type":"set_follow_up_mode"'*)
+      resp set_follow_up_mode '' ;;
     *'"type":"abort"'*)
       resp abort '' ;;
     *'"type":"clear_queue"'*)
@@ -42,6 +50,27 @@ while IFS= read -r line; do
           fi
           slow=0
           case "$line" in *slowturn*) slow=1 ;; esac
+          case "$line" in
+            *steerturn*)
+              # The captured real-harness order for a mid-reply steer (cut at a sentence end):
+              # assistant aborted, user steering, a second assistant, one agent_end.
+              echo '{"type":"agent_start"}'
+              echo '{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"steerturn"}]}}'
+              echo '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"steerturn"}]}}'
+              echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello. "}}'
+              echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Hello. "}],"stopReason":"aborted"}}'
+              echo '{"type":"turn_end","message":{"role":"assistant"},"toolResults":[]}'
+              echo '{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"The user sent a new message while you were working: please also add a line."}]}}'
+              echo '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"The user sent a new message while you were working: please also add a line."}]}}'
+              echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"and more"}}'
+              echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"and more"}],"stopReason":"stop"}}'
+              echo '{"type":"turn_end","message":{"role":"assistant"},"toolResults":[]}'
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"steerturn"},{"role":"assistant","content":[{"type":"text","text":"Hello. "}],"stopReason":"aborted"},{"role":"user","content":"The user sent a new message while you were working: please also add a line."},{"role":"assistant","content":[{"type":"text","text":"and more"}],"stopReason":"stop"}]}'
+              echo '{"type":"agent_settled"}'
+              continue ;;
+          esac
           echo '{"type":"agent_start"}'
           echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
           echo '{"type":"engine_progress","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","processed":5,"total":10,"cache":2,"timeMs":40}'

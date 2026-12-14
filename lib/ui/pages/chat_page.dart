@@ -1031,6 +1031,8 @@ class _Message extends StatelessWidget {
                   motion: motion)
             else
               text,
+            if (message.interrupted && !live)
+              Text('Interrupted', key: Key('reply-interrupted-${message.node}'), style: TextStyle(fontSize: 13, color: c.textMuted)),
             if (lastReply) _ReplySpeedLine(node: message.node),
           ],
         ),
@@ -1947,9 +1949,43 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
     if (_sending || model == null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
-    // (In the chat being replied to, Enter does nothing (Ctrl+Enter queues there); a reply elsewhere does not
-    // block: the message waits in this chat's queue. A legacy chat takes no sends.)
-    if (chats.replyingId != null && chats.replyingId == chats.openId) return;
+    // (In the chat being replied to, Enter steers it; a reply elsewhere does not block: the message waits
+    // in this chat's queue. A legacy chat takes no sends.)
+    if (chats.replyingId != null && chats.replyingId == chats.openId) {
+      if (!(chats.editing != null && chats.editing!.chatId == chats.openId)) {
+        if (text.trim().isEmpty && attachments.isEmpty) {
+          if (ref.read(queueProvider)[chats.openId]?.hold != null) {
+            ref.read(chatsProvider.notifier).sendQueued(model.file);
+          }
+          return;
+        }
+        if (chats.open == null) return;
+        _text.clear();
+        setState(() => _attachError = null);
+        _sending = true;
+        var savedSteer = attachments;
+        var steerTaken = false;
+        try {
+          if (savedSteer.any((a) => a.imageParts.any((p) => p.data != null))) {
+            savedSteer = await saveAttachmentImages(
+              savedSteer,
+              attachmentsDirIn(ref.read(foldersProvider).chats),
+              chats.openId!,
+            );
+          }
+          steerTaken = await ref.read(chatsProvider.notifier).steer(text.trim(), attachments: savedSteer);
+        } on FileSystemException catch (e) {
+          if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+        } finally {
+          _sending = false;
+        }
+        if (!mounted) return;
+        if (!steerTaken) return _restoreDraft(key, text);
+        if (savedSteer.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
+        _focus.requestFocus();
+      }
+      return;
+    }
     if (chats.openId != null && ref.read(chatStoreProvider).legacyChats.contains(chats.openId)) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
@@ -2020,7 +2056,10 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       if (!mounted) return;
       ref.read(draftAttachmentsProvider.notifier).clear(key);
     }
-    ref.read(queueProvider.notifier).add(id, text, attachments: saved);
+    // Ctrl+Enter during this chat's reply follows it up in the harness; only if that is refused
+    // (no harness) does the message wait in the app queue as before.
+    final taken = await ref.read(chatsProvider.notifier).followUp(text, attachments: saved);
+    if (!taken) ref.read(queueProvider.notifier).add(id, text, attachments: saved);
     _focus.requestFocus();
   }
 
@@ -2052,7 +2091,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
     // Only what the box shows: not the open chat's messages, which change with every piece of a reply.
-    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing)));
+    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing, s.pendingSteering, s.pendingFollowUps)));
     final chats = ref.read(chatsProvider);
     final replyingHere = chats.replyingId != null && chats.replyingId == chats.openId;
     final replyingElsewhere = chats.replyingId != null && !replyingHere;
@@ -2084,6 +2123,12 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (failure != null) _EngineFailureCard(failure),
+        if (chats.pendingSteering.isNotEmpty || chats.pendingFollowUps.isNotEmpty)
+          _PendingSteeringRows(
+            steering: chats.pendingSteering,
+            followUps: chats.pendingFollowUps,
+            onDismiss: (text) => ref.read(chatsProvider.notifier).dismissPending(text),
+          ),
         if (chats.openId != null && queue != null)
           _QueueRows(
             chatId: chats.openId!,
@@ -2267,6 +2312,51 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// Steering/follow-up messages sent during the reply and not yet read by the model, one line each above
+/// the box. X hides one from this list (it still delivers); delivery itself removes the line.
+class _PendingSteeringRows extends StatelessWidget {
+  const _PendingSteeringRows({required this.steering, required this.followUps, required this.onDismiss});
+
+  final List<String> steering;
+  final List<String> followUps;
+  final ValueChanged<String> onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    Widget row(String text, bool isFollowUp, int index) => Padding(
+      key: Key(isFollowUp ? 'pending-followup-$index' : 'pending-steering-$index'),
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 13, color: c.textSecondary),
+            ),
+          ),
+          IconButton(
+            key: Key(isFollowUp ? 'pending-followup-dismiss-$index' : 'pending-steering-dismiss-$index'),
+            icon: const Icon(Icons.close, size: 14),
+            color: c.textMuted,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+            onPressed: () => onDismiss(text),
+          ),
+        ],
+      ),
+    );
+    return Column(
+      key: const Key('pending-steering'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [for (var i = 0; i < steering.length; i++) row(steering[i], false, i), for (var i = 0; i < followUps.length; i++) row(followUps[i], true, i)],
     );
   }
 }

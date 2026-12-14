@@ -42,6 +42,20 @@ class ReplyDone extends ReplyEvent {
   final String? finishReason;
 }
 
+/// A user message arrived inside the run (steering delivered, or a follow-up starting): the reply being
+/// written is closed and [text] (what the model was sent) becomes its own message on screen.
+class ReplyUserMessage extends ReplyEvent {
+  const ReplyUserMessage(this.text);
+  final String text;
+}
+
+/// A later assistant message starts in the same run (the reply to that user message): a new bubble opens.
+/// [interrupted]: the reply before it was cut by the steering (shown with the Interrupted mark).
+class ReplyNextMessage extends ReplyEvent {
+  const ReplyNextMessage({this.interrupted = false});
+  final bool interrupted;
+}
+
 /// How far the engine is in reading the prompt: [processed] of [total] tokens (the [cached] ones were not read again),
 /// [millis] after it began. Only when the request asks for it ([EngineRun.reportProgress]).
 class ReplyProgress extends ReplyEvent {

@@ -95,6 +95,7 @@ class ChatMessage {
     this.thinking = '',
     this.thinkingMillis,
     this.stopped = false,
+    this.interrupted = false,
     this.node,
     this.version = 0,
     this.versions = 1,
@@ -122,6 +123,9 @@ class ChatMessage {
   /// "Stopped" note where the answer would be.
   final bool stopped;
 
+  /// The reply was cut short by a steering message (its text stands, marked "Interrupted").
+  final bool interrupted;
+
   /// Its number in its chat: each message, and each version of one, has its own, in the order they were made. Null
   /// for a message outside a saved chat.
   final int? node;
@@ -146,6 +150,7 @@ class ChatMessage {
     String? thinking,
     int? thinkingMillis,
     bool? stopped,
+    bool? interrupted,
     ReplyStats? stats,
     List<ChatAttachment>? attachments,
   }) => ChatMessage(
@@ -155,6 +160,7 @@ class ChatMessage {
     thinking: thinking ?? this.thinking,
     thinkingMillis: thinkingMillis ?? this.thinkingMillis,
     stopped: stopped ?? this.stopped,
+    interrupted: interrupted ?? this.interrupted,
     node: node,
     version: version,
     versions: versions,

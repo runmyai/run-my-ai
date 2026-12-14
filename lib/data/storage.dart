@@ -33,6 +33,8 @@ class PrefsData {
     this.starReplies = 0,
     this.starCardClosed = false,
     this.harnessBundlePath,
+    this.keepAwake = true,
+    this.backgroundNotifications = true,
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -90,6 +92,12 @@ class PrefsData {
   /// (see harnessBundleFolder in lib/harness/harness_setup.dart). Release packaging replaces it.
   final String? harnessBundlePath;
 
+  /// Keep the PC awake while the model works or any background job runs.
+  final bool keepAwake;
+
+  /// Show system pop-ups and sidebar dots for finished/needs-you moments while the app is in the background.
+  final bool backgroundNotifications;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -114,6 +122,8 @@ class PrefsData {
     starReplies: starReplies,
     starCardClosed: starCardClosed,
     harnessBundlePath: harnessBundlePath,
+    keepAwake: keepAwake,
+    backgroundNotifications: backgroundNotifications,
   );
 }
 
@@ -211,6 +221,8 @@ class Storage {
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
       harnessBundlePath: json['harnessBundlePath'] as String?,
+      keepAwake: json['keepAwake'] as bool? ?? true,
+      backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
     );
   }
 
@@ -233,6 +245,8 @@ class Storage {
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
     if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
+    if (!data.keepAwake) 'keepAwake': false,
+    if (!data.backgroundNotifications) 'backgroundNotifications': false,
   });
 
   WindowData? readWindow() {

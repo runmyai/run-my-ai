@@ -248,6 +248,15 @@ class ChatDb {
       _db.execute('ALTER TABLE messages ADD COLUMN attachments TEXT');
       _db.userVersion = 14;
     }
+    // Version 15: a reply cut by steering is marked interrupted (1; NULL = not one), like stopped.
+    // (Guarded like version 6's chapter check: a crash between the ALTER and the version bump must not
+    // wedge the next open on a duplicate column.)
+    if (_db.userVersion < 15) {
+      if (_db.select("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'interrupted'").isEmpty) {
+        _db.execute('ALTER TABLE messages ADD COLUMN interrupted INTEGER');
+      }
+      _db.userVersion = 15;
+    }
     _db.execute(
         'CREATE TABLE IF NOT EXISTS files (chat TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER, dirty INTEGER)');
     // The benchmark runs are kept apart from the index, which can be made again from the chat files while they
@@ -329,7 +338,7 @@ class ChatDb {
       at = pick;
     }
     final read = _db.prepare(
-        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, conv, stats, attachments FROM messages WHERE id = ?');
+        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, interrupted, conv, stats, attachments FROM messages WHERE id = ?');
     try {
       return ChatPath([
         for (final (id, version, versions) in shown)
@@ -341,6 +350,7 @@ class ChatDb {
               thinking: r['thinking'] as String? ?? '',
               thinkingMillis: r['thinking_ms'] as int?,
               stopped: r['stopped'] != null,
+              interrupted: r['interrupted'] != null,
               node: id & _placeMask,
               version: version,
               versions: versions,
@@ -446,6 +456,7 @@ class ChatDb {
     final id = _first(num) | pos;
     final thinking = message.thinking.isEmpty ? null : message.thinking;
     final stopped = message.stopped ? 1 : null;
+    final interrupted = message.interrupted ? 1 : null;
     final stats = message.stats == null || message.stats!.isEmpty ? null : jsonEncode(message.stats!.toJson());
     final attachments = message.attachments.isEmpty
         ? null
@@ -454,13 +465,13 @@ class ChatDb {
     if (_db.select('SELECT 1 FROM messages WHERE id = ?', [id]).isNotEmpty) {
       // (The stats stay as they are when the message comes without them: a reply is saved again as it grows.)
       _db.execute(
-          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, stats = COALESCE(?, stats), attachments = COALESCE(?, attachments) WHERE id = ?',
-          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, stats, attachments, id]);
+          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, interrupted = ?, stats = COALESCE(?, stats), attachments = COALESCE(?, attachments) WHERE id = ?',
+          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, interrupted, stats, attachments, id]);
     } else {
       final after = parent == noParent || (parent == null && pos == 0) ? null : _first(num) | (parent ?? pos - 1);
       _db.execute(
-          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, parent, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, after, message.conv, stats, attachments]);
+          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, interrupted, parent, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, interrupted, after, message.conv, stats, attachments]);
       // The new message is the version shown at its place.
       if (after == null) {
         _db.execute('UPDATE chats SET sel = ? WHERE id = ?', [id, chatId]);
@@ -957,6 +968,7 @@ class ChatDb {
             if (m['thinking_ms'] != null) 'thinkingMillis': m['thinking_ms'],
             if (m['bookmark'] != null) 'bookmark': true,
             if (m['stopped'] != null) 'stopped': true,
+            if (m['interrupted'] != null) 'interrupted': true,
             if (m['conv'] != null) 'conv': m['conv'],
             if (m['stats'] case final String stats) 'stats': jsonDecode(stats),
             if (m['attachments'] case final String att) 'attachments': jsonDecode(att),
@@ -1156,13 +1168,13 @@ class ChatDb {
           'context = ?, sel = ? WHERE id = ?',
           [title, chat.created, chat.updated, kind.index, chat.pin, chat.sort, chat.archived, chat.model,
               chat.context, chat.shown == null ? null : first | chat.shown!, id]);
-      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
-          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
+          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
       try {
         for (final m in chat.messages) {
           insert.execute([first | m.node, m.role.index, m.text, m.bookmark ? 1 : null, m.thinking, m.thinkingMillis,
-              m.stopped ? 1 : null, m.parent == null ? null : first | m.parent!, m.shown == null ? null : first | m.shown!,
+              m.stopped ? 1 : null, m.interrupted ? 1 : null, m.parent == null ? null : first | m.parent!, m.shown == null ? null : first | m.shown!,
               conv(m.conv), m.stats, m.attachments]);
           words.execute([first | m.node, searchWords(_indexText(m.text, _readAttachments(m.attachments)))]);
         }
@@ -1211,8 +1223,8 @@ class ChatDb {
             chat.path.messages.isEmpty ? null : first | chat.path.messages.first.node!,
             id
           ]);
-      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
-          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
+          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
       try {
         for (var i = 0; i < chat.messages.length; i++) {
@@ -1229,6 +1241,7 @@ class ChatDb {
             m.thinking.isEmpty ? null : m.thinking,
             m.thinkingMillis,
             m.stopped ? 1 : null,
+            m.interrupted ? 1 : null,
             parent == null ? null : first | parent,
             shown == null ? null : first | shown,
             conv(m.conv),
@@ -1381,6 +1394,7 @@ class _FileMessage {
         thinkingMillis = m['thinkingMillis'] as int?,
         bookmark = m['bookmark'] as bool? ?? false,
         stopped = m['stopped'] as bool? ?? false,
+        interrupted = m['interrupted'] as bool? ?? false,
         conv = m['conv'] as String?,
         stats = m['stats'] is Map ? jsonEncode(m['stats']) : null,
         attachments = m['attachments'] is List ? jsonEncode(m['attachments']) : null;
@@ -1394,6 +1408,7 @@ class _FileMessage {
   final int? thinkingMillis;
   final bool bookmark;
   final bool stopped;
+  final bool interrupted;
   final String? conv;
   final String? stats;
   final String? attachments;

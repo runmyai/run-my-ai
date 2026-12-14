@@ -29,6 +29,13 @@ class Chime {
   /// How long after a reply ends its sound plays.
   final Duration delay;
 
+  /// The needs-you sound (permission, password, stuck): the same sound, at once.
+  void needsYou() {
+    if (!_ref.read(prefsProvider).bell) return;
+    _waiting?.cancel();
+    play();
+  }
+
   /// A finished reply's sound, waiting for [delay].
   Timer? _waiting;
 

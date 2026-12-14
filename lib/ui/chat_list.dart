@@ -13,6 +13,7 @@ import '../state/archive_view.dart';
 import '../state/chats.dart';
 import '../state/delete_guard.dart';
 import '../state/folds.dart';
+import '../state/notifications.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
 import '../state/today.dart';
@@ -800,6 +801,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
     if (_editing) return _renameBox(c);
 
     final showMenuButton = _hovered || _menuOpen;
+    final needsYou = ref.watch(notificationsProvider).containsKey(widget.chat.id);
     final row = Material(
       color: widget.selected || _menuOpen ? c.rowSelected : Colors.transparent,
       borderRadius: BorderRadius.circular(8),
@@ -836,8 +838,18 @@ class _ChatRowState extends ConsumerState<ChatRow> {
                         child: Icon(Icons.more_horiz, size: 18, color: c.textSecondary),
                       ),
                     )
-                  // A dot while this chat's reply is being written.
-                  : widget.replying
+                  // A dot while this chat needs the user (its reply finished or stopped in the background).
+                  : needsYou
+                      ? Center(
+                          child: Container(
+                            key: Key('needs-you-${widget.chat.id}'),
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(color: c.danger, shape: BoxShape.circle),
+                          ),
+                        )
+                      // A dot while this chat's reply is being written.
+                      : widget.replying
                       ? Center(
                           child: Container(
                             width: 7,

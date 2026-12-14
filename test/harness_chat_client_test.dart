@@ -209,6 +209,45 @@ void main() {
       );
     });
 
+    test('steer and follow_up send their commands and answer queued', () async {
+      final f = await _fake();
+      expect(await f.client.steer('change course'), 'queued');
+      expect(await f.client.followUp('after this', content: [HarnessTextPart('after this')]), 'queued');
+      final sent = f.log.readAsStringSync();
+      expect(sent, contains('"type":"steer"'));
+      expect(sent, contains('change course'));
+      expect(sent, contains('"type":"follow_up"'));
+    });
+
+    test('a steered run breaks the stream at the user message and the next reply (cut = interrupted)', () async {
+      final f = await _fake();
+      final events = await f.client.sendPrompt(message: 'steerturn').toList();
+      final breaks = [
+        for (final e in events)
+          if (e is ReplyUserMessage)
+            'user:${e.text}'
+          else if (e is ReplyNextMessage)
+            'next:${e.interrupted}',
+      ];
+      expect(breaks, [
+        'user:The user sent a new message while you were working: please also add a line.',
+        'next:true',
+      ]);
+      // The two replies' texts stay separate (before / after the break), never joined.
+      final segments = <String>[];
+      var current = '';
+      for (final e in events) {
+        if (e is ReplyText) current += e.text;
+        if (e is ReplyUserMessage || e is ReplyNextMessage) {
+          segments.add(current);
+          current = '';
+        }
+      }
+      segments.add(current);
+      expect(segments, ['Hello. ', '', 'and more']);
+      expect(events.last, isA<ReplyDone>());
+    });
+
     test('cancelling the reply subscription sends abort', () async {
       final f = await _fake();
       final seen = <ReplyEvent>[];
