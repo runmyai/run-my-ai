@@ -4,8 +4,7 @@
 // functions over plain data — the wire (helper events in, app answers out)
 // lives in registry.ts, the texts are the app's settled wording.
 
-import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 
 export type SafetyMode = "ask_every_time" | "ask_when_needed" | "full";
 export type SafetySwitchValue = "free" | "asks";
@@ -301,33 +300,12 @@ export function projectRootsFor(input: {
  * The paths a boxed command must never open: the app data folder's
  * `secrets/` part, where the password store lives (it does not exist yet;
  * the name is settled here so the store lands inside the deny list).
- * The data folder is the one `RUNMYAI_DATA_DIR` names when set, else the
- * app's own folder on Linux, else beside the harness folder.
+ * The app lays its data out as `<data>/harness/agent`, so the data
+ * folder is two levels above the agent dir — the same rule the undo
+ * store uses.
  */
-export function secretsDenyPaths(
-	env: Record<string, string | undefined>,
-	agentDir: string,
-	exists: (path: string) => boolean = existsSync,
-	platform: string = process.platform,
-): string[] {
-	const custom = env.RUNMYAI_DATA_DIR;
-	if (custom) return [join(custom, "secrets")];
-	if (platform === "linux") {
-		const xdg = env.XDG_DATA_HOME?.trim();
-		const home = env.HOME?.trim();
-		const base = xdg || (home ? join(home, ".local", "share") : undefined);
-		if (base) {
-			const byId = join(base, "com.runmyai.runmyai");
-			const legacy = join(base, "runmyai");
-			const dir = exists(byId) ? byId : exists(legacy) ? legacy : byId;
-			return [join(dir, "secrets")];
-		}
-	}
-	const besideHarness =
-		basename(agentDir) === "agent" && basename(dirname(agentDir)) === "harness"
-			? dirname(dirname(agentDir))
-			: agentDir;
-	return [join(besideHarness, "secrets")];
+export function secretsDenyPaths(agentDir: string): string[] {
+	return [join(dirname(dirname(agentDir)), "secrets")];
 }
 
 const SWITCH_VALUES = new Set(["free", "asks"]);

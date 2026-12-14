@@ -237,24 +237,9 @@ describe("project roots per chat kind", () => {
 });
 
 describe("secrets deny path", () => {
-	it("prefers the env-named data folder", () => {
-		expect(secretsDenyPaths({ RUNMYAI_DATA_DIR: "/data" }, "/x/harness/agent", () => false, "linux")).toEqual([
-			"/data/secrets",
-		]);
-	});
-
-	it("mirrors the app data folder on Linux", () => {
-		expect(secretsDenyPaths({ HOME: "/home/u" }, "/x/harness/agent", () => false, "linux")).toEqual([
-			"/home/u/.local/share/com.runmyai.runmyai/secrets",
-		]);
-		expect(
-			secretsDenyPaths({ HOME: "/home/u", XDG_DATA_HOME: "/xdg" }, "/x", (p) => p.endsWith("/runmyai"), "linux"),
-		).toEqual(["/xdg/runmyai/secrets"]);
-	});
-
-	it("falls back beside the harness folder off Linux", () => {
-		expect(secretsDenyPaths({}, "/data/harness/agent", () => false, "win32")).toEqual(["/data/secrets"]);
-		expect(secretsDenyPaths({}, "/tmp/agent", () => false, "win32")).toEqual(["/tmp/agent/secrets"]);
+	it("is <data>/secrets for the app layout <data>/harness/agent", () => {
+		expect(secretsDenyPaths("/data/harness/agent")).toEqual(["/data/secrets"]);
+		expect(secretsDenyPaths("/x/y/agent")).toEqual(["/x/secrets"]);
 	});
 });
 

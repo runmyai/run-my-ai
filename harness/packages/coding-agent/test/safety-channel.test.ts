@@ -42,20 +42,18 @@ describe("safety channel over the fake helper", () => {
 	let fake: FakeHelper;
 	let registry: JobRegistry;
 	let events: RpcEvent[];
-	let savedDataDir: string | undefined;
 
 	beforeEach(async () => {
 		tmp = mkdtempSync(join(tmpdir(), "runmyai-safety-chan-"));
 		project = join(tmp, "project");
 		mkdirSync(project, { recursive: true });
-		savedDataDir = process.env.RUNMYAI_DATA_DIR;
-		process.env.RUNMYAI_DATA_DIR = join(tmp, "data");
 		fake = new FakeHelper();
 		await fake.listen(join(tmp, "h.sock"));
 		events = [];
 		registry = new JobRegistry({
 			client: new HelperClient(join(tmp, "h.sock")),
-			agentDir: join(tmp, "agent"),
+			// The app layout: agent dir inside the data folder's harness folder.
+			agentDir: join(tmp, "data", "harness", "agent"),
 			bundleWindowMs: 5,
 		});
 		setJobRegistryForTest(registry);
@@ -67,8 +65,6 @@ describe("safety channel over the fake helper", () => {
 	afterEach(async () => {
 		setJobRegistryForTest(undefined);
 		await fake.close();
-		if (savedDataDir === undefined) delete process.env.RUNMYAI_DATA_DIR;
-		else process.env.RUNMYAI_DATA_DIR = savedDataDir;
 		rmSync(tmp, { recursive: true, force: true });
 	});
 

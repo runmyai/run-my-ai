@@ -721,7 +721,7 @@ export class JobRegistry {
 					projectRoots,
 					tmpDir,
 					backupDir: join(base, "backups"),
-					denyPaths: secretsDenyPaths(process.env, this.agentDir),
+					denyPaths: secretsDenyPaths(this.agentDir),
 					preallowed: snapshot.alwaysAllow.map((a) => ({ kind: a.kind, path: a.value })),
 					offline: snapshot.offline,
 					admin: opts.admin ?? false,
