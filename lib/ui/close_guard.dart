@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,6 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../cli/lock.dart';
+import '../harness/harness_process.dart';
+import '../harness/term_helper.dart';
 import '../state/benchmark.dart';
 import '../state/chats.dart';
 import '../state/library.dart';
@@ -16,11 +19,68 @@ import '../theme.dart';
 import 'buttons.dart';
 
 /// What to ask before the window closes; null when nothing is running and it may close at once.
-String? closeQuestion({required bool replying, required bool benchmarking, bool hosting = false}) {
+/// Running background jobs are asked about first (they outlive a reply and
+/// are the easiest to lose by accident).
+String? closeQuestion({required bool replying, required bool benchmarking, bool hosting = false, int runningJobs = 0}) {
+  if (runningJobs > 0) {
+    return runningJobs == 1 ? '1 background task is still running' : '$runningJobs background tasks are still running';
+  }
   if (benchmarking) return 'A benchmark is still running. Close anyway?';
   if (replying) return 'A reply is still running. Close anyway?';
   if (hosting) return 'A model is being hosted. Closing stops it. Close anyway?';
   return null;
+}
+
+/// One RPC round-trip over the harness manager (id-matched against its
+/// stdout lines); null when the harness does not answer in time.
+Future<Map<String, Object?>?> _harnessRequest(
+  HarnessManager? manager,
+  Map<String, Object?> command, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  if (manager == null) return null;
+  final id = 'close-${DateTime.now().microsecondsSinceEpoch}';
+  final completer = Completer<Map<String, Object?>?>();
+  final sub = manager.stdoutLines.listen((line) {
+    if (completer.isCompleted) return;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } catch (_) {
+      return;
+    }
+    if (decoded is Map && decoded['type'] == 'response' && decoded['id'] == id) {
+      completer.complete(decoded.cast<String, Object?>());
+    }
+  });
+  manager.send({...command, 'id': id});
+  try {
+    return await completer.future.timeout(timeout, onTimeout: () => null);
+  } finally {
+    await sub.cancel();
+  }
+}
+
+/// How many background jobs the harness/helper still report as running.
+Future<int> _runningJobCount(HarnessManager? manager) async {
+  final reply = await _harnessRequest(manager, {'type': 'get_jobs'});
+  if (reply == null || reply['success'] != true) return 0;
+  final data = reply['data'] as Map?;
+  final jobs = data?['jobs'] as List? ?? const [];
+  return jobs.where((j) => j is Map && j['state'] == 'running').length;
+}
+
+/// Asks every job to stop politely, then polls until none run or [grace]
+/// passes. True when all jobs ended inside the grace.
+Future<bool> _stopJobsAndWait(HarnessManager? manager, {Duration grace = const Duration(seconds: 5)}) async {
+  if (manager == null) return true;
+  await _harnessRequest(manager, {'type': 'stop_all_jobs'});
+  final deadline = DateTime.now().add(grace);
+  while (DateTime.now().isBefore(deadline)) {
+    if (await _runningJobCount(manager) == 0) return true;
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+  }
+  return await _runningJobCount(manager) == 0;
 }
 
 /// Closes the app in the background: [hide] first (the user sees the app closed at once), then every clean-up step in
@@ -85,19 +145,48 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
   Future<void> _close() async {
     if (_closing) return;
     _closing = true;
+    final manager = ref.read(harnessManagerProvider);
+    final runningJobs = await _runningJobCount(manager);
+    if (!mounted) {
+      _closing = false;
+      return;
+    }
     final question = closeQuestion(
       replying: ref.read(chatsProvider).replyingId != null,
       benchmarking: ref.read(benchmarkProvider).running,
       hosting: ref.exists(serveProvider) && ref.read(serveProvider).hosted != null,
+      runningJobs: runningJobs,
     );
+    var forceJobs = false;
     if (question != null) {
+      final jobsFirst = runningJobs > 0;
       final close = await showDialog<bool>(
         context: context,
-        builder: (_) => _CloseBox(question: question),
+        builder: (_) => _CloseBox(question: question, confirmLabel: jobsFirst ? 'Stop them and close' : 'Close anyway'),
       );
       if (close != true || !mounted) {
         _closing = false;
         return;
+      }
+      if (jobsFirst) {
+        // Polite stop first; jobs that survive the grace escalate to the
+        // force choice while the window is still open.
+        final cleared = await _stopJobsAndWait(manager);
+        if (!mounted) {
+          _closing = false;
+          return;
+        }
+        if (!cleared) {
+          final force = await showDialog<bool>(
+            context: context,
+            builder: (_) => _CloseBox(question: question, confirmLabel: 'Close anyway'),
+          );
+          if (force != true || !mounted) {
+            _closing = false;
+            return;
+          }
+          forceJobs = true;
+        }
       }
     }
     await closeInBackground(
@@ -119,6 +208,13 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
         () async {
           if (ref.exists(serveProvider)) await ref.read(serveProvider.notifier).stop();
         },
+        // Forced jobs: the helper itself ends (its jobs die with their
+        // PTYs), then anything still recorded is ended from the record.
+        if (forceJobs)
+          () async {
+            await manager?.termHelper?.stop();
+            if (manager != null) await forceEndRecordedJobs(manager.agentDir);
+          },
         // The harness ends with the app (its whole process group).
         () async {
           await ref.read(harnessManagerProvider)?.stop();
@@ -143,11 +239,13 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
   Widget build(BuildContext context) => widget.child;
 }
 
-/// "Close anyway?" with Cancel (chosen when it opens, so Enter keeps the app open) and Close anyway.
+/// The close question with Cancel (chosen when it opens, so Enter keeps the app open) and the
+/// confirm button ([confirmLabel]: "Close anyway", or "Stop them and close" for background jobs).
 class _CloseBox extends StatelessWidget {
-  const _CloseBox({required this.question});
+  const _CloseBox({required this.question, this.confirmLabel = 'Close anyway'});
 
   final String question;
+  final String confirmLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -166,7 +264,7 @@ class _CloseBox extends StatelessWidget {
         ),
         AppButton(
           key: const Key('close-confirm'),
-          label: 'Close anyway',
+          label: confirmLabel,
           danger: true,
           onTap: () => Navigator.pop(context, true),
         ),

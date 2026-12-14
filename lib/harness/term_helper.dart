@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import '../engine/win32_job.dart';
+import 'command_groups.dart';
 
 // The terminal helper's lifecycle: the app starts it (in its own delegated
 // systemd user scope on Linux when available, so jobs get per-job cgroups),
@@ -109,6 +111,66 @@ bool defaultScopeAvailable() {
   } catch (_) {
     return false;
   }
+}
+
+/// Force-end every job in the helper's liveness record (`term-jobs.json`)
+/// that is still marked running: `cgroup.kill` writes in cgroup mode, the
+/// census group kill (start-time guarded) otherwise. This is the app-close
+/// fallback for when the helper itself is already gone or unresponsive;
+/// returns how many recorded jobs were ended. On Windows the per-job Job
+/// Objects handle this, so recorded entries without a cgroup path or
+/// session are skipped.
+Future<int> forceEndRecordedJobs(String agentDir) async {
+  final file = File('$agentDir${Platform.pathSeparator}term-jobs.json');
+  if (!file.existsSync()) return 0;
+  final live = <String, Map<String, Object?>>{};
+  for (final line in file.readAsStringSync().split('\n')) {
+    if (line.trim().isEmpty) continue;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } catch (_) {
+      continue;
+    }
+    if (decoded is! Map) continue;
+    final jobId = decoded['jobId'] as String?;
+    if (jobId == null) continue;
+    if (decoded['ended'] == true) {
+      live.remove(jobId);
+    } else {
+      live[jobId] = decoded.cast<String, Object?>();
+    }
+  }
+  var ended = 0;
+  final censusSurvivors = <int>[];
+  for (final entry in live.values) {
+    final cgroupPath = entry['cgroupPath'] as String?;
+    if (cgroupPath != null) {
+      try {
+        File('$cgroupPath${Platform.pathSeparator}cgroup.kill').writeAsStringSync('1');
+        ended++;
+        continue;
+      } catch (_) {
+        // Cgroup gone already; fall through to the census path below.
+      }
+    }
+    final sessionId = entry['sessionId'] as int?;
+    if (sessionId == null || Platform.isWindows) continue;
+    final startTime = entry['startTime'] as int? ?? 0;
+    if (startTime != 0 && readProcessStartTime(sessionId) != startTime) continue;
+    censusSurvivors.add(sessionId);
+    await _killProcessGroup(sessionId);
+    ended++;
+  }
+  if (censusSurvivors.isNotEmpty) {
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    for (final sessionId in censusSurvivors) {
+      if (readProcessStartTime(sessionId) != null) {
+        await _killProcessGroup(sessionId, force: true);
+      }
+    }
+  }
+  return ended;
 }
 
 /// Starts the helper in its own process group on Linux (`setsid`, like the

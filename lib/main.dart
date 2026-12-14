@@ -24,6 +24,7 @@ import 'system/app_menu.dart';
 import 'system/appearance.dart';
 import 'system/chime.dart';
 import 'system/folders.dart';
+import 'system/keep_awake.dart';
 import 'theme.dart';
 import 'ui/cli_running.dart';
 import 'ui/close_guard.dart';
@@ -110,6 +111,11 @@ Widget appWith({
   Chime Function(Ref ref)? chime,
   HarnessManager? harnessManager,
 }) {
+  // Background jobs keep the PC awake while they run (the gate is the
+  // process-wide one hosting also acquires through).
+  if (harnessManager != null && harnessManager.termHelper != null) {
+    attachJobsToKeepAwake(harnessManager, KeepAwakeGate.instance);
+  }
   return ProviderScope(
     overrides: [
       storageProvider.overrideWithValue(storage),
