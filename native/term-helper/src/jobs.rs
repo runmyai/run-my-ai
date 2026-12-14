@@ -2,7 +2,7 @@
 //! waiter threads, spool file, and the shared state the platform detectors
 //! (proc.rs/detect.rs, T2) read. The helper knows jobs by jobId only.
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, PtySystem};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, PtySystem};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,10 @@ pub struct JobShared {
     pub waiting_fired: Mutex<bool>,
     pub quiet_fired: Mutex<bool>,
     pub echo_on: Mutex<bool>,
+    /// Census fallback (Linux): (pid, /proc start time) snapshots taken
+    /// while the job runs, so self-detaching descendants are still found
+    /// at stop time. Empty in cgroup mode.
+    pub census_pids: Mutex<Vec<(u32, u64)>>,
 }
 
 impl JobShared {
@@ -40,6 +44,7 @@ impl JobShared {
             waiting_fired: Mutex::new(false),
             quiet_fired: Mutex::new(false),
             echo_on: Mutex::new(true),
+            census_pids: Mutex::new(Vec::new()),
         }
     }
 
@@ -72,10 +77,13 @@ pub struct Job {
     pub started: Instant,
     pub master: Arc<Mutex<Box<dyn MasterPty>>>,
     writer: Mutex<Box<dyn Write + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pub spool: Arc<Mutex<Spool>>,
     seq: AtomicU64,
     pub shared: Arc<JobShared>,
+    /// Linux cgroup mode: this job's cgroup directory.
+    pub cgroup_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub job_object: Option<usize>,
 }
 
 impl Job {
@@ -88,7 +96,7 @@ impl Job {
             session_id: Some(self.session_id),
             #[cfg(not(unix))]
             session_id: None,
-            cgroup_path: None,
+            cgroup_path: self.cgroup_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             started_at_ms: self.started_at_ms,
             exit: self.shared.exited.lock().unwrap().clone(),
             spool_size: self.spool.lock().unwrap().size(),
@@ -113,6 +121,7 @@ pub struct Registry {
     agent_dir: PathBuf,
     events: mpsc::Sender<String>,
     system: Mutex<Box<dyn PtySystem + Send>>,
+    platform: Arc<crate::proc::Platform>,
 }
 
 fn now_ms() -> i64 {
@@ -148,7 +157,12 @@ impl Registry {
             agent_dir,
             events,
             system: Mutex::new(portable_pty::native_pty_system()),
+            platform: Arc::new(crate::proc::Platform::new()),
         }
+    }
+
+    pub fn platform(&self) -> Arc<crate::proc::Platform> {
+        Arc::clone(&self.platform)
     }
 
     /// Event sink for threads this registry spawns (readers, detectors).
@@ -202,14 +216,34 @@ impl Registry {
             builder.env(k, v);
         }
 
-        // T2 hook point: platform spawn preparation (cgroup move) attaches
-        // here via crate::proc::prepare_spawn.
+        // Platform spawn preparation (design section 8): in Linux cgroup
+        // mode the job cgroup is created now and the leader moves into it
+        // from the vendored pre-exec hook, before its first instruction.
+        let prep_procs = self.platform.prepare_spawn(&spec.job_id);
+        #[cfg(unix)]
+        if let Some(procs) = &prep_procs {
+            let procs = procs.clone();
+            builder.set_pre_exec_hook(move || {
+                std::fs::write(&procs, format!("{}\n", std::process::id()))
+            });
+        }
+        let cgroup_path = prep_procs.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf()));
+
         let mut child = pair
             .slave
             .spawn_command(builder)
             .map_err(|e| format!("spawn failed: {e}"))?;
         let pid = child.process_id().unwrap_or(0);
-        let killer = child.clone_killer();
+        #[cfg(windows)]
+        let job_object = child
+            .as_raw_handle()
+            .and_then(|h| crate::proc::create_job_for_child(h));
+        #[cfg(windows)]
+        if let Some(h) = child.as_raw_handle() {
+            crate::proc::apply_priority_windows(h);
+        }
+        #[cfg(not(windows))]
+        self.platform.apply_priority(pid);
 
         let spool = Spool::create(Path::new(&spec.spool_path))
             .map_err(|e| format!("spool create failed: {e}"))?;
@@ -228,10 +262,12 @@ impl Registry {
             started,
             master: Arc::new(Mutex::new(pair.master)),
             writer: Mutex::new(writer),
-            killer: Mutex::new(killer),
             spool: Arc::new(Mutex::new(spool)),
             seq: AtomicU64::new(0),
             shared: Arc::new(JobShared::new()),
+            cgroup_path,
+            #[cfg(windows)]
+            job_object,
         });
         self.jobs.lock().unwrap().insert(spec.job_id.clone(), Arc::clone(&job));
 
@@ -242,11 +278,18 @@ impl Registry {
         ];
         #[cfg(unix)]
         record.push(("sessionId".to_string(), Value::Num(f64::from(pid))));
+        if let Some(dir) = &job.cgroup_path {
+            record.push(("cgroupPath".to_string(), Value::Str(dir.to_string_lossy().into_owned())));
+        }
         self.record_line(Value::Obj(record));
 
-        // T2 hook points: priority application and detector/census threads
-        // start in crate::platform::on_job_started (called from here once
-        // T2 lands); T1 leaves the job running without them.
+        // Detectors (waiting input, echo, listening, quiet; census ticks in
+        // fallback mode) run for the job's whole life.
+        crate::detect::start(
+            Arc::clone(&job),
+            Arc::clone(&self.platform),
+            self.events.clone(),
+        );
 
         // Reader thread: spool first, then the live output event.
         {
@@ -294,6 +337,7 @@ impl Registry {
             let job = Arc::clone(&job);
             let events = self.events.clone();
             let agent_dir = self.agent_dir.clone();
+            let platform = Arc::clone(&self.platform);
             std::thread::Builder::new()
                 .name(format!("job-waiter-{}", spec.job_id))
                 .spawn(move || {
@@ -320,6 +364,7 @@ impl Registry {
                         ]));
                         let _ = writeln!(f, "{line}");
                     }
+                    platform.cleanup(&job);
                     let mut fields = vec![
                         ("type".to_string(), Value::Str("exit".to_string())),
                         ("jobId".to_string(), Value::Str(job.job_id.clone())),
@@ -336,6 +381,7 @@ impl Registry {
                 .map_err(|e| format!("waiter thread spawn failed: {e}"))?;
         }
 
+        #[allow(unused_mut)] // sessionId is pushed on Unix only
         let mut fields = vec![("pid".to_string(), Value::Num(f64::from(pid)))];
         #[cfg(unix)]
         fields.push(("sessionId".to_string(), Value::Num(f64::from(pid))));
@@ -404,15 +450,41 @@ impl Registry {
         infos
     }
 
-    /// T1 stop: direct kill through the child's killer handle. T2 replaces
-    /// this with the polite-then-force sequence (design section 8).
-    pub fn stop(&self, job_id: &str) -> Result<Value, String> {
+    /// Polite-then-force stop (design section 8): SIGTERM to the group
+    /// (Ctrl-C on Windows), grace, then `cgroup.kill` / census SIGKILL /
+    /// TerminateJobObject. Runs on its own thread; the `exit` event (or a
+    /// later `list`) carries the outcome, per the protocol table.
+    pub fn stop(&self, job_id: &str, grace_ms: Option<u64>) -> Result<Value, String> {
         let job = self.job(job_id)?;
         if job.shared.exited.lock().unwrap().is_some() {
             return Ok(Value::Obj(vec![("alreadyExited".to_string(), Value::Bool(true))]));
         }
-        let mut killer = job.killer.lock().unwrap();
-        killer.kill().map_err(|e| format!("kill failed: {e}"))?;
-        Ok(Value::Obj(vec![]))
+        let grace = std::time::Duration::from_millis(grace_ms.unwrap_or(5000));
+        let platform = Arc::clone(&self.platform);
+        std::thread::Builder::new()
+            .name(format!("job-stop-{}", job.job_id))
+            .spawn(move || {
+                platform.polite_stop(&job);
+                #[cfg(windows)]
+                {
+                    if let Ok(mut w) = job.writer.lock() {
+                        let _ = w.write_all(&[3]);
+                        let _ = w.flush();
+                    }
+                }
+                let deadline = Instant::now() + grace;
+                while Instant::now() < deadline {
+                    // Done early only when the leader exited *and* nothing of
+                    // the job remains (an escaped grandchild must still get
+                    // the force step below).
+                    if job.shared.exited.lock().unwrap().is_some() && !platform.any_alive(&job) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                platform.force_stop(&job);
+            })
+            .map_err(|e| format!("stop thread spawn failed: {e}"))?;
+        Ok(Value::Obj(vec![("stopping".to_string(), Value::Bool(true))]))
     }
 }

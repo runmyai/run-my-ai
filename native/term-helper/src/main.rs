@@ -8,7 +8,9 @@
 //! the client are never interleaved byte-wise.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 
 use term_helper::jobs::{Registry, SpawnSpec};
@@ -72,11 +74,15 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
         match parsed.request {
             Request::Hello { .. } => {
                 let jobs: Vec<Value> = registry.list().iter().map(JobInfo::to_json).collect();
-                Ok(vec![
+                let mut fields = vec![
                     ("protocol".to_string(), Value::Num(1.0)),
                     ("helperPid".to_string(), Value::Num(std::process::id() as f64)),
                     ("jobs".to_string(), Value::Arr(jobs)),
-                ])
+                ];
+                if let Some(mode) = registry.platform().mode_str() {
+                    fields.push(("linuxMode".to_string(), Value::Str(mode.to_string())));
+                }
+                Ok(fields)
             }
             Request::Spawn { job_id, kind, argv, env, cwd, spool_path, cols, rows } => {
                 let fields = registry.spawn(SpawnSpec {
@@ -100,10 +106,7 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
                 let jobs: Vec<Value> = registry.list().iter().map(JobInfo::to_json).collect();
                 Ok(vec![("jobs".to_string(), Value::Arr(jobs))])
             }
-            Request::Stop { job_id, grace_ms } => {
-                let _ = grace_ms; // T2: polite-then-force sequence uses it.
-                Ok(obj_fields(registry.stop(&job_id)?))
-            }
+            Request::Stop { job_id, grace_ms } => Ok(obj_fields(registry.stop(&job_id, grace_ms)?)),
         }
     })();
     match result {
@@ -186,13 +189,15 @@ fn run_unix(socket_path: &Path, registry: Arc<Registry>, out_lines: LineSender, 
 
 #[cfg(windows)]
 fn run_windows_pipe(pipe_name: &str, registry: Arc<Registry>, out_lines: LineSender, rx: mpsc::Receiver<String>) -> Result<(), String> {
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    // FILE_PIPE_ACCESS_DUPLEX (windows-sys puts it under Storage::FileSystem).
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 
     let current_writer: SharedWriter = Arc::new(Mutex::new(None));
     spawn_writer_thread(rx, Arc::clone(&current_writer));
@@ -261,7 +266,8 @@ fn main() {
         eprintln!("term-helper: cannot create agent dir {}: {e}", args.agent_dir.display());
         std::process::exit(1);
     }
-    let _ = args.parent_pid; // T2: parent watchdog (design section 1.1).
+    // The helper must not outlive the app (design section 1.1).
+    term_helper::proc::spawn_parent_watchdog(args.parent_pid.unwrap_or(0));
 
     let (out_lines, rx) = mpsc::channel::<String>();
     let registry = Arc::new(Registry::new(args.agent_dir.clone(), out_lines.clone()));
