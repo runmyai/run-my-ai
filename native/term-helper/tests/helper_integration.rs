@@ -593,7 +593,15 @@ fn box_connect_judge_loopback_and_inet() {
         box_obj(&fx, &[], vec![]),
         |_| "deny".to_string(),
     );
-    assert_eq!(denied.permissions.len(), 1, "asks: {:?}", denied.permissions);
+    // Exactly one ask names the loopback port (python may also ask about
+    // /run/systemd/journal/socket while reporting the failure — outside
+    // unix paths ask too, by design).
+    let port_asks = denied
+        .permissions
+        .iter()
+        .filter(|p| p.get("place").and_then(Value::as_str).map(|s| s.starts_with("127.0.0.1:")).unwrap_or(false))
+        .count();
+    assert_eq!(port_asks, 1, "asks: {:?}", denied.permissions);
     assert!(!denied.spool.contains("PONG"), "spool: {}", denied.spool);
 
     let listener2 = listener;
@@ -1240,6 +1248,129 @@ fn box_no_landlock_marked_unboxed() {
     assert!(run.permissions.is_empty(), "unboxed must not ask: {:?}", run.permissions);
     assert_eq!(run.spawn_reply.get("boxUnavailable").and_then(Value::as_bool), Some(true));
     assert_ne!(run.spawn_reply.get("boxed").and_then(Value::as_bool), Some(true));
+}
+
+
+// ---- Review 2 tests: operate on the child's own socket (dup via pidfd_getfd) ----
+
+#[test]
+fn box_socket_semantics_survive() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let sock = fx.project.join("s.sock");
+    let script = fx.project.join("probe.py");
+    let py = format!(r#"
+import socket, os, fcntl, select
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind('{p}'); srv.listen(1)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.setblocking(False)
+r = c.connect_ex('{p}')
+print('NB-CONNECT', r, 'nonblock-after', bool(fcntl.fcntl(c.fileno(), fcntl.F_GETFL) & os.O_NONBLOCK))
+w, _, _ = select.select([], [c], [], 2)
+print('WRITABLE', bool(w), 'SO_ERROR', c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+try:
+    c.send(b'x'); print('SENDOK')
+except OSError as e:
+    print('SENDERR', e.errno)
+conn, _ = srv.accept(); conn.settimeout(2)
+print('ACCEPTED', conn.recv(10))
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); t.bind(('127.0.0.1', 0))
+print('REUSEADDR-after-bind', t.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR))
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', 0)); port = u.getsockname()[1]
+k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.bind(('127.0.0.1', 0)); k.settimeout(2)
+k.sendto(b'ping', ('127.0.0.1', port))
+data, frm = u.recvfrom(100); print('UDP-from', frm[1], 'sender-port', k.getsockname()[1])
+u.sendto(b'pong', frm)
+try: print('UDP-REPLY', k.recvfrom(100)[0])
+except Exception as e: print('UDP-REPLY-LOST', type(e).__name__)
+"#, p = sock.to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(&mut h, "b1", "j1", vec!["python3".into(), script.to_str().unwrap().into()], &fx.project,
+        box_obj(&fx, &[], vec![]), |_| "allow_once".to_string());
+    assert!(out.spool.contains("nonblock-after True"), "spool: {}", out.spool);
+    assert!(out.spool.contains("SENDOK"), "spool: {}", out.spool);
+    assert!(out.spool.contains("ACCEPTED b'x'"), "spool: {}", out.spool);
+    assert!(out.spool.contains("SO_ERROR 0"), "spool: {}", out.spool);
+    assert!(out.spool.contains("REUSEADDR-after-bind 1"), "spool: {}", out.spool);
+    assert!(out.spool.contains("UDP-REPLY b'pong'"), "spool: {}", out.spool);
+    // Sender port must be the socket's own bound port (same socket, not a fresh one).
+    for line in out.spool.lines() {
+        if let Some(rest) = line.strip_prefix("UDP-from ") {
+            let nums: Vec<&str> = rest.split_whitespace().collect();
+            assert_eq!(nums.first(), nums.get(2), "line: {line}");
+        }
+    }
+}
+
+#[test]
+fn box_node_event_loop_unix_echo() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let sock = fx.project.join("node.sock");
+    let script = fx.project.join("echo.js");
+    std::fs::write(
+        &script,
+        format!(
+            "const net = require('net');\n\
+             const server = net.createServer((c) => {{ c.on('data', (d) => c.write(d)); }});\n\
+             server.listen('{}', () => {{\n\
+               const c = net.connect('{}');\n\
+               c.setTimeout(4000, () => {{ console.log('TIMEOUT'); process.exit(3); }});\n\
+               c.on('connect', () => c.write('hello-node\\n'));\n\
+               c.on('data', (d) => {{ console.log('ECHO ' + d.toString().trim()); c.end(); server.close(); }});\n\
+             }});\n",
+            sock.to_str().unwrap(),
+            sock.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["node".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(out.spool.contains("ECHO hello-node"), "spool: {}", out.spool);
+    assert_eq!(out.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", out.spool);
+    assert!(started.elapsed() < Duration::from_secs(10), "node echo took {:?}", started.elapsed());
+}
+
+#[test]
+fn box_scm_rights_passed_fd() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let sock = fx.project.join("rights.sock");
+    std::fs::write(fx.project.join("passed.txt"), "FD42\n").unwrap();
+    let script = fx.project.join("rights.py");
+    let py = format!(r#"
+import os, socket, struct
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind('{p}'); srv.listen(1)
+cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); cli.connect('{p}')
+fd = os.open('{f}', os.O_RDONLY)
+cli.sendmsg([b'go'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', fd))])
+conn, _ = srv.accept(); conn.settimeout(3)
+data, anc, flags, addr = conn.recvmsg(100, socket.CMSG_LEN(4))
+got = None
+for level, typ, cdata in anc:
+    if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+        (rfd,) = struct.unpack('i', cdata[:4])
+        got = os.read(rfd, 100)
+print('PASSED', got)
+"#, p = sock.to_str().unwrap(), f = fx.project.join("passed.txt").to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(out.spool.contains("PASSED b'FD42"), "spool: {}", out.spool);
 }
 
 #[test]
