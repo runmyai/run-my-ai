@@ -1183,6 +1183,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				) {
 					return error(id, "set_engine", "set_engine maxOutputTokens must be a positive number");
 				}
+				if (command.vision !== undefined && typeof command.vision !== "boolean") {
+					return error(id, "set_engine", "set_engine vision must be a boolean");
+				}
 				const settings: TokenWingEngineSettings = {
 					baseUrl: baseUrl.replace(/\/+$/, ""),
 					conversationId,
@@ -1195,6 +1198,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							}
 						: {}),
 					...(command.maxOutputTokens !== undefined ? { maxOutputTokens: command.maxOutputTokens } : {}),
+					...(command.vision !== undefined ? { vision: command.vision } : {}),
 				};
 				setTokenWingEngine(session.sessionId, settings);
 				// Saved in the chat's session file so the binding survives a
