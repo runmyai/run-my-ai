@@ -47,7 +47,7 @@ function assistantMsg(text: string) {
 
 function writeEntries(path: string, lines: unknown[]): void {
 	mkdirSync(join(path, ".."), { recursive: true });
-	writeFileSync(path, lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + "\n", "utf8");
+	writeFileSync(path, `${lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n")}\n`, "utf8");
 }
 
 function header(id = "chat-1", cwd = "/project/work") {
@@ -167,7 +167,7 @@ describe("repairSessionFile", () => {
 		const dir = tempDir();
 		const torn = join(dir, "torn.jsonl");
 		writeEntries(torn, [header(), messageEntry("u1", null, "user", "hello")]);
-		writeFileSync(torn, readFileSync(torn, "utf8") + '{"type":"message","id":"a1","parentId":"u1","timesta', "utf8");
+		writeFileSync(torn, `${readFileSync(torn, "utf8")}{"type":"message","id":"a1","parentId":"u1","timesta`, "utf8");
 		const tornResult = repairSessionFile(torn, { fallbackId: "chat-1", fallbackCwd: "/project/work" });
 		expect(tornResult.droppedLines).toBe(1);
 		expect(loadEntriesFromFile(torn).map((e) => e.type)).toContain("custom_message");

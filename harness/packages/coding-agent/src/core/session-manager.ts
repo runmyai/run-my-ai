@@ -881,7 +881,7 @@ export function repairSessionFile(
 	}
 
 	if (changed) {
-		const body = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+		const body = `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`;
 		const tmp = `${resolved}.repair-tmp`;
 		const fd = openSync(tmp, "w");
 		try {

@@ -88,16 +88,14 @@ function sseDelta(text: string): string {
 }
 
 function sseFinish(): string {
-	return (
-		`data: ${JSON.stringify({
-			id: "chatcmpl-1",
-			object: "chat.completion.chunk",
-			created: 0,
-			model: "flint-40b",
-			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
-		})}\n\n` + "data: [DONE]\n\n"
-	);
+	return `data: ${JSON.stringify({
+		id: "chatcmpl-1",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: "flint-40b",
+		choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+	})}\n\ndata: [DONE]\n\n`;
 }
 
 function fakeFetch(): typeof globalThis.fetch {
@@ -147,7 +145,7 @@ function fakeFetch(): typeof globalThis.fetch {
 			const gate = hold;
 			const stream = new ReadableStream<Uint8Array>({
 				async start(controller) {
-					controller.enqueue(new TextEncoder().encode(sseText("hello").split("\n\n")[0] + "\n\n"));
+					controller.enqueue(new TextEncoder().encode(`${sseText("hello").split("\n\n")[0]}\n\n`));
 					await gate;
 					controller.enqueue(new TextEncoder().encode(sseText("hello").split("\n\n").slice(1).join("\n\n")));
 					controller.close();
@@ -363,7 +361,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const { writeFileSync: write } = await import("node:fs");
 		write(
 			path2,
-			[JSON.stringify(header), JSON.stringify(user), "{damaged", JSON.stringify(assistant)].join("\n") + "\n",
+			`${[JSON.stringify(header), JSON.stringify(user), "{damaged", JSON.stringify(assistant)].join("\n")}\n`,
 			"utf8",
 		);
 		send({ id: "op1", type: "open_session", path: path2, cwd: filesDir });

@@ -113,9 +113,7 @@ export type RpcCommand =
 	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
-export type RpcPromptContentPart =
-	| { type: "text"; text: string }
-	| { type: "image"; data: string; mimeType: string; detail?: string; maxTokens?: number };
+export type RpcPromptContentPart = { type: "text"; text: string } | ImageContent;
 
 /** The app-kept chat metadata stored in the chat's session file. */
 export interface RpcChatMeta {
