@@ -400,4 +400,112 @@ describe("thinking steering display entry in session", () => {
 		const lastAssistant = [...context.messages].reverse().find((m) => m.role === "assistant");
 		expect(JSON.stringify(lastAssistant?.content)).toContain("The user just said: 'change course'");
 	});
+
+	it("records what the user typed for a note-carrying steering entry (runmyai-steer-text)", async () => {
+		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
+		let calls = 0;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (_model, _context, options) => {
+				calls++;
+				const stream = createAssistantMessageEventStream();
+				const partial: AssistantMessage = {
+					role: "assistant",
+					content: [],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "mock",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				};
+				void (async () => {
+					await new Promise((r) => setTimeout(r, 1));
+					stream.push({ type: "start", partial: { ...partial, content: [] } });
+					if (calls === 1) {
+						const chunks = ["First sentence here. ", "Second part ", "never lands. "];
+						for (const chunk of chunks) {
+							if (options?.signal?.aborted) {
+								stream.push({
+									type: "error",
+									reason: "aborted",
+									error: { ...partial, content: [...partial.content], stopReason: "aborted" },
+								});
+								return;
+							}
+							partial.content = [{ type: "text", text: chunks.slice(0, chunks.indexOf(chunk) + 1).join("") }];
+							stream.push({
+								type: "text_delta",
+								contentIndex: 0,
+								delta: chunk,
+								partial: { ...partial, content: [...partial.content] },
+							});
+							await new Promise((r) => setTimeout(r, 1));
+						}
+						stream.push({ type: "done", reason: "stop", message: { ...partial, content: [...partial.content] } });
+					} else {
+						stream.push({
+							type: "done",
+							reason: "stop",
+							message: { ...partial, content: [{ type: "text", text: "Adjusted." }] },
+						});
+					}
+				})();
+				return stream;
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		const authStorage = inMemoryCredentialStore();
+		const modelRegistry = await createModelRegistry(authStorage, tempDir);
+		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		getModelRuntime(modelRegistry).registerProvider("anthropic", {
+			name: "Anthropic",
+			baseUrl: "https://example.test/v1",
+			api: "openai-completions",
+			models: [model],
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(modelRegistry),
+			resourceLoader: createTestResourceLoader(),
+		});
+		session.setSteeringMode("all");
+
+		let textDeltas = 0;
+		session.subscribe((event) => {
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+				textDeltas++;
+				if (textDeltas === 1) void session!.steer("change course");
+			}
+		});
+		await session.prompt("do it");
+
+		const entries = sessionManager.getEntries();
+		// The persisted user entry still carries the model's note (replay byte-identical)...
+		const noteEntry = entries.find(
+			(e) =>
+				e.type === "message" &&
+				e.message.role === "user" &&
+				JSON.stringify(e.message.content).includes("The user sent a new message while you were working: 'change course'."),
+		);
+		expect(noteEntry).toBeDefined();
+		// ...and a hidden runmyai-steer-text entry records what the user typed, pointing at it.
+		const typed = entries.filter((e) => e.type === "custom" && e.customType === "runmyai-steer-text");
+		expect(typed).toHaveLength(1);
+		expect(typed[0]).toMatchObject({ data: { entryId: noteEntry!.id, text: "change course" } });
+		const context = sessionManager.buildSessionContext();
+		expect(JSON.stringify(context.messages)).toContain("The user sent a new message while you were working: 'change course'.");
+	});
 });
