@@ -622,6 +622,29 @@ impl Registry {
                 .unwrap()
                 .try_clone_reader()
                 .map_err(|e| format!("try_clone_reader failed: {e}"))?;
+            // A forwarder thread does the blocking reads; the reader thread
+            // below waits with a timeout so a held-back mask tail flushes
+            // after a short quiet time (a prompt that ends on a mask prefix
+            // must reach the spool, the events and the detectors while the
+            // program is still waiting for its answer).
+            let (chunks_tx, chunks_rx) = mpsc::channel::<Vec<u8>>();
+            let pump_name = format!("job-pump-{}", spec.job_id);
+            std::thread::Builder::new()
+                .name(pump_name)
+                .spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if chunks_tx.send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("reader pump thread spawn failed: {e}"))?;
             std::thread::Builder::new()
                 .name(format!("job-reader-{}", spec.job_id))
                 .spawn(move || {
@@ -646,18 +669,25 @@ impl Registry {
                         ]);
                         let _ = events.send(serialize(&event));
                     };
-                    let mut buf = [0u8; 8192];
                     loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
+                        match chunks_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                            Ok(chunk) => {
                                 let emitted = {
                                     let reg = job.masks.lock().unwrap();
-                                    masker.feed(&buf[..n], &reg.values)
+                                    masker.feed(&chunk, &reg.values)
                                 };
                                 emit(&emitted);
                             }
-                            Err(_) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Quiet for 100 ms: flush the held tail as-is
+                                // (complete masks inside it are still replaced).
+                                let tail = {
+                                    let reg = job.masks.lock().unwrap();
+                                    masker.finish(&reg.values)
+                                };
+                                emit(&tail);
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                     let tail = {

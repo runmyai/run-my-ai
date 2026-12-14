@@ -25,6 +25,7 @@ use std::time::Duration;
 enum SvcKind {
     SshAgent,
     GpgAgent,
+    Keyboxd,
     Docker,
     Wayland,
     PipeWire,
@@ -37,7 +38,7 @@ impl SvcKind {
             SvcKind::Docker => Some("run"),
             SvcKind::Wayland => Some("window"),
             SvcKind::PipeWire => Some("device"),
-            SvcKind::SshAgent | SvcKind::GpgAgent => None,
+            SvcKind::SshAgent | SvcKind::GpgAgent | SvcKind::Keyboxd => None,
         }
     }
 }
@@ -49,6 +50,15 @@ impl SvcKind {
 pub struct RealSockets {
     pub ssh_agent: Option<PathBuf>,
     pub gpg_agent: Option<PathBuf>,
+    pub gpg_agent_extra: Option<PathBuf>,
+    pub gpg_agent_browser: Option<PathBuf>,
+    /// `S.keyboxd`, when gnupg's keyring daemon serves the public keys.
+    pub keyboxd: Option<PathBuf>,
+    /// `use-keyboxd` in the real `common.conf`: public keys live behind the
+    /// keyboxd socket instead of a readable pubring file.
+    pub keyboxd_active: bool,
+    /// The real GNUPGHOME (config and public-keyring files gpg also reads).
+    pub gnupg_home: Option<PathBuf>,
     pub docker: Option<PathBuf>,
     pub wayland: Option<PathBuf>,
     pub pipewire: Option<PathBuf>,
@@ -67,10 +77,46 @@ fn env_path(key: &str) -> Option<PathBuf> {
     }
 }
 
+/// Finds a gnupg socket by name: gnupg 2.4 puts its sockets in
+/// `$XDG_RUNTIME_DIR/gnupg/<hash>/` (or the uid runtime dir), older layouts
+/// in the homedir itself. Checks the homedir first, then the runtime dirs.
+fn gpg_socket(gnupg_home: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = gnupg_home {
+        candidates.push(home.join(name));
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if let Ok(entries) = std::fs::read_dir(Path::new(&xdg).join("gnupg")) {
+            let mut subs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            subs.sort();
+            for sub in subs {
+                candidates.push(sub.join(name));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".gnupg").join(name));
+    }
+    candidates.into_iter().find(|p| is_socket_file(p))
+}
+
+fn gpg_uses_keyboxd(gnupg_home: Option<&Path>) -> bool {
+    let Some(home) = gnupg_home else { return false };
+    let Ok(conf) = std::fs::read_to_string(home.join("common.conf")) else { return false };
+    conf.lines().any(|l| {
+        let l = l.trim();
+        !l.starts_with('#') && l.split_whitespace().next() == Some("use-keyboxd")
+    })
+}
+
 pub fn real_sockets() -> RealSockets {
     let ssh_agent = env_path("SSH_AUTH_SOCK").filter(|p| is_socket_file(p));
-    let gpg_home = env_path("GNUPGHOME").or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".gnupg")));
-    let gpg_agent = gpg_home.map(|h| h.join("S.gpg-agent")).filter(|p| is_socket_file(p));
+    let gnupg_home = env_path("GNUPGHOME").or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".gnupg")));
+    let gpg_agent = gpg_socket(gnupg_home.as_deref(), "S.gpg-agent");
+    let gpg_agent_extra = gpg_socket(gnupg_home.as_deref(), "S.gpg-agent.extra");
+    let gpg_agent_browser = gpg_socket(gnupg_home.as_deref(), "S.gpg-agent.browser");
+    let keyboxd = gpg_socket(gnupg_home.as_deref(), "S.keyboxd");
+    let keyboxd_active = gpg_uses_keyboxd(gnupg_home.as_deref());
     let docker = match std::env::var("DOCKER_HOST") {
         Ok(v) if v.starts_with("unix://") => {
             let p = PathBuf::from(&v["unix://".len()..]);
@@ -87,6 +133,11 @@ pub fn real_sockets() -> RealSockets {
     RealSockets {
         ssh_agent,
         gpg_agent,
+        gpg_agent_extra,
+        gpg_agent_browser,
+        keyboxd,
+        keyboxd_active,
+        gnupg_home,
         docker,
         wayland,
         pipewire,
@@ -151,6 +202,38 @@ struct Proxy {
     real: PathBuf,
 }
 
+/// Links `gnupg/<link_name>` to the proxy socket at [target] (replacing links).
+fn link_socket(gnupg: &Path, link_name: &str, target: &Path) {
+    let link = gnupg.join(link_name);
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(target, &link);
+}
+
+/// Copies gpg's non-secret homedir files into the per-job GNUPGHOME: the
+/// public keyrings, trustdb and configs gpg reads itself. Copies, not
+/// symlinks — Landlock judges a symlink's target, a private path. Secret
+/// material (`private-keys-v1.d/`, `secring.gpg`, `openpgp-revocs.d/`)
+/// never copies: it stays behind the agent. When keyboxd serves the
+/// public keys (its socket proxied above), the pubring files are the
+/// daemon's own — copying a snapshot could serve stale keys, so they are
+/// skipped then. A key import inside the box changes only this copy.
+fn copy_gpg_files(per_job_gnupg: &Path, real: &RealSockets) {
+    let Some(home) = &real.gnupg_home else { return };
+    let mut names: Vec<&str> = vec!["trustdb.gpg", "gpg.conf", "common.conf", "dirmngr.conf"];
+    let copy_pubring = !real.keyboxd_active || real.keyboxd.is_none();
+    if copy_pubring {
+        names.push("pubring.kbx");
+        names.push("pubring.gpg");
+    }
+    for name in names {
+        let src = home.join(name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, per_job_gnupg.join(name));
+        }
+    }
+}
+
 /// Binds one proxy listener at [proxy_path] (creating its directory);
 /// None when there is no real socket or the bind fails.
 fn bind_proxy(kind: SvcKind, proxy_path: PathBuf, real: Option<PathBuf>, tmp_dir: &Path) -> Option<Proxy> {
@@ -189,17 +272,47 @@ impl Proxies {
             ));
         }
         // gpg-agent (free pump, no card), through a per-job GNUPGHOME.
+        // gpg also reads keyring/trust/config files there — copies of the
+        // non-secret ones go in below, so the agent alone is not enough.
         if let Some(p) = bind_proxy(SvcKind::GpgAgent, svc_dir.join("gpg-agent"), real.gpg_agent.clone(), tmp_dir) {
             cleanup.push(svc_dir.join("gpg-agent"));
             proxies.push(p);
             let gnupg = tmp_dir.join("gnupg");
             let _ = std::fs::create_dir_all(&gnupg);
-            let link = gnupg.join("S.gpg-agent");
-            let _ = std::fs::remove_file(&link);
             #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(svc_dir.join("gpg-agent"), &link);
-            cleanup.push(link);
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&gnupg, std::fs::Permissions::from_mode(0o700));
+            }
+            cleanup.push(gnupg.clone());
+            link_socket(&gnupg, "S.gpg-agent", &svc_dir.join("gpg-agent"));
+            cleanup.push(gnupg.join("S.gpg-agent"));
+            copy_gpg_files(&gnupg, &real);
             env.push(("GNUPGHOME".to_string(), gnupg.to_string_lossy().into_owned()));
+
+            // The agent's extra/browser sockets, when the real agent has them.
+            for (kind, real_sock, proxy_name, link_name) in [
+                (SvcKind::GpgAgent, real.gpg_agent_extra.clone(), "gpg-agent.extra", "S.gpg-agent.extra"),
+                (SvcKind::GpgAgent, real.gpg_agent_browser.clone(), "gpg-agent.browser", "S.gpg-agent.browser"),
+            ] {
+                if let Some(p) = bind_proxy(kind, svc_dir.join(proxy_name), real_sock, tmp_dir) {
+                    cleanup.push(svc_dir.join(proxy_name));
+                    proxies.push(p);
+                    link_socket(&gnupg, link_name, &svc_dir.join(proxy_name));
+                    cleanup.push(gnupg.join(link_name));
+                }
+            }
+            // keyboxd, when gnupg's keyring daemon serves the public keys:
+            // proxy its socket like the agent's (the daemon itself keeps
+            // using the real homedir's files).
+            if real.keyboxd_active {
+                if let Some(p) = bind_proxy(SvcKind::Keyboxd, svc_dir.join("keyboxd"), real.keyboxd.clone(), tmp_dir) {
+                    cleanup.push(svc_dir.join("keyboxd"));
+                    proxies.push(p);
+                    link_socket(&gnupg, "S.keyboxd", &svc_dir.join("keyboxd"));
+                    cleanup.push(gnupg.join("S.keyboxd"));
+                }
+            }
         }
         // docker / podman (card run at accept in the ask profile).
         if let Some(p) = bind_proxy(SvcKind::Docker, svc_dir.join("docker"), real.docker.clone(), tmp_dir) {
@@ -284,8 +397,14 @@ impl Proxies {
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
         for p in &self.cleanup {
-            let _ = std::fs::remove_file(p);
-            let _ = std::fs::remove_dir(p);
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+                _ => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
     }
 }

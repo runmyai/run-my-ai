@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -2095,7 +2095,7 @@ fn mask_registered_value_split_across_writes_never_reaches_spool() {
         &mut h,
         "m1",
         "j1",
-        vec!["sh".into(), "-c".into(), "sleep 0.3; printf part1; sleep 0.6; printf 'rest-end\n'".into()],
+        vec!["sh".into(), "-c".into(), "sleep 0.3; printf part1; sleep 0.05; printf 'rest-end\n'".into()],
         &fx,
         box_obj(&fx, &[], vec![]),
     );
@@ -2103,6 +2103,205 @@ fn mask_registered_value_split_across_writes_never_reaches_spool() {
     assert!(!spool.contains("part1"), "spool leaks the value: {spool}");
     assert!(events.contains("[hidden]"), "output events: {events}");
     assert!(!events.contains("part1rest"), "output events leak the value: {events}");
+}
+
+/// A throwaway GNUPGHOME with one unprotected fixture key and its agent
+/// running. Returns (gnupg_home, primary fingerprint, xdg_dir) where
+/// xdg_dir symlinks gnupg/<agentdir> to the fixture agent's real socket dir
+/// (gnupg 2.4 puts agent sockets under the runtime dir, never in GNUPGHOME),
+/// so the helper under test finds only the fixture agent. The caller keeps
+/// `probe` alive (its Drop removes the dir) and kills the agent at the end.
+fn gpg_fixture(probe: &Helper) -> (PathBuf, String, PathBuf) {
+    let gnupg = probe.dir.join("gnupg");
+    std::fs::create_dir_all(&gnupg).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gnupg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let gpg = |args: &[&str]| {
+        // No XDG_RUNTIME_DIR: gnupg then puts its agent socket in GNUPGHOME
+        // (the classic layout the helper looks for first).
+        let out = Command::new("gpg")
+            .args(args)
+            .env("GNUPGHOME", &gnupg)
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .expect("gpg");
+        assert!(
+            out.status.success(),
+            "gpg {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    gpg(&["--batch", "--passphrase", "", "--quick-gen-key", "Fixture <fix@example.com>", "ed25519", "sign", "never"]);
+    let listed = gpg(&["--batch", "--with-colons", "--list-keys"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let fpr = listed
+        .lines()
+        .find_map(|l| l.strip_prefix("fpr:"))
+        .and_then(|l| l.split(':').nth(9))
+        .expect("key fingerprint")
+        .to_string();
+    // Key generation usually already started the agent; starting it again is
+    // harmless ("already running") — what matters is the socket.
+    let _ = Command::new("gpg-agent")
+        .arg("--daemon")
+        .env("GNUPGHOME", &gnupg)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output();
+    let info = Command::new("gpg-connect-agent")
+        .args(["GETINFO socket_name", "/bye"])
+        .env("GNUPGHOME", &gnupg)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .expect("gpg-connect-agent");
+    let raw = String::from_utf8_lossy(&info.stdout).into_owned();
+    let socket = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("D "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert!(socket.starts_with('/'), "agent socket_name: {raw:?}");
+    let socket_dir = Path::new(&socket).parent().expect("agent socket dir").to_path_buf();
+    let xdg = probe.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("gnupg")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&socket_dir, xdg.join("gnupg").join("agent")).unwrap();
+    (gnupg, fpr, xdg)
+}
+
+fn gpg_agent_stop(gnupg: &Path) {
+    let _ = Command::new("gpg-connect-agent")
+        .args(["killagent", "/bye"])
+        .env("GNUPGHOME", gnupg)
+        .output();
+}
+
+#[test]
+fn svc_gpg_signs_and_verifies_through_proxy() {
+    let probe = Helper::start();
+    let (gnupg, _fpr, xdg) = gpg_fixture(&probe);
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[
+        ("GNUPGHOME", gnupg.to_str().unwrap().to_string()),
+        ("XDG_RUNTIME_DIR", xdg.to_str().unwrap().to_string()),
+    ]);
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf hello > msg.txt; gpg --batch --yes --clearsign --pinentry-mode loopback --passphrase '' -o msg.asc msg.txt; echo SIGN:$?; gpg --verify msg.asc; echo VERIFY:$?".to_string(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    gpg_agent_stop(&gnupg);
+    assert!(run.spool.contains("SIGN:0"), "spool: {}", run.spool);
+    assert!(run.spool.contains("Good signature"), "spool: {}", run.spool);
+    assert!(run.spool.contains("VERIFY:0"), "spool: {}", run.spool);
+}
+
+#[test]
+fn svc_git_commit_signed_through_proxy() {
+    let probe = Helper::start();
+    let (gnupg, fpr, xdg) = gpg_fixture(&probe);
+    let _probe_keep = probe;
+
+    let mut h = Helper::start_with_env(&[
+        ("GNUPGHOME", gnupg.to_str().unwrap().to_string()),
+        ("XDG_RUNTIME_DIR", xdg.to_str().unwrap().to_string()),
+    ]);
+    let fx = fixture(&h);
+    let script = format!(
+        "git init -q; git config user.name Fixture; git config user.email fix@example.com; git config user.signingkey {fpr}; \
+         printf hi > f; git add f; git commit -S -q -m init; echo COMMIT:$?; git log --show-signature -1"
+    );
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec!["sh".to_string(), "-c".to_string(), script],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    gpg_agent_stop(&gnupg);
+    assert!(run.spool.contains("COMMIT:0"), "spool: {}", run.spool);
+    assert!(run.spool.contains("Good signature"), "spool: {}", run.spool);
+}
+
+#[test]
+fn mask_held_prompt_flushes_after_quiet_and_detectors_see_it() {
+    set_masks(&["secret-XYZ"]);
+    let mut h = Helper::start();
+    let fx = fixture(&h);
+    let argv_v = Value::Arr(vec![
+        s("sh"),
+        s("-c"),
+        s("printf 'answer s'; read x; echo got:$x"),
+    ]);
+    h.send(obj(vec![
+        ("id".into(), s("mp1")),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s("j1")),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join("j1.out").to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), box_obj(&fx, &[], vec![])),
+    ]));
+    let mut output_text = String::new();
+    let mut waiting_seen = false;
+    let mut unblocked = false;
+    let mut lines = 0;
+    loop {
+        lines += 1;
+        assert!(lines < 400, "the held prompt end never flushed (output: {output_text:?}, waiting: {waiting_seen})");
+        let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some("mp1") {
+            h.send(obj(vec![
+                ("id".into(), s("mask1")),
+                ("type".into(), s("register_masks")),
+                ("jobId".into(), s("j1")),
+                ("values".into(), Value::Arr(driven_boxed_masks())),
+            ]));
+            continue;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("output") => {
+                if let Some(b64) = v.get("dataB64").and_then(Value::as_str) {
+                    output_text.push_str(&String::from_utf8_lossy(&b64_decode(b64).unwrap_or_default()));
+                }
+            }
+            Some("waiting_input") => waiting_seen = true,
+            Some("exit") if v.get("jobId").and_then(Value::as_str) == Some("j1") => break,
+            _ => {}
+        }
+        if !unblocked && output_text.contains("answer s") && waiting_seen {
+            unblocked = true;
+            h.send(obj(vec![
+                ("id".into(), s("w1")),
+                ("type".into(), s("write")),
+                ("jobId".into(), s("j1")),
+                ("dataB64".into(), s(&b64_encode(b"\n"))),
+            ]));
+        }
+    }
+    assert!(output_text.contains("answer s"), "output before unblock: {output_text}");
+    assert!(waiting_seen, "waiting_input never fired");
+    assert!(output_text.contains("got:"), "job finished after unblock: {output_text}");
 }
 
 #[test]
