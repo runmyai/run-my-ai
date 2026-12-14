@@ -5,6 +5,7 @@
  "kind": "chat",
  "created": "2026-01-01T10:00:00.000Z",
  "updated": "2026-01-03T10:00:00.000Z",
+ "shown": 0,
  "messages": [
   {
    "node": 0,

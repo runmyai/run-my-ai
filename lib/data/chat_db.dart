@@ -7,6 +7,7 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../search/chat_search.dart';
 import 'attachments.dart';
+import 'chat_file.dart';
 import 'models.dart';
 import 'reply_stats.dart';
 
@@ -890,10 +891,17 @@ class ChatDb {
   }
 
   /// Writes every chat's file that is behind the index. A file that cannot be written stays marked, for the next try.
+  /// A chat.jsonl is written only by the harness: index changes for such a chat are never written back as a
+  /// legacy file (that would leave two files for one chat).
   void writeFiles() {
     _writeTimer?.cancel();
     _writeTimer = null;
     for (final id in [..._dirty]) {
+      final path = _db.select('SELECT path FROM files WHERE chat = ?', [id]).firstOrNull?['path'] as String?;
+      if (path != null && path.endsWith('/chat.jsonl')) {
+        _dirty.remove(id);
+        continue;
+      }
       try {
         _writeFile(id);
         _dirty.remove(id);
@@ -1004,6 +1012,29 @@ class ChatDb {
         }
       }
     }
+    // The chat.jsonl files: Chat/<id>/chat.jsonl, and Code chats under Projects (<name>/chat.jsonl and
+    // <name>/<id>/chat.jsonl; Default is the project converted Code chats land in).
+    void addJsonl(Directory dir, String indexPath, ChatKind kind) {
+      final file = File('${dir.path}${Platform.pathSeparator}chat.jsonl');
+      if (file.existsSync()) onDisk[indexPath] = (file.statSync(), kind);
+    }
+
+    final chatTop = Directory(_onDisk('Chat'));
+    if (chatTop.existsSync()) {
+      for (final sub in chatTop.listSync().whereType<Directory>()) {
+        addJsonl(sub, 'Chat/${sub.path.substring(chatTop.path.length + 1)}/chat.jsonl', ChatKind.chat);
+      }
+    }
+    final projects = Directory(_onDisk('Projects'));
+    if (projects.existsSync()) {
+      for (final proj in projects.listSync().whereType<Directory>()) {
+        final name = proj.path.substring(projects.path.length + 1);
+        addJsonl(proj, 'Projects/$name/chat.jsonl', ChatKind.code);
+        for (final sub in proj.listSync().whereType<Directory>()) {
+          addJsonl(sub, 'Projects/$name/${sub.path.substring(proj.path.length + 1)}/chat.jsonl', ChatKind.code);
+        }
+      }
+    }
     final records = _db.select('SELECT chat, path, mtime, size FROM files WHERE path IS NOT NULL');
     final pathOf = {for (final r in records) r['chat'] as String: r['path'] as String};
     final known = {for (final r in records) r['path'] as String: r};
@@ -1021,8 +1052,44 @@ class ChatDb {
         changed.add(path);
       }
     }
+    String resolvedId(String fileId, String path) {
+      var id = fileId;
+      final at = pathOf[id];
+      if (at != null && at != path && owner[at] == id) {
+        // The same chat in a second file: it becomes a chat of its own.
+        id = '${DateTime.now().microsecondsSinceEpoch}';
+        while (_num.containsKey(id)) {
+          id = '${int.parse(id) + 1}';
+        }
+      }
+      return id;
+    }
+
     for (final path in changed..sort()) {
       final (stat, kind) = onDisk[path]!;
+      if (path.endsWith('/chat.jsonl')) {
+        final ChatFile chat;
+        try {
+          final text = File(_onDisk(path)).readAsStringSync();
+          // The info first (it carries the format guard): a newer file is left out without reading its
+          // messages. The index needs the messages but not their image bytes.
+          ChatFile.parseInfo(text);
+          chat = ChatFile.parse(text, decodeImages: false);
+        } on ChatFileTooNewException {
+          stderr.writeln('Run My AI: the chat file $path was saved by a newer version of the app and is left out');
+          unreadable.add(path);
+          continue;
+        } catch (e) {
+          stderr.writeln('Run My AI: the chat file $path could not be read and is left out: $e');
+          unreadable.add(path);
+          continue;
+        }
+        final id = resolvedId(chat.info.id, path);
+        _importJsonl(chat, id, path, kind, stat);
+        pathOf[id] = path;
+        owner[path] = id;
+        continue;
+      }
       final _ChatFile chat;
       try {
         chat = _ChatFile.parse(File(_onDisk(path)).readAsStringSync());
@@ -1036,15 +1103,7 @@ class ChatDb {
         unreadable.add(path);
         continue;
       }
-      var id = chat.id;
-      final at = pathOf[id];
-      if (at != null && at != path && owner[at] == id) {
-        // The same chat in a second file: it becomes a chat of its own.
-        id = '${DateTime.now().microsecondsSinceEpoch}';
-        while (_num.containsKey(id)) {
-          id = '${int.parse(id) + 1}';
-        }
-      }
+      final id = resolvedId(chat.id, path);
       _import(chat, id, path, kind, stat);
       pathOf[id] = path;
       owner[path] = id;
@@ -1101,6 +1160,76 @@ class ChatDb {
       _record(id, path, stat, dirty: id != chat.id || title != chat.title);
     });
     if (id != chat.id || title != chat.title) _dirty.add(id);
+  }
+
+  /// Puts [chat], read from its chat.jsonl at [path], into the index as chat [id] (see [_import] for the
+  /// legacy file). The messages carry no image bytes here: the index keeps their records, the bytes stay
+  /// in the file for when the chat is opened.
+  void _importJsonl(ChatFile chat, String id, String path, ChatKind kind, FileStat stat) {
+    final info = chat.info;
+    // A chat given a new id gets new conversation ids too, so the engine's saved states of the two are not mixed.
+    String? conv(String? c) =>
+        id != info.id && c != null && c.startsWith(info.id) ? '$id${c.substring(info.id.length)}' : c;
+    _inTransaction(() {
+      var num = _num[id];
+      if (num == null) {
+        num = _insertChat(id, info.title, info.createdAt.millisecondsSinceEpoch,
+            info.updatedAt.millisecondsSinceEpoch, kind);
+      } else {
+        _db.execute('DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE id BETWEEN ? AND ?)',
+            [_first(num), _last(num)]);
+        _db.execute('DELETE FROM messages WHERE id BETWEEN ? AND ?', [_first(num), _last(num)]);
+      }
+      final first = _first(num);
+      _db.execute(
+          'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
+          'context = ?, sel = ? WHERE id = ?',
+          [
+            info.title,
+            info.createdAt.millisecondsSinceEpoch,
+            info.updatedAt.millisecondsSinceEpoch,
+            kind.index,
+            chat.pin,
+            info.sort,
+            info.archivedAt?.millisecondsSinceEpoch,
+            info.modelId,
+            info.contextLength,
+            chat.path.messages.isEmpty ? null : first | chat.path.messages.first.node!,
+            id
+          ]);
+      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
+          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
+      try {
+        for (var i = 0; i < chat.messages.length; i++) {
+          final m = chat.messages[i];
+          final parent = chat.parents[i];
+          final shown = chat.shownByPlace[m.node];
+          final stats = m.stats == null || m.stats!.isEmpty ? null : jsonEncode(m.stats!.toJson());
+          final attachments = m.attachments.isEmpty ? null : jsonEncode([for (final a in m.attachments) a.toJson()]);
+          insert.execute([
+            first | m.node!,
+            m.role.index,
+            m.text,
+            m.bookmark ? 1 : null,
+            m.thinking.isEmpty ? null : m.thinking,
+            m.thinkingMillis,
+            m.stopped ? 1 : null,
+            parent == null ? null : first | parent,
+            shown == null ? null : first | shown,
+            conv(m.conv),
+            stats,
+            attachments
+          ]);
+          words.execute([first | m.node!, searchWords(_indexText(m.text, m.attachments))]);
+        }
+      } finally {
+        insert.close();
+        words.close();
+      }
+      _record(id, path, stat, dirty: id != info.id);
+    });
+    if (id != info.id) _dirty.add(id);
   }
 
   /// The title of the chat in the file at [path]: [title], the one inside the file, while the file's name still fits it

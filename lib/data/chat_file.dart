@@ -371,7 +371,7 @@ class ChatFile {
         if (nodeOf[childId] != null &&
             placeOfMessage[childId] == placeId &&
             (placeId == null || nodeOf[placeId] != null))
-          (placeId == null ? null : nodeOf[placeId])!: nodeOf[childId]!,
+          (placeId == null ? null : nodeOf[placeId]): nodeOf[childId]!,
     };
 
     String? effectiveConvOf(String id) {
