@@ -9,10 +9,19 @@
  * at startup and ends every recorded group that is still the same process,
  * so nothing Pi started for a chat outlives Pi. The pid is guarded by the
  * process start time from /proc so a reused pid is never killed.
+ *
+ * The record is append-only: one JSON object per line
+ * (`{"pid":N,"startTime":T}` to add, `{"pid":N,"startTime":null}` to
+ * remove), folded in order by readers. Appending never rewrites what
+ * another writer (the app's cleanup, in its own process) may have added
+ * meanwhile, so concurrent starts/ends cannot lose entries the way a
+ * whole-file read-modify-write could. A legacy whole-file JSON array is
+ * still read. Past [`MAX_RECORD_LINES`] lines the harness rewrites the
+ * folded survivors only.
  */
 
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { getAgentDir } from "../config.ts";
 
 export interface CommandGroupRecord {
@@ -42,27 +51,64 @@ export function readProcessStartTime(pid: number, platform: string = process.pla
 	}
 }
 
-function readRecords(file: string): CommandGroupRecord[] {
+/** Append-only lines past this count are compacted to the folded survivors. */
+const MAX_RECORD_LINES = 1000;
+
+/** Folds record lines in order: an add sets its pid's entry, a null startTime removes it. */
+function foldRecords(text: string): { records: CommandGroupRecord[]; lines: number } {
+	const byPid = new Map<number, CommandGroupRecord>();
+	let lines = 0;
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		lines++;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			continue; // Damaged line: skip it, keep the rest.
+		}
+		const apply = (entry: unknown): void => {
+			if (typeof entry !== "object" || entry === null) return;
+			const pid = (entry as { pid?: unknown }).pid;
+			if (typeof pid !== "number") return;
+			const startTime = (entry as { startTime?: unknown }).startTime;
+			if (startTime === null) byPid.delete(pid);
+			else if (typeof startTime === "number") byPid.set(pid, { pid, startTime });
+		};
+		if (Array.isArray(parsed)) parsed.forEach(apply);
+		else apply(parsed);
+	}
+	return { records: [...byPid.values()], lines };
+}
+
+function readFolded(file: string): { records: CommandGroupRecord[]; lines: number } {
 	try {
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-		if (!Array.isArray(parsed)) return [];
-		return parsed.filter(
-			(entry): entry is CommandGroupRecord =>
-				typeof entry === "object" &&
-				entry !== null &&
-				typeof (entry as { pid?: unknown }).pid === "number" &&
-				typeof (entry as { startTime?: unknown }).startTime === "number",
-		);
+		return foldRecords(readFileSync(file, "utf8"));
 	} catch {
-		return [];
+		return { records: [], lines: 0 };
 	}
 }
 
-function writeRecords(file: string, records: CommandGroupRecord[]): void {
+function appendRecord(file: string, entry: { pid: number; startTime: number | null }): void {
 	try {
-		const tmp = `${file}.tmp-${process.pid}`;
-		writeFileSync(tmp, JSON.stringify(records), "utf8");
-		renameSync(tmp, file);
+		mkdirSync(dirname(file), { recursive: true });
+		// A legacy/damaged file may not end with a newline; never glue lines together.
+		let prefix = "";
+		try {
+			const existing = readFileSync(file, "utf8");
+			if (existing && !existing.endsWith("\n")) prefix = "\n";
+		} catch {
+			// No file yet.
+		}
+		appendFileSync(file, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
+		const folded = readFolded(file);
+		if (folded.lines > MAX_RECORD_LINES) {
+			const tmp = `${file}.tmp-${process.pid}`;
+			const body = folded.records.map((r) => JSON.stringify(r)).join("\n");
+			writeFileSync(tmp, body ? `${body}\n` : "", "utf8");
+			renameSync(tmp, file);
+		}
 	} catch {
 		// Best-effort: the in-memory tracking still covers a normal stop.
 	}
@@ -78,9 +124,7 @@ export function recordCommandGroup(
 	const startTime = readProcessStartTime(pid, platform);
 	if (startTime === undefined) return;
 	const file = commandGroupsPath(agentDir);
-	const records = readRecords(file).filter((r) => r.pid !== pid);
-	records.push({ pid, startTime });
-	writeRecords(file, records);
+	appendRecord(file, { pid, startTime });
 }
 
 /** Drop a command group from the record (its command ended). */
@@ -91,13 +135,12 @@ export function unrecordCommandGroup(
 ): void {
 	if (platform !== "linux") return;
 	const file = commandGroupsPath(agentDir);
-	const records = readRecords(file).filter((r) => r.pid !== pid);
-	writeRecords(file, records);
+	appendRecord(file, { pid, startTime: null });
 }
 
 /** Every recorded command group (for the app’s cleanup; exported for tests). */
 export function readCommandGroups(agentDir: string = getAgentDir()): CommandGroupRecord[] {
-	return readRecords(commandGroupsPath(agentDir));
+	return readFolded(commandGroupsPath(agentDir)).records;
 }
 
 /** Whether [pid] still is the process recorded with [startTime] (not a reused pid). */

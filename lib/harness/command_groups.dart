@@ -10,19 +10,41 @@ typedef CommandGroupRecord = ({int pid, int startTime});
 File commandGroupsFile(String agentDir) =>
     File('$agentDir${Platform.pathSeparator}command-groups.json');
 
-/// The recorded command groups in [file]; a missing or damaged file reads as none.
+/// The recorded command groups in [text]: the append-only record folded in
+/// order (an add line sets its pid's entry, a null startTime removes it;
+/// junk lines are skipped). A legacy whole-file JSON array line folds the
+/// same way. A missing or damaged file reads as none.
 List<CommandGroupRecord> parseCommandGroups(String text) {
-  try {
-    final json = jsonDecode(text);
-    if (json is! List) return const [];
-    return [
-      for (final e in json)
-        if (e is Map && e['pid'] is int && e['startTime'] is int)
-          (pid: e['pid'] as int, startTime: e['startTime'] as int),
-    ];
-  } on FormatException {
-    return const [];
+  final byPid = <int, CommandGroupRecord>{};
+  void apply(Object? e) {
+    if (e is! Map || e['pid'] is! int) return;
+    final pid = e['pid'] as int;
+    final startTime = e['startTime'];
+    if (startTime == null) {
+      byPid.remove(pid);
+    } else if (startTime is int) {
+      byPid[pid] = (pid: pid, startTime: startTime);
+    }
   }
+
+  for (final line in text.split('\n')) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) continue;
+    Object? json;
+    try {
+      json = jsonDecode(trimmed);
+    } on FormatException {
+      continue;
+    }
+    if (json is List) {
+      for (final e in json) {
+        apply(e);
+      }
+    } else {
+      apply(json);
+    }
+  }
+  return byPid.values.toList();
 }
 
 /// The start time (jiffies, field 22 of the pid's /proc/stat) of [pid]; null when
@@ -51,8 +73,10 @@ typedef GroupKillRunner = Future<ProcessResult> Function(String program, List<St
 Future<ProcessResult> _defaultKill(String program, List<String> args) => Process.run(program, args);
 
 /// Ends every recorded command group that is still the same process (pid +
-/// start time match, so a reused pid is never touched), then clears the
-/// record. Returns how many groups were ended. This is the cleanup for
+/// start time match, so a reused pid is never touched), then removes only
+/// the entries it handled from the record (appending remove lines — entries
+/// recorded meanwhile by a starting harness stay). Returns how many groups
+/// were ended. This is the cleanup for
 /// commands the harness started detached (its bash tool, MCP stdio servers):
 /// they survive a harness crash in their own groups, and the app ends them
 /// when the harness exits for any reason and again at startup for leftovers
@@ -75,19 +99,35 @@ Future<int> cleanupRecordedCommandGroups(
   }
   final same = startTimeOf ?? readProcessStartTime;
   var ended = 0;
+  final handled = <int>[];
   for (final r in records) {
-    if (same(r.pid) != r.startTime) continue; // gone, or a reused pid: not ours anymore
+    if (same(r.pid) != r.startTime) {
+      handled.add(r.pid); // gone, or a reused pid: stale entry, drop it from the record
+      continue;
+    }
     try {
       final result = await run('/bin/kill', [force ? '-KILL' : '-TERM', '-${r.pid}']);
-      if (result.exitCode == 0) ended++;
+      if (result.exitCode == 0) {
+        ended++;
+        handled.add(r.pid);
+      }
     } on ProcessException {
-      // Already gone.
+      // The kill itself failed to run: leave the entry for the next cleanup.
     }
   }
-  try {
-    file.deleteSync();
-  } on FileSystemException {
-    // Already gone.
+  if (handled.isNotEmpty) {
+    try {
+      // A legacy/damaged file may not end with a newline; never glue lines.
+      var prefix = '';
+      final existing = file.readAsStringSync();
+      if (existing.isNotEmpty && !existing.endsWith('\n')) prefix = '\n';
+      file.writeAsStringSync(
+        '$prefix${[for (final pid in handled) '${jsonEncode({'pid': pid, 'startTime': null})}\n'].join()}',
+        mode: FileMode.append,
+      );
+    } on FileSystemException {
+      // The record is a courtesy; a failed append leaves entries for next time.
+    }
   }
   return ended;
 }

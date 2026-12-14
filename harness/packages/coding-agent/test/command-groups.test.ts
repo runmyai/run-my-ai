@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -81,6 +81,66 @@ describe("command-groups record", () => {
 		expect(readCommandGroups(dir)).toEqual([{ pid, startTime: readProcessStartTime(pid) }]);
 		expect(() => unrecordCommandGroup(pid, dir)).not.toThrow();
 		expect(readCommandGroups(dir)).toEqual([]);
+	});
+
+	it("keeps entries appended by another writer between its own writes", () => {
+		if (process.platform !== "linux") return;
+		const dir = makeAgentDir();
+		const file = commandGroupsPath(dir);
+		const pidA = spawnSleeper();
+		const pidB = spawnSleeper();
+		const pidC = spawnSleeper();
+		recordCommandGroup(pidA, dir);
+		// Another process (the app's cleanup appends removes the same way)
+		// appends its line between this process's record calls.
+		appendFileSync(file, `${JSON.stringify({ pid: pidB, startTime: readProcessStartTime(pidB) })}\n`, "utf8");
+		expect(
+			readCommandGroups(dir)
+				.map((r) => r.pid)
+				.sort((a, b) => a - b),
+		).toEqual([pidA, pidB].sort((a, b) => a - b));
+		recordCommandGroup(pidC, dir);
+		expect(
+			readCommandGroups(dir)
+				.map((r) => r.pid)
+				.sort((a, b) => a - b),
+		).toEqual([pidA, pidB, pidC].sort((a, b) => a - b));
+		unrecordCommandGroup(pidA, dir);
+		expect(
+			readCommandGroups(dir)
+				.map((r) => r.pid)
+				.sort((a, b) => a - b),
+		).toEqual([pidB, pidC].sort((a, b) => a - b));
+	});
+
+	it("reads a legacy whole-file array record and folds remove lines", () => {
+		if (process.platform !== "linux") return;
+		const dir = makeAgentDir();
+		const file = commandGroupsPath(dir);
+		const pidA = spawnSleeper();
+		writeFileSync(file, JSON.stringify([{ pid: pidA, startTime: readProcessStartTime(pidA) }]), "utf8");
+		expect(readCommandGroups(dir)).toEqual([{ pid: pidA, startTime: readProcessStartTime(pidA) }]);
+		appendFileSync(file, `${JSON.stringify({ pid: pidA, startTime: null })}\n`, "utf8");
+		expect(readCommandGroups(dir)).toEqual([]);
+	});
+
+	it("compacts the append-only record after many start/end cycles", () => {
+		if (process.platform !== "linux") return;
+		const dir = makeAgentDir();
+		const file = commandGroupsPath(dir);
+		const pid = spawnSleeper();
+		for (let i = 0; i < 600; i++) {
+			recordCommandGroup(pid, dir);
+			unrecordCommandGroup(pid, dir);
+		}
+		recordCommandGroup(pid, dir);
+		expect(readCommandGroups(dir)).toEqual([{ pid, startTime: readProcessStartTime(pid) }]);
+		const lines = readFileSync(file, "utf8")
+			.split("\n")
+			.filter((l) => l.trim() !== "");
+		// Compaction fired (1201 appends without it): only the tail since the
+		// last compaction plus the folded survivor remain.
+		expect(lines.length).toBeLessThan(300);
 	});
 
 	it("does nothing on non-Linux", () => {
