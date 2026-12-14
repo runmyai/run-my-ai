@@ -39,6 +39,7 @@ import '../attachment_widgets.dart';
 import '../buttons.dart';
 import '../chat_lines.dart';
 import '../folded_text.dart';
+import '../folder_button.dart';
 import '../follow.dart';
 import '../live_reply.dart';
 import '../look.dart';
@@ -1571,6 +1572,67 @@ bool typeIntoMessageBox(String text) {
   return true;
 }
 
+/// Which one is the project folder, when several folders were dropped on a chat with none yet:
+/// one button per folder (its name); the picked folder's path, or null when dismissed.
+class _FolderChooserDialog extends StatelessWidget {
+  const _FolderChooserDialog({required this.folders});
+
+  final List<String> folders;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      constraints: const BoxConstraints(maxWidth: 400),
+      title: const Text('Which one is the project folder?'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < folders.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: AppButton(
+                key: Key('folder-choice-$i'),
+                label: folderNameOf(folders[i]),
+                onTap: () => Navigator.pop(context, folders[i]),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _MissingFolderChoice { findIt, newFolder }
+
+/// The project folder was moved or deleted: find it in a picker, or use a new folder.
+class _MissingFolderDialog extends StatelessWidget {
+  const _MissingFolderDialog({required this.path});
+
+  final String path;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      constraints: const BoxConstraints(maxWidth: 400),
+      title: const Text("Can't find the project folder"),
+      content: Text('$path was moved or deleted.'),
+      actions: [
+        TextButton(
+          key: const Key('missing-folder-find'),
+          onPressed: () => Navigator.pop(context, _MissingFolderChoice.findIt),
+          child: const Text('Find it'),
+        ),
+        TextButton(
+          key: const Key('missing-folder-new'),
+          onPressed: () => Navigator.pop(context, _MissingFolderChoice.newFolder),
+          child: const Text('Use a new folder'),
+        ),
+      ],
+    );
+  }
+}
+
 class _MessageBoxState extends ConsumerState<_MessageBox> {
   final _text = TextEditingController();
   final _focus = FocusNode(debugLabel: 'message box');
@@ -1675,9 +1737,46 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     );
   }
 
+  /// Folders dropped on the page, in a Projects chat: one becomes the main folder if there is
+  /// none yet (else an extra); several with no main yet ask which is the project folder (the rest
+  /// become extras). In a Chat chat (or a new one) they do nothing new.
+  Future<void> _handleDroppedFolders(List<String> folders) async {
+    final chats = ref.read(chatsProvider);
+    final info = chats.openId == null ? null : chats.byId(chats.openId);
+    if (info == null || info.kind != ChatKind.code) return;
+    final notifier = ref.read(chatsProvider.notifier);
+    if (folders.length == 1) {
+      if (info.mainFolder == null) {
+        await notifier.setMainFolder(info.id, folders.single);
+      } else {
+        notifier.addExtraFolders(info.id, folders);
+      }
+      return;
+    }
+    if (info.mainFolder != null) {
+      notifier.addExtraFolders(info.id, folders);
+      return;
+    }
+    if (!mounted) return;
+    final picked = await showDialog<String>(context: context, builder: (_) => _FolderChooserDialog(folders: folders));
+    if (picked == null || !mounted) return;
+    await notifier.setMainFolder(info.id, picked);
+    notifier.addExtraFolders(info.id, [for (final f in folders) if (f != picked) f]);
+  }
+
   Future<void> _attachPaths(List<String> paths) async {
     if (paths.isEmpty || !mounted) return;
     if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
+    // Folders dropped on a Projects chat are its folders, not attachments (files dropped with
+    // them still attach, as before; elsewhere a dropped folder attaches nothing, as before).
+    final folderPaths = <String>[];
+    final filePaths = <String>[];
+    for (final p in paths) {
+      (Directory(p).existsSync() ? folderPaths : filePaths).add(p);
+    }
+    if (folderPaths.isNotEmpty) await _handleDroppedFolders(folderPaths);
+    if (filePaths.isEmpty) return;
+    paths = filePaths;
     final model = ref.read(shownModelProvider);
     final key = _draft;
     setState(() {
@@ -1988,6 +2087,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       return;
     }
     if (chats.openId != null && ref.read(chatStoreProvider).legacyChats.contains(chats.openId)) return;
+    if (!await _folderChosenForSend()) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
       if (text.trim().isNotEmpty) unawaited(ref.read(chatsProvider.notifier).sendEdit(text, model.file));
@@ -2019,6 +2119,38 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focus.requestFocus();
+  }
+
+  /// Whether the open Projects chat can be sent in: extras that are gone were just dropped
+  /// silently; a gone main folder asks (find it, or use a new folder beside the chat's files —
+  /// the next message then carries the folder-moved line). Until chosen, the send does not go
+  /// and the text stays in the box. Chat chats and chats with no main folder pass at once.
+  Future<bool> _folderChosenForSend() async {
+    final chats = ref.read(chatsProvider);
+    final info = chats.openId == null ? null : chats.byId(chats.openId);
+    if (info == null || info.kind != ChatKind.code) return true;
+    final notifier = ref.read(chatsProvider.notifier);
+    notifier.pruneMissingExtras(info.id);
+    final main = ref.read(chatsProvider).byId(info.id)?.mainFolder;
+    if (main == null || Directory(main).existsSync()) return true;
+    if (!mounted) return false;
+    final choice = await showDialog<_MissingFolderChoice>(context: context, builder: (_) => _MissingFolderDialog(path: main));
+    if (choice == _MissingFolderChoice.findIt) {
+      String? picked;
+      try {
+        picked = await getDirectoryPath();
+      } catch (e) {
+        debugPrint('Run My AI: picking the moved folder failed: $e');
+      }
+      if (picked == null || !mounted) return false;
+      await notifier.setMainFolder(info.id, picked, replaceMissing: true);
+      return ref.read(chatsProvider).byId(info.id)?.mainFolder == picked;
+    }
+    if (choice == _MissingFolderChoice.newFolder) {
+      await notifier.useNewMainFolder(info.id);
+      return true;
+    }
+    return false;
   }
 
   /// A message that was not taken: its text is the draft of [key] again (and in the box, if the box still shows it).
@@ -2116,6 +2248,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
 
     final failure = chats.replyingId == null && chats.failure?.chatId == chats.openId ? chats.failure : null;
     final canThink = model != null && model.model.thinking != ModelThinking.none;
+    final showFolder = chats.openId != null && chats.byId(chats.openId)?.kind == ChatKind.code;
     final queue = ref.watch(queueProvider)[chats.openId];
     final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
     final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
@@ -2138,13 +2271,21 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             onSendNext: () => ref.read(chatsProvider.notifier).sendQueued(model!.file),
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
-        if (canThink)
+        if (canThink || showFolder)
           Padding(
-            // Above the box's left edge, not above the attach button.
+            // Above the box's left edge, not above the attach button: the folder button (Projects
+            // chats only, it hides itself elsewhere), then the thinking toggle.
             padding: const EdgeInsets.only(left: _attachRoom),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: ThinkingToggle(model: model.model),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const FolderButton(),
+                  if (canThink && showFolder) const SizedBox(width: 6),
+                  if (canThink) ThinkingToggle(model: model.model),
+                ],
+              ),
             ),
           ),
         Padding(
@@ -2266,6 +2407,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                             const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
                           },
                           child: TextField(
+                            key: const Key('message-box'),
                             controller: _text,
                             focusNode: _focus,
                             autofocus: true,

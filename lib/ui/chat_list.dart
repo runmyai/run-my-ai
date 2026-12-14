@@ -42,20 +42,29 @@ typedef ChatGroup = ({String key, String heading, List<ChatInfo> chats, String f
 typedef _Group = ChatGroup;
 
 /// The list's groups, as shown: Pinned, then the other chats by day (a pinned chat is only under Pinned). A folded
-/// group holds only the open chat, if it is in it.
+/// group holds only the open chat, if it is in it. In Projects the other chats group under their main folder
+/// (Default when they have none) instead of by day.
 List<ChatGroup> chatGroups(ChatsState state, DateTime today, Set<String> folds) {
   final pinned = state.shownPins;
   final all = <({String key, String heading, List<ChatInfo> chats, String fold})>[
     if (pinned.isNotEmpty) (key: 'pinned', heading: 'Pinned', chats: pinned, fold: 'pinned'),
   ];
   final pinnedIds = {for (final c in pinned) c.id};
-  for (final chat in state.shown) {
-    if (pinnedIds.contains(chat.id)) continue;
-    final l = dayLabel(chat.updatedAt, today);
-    if (all.isEmpty || all.last.heading != l || all.last.key == 'pinned') {
-      all.add((key: 'day-$l', heading: l, chats: [], fold: dayKey(chat.updatedAt)));
+  if (state.kind == ChatKind.code) {
+    for (final g in state.projectGroups) {
+      final chats = [for (final c in g.chats) if (!pinnedIds.contains(c.id)) c];
+      if (chats.isEmpty) continue;
+      all.add((key: 'folder-${g.key}', heading: g.heading, chats: chats, fold: 'folder-${g.key}'));
     }
-    all.last.chats.add(chat);
+  } else {
+    for (final chat in state.shown) {
+      if (pinnedIds.contains(chat.id)) continue;
+      final l = dayLabel(chat.updatedAt, today);
+      if (all.isEmpty || all.last.heading != l || all.last.key == 'pinned') {
+        all.add((key: 'day-$l', heading: l, chats: [], fold: dayKey(chat.updatedAt)));
+      }
+      all.last.chats.add(chat);
+    }
   }
   return [
     for (final g in all)
