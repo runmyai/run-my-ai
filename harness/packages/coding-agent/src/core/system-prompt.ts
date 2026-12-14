@@ -147,6 +147,10 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		}
 	}
 
+	// An explicitly empty custom prompt (`--system-prompt ""`) means no system prompt at all: no preamble, no tools, no
+	// rules, no cwd line. The request then carries no system message (an empty instruction text is left out).
+	if (customPrompt === "") return { preamble: "" };
+
 	const declaredTools = selectedTools.filter((name) => !hiddenTools.includes(name));
 	const promptSections: Record<string, string> = {};
 	if (customPrompt) {
