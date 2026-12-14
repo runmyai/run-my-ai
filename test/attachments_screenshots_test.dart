@@ -15,7 +15,7 @@ import 'package:runmyai/ui/attachment_widgets.dart';
 import 'package:runmyai/ui/pdf_password_dialog.dart';
 
 const _enabled = bool.fromEnvironment('RUNMYAI_SCREENSHOTS');
-const _dir = String.fromEnvironment('RUNMYAI_SCREENSHOT_DIR', defaultValue: '/tmp/opencode/att84-shots');
+const _dir = String.fromEnvironment('RUNMYAI_SCREENSHOT_DIR', defaultValue: 'build/screenshots');
 
 Future<void> _shoot(WidgetTester tester, String name) async {
   final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(const Key('shot')));

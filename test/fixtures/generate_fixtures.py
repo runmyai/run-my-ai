@@ -8,7 +8,7 @@ from reportlab.platypus import Frame, Paragraph, SimpleDocTemplate, Spacer, Tabl
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib import colors
 
-OUT = pathlib.Path("/run/media/Harin/Shared/Projects/MoE_Lab/traces/prs/wt-attachments/test/fixtures")
+OUT = pathlib.Path(__file__).resolve().parent
 OUT.mkdir(parents=True, exist_ok=True)
 styles = getSampleStyleSheet()
 
