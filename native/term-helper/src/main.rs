@@ -281,6 +281,10 @@ fn run_windows_pipe(pipe_name: &str, registry: Arc<Registry>, out_lines: LineSen
 }
 
 fn main() {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("connect") {
+        std::process::exit(term_helper::gate::run_connect());
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -297,7 +301,6 @@ fn main() {
 
     let (out_lines, rx) = mpsc::channel::<String>();
     let registry = Arc::new(Registry::new(args.agent_dir.clone(), out_lines.clone()));
-
     let result = run(registry, &args, out_lines, rx);
     if let Err(e) = result {
         eprintln!("term-helper: {e}");

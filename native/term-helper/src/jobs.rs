@@ -138,6 +138,8 @@ pub struct Registry {
     pending: crate::sandbox::PendingTable,
     #[cfg(unix)]
     harness_pid: Arc<Mutex<i64>>,
+    #[cfg(unix)]
+    gate: Arc<crate::gate::GateState>,
 }
 
 fn now_ms() -> i64 {
@@ -168,6 +170,8 @@ pub fn read_start_time(pid: u32) -> u64 {
 
 impl Registry {
     pub fn new(agent_dir: PathBuf, events: mpsc::Sender<String>) -> Registry {
+        #[cfg(unix)]
+        let gate = crate::gate::GateState::new(&agent_dir);
         Registry {
             jobs: Mutex::new(HashMap::new()),
             agent_dir,
@@ -178,6 +182,8 @@ impl Registry {
             pending: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(unix)]
             harness_pid: Arc::new(Mutex::new(0)),
+            #[cfg(unix)]
+            gate,
         }
     }
 
@@ -196,6 +202,11 @@ impl Registry {
             }
             None => false,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn gate_state(&self) -> Arc<crate::gate::GateState> {
+        Arc::clone(&self.gate)
     }
 
     /// Pending asks for the hello reply (reconnect resync, design §4.3).
@@ -268,6 +279,7 @@ impl Registry {
         // Safe workspace (H10 design §1): build the box artifacts before the
         // fork; the pre-exec hook applies them inside the child, after the
         // cgroup move and before exec.
+        let shared_early = Arc::new(JobShared::new());
         #[cfg(unix)]
         let mut box_prep: Option<BoxPrep> = None;
         #[cfg(unix)]
@@ -275,7 +287,7 @@ impl Registry {
         #[cfg(unix)]
         if let Some(bs) = &spec.box_spec {
             if bs.profile != "none" {
-                match prepare_box(bs, &spec.env)? {
+                match prepare_box(self, &shared_early, bs, &spec.env)? {
                     Some(prep) => {
                         if let Some(tmp) = &prep.eff.tmp_dir {
                             if !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
@@ -286,6 +298,32 @@ impl Registry {
                                     "XDG_RUNTIME_DIR".to_string(),
                                     tmp.join("xdg").to_str().unwrap_or("/tmp").to_string(),
                                 ));
+                            }
+                        }
+                        // Network gate wiring (ask profile only): proxy env
+                        // for the gate, the ssh shim first in PATH, and the
+                        // same shim via GIT_SSH_COMMAND for git's ssh calls.
+                        if prep.eff.profile == crate::sandbox::Profile::Ask {
+                            let gp = prep.eff.gate_port;
+                            if gp != 0 {
+                                let proxy = format!("http://127.0.0.1:{gp}");
+                                for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+                                    if !spec.env.iter().any(|(ek, _)| ek == k) {
+                                        child_env.push((k.to_string(), proxy.clone()));
+                                    }
+                                }
+                                for k in ["no_proxy", "NO_PROXY"] {
+                                    if !spec.env.iter().any(|(ek, _)| ek == k) {
+                                        child_env.push((k.to_string(), "localhost,127.0.0.1,::1".to_string()));
+                                    }
+                                }
+                                if !spec.env.iter().any(|(k, _)| k == "NODE_USE_ENV_PROXY") {
+                                    child_env.push(("NODE_USE_ENV_PROXY".to_string(), "1".to_string()));
+                                }
+                                child_env.push(("RUNMYAI_GATE_PORT".to_string(), gp.to_string()));
+                                if let Some(tmp) = &prep.eff.tmp_dir {
+                                    install_ssh_shim(tmp, &mut child_env, &spec.env);
+                                }
                             }
                         }
                         box_prep = Some(prep);
@@ -311,7 +349,6 @@ impl Registry {
         let prep_procs = self.platform.prepare_spawn(&spec.job_id);
         let cgroup_path = prep_procs.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
-        let shared_early = Arc::new(JobShared::new());
         #[cfg(unix)]
         let mut raw_pid: Option<u32> = None;
         #[cfg(not(unix))]
@@ -395,6 +432,9 @@ impl Registry {
                         Arc::clone(&self.harness_pid),
                         listener,
                     ));
+                    if bp.eff.gate_port != 0 {
+                        self.gate_state().register(bp.eff.gate_port, Arc::clone(&sup));
+                    }
                     let _ = std::thread::Builder::new()
                         .name(format!("box-sup-{}", spec.job_id))
                         .spawn(move || crate::sandbox::supervise_loop(listener, sup));
@@ -603,6 +643,11 @@ impl Registry {
         if let Some(abi) = boxed_abi {
             fields.push(("boxed".to_string(), Value::Bool(true)));
             fields.push(("landlockAbi".to_string(), Value::Num(abi as f64)));
+            if let Some(bp) = &box_prep {
+                if bp.eff.gate_port != 0 {
+                    fields.push(("gatePort".to_string(), Value::Num(bp.eff.gate_port as f64)));
+                }
+            }
         }
         #[cfg(unix)]
         if box_unavailable {
@@ -727,7 +772,7 @@ struct BoxPrep {
 /// job dirs, the Landlock ruleset fd, the seccomp program, and the hand-off
 /// socketpair. A ruleset build failure degrades to notify-only (-1).
 #[cfg(unix)]
-fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Result<Option<BoxPrep>, String> {
+fn prepare_box(reg: &Registry, shared: &Arc<JobShared>, bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Result<Option<BoxPrep>, String> {
     if let Some(tmp) = &bs.tmp_dir {
         let _ = std::fs::create_dir_all(Path::new(tmp).join("xdg"));
         let _ = std::fs::create_dir_all(tmp);
@@ -740,7 +785,7 @@ fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Resul
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var("PATH").ok());
-    let eff = crate::sandbox::build_effective(bs, path_env.as_deref());
+    let mut eff = crate::sandbox::build_effective(bs, path_env.as_deref());
     // No Landlock on this kernel (or the ruleset cannot be built): there is
     // no notify-only fallback (every judged Continue would be re-read by
     // the kernel). The job spawns unboxed and says so in its reply; the
@@ -752,6 +797,13 @@ fn prepare_box(bs: &crate::protocol::BoxSpec, env: &[(String, String)]) -> Resul
         Ok(fd) if fd >= 0 => fd,
         _ => return Ok(None),
     };
+    // Ask-profile jobs get their own gate listener (attribution by port);
+    // its port goes into the job env at spawn (see spawn()).
+    if eff.profile == crate::sandbox::Profile::Ask {
+        let gate = crate::gate::Gate::start_for_job(reg.gate_state(), Arc::clone(shared))
+            .map_err(|e| format!("gate listener failed: {e}"))?;
+        eff.gate_port = gate.port;
+    }
     let mut socks = [0i32; 2];
     let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, socks.as_mut_ptr()) };
     if r != 0 {
@@ -911,4 +963,57 @@ fn raw_fork_boxed(
         }
     }
     Ok(pid as u32)
+}
+
+
+
+/// Writes the per-job `ssh` shim (<tmpDir>/bin/ssh) that execs the real ssh
+/// with a ProxyCommand through this helper's `connect` gate splice, puts
+/// the shim dir first in the job PATH, and sets GIT_SSH_COMMAND the same
+/// way. Best-effort: no real ssh found (or any IO failure) leaves the env
+/// untouched and ssh simply runs direct (judged at connect).
+#[cfg(unix)]
+fn install_ssh_shim(tmp_dir: &Path, child_env: &mut Vec<(String, String)>, spec_env: &[(String, String)]) {
+    use std::os::unix::fs::PermissionsExt;
+    let shim_dir = tmp_dir.join("bin");
+    let path_val = spec_env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let real_ssh = path_val.split(':').find_map(|dir| {
+        if dir.is_empty() || Path::new(dir) == shim_dir.as_path() {
+            return None;
+        }
+        let candidate = Path::new(dir).join("ssh");
+        match std::fs::metadata(&candidate) {
+            Ok(md) if md.is_file() && md.permissions().mode() & 0o111 != 0 => Some(candidate),
+            _ => None,
+        }
+    });
+    let Some(real_ssh) = real_ssh else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    if std::fs::create_dir_all(&shim_dir).is_err() {
+        return;
+    }
+    let proxy_cmd = format!("{:?} connect --host %h --port %p", exe);
+    let script = format!("#!/bin/sh\nexec {:?} -o \"ProxyCommand={}\" \"$@\"\n", real_ssh, proxy_cmd);
+    let shim_path = shim_dir.join("ssh");
+    if std::fs::write(&shim_path, &script).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755));
+    let new_path = format!("{}:{}", shim_dir.display(), path_val);
+    if let Some(entry) = child_env.iter_mut().find(|(k, _)| k == "PATH") {
+        entry.1 = new_path;
+    } else {
+        child_env.push(("PATH".to_string(), new_path));
+    }
+    if !spec_env.iter().any(|(k, _)| k == "GIT_SSH_COMMAND") {
+        child_env.push((
+            "GIT_SSH_COMMAND".to_string(),
+            format!("{:?} -o \"ProxyCommand={}\"", real_ssh, proxy_cmd),
+        ));
+    }
 }

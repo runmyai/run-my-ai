@@ -128,6 +128,7 @@ pub struct EffectiveSpec {
     pub deny_paths: Vec<PathBuf>,
     pub preallowed: Vec<(String, String)>,
     pub gate_port: u16,
+    pub offline: bool,
     pub home: PathBuf,
     pub read_roots: Vec<PathBuf>,
     pub write_roots: Vec<PathBuf>,
@@ -199,6 +200,16 @@ pub fn build_effective(spec: &BoxSpec, path_env: Option<&str>) -> EffectiveSpec 
     let preallowed = if supported { spec.preallowed.clone() } else { Vec::new() };
 
     let mut path_dirs: Vec<PathBuf> = Vec::new();
+    // The helper's own install dir is a program file too (the ssh shim
+    // execs this binary for `connect`).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let c = canon(dir);
+            if !path_dirs.contains(&c) {
+                path_dirs.push(c);
+            }
+        }
+    }
     if let Some(path) = path_env {
         for dir in path.split(':') {
             if dir.is_empty() {
@@ -244,6 +255,7 @@ pub fn build_effective(spec: &BoxSpec, path_env: Option<&str>) -> EffectiveSpec 
         deny_paths,
         preallowed,
         gate_port: spec.gate_port,
+        offline: supported && spec.offline,
         sensitive_dirs: SENSITIVE_DIMS.iter().map(|d| home.join(d)).collect(),
         home,
         read_roots,
@@ -1019,6 +1031,35 @@ impl Supervisor {
         })
     }
 
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    pub fn leader_pid(&self) -> u32 {
+        self.leader_pid
+    }
+
+    pub fn spec_ref(&self) -> &EffectiveSpec {
+        &self.spec
+    }
+
+    pub fn record_denied(&self, kind: &str, place: &str) {
+        self.state.record_denied(kind, place);
+    }
+
+    /// Per-job host cache + the app Always list (suffix match only for a
+    /// parent domain the user allowed, e.g. `github.com` covers
+    /// `api.github.com` but never the reverse).
+    pub fn host_preallowed(&self, kind: &str, host: &str) -> bool {
+        if self.grants.lock().unwrap().contains(&(kind.to_string(), host.to_string())) {
+            return true;
+        }
+        self.spec
+            .preallowed
+            .iter()
+            .any(|(k, place)| k == kind && (place == host || host.ends_with(&format!(".{place}"))))
+    }
+
     fn ask(&self, notif_id: u64, kind: &str, place: &str, path: Option<&str>, host: Option<&str>, pid: u32) -> Decision {
         self.ask_while(kind, place, path, host, pid, || self.notif_valid(notif_id))
     }
@@ -1557,7 +1598,7 @@ impl Supervisor {
         libc::ENOSYS
     }
 
-    fn own_port(&self, port: u16) -> bool {
+    pub(crate) fn own_port(&self, port: u16) -> bool {
         if self.bind_ports.lock().unwrap().contains(&port) {
             return true;
         }
@@ -1809,7 +1850,7 @@ impl Supervisor {
                 if loopback && (self.own_port(port) || (self.spec.gate_port != 0 && port == self.spec.gate_port)) {
                     return self.dial_action(child_fd, raw, false, "other", &ip);
                 }
-                if full {
+                if full && !self.spec.offline {
                     return self.dial_action(child_fd, raw, false, "website", &ip);
                 }
                 if loopback {
@@ -1819,6 +1860,10 @@ impl Supervisor {
                         return self.dial_action(child_fd, raw, false, "other", &place);
                     }
                     self.state.record_denied("other", &place);
+                    return Action::Error(libc::EACCES);
+                }
+                if self.spec.offline {
+                    self.state.record_denied("website", &ip);
                     return Action::Error(libc::EACCES);
                 }
                 let d = self.ask(req.id, "website", &ip, None, Some(&ip), pid);
@@ -2117,8 +2162,12 @@ impl Supervisor {
                 if loopback && (self.own_port(port) || resolver) {
                     return make_job("other", &ip);
                 }
-                if self.spec.profile == Profile::Full {
+                if self.spec.profile == Profile::Full && !self.spec.offline {
                     return make_job("website", &ip);
+                }
+                if !loopback && self.spec.offline {
+                    self.state.record_denied("website", &ip);
+                    return Action::Error(libc::EACCES);
                 }
                 let place = format!("{ip}:{port}");
                 let kind = if loopback { "other" } else { "website" };

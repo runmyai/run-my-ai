@@ -6,5 +6,7 @@ pub mod jobs;
 pub mod proc;
 pub mod protocol;
 #[cfg(unix)]
+pub mod gate;
+#[cfg(unix)]
 pub mod sandbox;
 pub mod spool;
