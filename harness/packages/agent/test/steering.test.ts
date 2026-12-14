@@ -191,6 +191,7 @@ function steeringConfig(steerText: string): Harness {
 		config: {},
 	};
 	harness.config = {
+		steeringMode: "all",
 		peekSteeringMessages: async () => (harness.steerFlag ? [harness.steerMessage] : []),
 		getSteeringMessages: async () => {
 			if (!harness.steerFlag) return [];
@@ -441,6 +442,44 @@ describe("steering during a running bash wait", () => {
 		expect(messages.some((m) => m.role === "user" && textOf(m).startsWith("The user sent a new message"))).toBe(true);
 		expect(textOf(messages[messages.length - 1])).toContain("Switched course.");
 	}, 10000);
+});
+
+describe("steering arriving during preparation", () => {
+	it("delivers it at the same turn boundary in all mode, alongside already-pending steering", async () => {
+		const queue: AgentMessage[] = [];
+		let prepared = false;
+		const { messages, calls } = await runLoop(
+			[
+				{
+					text: ["Turn one."],
+					onChunk: () => {
+						queue.push(userMsg("first steering"));
+					},
+				},
+				{ text: ["Turn two."] },
+				{ text: ["Turn three."] },
+			],
+			{
+				steeringMode: "all",
+				peekSteeringMessages: async () => [...queue],
+				getSteeringMessages: async () => queue.splice(0),
+				getFollowUpMessages: async () => [],
+				prepareNextTurn: async () => {
+					if (!prepared) {
+						prepared = true;
+						queue.push(userMsg("during preparation"));
+					}
+					return undefined;
+				},
+			} as Partial<AgentLoopConfig>,
+		);
+		expect(calls).toHaveLength(2);
+		const secondRequestTexts = calls[1].messages.map((m) => textOf(m));
+		// The first steering message carries the steering note prefix, so match by inclusion.
+		expect(secondRequestTexts.some((t) => t.includes("first steering"))).toBe(true);
+		expect(secondRequestTexts).toContain("during preparation");
+		expect(messages[messages.length - 1]).toBeDefined();
+	});
 });
 
 describe("Agent queue wiring", () => {

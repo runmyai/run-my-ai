@@ -213,9 +213,13 @@ async function runLoop(
 				}
 				// Preparation can be long-running (for example, compaction). Pick up steering
 				// queued while it ran, appending to anything already pending so a message
-				// sent during compaction is still delivered at this turn boundary.
-				const arrivedDuringPrepare = (await config.getSteeringMessages?.()) || [];
-				if (arrivedDuringPrepare.length > 0) pendingMessages = [...pendingMessages, ...arrivedDuringPrepare];
+				// sent during compaction is still delivered at this turn boundary. In
+				// one-at-a-time mode that would deliver two messages in one turn, so
+				// there the re-poll only happens when nothing is already pending.
+				if (pendingMessages.length === 0 || config.steeringMode === "all") {
+					const arrivedDuringPrepare = (await config.getSteeringMessages?.()) || [];
+					if (arrivedDuringPrepare.length > 0) pendingMessages = [...pendingMessages, ...arrivedDuringPrepare];
+				}
 				await emit({ type: "turn_start" });
 			}
 
@@ -309,6 +313,7 @@ async function runLoop(
 				const steeringWaiting =
 					message.stopReason !== "length" &&
 					config.peekSteeringMessages !== undefined &&
+					config.steeringMode === "all" &&
 					(await config.peekSteeringMessages()).length > 0;
 				if (steeringWaiting) sawSteeringThisTurn = true;
 				if (steeringWaiting && toolCalls.some((tc) => !READ_LIKE_TOOLS.has(tc.name))) {
@@ -695,6 +700,9 @@ async function streamAssistantResponse(
 				: m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
 		const peekSteering = async (): Promise<AgentMessage[]> =>
 			config.peekSteeringMessages ? await config.peekSteeringMessages() : [];
+		// Mid-turn steering cuts are this host's pinned-"all" behaviour; other
+		// modes keep stock boundary-only delivery.
+		const steeringCutsEnabled = config.peekSteeringMessages !== undefined && config.steeringMode === "all";
 
 		const iterator = response[Symbol.asyncIterator]();
 		// One retained pending next() across prompt-phase timeouts, so an event
@@ -702,7 +710,7 @@ async function streamAssistantResponse(
 		let pendingNext: Promise<IteratorResult<AssistantMessageEvent>> | undefined;
 		while (true) {
 			let step: IteratorResult<AssistantMessageEvent>;
-			if (phase === "prompt" && config.peekSteeringMessages && !cutDecision) {
+			if (phase === "prompt" && steeringCutsEnabled && !cutDecision) {
 				pendingNext ??= iterator.next();
 				const raced = await Promise.race([
 					pendingNext.then((s): { kind: "next"; step: typeof s } => ({ kind: "next", step: s })),
@@ -761,7 +769,7 @@ async function streamAssistantResponse(
 				});
 			}
 
-			if (!cutDecision && config.peekSteeringMessages && (phase === "thinking" || phase === "text" || phase === "toolcall")) {
+			if (!cutDecision && steeringCutsEnabled && (phase === "thinking" || phase === "text" || phase === "toolcall")) {
 				const steering = await peekSteering();
 				if (steering.length > 0) {
 					sawSteering = true;
@@ -781,8 +789,12 @@ async function streamAssistantResponse(
 		}
 		signal?.removeEventListener("abort", onRunAbort);
 		if (!finalRaw) finalRaw = await result();
+		// A cut only applies when the attempt actually aborted; a stream that
+		// completed anyway (abort arrived too late to matter) finishes normally
+		// and its steering stays queued for the next boundary delivery.
+		const appliedCut = cutDecision && finalRaw.stopReason === "aborted" ? cutDecision : undefined;
 
-		if (cutDecision === "prompt") {
+		if (appliedCut === "prompt") {
 			// Discard the aborted attempt (it wrote nothing); inject steering and restart the turn.
 			if (addedPartial && !continuationBase) context.messages.pop();
 			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
@@ -796,7 +808,7 @@ async function streamAssistantResponse(
 			continue;
 		}
 
-		if (cutDecision === "thinking") {
+		if (appliedCut === "thinking") {
 			const attemptThinking = thinkingTextOf(finalRaw);
 			const mergedThinking = `${continuationBase ? thinkingTextOf(continuationBase) : ""}${attemptThinking}`;
 			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
@@ -850,7 +862,7 @@ async function streamAssistantResponse(
 		}
 		await emit({ type: "message_end", message: finalMessage });
 
-		if (cutDecision === "text") {
+		if (appliedCut === "text") {
 			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
 			await config.onSteeringTextCut?.(finalMessage);
 			return {
@@ -933,7 +945,8 @@ function steeringChildSignal(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 ): { signal: AbortSignal | undefined; cleanup: () => void; sawSteering: () => boolean } {
-	if (toolCall.name !== "bash" || !config.peekSteeringMessages) return { signal, cleanup: () => {}, sawSteering: () => false };
+	if (toolCall.name !== "bash" || !config.peekSteeringMessages || config.steeringMode !== "all")
+		return { signal, cleanup: () => {}, sawSteering: () => false };
 	const child = new AbortController();
 	let sawSteering = false;
 	const onAbort = () => child.abort();

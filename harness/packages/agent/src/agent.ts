@@ -509,6 +509,7 @@ export class Agent {
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
 			peekSteeringMessages: async () => this.steeringQueue.peek(),
+			steeringMode: this.steeringMode,
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;

@@ -301,6 +301,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	peekSteeringMessages?: () => Promise<AgentMessage[]>;
 
 	/**
+	 * The steering queue mode for this run ("all" drains every queued message
+	 * at a drain point; "one-at-a-time" only the oldest). The loop uses it to
+	 * avoid delivering two messages in one turn in one-at-a-time mode when
+	 * re-polling after preparation. Snapshot at run start.
+	 */
+	steeringMode?: QueueMode;
+
+	/**
 	 * Called when steering was cut into the thinking phase and the same
 	 * assistant message is being continued with the steering text inserted
 	 * into its thinking. Receives the drained steering messages and the
