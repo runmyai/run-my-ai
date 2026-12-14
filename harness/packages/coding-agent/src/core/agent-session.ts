@@ -330,6 +330,8 @@ export interface PromptOptions {
 	expandPromptTemplates?: boolean;
 	/** Image attachments */
 	images?: ImageContent[];
+	/** Verbatim user content parts (order preserved); takes precedence over text+images when handlers leave them untouched. */
+	content?: (TextContent | ImageContent)[];
 	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
@@ -2042,6 +2044,20 @@ export class AgentSession {
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
 			messages.push(trigger.message);
+		} else if (trigger.content) {
+			// Verbatim parts (order preserved); images are normalized in place of their slots.
+			const imageParts = trigger.content.filter((p): p is ImageContent => p.type === "image");
+			const normalized = await this._normalizePromptImages(imageParts.length > 0 ? imageParts : undefined);
+			let imageIndex = 0;
+			const content = trigger.content.map((part) =>
+				part.type === "image" ? (normalized.images[imageIndex++] ?? part) : part,
+			);
+			if (normalized.hints.length > 0) content.push({ type: "text", text: normalized.hints.join("\n") });
+			messages.push({
+				role: "user",
+				content,
+				timestamp: Date.now(),
+			});
 		} else {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
@@ -2216,8 +2232,18 @@ export class AgentSession {
 		// start meanwhile (#9154).
 		this._promptPreflightCount++;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+		const contentParts = options?.content;
+		const derivedText = contentParts
+			? contentParts
+					.filter((p): p is TextContent => p.type === "text")
+					.map((p) => p.text)
+					.join("\n")
+			: text;
+		const derivedImages = contentParts
+			? contentParts.filter((p): p is ImageContent => p.type === "image")
+			: options?.images;
 		try {
-			prepared = await this._preparePrompt(text, options);
+			prepared = await this._preparePrompt(derivedText, { ...options, images: derivedImages });
 			if (!prepared) return;
 			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
 			if (this.isStreaming) {
@@ -2236,9 +2262,66 @@ export class AgentSession {
 			await this._queuePrompt(prepared.text, prepared.images, options);
 			return;
 		}
-		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
-			preflightResult?.("started"),
+		const effectiveContent =
+			contentParts && prepared.text === derivedText && prepared.images === derivedImages ? contentParts : undefined;
+		await this._startRun(
+			{ messageType: "user", prompt: prepared.text, images: prepared.images, content: effectiveContent },
+			() => preflightResult?.("started"),
 		);
+	}
+
+	/**
+	 * Continue the conversation from the current context without appending a
+	 * new user message (regenerate/retry): the leaf must already sit on the
+	 * user message to answer again. Runs the same loop as a prompt run, so
+	 * persistence, events and agent_settled behave identically.
+	 * `preflightResult` fires once the turn has started (model and auth
+	 * validated, run marked active), before the first request — the same
+	 * point prompt reports "started"; later failures surface as events.
+	 */
+	async continueTurn(options?: { preflightResult?: (disposition: PromptDisposition) => void }): Promise<void> {
+		if (this._isEmittingAgentSettled) {
+			this._deferredSettledActions.push(async () => await this.continueTurn(options));
+			return;
+		}
+		if (this.isStreaming) throw new Error("A reply is in progress");
+		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+			throw new Error(
+				"Cannot continue while compaction is in progress. Wait for the compaction to finish and retry.",
+			);
+		}
+		this._promptPreflightCount++;
+		try {
+			await this._validateModelAndAuth();
+		} finally {
+			this._promptPreflightCount--;
+		}
+		if (this.isStreaming) throw new Error("A reply is in progress");
+		this._isAgentRunActive = true;
+		this._agentRunAbortRequested = false;
+		this._failedResponse = undefined;
+		this._recordSelection();
+		this._pendingToolNames.clear();
+		options?.preflightResult?.("started");
+		try {
+			await this.agent.continue();
+			while (!this._agentRunAbortRequested) {
+				if (await this._handlePostAgentRun()) {
+					if (this._agentRunAbortRequested) break;
+					await this.agent.continue();
+					continue;
+				}
+				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				await this.agent.continue();
+			}
+		} finally {
+			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			this._failedResponse = undefined;
+			this._runSystemPromptOptions = undefined;
+			this._flushPendingBashMessages();
+			this._flushPendingCustomMessages();
+			await this._emitAgentSettled();
+		}
 	}
 
 	/**

@@ -972,6 +972,8 @@ export interface BeforeAgentStartUserEvent extends BeforeAgentStartEventBase {
 	prompt: string;
 	/** Images attached to the user prompt, if any. */
 	images?: ImageContent[];
+	/** Verbatim user content parts (order preserved) when the caller supplied them instead of text+images. */
+	content?: (TextContent | ImageContent)[];
 }
 
 /** A run started by `pi.sendMessage(..., { triggerTurn: true })` while idle. */

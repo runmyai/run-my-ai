@@ -12,7 +12,10 @@
  */
 
 import * as crypto from "node:crypto";
+import { basename, dirname } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
+import type { AgentSessionEvent } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -28,6 +31,7 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
 import {
 	clearTokenWingEngine,
 	onTokenWingEngineEvent,
@@ -45,6 +49,7 @@ import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
+	RpcChatMeta,
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
@@ -738,6 +743,171 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		session.sessionManager.appendCustomEntry(tokenWingEngineEntryType, null);
 	};
 
+	// A reply in flight must never be aborted by switching chats underneath it:
+	// the app queues cross-chat work itself and switches when the reply ends.
+	const replyGuard = (): string | null => (session.isStreaming ? "A reply is in progress" : null);
+
+	// The user message a reply belongs to: walk message ancestors until a user
+	// message (auto-retry chains leave several assistant entries after it).
+	const userPlaceOf = (entry: { id: string }): string | undefined => {
+		const byId = new Map(session.sessionManager.getEntries().map((e) => [e.id, e] as const));
+		let current = byId.get(entry.id);
+		const seen = new Set<string>();
+		while (current && !seen.has(current.id)) {
+			seen.add(current.id);
+			const place = nearestMessageAncestorId(byId, current);
+			if (!place) return undefined;
+			const placeEntry = byId.get(place);
+			if (!placeEntry || placeEntry.type !== "message") return undefined;
+			if (placeEntry.message.role === "user") return place;
+			current = placeEntry;
+		}
+		return undefined;
+	};
+
+	interface ChatMetaData {
+		kind: "chat" | "code" | null;
+		pin: number | null;
+		archivedAt: string | null;
+		sort: number | null;
+		modelFileId: string | null;
+		contextLength: number | null;
+	}
+
+	const readChatMetaData = (): ChatMetaData => {
+		const data: ChatMetaData = {
+			kind: null,
+			pin: null,
+			archivedAt: null,
+			sort: null,
+			modelFileId: null,
+			contextLength: null,
+		};
+		const entries = session.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type !== "custom" || entry.customType !== "runmyai-chat") continue;
+			const raw = entry.data as Record<string, unknown> | undefined;
+			if (!raw || typeof raw !== "object") return data;
+			if (raw.kind === "chat" || raw.kind === "code") data.kind = raw.kind;
+			if (typeof raw.pin === "number") data.pin = raw.pin;
+			if (typeof raw.archivedAt === "string") data.archivedAt = raw.archivedAt;
+			if (typeof raw.sort === "number") data.sort = raw.sort;
+			if (typeof raw.modelFileId === "string") data.modelFileId = raw.modelFileId;
+			if (typeof raw.contextLength === "number") data.contextLength = raw.contextLength;
+			return data;
+		}
+		return data;
+	};
+
+	const chatMetaSnapshot = (): RpcChatMeta => {
+		const entries = session.sessionManager.getEntries();
+		const header = session.sessionManager.getHeader();
+		let updatedAt = header?.timestamp ?? "";
+		for (const entry of entries) {
+			if (entry.timestamp > updatedAt) updatedAt = entry.timestamp;
+		}
+		return {
+			title: session.sessionName,
+			createdAt: header?.timestamp ?? entries[0]?.timestamp ?? updatedAt,
+			updatedAt: updatedAt || new Date().toISOString(),
+			...readChatMetaData(),
+		};
+	};
+
+	// Move the leaf to the deepest shown message (the file's last entry is
+	// often a hidden one, and the shown path is what the app displays).
+	const restoreShownLeaf = (): void => {
+		try {
+			const path = shownMessagePath(session.sessionManager.getEntries());
+			const deepest = path.at(-1);
+			if (deepest && session.sessionManager.getLeafId() !== deepest.id) {
+				session.sessionManager.branch(deepest.id);
+				session.refreshContext();
+			}
+		} catch {
+			// The shown path is guidance for the open view; the file itself is intact.
+		}
+	};
+
+	// Half-reply writer: while a reply streams, append only what was added
+	// since the last partial as a runmyai-partial delta (so the file grows
+	// linearly), throttled to >= 4 KB added or >= 2 s elapsed, with one final
+	// delta when the reply ends aborted/error or the process shuts down. The
+	// context hook reads these back when the reply never landed.
+	interface PartialTurn {
+		text: string;
+		thinking: string;
+		writtenText: string;
+		writtenThinking: string;
+		seq: number;
+		lastWriteAt: number;
+	}
+
+	let partialTurn: PartialTurn | undefined;
+
+	const partialTextOf = (message: AssistantMessage): string =>
+		message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+
+	const partialThinkingOf = (message: AssistantMessage): string =>
+		message.content.map((block) => (block.type === "thinking" ? block.thinking : "")).join("");
+
+	const flushPartialTurn = (force: boolean): void => {
+		const turn = partialTurn;
+		if (!turn) return;
+		const textDelta = turn.text.slice(turn.writtenText.length);
+		const thinkingDelta = turn.thinking.slice(turn.writtenThinking.length);
+		if (!textDelta && !thinkingDelta) return;
+		if (!force) {
+			const added = Buffer.byteLength(textDelta, "utf8") + Buffer.byteLength(thinkingDelta, "utf8");
+			if (added < 4096 && Date.now() - turn.lastWriteAt < 2000) return;
+		}
+		try {
+			session.sessionManager.appendCustomEntry("runmyai-partial", { seq: turn.seq, textDelta, thinkingDelta });
+		} catch {
+			// Partials are crash insurance only; a failed append must not fail the reply.
+			return;
+		}
+		turn.seq++;
+		turn.writtenText = turn.text;
+		turn.writtenThinking = turn.thinking;
+		turn.lastWriteAt = Date.now();
+	};
+
+	const trackPartialEvent = (event: AgentSessionEvent): void => {
+		if (event.type === "agent_start") {
+			partialTurn = undefined;
+		} else if (event.type === "message_start" && event.message.role === "assistant" && partialTurn?.text) {
+			// A new assistant message in the same run (tool turn): its partials start a new reply.
+			partialTurn = undefined;
+		} else if (event.type === "message_update" && event.message.role === "assistant") {
+			partialTurn ??= {
+				text: "",
+				thinking: "",
+				writtenText: "",
+				writtenThinking: "",
+				seq: 0,
+				lastWriteAt: Date.now(),
+			};
+			const assistant = event.message as AssistantMessage;
+			partialTurn.text = partialTextOf(assistant);
+			partialTurn.thinking = partialThinkingOf(assistant);
+			flushPartialTurn(false);
+		} else if (event.type === "agent_end") {
+			const turn = partialTurn;
+			partialTurn = undefined;
+			if (!turn) return;
+			const lastAssistant = [...event.messages].reverse().find((m): m is AssistantMessage => m.role === "assistant");
+			if (lastAssistant && (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted")) {
+				partialTurn = turn;
+				turn.text = partialTextOf(lastAssistant);
+				turn.thinking = partialThinkingOf(lastAssistant);
+				flushPartialTurn(true);
+				partialTurn = undefined;
+			}
+		}
+	};
+
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
@@ -746,10 +916,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		partialTurn = undefined;
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			trackPartialEvent(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||
@@ -807,6 +979,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			},
 		});
 		await restoreSavedEngineSettings();
+		restoreShownLeaf();
 	};
 
 	const registerSignalHandlers = (): void => {
@@ -848,14 +1021,29 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "prompt": {
+				if (command.atEntryId) {
+					const guard = replyGuard();
+					if (guard) return error(id, "prompt", guard);
+					const target = session.sessionManager.getEntry(command.atEntryId);
+					if (!target) return error(id, "prompt", `Entry not found: ${command.atEntryId}`);
+					if (target.type !== "message" || target.message.role !== "user") {
+						return error(id, "prompt", "atEntryId must name a user message");
+					}
+					const byId = new Map(session.sessionManager.getEntries().map((e) => [e.id, e] as const));
+					const place = nearestMessageAncestorId(byId, target);
+					if (place) session.sessionManager.branch(place);
+					else session.sessionManager.resetLeaf();
+					session.refreshContext();
+				}
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
 				// Extension commands run inside prompt(); defer shutdown requests until it settles.
 				activeCommands++;
 				void session
-					.prompt(command.message, {
+					.prompt(command.message ?? "", {
 						images: command.images,
+						content: command.content,
 						streamingBehavior: command.streamingBehavior,
 						source: "rpc",
 						preflightResult: (disposition) => {
@@ -898,9 +1086,226 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "new_session": {
-				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
-				const result = await runtimeHost.newSession(options);
+				const guard = replyGuard();
+				if (guard) return error(id, "new_session", guard);
+				const result = await runtimeHost.newSession({
+					parentSession: command.parentSession,
+					cwdOverride: command.cwd,
+					sessionPath: command.sessionPath,
+					id: command.sessionId,
+					pcId: command.pcId,
+				});
 				return success(id, "new_session", result);
+			}
+
+			case "open_session": {
+				const guard = replyGuard();
+				if (guard) return error(id, "open_session", guard);
+				let repaired: { droppedLines: number; synthesizedHeader: boolean };
+				try {
+					repaired = repairSessionFile(command.path, {
+						fallbackId: basename(dirname(command.path)),
+						fallbackCwd: command.cwd ?? dirname(command.path),
+					});
+				} catch (e) {
+					return error(id, "open_session", e instanceof Error ? e.message : String(e));
+				}
+				const result = await runtimeHost.switchSession(
+					command.path,
+					command.cwd ? { cwdOverride: command.cwd } : undefined,
+				);
+				return success(id, "open_session", { cancelled: result.cancelled, sessionId: session.sessionId, repaired });
+			}
+
+			case "set_chat_meta": {
+				const patch = command.patch;
+				if (patch.pin !== undefined && patch.pin !== null && !Number.isInteger(patch.pin)) {
+					return error(id, "set_chat_meta", "set_chat_meta pin must be an integer or null");
+				}
+				if (patch.sort !== undefined && patch.sort !== null && !Number.isFinite(patch.sort)) {
+					return error(id, "set_chat_meta", "set_chat_meta sort must be a number or null");
+				}
+				if (patch.archived !== undefined && typeof patch.archived !== "boolean") {
+					return error(id, "set_chat_meta", "set_chat_meta archived must be a boolean");
+				}
+				if (patch.kind !== undefined && patch.kind !== "chat" && patch.kind !== "code") {
+					return error(id, "set_chat_meta", 'set_chat_meta kind must be "chat" or "code"');
+				}
+				if (
+					patch.modelFileId !== undefined &&
+					patch.modelFileId !== null &&
+					typeof patch.modelFileId !== "string"
+				) {
+					return error(id, "set_chat_meta", "set_chat_meta modelFileId must be a string or null");
+				}
+				if (
+					patch.contextLength !== undefined &&
+					patch.contextLength !== null &&
+					!(Number.isInteger(patch.contextLength) && patch.contextLength > 0)
+				) {
+					return error(id, "set_chat_meta", "set_chat_meta contextLength must be a positive integer or null");
+				}
+				if (patch.title !== undefined && typeof patch.title !== "string") {
+					return error(id, "set_chat_meta", "set_chat_meta title must be a string");
+				}
+				if (patch.bookmark) {
+					if (!session.sessionManager.getEntry(patch.bookmark.entryId)) {
+						return error(id, "set_chat_meta", `Entry not found: ${patch.bookmark.entryId}`);
+					}
+					session.sessionManager.appendLabelChange(
+						patch.bookmark.entryId,
+						patch.bookmark.value ? "bookmark" : undefined,
+					);
+				}
+				const current = readChatMetaData();
+				const next = { ...current };
+				if (patch.pin !== undefined) next.pin = patch.pin;
+				if (patch.archived !== undefined) next.archivedAt = patch.archived ? new Date().toISOString() : null;
+				if (patch.sort !== undefined) next.sort = patch.sort;
+				if (patch.kind !== undefined) next.kind = patch.kind;
+				if (patch.modelFileId !== undefined) next.modelFileId = patch.modelFileId;
+				if (patch.contextLength !== undefined) next.contextLength = patch.contextLength;
+				const changed =
+					next.kind !== current.kind ||
+					next.pin !== current.pin ||
+					next.archivedAt !== current.archivedAt ||
+					next.sort !== current.sort ||
+					next.modelFileId !== current.modelFileId ||
+					next.contextLength !== current.contextLength;
+				if (changed) session.sessionManager.appendCustomEntry("runmyai-chat", { ...next });
+				if (patch.title !== undefined) session.setSessionName(patch.title);
+				return success(id, "set_chat_meta", { chat: chatMetaSnapshot() });
+			}
+
+			case "get_chat_meta": {
+				return success(id, "get_chat_meta", { chat: chatMetaSnapshot() });
+			}
+
+			case "register_branch": {
+				if (!session.sessionManager.getEntry(command.entryId)) {
+					return error(id, "register_branch", `Entry not found: ${command.entryId}`);
+				}
+				if (!command.conversationId?.trim()) {
+					return error(id, "register_branch", "register_branch requires a non-empty conversationId");
+				}
+				const entries = session.sessionManager.getEntries();
+				const latest = [...entries].reverse().find((e) => e.type === "custom" && e.customType === "runmyai-branch");
+				const latestData =
+					latest?.type === "custom" ? (latest.data as { at?: unknown; convId?: unknown } | undefined) : undefined;
+				if (latestData?.at !== command.entryId || latestData?.convId !== command.conversationId) {
+					session.sessionManager.appendCustomEntry("runmyai-branch", {
+						at: command.entryId,
+						convId: command.conversationId,
+						forkedFrom: command.forkedFrom ?? null,
+					});
+				}
+				return success(id, "register_branch");
+			}
+
+			case "select_version": {
+				const guard = replyGuard();
+				if (guard) return error(id, "select_version", guard);
+				const entry = session.sessionManager.getEntry(command.entryId);
+				if (!entry) return error(id, "select_version", `Entry not found: ${command.entryId}`);
+				const byId = new Map(session.sessionManager.getEntries().map((e) => [e.id, e] as const));
+				const parent = nearestMessageAncestorId(byId, entry);
+				session.sessionManager.appendCustomEntry("runmyai-shown", { parent, child: command.entryId });
+				const path = shownMessagePath(session.sessionManager.getEntries());
+				const deepest = path.at(-1);
+				if (deepest) session.sessionManager.branch(deepest.id);
+				session.refreshContext();
+				return success(id, "select_version", {
+					leafId: deepest?.id ?? null,
+					pathEntryIds: path.map((e) => e.id),
+				});
+			}
+
+			case "regenerate": {
+				const guard = replyGuard();
+				if (guard) return error(id, "regenerate", guard);
+				const entry = session.sessionManager.getEntry(command.entryId);
+				if (!entry) return error(id, "regenerate", `Entry not found: ${command.entryId}`);
+				if (entry.type !== "message" || entry.message.role !== "assistant") {
+					return error(id, "regenerate", "regenerate needs an assistant message");
+				}
+				const userEntryId = userPlaceOf(entry);
+				if (!userEntryId) {
+					return error(id, "regenerate", "regenerate needs an assistant message whose parent is a user message");
+				}
+				session.sessionManager.branch(userEntryId);
+				session.refreshContext();
+				// Answer once the turn has started, like prompt; later failures arrive as events.
+				let preflightSucceeded = false;
+				activeCommands++;
+				void session
+					.continueTurn({
+						preflightResult: () => {
+							preflightSucceeded = true;
+							output(success(id, "regenerate"));
+						},
+					})
+					.catch((e) => {
+						if (!preflightSucceeded) {
+							output(error(id, "regenerate", e instanceof Error ? e.message : String(e)));
+						}
+					})
+					.finally(() => {
+						activeCommands--;
+						checkShutdownRequested();
+					});
+				return undefined;
+			}
+
+			case "retry": {
+				const guard = replyGuard();
+				if (guard) return error(id, "retry", guard);
+				const entry = session.sessionManager.getEntry(command.entryId);
+				if (!entry) return error(id, "retry", `Entry not found: ${command.entryId}`);
+				if (
+					entry.type !== "message" ||
+					entry.message.role !== "assistant" ||
+					(entry.message.stopReason !== "error" && entry.message.stopReason !== "aborted")
+				) {
+					return error(id, "retry", "retry needs a failed assistant message");
+				}
+				const userEntryId = userPlaceOf(entry);
+				if (!userEntryId) {
+					return error(id, "retry", "retry needs an assistant message whose parent is a user message");
+				}
+				session.sessionManager.branch(userEntryId);
+				session.refreshContext();
+				// Answer once the turn has started, like prompt; the shown-version
+				// entry is appended when the turn ends, failures before that as an error.
+				let preflightSucceeded = false;
+				activeCommands++;
+				void session
+					.continueTurn({
+						preflightResult: () => {
+							preflightSucceeded = true;
+							output(success(id, "retry"));
+						},
+					})
+					.then(() => {
+						const fresh = [...session.sessionManager.getEntries()]
+							.reverse()
+							.find((e) => e.type === "message" && e.message.role === "assistant");
+						if (fresh) {
+							session.sessionManager.appendCustomEntry("runmyai-shown", {
+								parent: userEntryId,
+								child: fresh.id,
+							});
+						}
+					})
+					.catch((e) => {
+						if (!preflightSucceeded) {
+							output(error(id, "retry", e instanceof Error ? e.message : String(e)));
+						}
+					})
+					.finally(() => {
+						activeCommands--;
+						checkShutdownRequested();
+					});
+				return undefined;
 			}
 
 			// =================================================================
@@ -1063,17 +1468,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "switch_session": {
+				const guard = replyGuard();
+				if (guard) return error(id, "switch_session", guard);
 				const result = await runtimeHost.switchSession(command.sessionPath);
 				return success(id, "switch_session", result);
 			}
 
 			case "fork": {
+				const guard = replyGuard();
+				if (guard) return error(id, "fork", guard);
 				const result = await runtimeHost.fork(command.entryId);
 				if (!result.cancelled) clearForkedEngineBinding();
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
 			}
 
 			case "clone": {
+				const guard = replyGuard();
+				if (guard) return error(id, "clone", guard);
 				const leafId = session.sessionManager.getLeafId();
 				if (!leafId) {
 					return error(id, "clone", "Cannot clone session: no current entry selected");
@@ -1244,6 +1655,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		flushPartialTurn(true);
 		cancelOpenCustomScreens();
 		unsubscribeEngineEvents();
 		unsubscribe?.();

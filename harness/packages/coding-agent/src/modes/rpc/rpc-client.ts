@@ -13,7 +13,14 @@ import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
-import type { RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
+import type {
+	RpcChatMeta,
+	RpcChatMetaPatch,
+	RpcCommand,
+	RpcResponse,
+	RpcSessionState,
+	RpcSlashCommand,
+} from "./rpc-types.ts";
 
 // ============================================================================
 // Types
@@ -240,8 +247,14 @@ export class RpcClient {
 	 * @param parentSession - Optional parent session path for lineage tracking
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
-		const response = await this.send({ type: "new_session", parentSession });
+	async newSession(options?: {
+		parentSession?: string;
+		sessionId?: string;
+		cwd?: string;
+		sessionPath?: string;
+		pcId?: string;
+	}): Promise<{ cancelled: boolean }> {
+		const response = await this.send({ type: "new_session", ...options });
 		return this.getData(response);
 	}
 
@@ -265,6 +278,52 @@ export class RpcClient {
 	}): Promise<{ conversationId: string; models: string[] }> {
 		const response = await this.send({ type: "set_engine", ...settings });
 		return this.getData(response);
+	}
+
+	/** Open an existing chat file (repairing it first); refuses while a reply runs. */
+	async openSession(
+		path: string,
+		cwd?: string,
+	): Promise<{
+		cancelled: boolean;
+		sessionId: string;
+		repaired: { droppedLines: number; synthesizedHeader: boolean };
+	}> {
+		const response = await this.send({ type: "open_session", path, cwd });
+		return this.getData(response);
+	}
+
+	/** Update the open chat's app metadata (pin, archive, sort, model, context, bookmark, title). */
+	async setChatMeta(patch: RpcChatMetaPatch): Promise<{ chat: RpcChatMeta }> {
+		const response = await this.send({ type: "set_chat_meta", patch });
+		return this.getData(response);
+	}
+
+	/** The open chat's app metadata snapshot. */
+	async getChatMeta(): Promise<{ chat: RpcChatMeta }> {
+		const response = await this.send({ type: "get_chat_meta" });
+		return this.getData(response);
+	}
+
+	/** Record a branch's engine conversation id at its first entry. */
+	async registerBranch(entryId: string, conversationId: string, forkedFrom?: string): Promise<void> {
+		await this.send({ type: "register_branch", entryId, conversationId, forkedFrom });
+	}
+
+	/** Make an entry the shown version at its place and move the leaf to the shown path's end. */
+	async selectVersion(entryId: string): Promise<{ leafId: string | null; pathEntryIds: string[] }> {
+		const response = await this.send({ type: "select_version", entryId });
+		return this.getData(response);
+	}
+
+	/** Write the reply at an assistant entry again, as a new version. */
+	async regenerate(entryId: string): Promise<void> {
+		await this.send({ type: "regenerate", entryId });
+	}
+
+	/** Re-ask a failed reply in its own conversation. */
+	async retry(entryId: string): Promise<void> {
+		await this.send({ type: "retry", entryId });
 	}
 
 	async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
