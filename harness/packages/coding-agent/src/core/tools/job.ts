@@ -5,18 +5,39 @@
 import { type Static, Type } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { commandPreview, formatDuration, getJobRegistry } from "../jobs/registry.ts";
+
+/** Parses a `remind` after value: "never", or "<n>m" / "<n>h" → ms. */
+export function parseRemindAfter(after: string): { kind: "never" } | { kind: "in"; ms: number } | null {
+	const value = after.trim().toLowerCase();
+	if (value === "never") return { kind: "never" };
+	const match = /^(\d+)(m|h)$/.exec(value);
+	if (!match) return null;
+	const amount = Number(match[1]);
+	return { kind: "in", ms: amount * (match[2] === "h" ? 3_600_000 : 60_000) };
+}
+
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const jobSchema = Type.Object({
-	action: Type.Union([Type.Literal("output"), Type.Literal("write"), Type.Literal("stop"), Type.Literal("list")], {
-		description: "What to do with a background job",
-	}),
+	action: Type.Union(
+		[
+			Type.Literal("output"),
+			Type.Literal("write"),
+			Type.Literal("stop"),
+			Type.Literal("list"),
+			Type.Literal("remind"),
+		],
+		{
+			description: "What to do with a background job",
+		},
+	),
 	job_id: Type.Optional(
 		Type.String({ description: "The background job (from the run-command tool's result or a notice)" }),
 	),
 	text: Type.Optional(Type.String({ description: "Text to type into the job (write)" })),
 	enter: Type.Optional(Type.Boolean({ description: "Append Enter after text (default true)" })),
 	max_lines: Type.Optional(Type.Number({ description: "output: how many of the newest lines to show (default 100)" })),
+	after: Type.Optional(Type.String({ description: "When to be reminded: a time like 45m or 3h, or never" })),
 });
 
 export const jobToolSystemPromptContribution = {
@@ -45,7 +66,7 @@ export function createJobToolDefinition(
 		name: "job",
 		label: "Job",
 		description:
-			"Work with a background job started by the run-command tool. `output` shows a job's recent output, `write` types into it (for answering questions and prompts), `stop` ends it politely, `list` shows the jobs that are still running. You are told on your own when a job finishes, fails, or waits for input — use this tool when you need to check, answer, or stop one, not to poll.",
+			'Work with a background job started by the run-command tool. `output` shows a job\'s recent output, `write` types into it (for answering questions and prompts), `stop` ends it politely, `list` shows the jobs that are still running. You are told on your own when a job finishes, fails, or waits for input — use this tool when you need to check, answer, or stop one, not to poll. remind: Set when to be reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
 		promptSnippet: jobToolSystemPromptContribution.snippet,
 		promptGuidelines: jobToolSystemPromptContribution.guidelines.length
 			? [...jobToolSystemPromptContribution.guidelines]
@@ -53,7 +74,7 @@ export function createJobToolDefinition(
 		parameters: jobSchema,
 		async execute(
 			_toolCallId,
-			{ action, job_id, text, enter, max_lines }: JobToolInput,
+			{ action, job_id, text, enter, max_lines, after }: JobToolInput,
 			signal?: AbortSignal,
 			_onUpdate?,
 			_ctx?: ExtensionContext,
@@ -94,6 +115,34 @@ export function createJobToolDefinition(
 					: `Job ${job_id} (${preview}) — still running, started ${formatDuration(Date.now() - record.startedAt)} ago.`;
 				return {
 					content: [{ type: "text", text: `${head}\n${tail.trim() ? tail : "(no output)"}` }],
+					details: { jobId: job_id, action },
+				};
+			}
+
+			if (action === "remind") {
+				if (record.exit) {
+					throw new Error(
+						`Job ${job_id} has already finished${record.exit.signal !== undefined ? ` (killed by ${record.exit.signal})` : ` (exit code ${record.exit.code ?? "?"})`}. There is nothing to remind about.`,
+					);
+				}
+				if (after === undefined) {
+					throw new Error("after is required for the remind action. Use a time like 45m or 3h, or never.");
+				}
+				const parsed = parseRemindAfter(after);
+				if (!parsed) {
+					throw new Error(`Invalid after "${after}": use a time like 45m or 3h, or never.`);
+				}
+				registry.setReminder(job_id, parsed);
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								parsed.kind === "never"
+									? `You will not be reminded about job ${job_id} while it is quiet.`
+									: `You will be reminded about job ${job_id} in ${formatDuration(parsed.ms)}.`,
+						},
+					],
 					details: { jobId: job_id, action },
 				};
 			}

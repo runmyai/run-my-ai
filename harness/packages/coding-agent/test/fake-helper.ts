@@ -8,12 +8,17 @@ export interface FakeJob {
 	jobId: string;
 	chunks: Buffer[];
 	exited?: { code?: number; signal?: string };
+	listeningPorts?: number[];
+	waiting?: boolean;
 }
 
 export class FakeHelper {
 	readonly jobs = new Map<string, FakeJob>();
 	readonly written: Array<{ jobId: string; data: Buffer }> = [];
 	helperPid = 777001;
+	/** Reported as lastOutputAtMs in hello/snapshot job info (0 = omit-ish now). */
+	lastOutputAtMs = 0;
+	cpuPercent = 0;
 	private server: Server | undefined;
 	private sockets = new Set<Socket>();
 	private seq = 9000;
@@ -21,6 +26,10 @@ export class FakeHelper {
 	async listen(path: string): Promise<void> {
 		this.server = createServer((socket) => {
 			this.sockets.add(socket);
+			socket.on("error", () => {
+				// A registry disposing mid-flight resets its socket; that is
+				// a normal disconnect for the fake, not a test failure.
+			});
 			socket.setEncoding("utf8");
 			let buf = "";
 			socket.on("data", (chunk: string) => {
@@ -65,7 +74,10 @@ export class FakeHelper {
 							startedAtMs: 0,
 							state: "running",
 							spoolSize: 0,
-							listeningPorts: [],
+							listeningPorts: j.listeningPorts ?? [],
+							lastOutputAtMs: this.lastOutputAtMs || Date.now(),
+							cpuPercent: this.cpuPercent,
+							waiting: j.waiting ?? false,
 						})),
 				});
 				break;
@@ -111,7 +123,10 @@ export class FakeHelper {
 						exitCode: job.exited?.code,
 						signal: job.exited?.signal,
 						spoolSize: data.length,
-						listeningPorts: [],
+						listeningPorts: job.listeningPorts ?? [],
+						lastOutputAtMs: this.lastOutputAtMs || Date.now(),
+						cpuPercent: this.cpuPercent,
+						waiting: job.waiting ?? false,
 					},
 				});
 				break;
@@ -127,7 +142,10 @@ export class FakeHelper {
 						startedAtMs: 0,
 						state: j.exited ? "exited" : "running",
 						spoolSize: 0,
-						listeningPorts: [],
+						listeningPorts: j.listeningPorts ?? [],
+						lastOutputAtMs: this.lastOutputAtMs || Date.now(),
+						cpuPercent: this.cpuPercent,
+						waiting: j.waiting ?? false,
 					})),
 				});
 				break;
@@ -142,6 +160,7 @@ export class FakeHelper {
 	emitOutput(jobId: string, text: string): void {
 		const job = this.jobs.get(jobId);
 		if (!job) return;
+		job.waiting = false;
 		const chunk = Buffer.from(text);
 		job.chunks.push(chunk);
 		this.broadcast({ type: "output", jobId, seq: job.chunks.length, dataB64: chunk.toString("base64") });
@@ -155,11 +174,30 @@ export class FakeHelper {
 	}
 
 	emitEchoOff(jobId: string, tailText = "Password: "): void {
+		const job = this.jobs.get(jobId);
+		if (job) job.waiting = true;
 		this.broadcast({ type: "echo_off", jobId, tailText });
 	}
 
+	emitEchoOn(jobId: string): void {
+		const job = this.jobs.get(jobId);
+		if (job) job.waiting = false;
+		this.broadcast({ type: "echo_on", jobId, tailText: "" });
+	}
+
 	emitWaitingInput(jobId: string, tailText = "Name? "): void {
+		const job = this.jobs.get(jobId);
+		if (job) job.waiting = true;
 		this.broadcast({ type: "waiting_input", jobId, tailText });
+	}
+
+	emitListening(jobId: string, port: number): void {
+		const job = this.jobs.get(jobId);
+		if (job) {
+			job.listeningPorts ??= [];
+			if (!job.listeningPorts.includes(port)) job.listeningPorts.push(port);
+		}
+		this.broadcast({ type: "listening", jobId, port });
 	}
 
 	async close(): Promise<void> {

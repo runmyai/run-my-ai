@@ -56,11 +56,13 @@ describe("job registry", () => {
 		};
 	}
 
-	function makeRegistry(): JobRegistry {
+	function makeRegistry(opts: { quietLadderMs?: number[]; quietStepMs?: number } = {}): JobRegistry {
 		const registry = new JobRegistry({
 			client: new HelperClient(socketPath),
 			agentDir,
 			bundleWindowMs: 5,
+			quietLadderMs: opts.quietLadderMs,
+			quietStepMs: opts.quietStepMs,
 		});
 		registries.push(registry);
 		return registry;
@@ -269,6 +271,188 @@ describe("job registry", () => {
 		await vi.waitFor(() => expect(registry.getJob(record.jobId)?.exit).toBeDefined());
 		expect(existsSync(record.spoolPath)).toBe(true);
 		expect(registry.listJobs().map((j) => j.jobId)).toEqual([record.jobId]);
+	});
+
+	it("quiet reminders follow the ladder and restart on new output", async () => {
+		const registry = makeRegistry({ quietLadderMs: [100, 200, 400], quietStepMs: 200 });
+		registry.registerSession(handle());
+		registry.setFocused("sess-1");
+		await registry.start();
+		const record = await spawnVia(registry, "sleep 60");
+		registry.markBackgrounded(record.jobId);
+		// First reminder at ~100 ms of silence, waking the idle focused chat.
+		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		expect(sent[0]!.content).toContain("has produced no output for");
+		expect(sent[0]!.content).toContain("you will be reminded again in");
+		// New output restarts the ladder: no second reminder for a while,
+		// then the next one a full first-point later.
+		fake.emitOutput(record.jobId, "still alive\n");
+		await new Promise((r) => setTimeout(r, 60));
+		expect(sent.length).toBe(1);
+		await vi.waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
+		expect(sent[1]!.content).toContain("has produced no output for");
+	});
+
+	it("remind after overrides the next reminder; never stops quiet reminders but exit still wakes", async () => {
+		const registry = makeRegistry({ quietLadderMs: [100, 200, 400], quietStepMs: 200 });
+		registry.registerSession(handle());
+		registry.setFocused("sess-1");
+		await registry.start();
+		const record = await spawnVia(registry, "sleep 61");
+		registry.markBackgrounded(record.jobId);
+		registry.setReminder(record.jobId, { kind: "in", ms: 300 });
+		await new Promise((r) => setTimeout(r, 160));
+		expect(sent).toEqual([]);
+		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+
+		registry.setReminder(record.jobId, { kind: "never" });
+		await new Promise((r) => setTimeout(r, 350));
+		expect(sent.length).toBe(1);
+		fake.emitExit(record.jobId, 0);
+		await vi.waitFor(() => expect(sent.length).toBe(2));
+		expect(sent[1]!.content).toContain("Background job finished");
+	});
+
+	it("servers and waiting jobs get no quiet reminders", async () => {
+		const registry = makeRegistry({ quietLadderMs: [100, 200, 400], quietStepMs: 200 });
+		registry.registerSession(handle());
+		registry.setFocused("sess-1");
+		await registry.start();
+		const server = await spawnVia(registry, "python3 -m http.server");
+		registry.markBackgrounded(server.jobId);
+		fake.emitListening(server.jobId, 8000);
+		const waiter = await spawnVia(registry, "read x");
+		registry.markBackgrounded(waiter.jobId);
+		fake.emitWaitingInput(waiter.jobId, "Name? ");
+		await new Promise((r) => setTimeout(r, 450));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		expect(quietTexts).toEqual([]);
+	});
+
+	it("takeover resumes the quiet ladder from the last output time", async () => {
+		const ladder = { quietLadderMs: [100, 200, 400], quietStepMs: 200 };
+		const first = makeRegistry(ladder);
+		first.registerSession(handle());
+		await first.start();
+		const record = await spawnVia(first, "sleep 62");
+		first.markBackgrounded(record.jobId);
+		first.dispose();
+		registries = registries.filter((r) => r !== first);
+		// The helper last produced output 150 ms ago (past the first point).
+		fake.lastOutputAtMs = Date.now() - 150;
+		const second = makeRegistry(ladder);
+		second.registerSession(handle());
+		second.setFocused("sess-1");
+		fake.lastOutputAtMs = Date.now() - 150;
+		await second.start();
+		await vi.waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+			timeout: 3000,
+			interval: 10,
+		});
+	});
+
+	it("a remind override fires once, then the ladder resumes at the next point (no immediate refire)", async () => {
+		const registry = makeRegistry({ quietLadderMs: [100, 200, 400], quietStepMs: 200 });
+		registry.registerSession(handle());
+		registry.setFocused("sess-1");
+		await registry.start();
+		const record = await spawnVia(registry, "sleep 63");
+		registry.markBackgrounded(record.jobId);
+		registry.setReminder(record.jobId, { kind: "in", ms: 300 });
+		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		expect(sent[0]!.content).toContain("has produced no output for");
+		// The next ladder point after ~300 ms of silence is 400 ms: no
+		// second reminder may fire immediately after the override.
+		await new Promise((r) => setTimeout(r, 50));
+		expect(sent.length).toBe(1);
+		await vi.waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
+		expect(sent[1]!.content).toContain("has produced no output for");
+		expect(sent[1]!.content).toContain("you will be reminded again in");
+	});
+
+	it("an override cleared by new output does not resurrect after a restart", async () => {
+		const ladder = { quietLadderMs: [100, 200, 400], quietStepMs: 200 };
+		const first = makeRegistry(ladder);
+		first.registerSession(handle());
+		await first.start();
+		const record = await spawnVia(first, "sleep 64");
+		first.markBackgrounded(record.jobId);
+		first.setReminder(record.jobId, { kind: "in", ms: 60_000 });
+		fake.emitOutput(record.jobId, "alive\n");
+		// The output event arrives over the socket: wait until the clear lands.
+		await vi.waitFor(() => expect(first.getJob(record.jobId)?.remindOverride).toBeUndefined());
+		first.dispose();
+		registries = registries.filter((r) => r !== first);
+		// The helper last produced output 150 ms ago (past the first point).
+		fake.lastOutputAtMs = Date.now() - 150;
+		const second = makeRegistry(ladder);
+		second.registerSession(handle());
+		second.setFocused("sess-1");
+		await second.start();
+		await vi.waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+			timeout: 3000,
+			interval: 10,
+		});
+	});
+
+	it("remind never survives a harness restart", async () => {
+		const ladder = { quietLadderMs: [100, 200, 400], quietStepMs: 200 };
+		const first = makeRegistry(ladder);
+		first.registerSession(handle());
+		await first.start();
+		const record = await spawnVia(first, "sleep 65");
+		first.markBackgrounded(record.jobId);
+		first.setReminder(record.jobId, { kind: "never" });
+		first.dispose();
+		registries = registries.filter((r) => r !== first);
+		fake.lastOutputAtMs = Date.now() - 150;
+		const second = makeRegistry(ladder);
+		second.registerSession(handle());
+		second.setFocused("sess-1");
+		await second.start();
+		await new Promise((r) => setTimeout(r, 350));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		expect(quietTexts).toEqual([]);
+	});
+
+	it("a server taken over after a restart gets no quiet reminders", async () => {
+		const ladder = { quietLadderMs: [100, 200, 400], quietStepMs: 200 };
+		const first = makeRegistry(ladder);
+		first.registerSession(handle());
+		await first.start();
+		const record = await spawnVia(first, "python3 -m http.server");
+		first.markBackgrounded(record.jobId);
+		fake.emitListening(record.jobId, 8000);
+		first.dispose();
+		registries = registries.filter((r) => r !== first);
+		fake.lastOutputAtMs = Date.now() - 150;
+		const second = makeRegistry(ladder);
+		second.registerSession(handle());
+		second.setFocused("sess-1");
+		await second.start();
+		await new Promise((r) => setTimeout(r, 350));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		expect(quietTexts).toEqual([]);
+	});
+
+	it("a job waiting for input at takeover gets no quiet reminders", async () => {
+		const ladder = { quietLadderMs: [100, 200, 400], quietStepMs: 200 };
+		const first = makeRegistry(ladder);
+		first.registerSession(handle());
+		await first.start();
+		const record = await spawnVia(first, "read x");
+		first.markBackgrounded(record.jobId);
+		fake.emitWaitingInput(record.jobId, "Name? ");
+		first.dispose();
+		registries = registries.filter((r) => r !== first);
+		fake.lastOutputAtMs = Date.now() - 150;
+		const second = makeRegistry(ladder);
+		second.registerSession(handle());
+		second.setFocused("sess-1");
+		await second.start();
+		await new Promise((r) => setTimeout(r, 350));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		expect(quietTexts).toEqual([]);
 	});
 
 	it("a user-kind job's waiting prompt does not end its foreground wait", async () => {

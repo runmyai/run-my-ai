@@ -491,6 +491,8 @@ export interface RpcJobInfo {
 	newestLine?: string;
 	/** True only once the job carried on past its wait (a background job). */
 	backgrounded: boolean;
+	/** Waiting for input or a password right now. */
+	waiting: boolean;
 }
 
 /** A job notice waiting for the model (the "Let the model continue" bar). */

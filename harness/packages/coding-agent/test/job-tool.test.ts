@@ -147,6 +147,61 @@ describe("job tool", () => {
 		).rejects.toThrow("already finished");
 	});
 
+	it("remind sets the model's own quiet reminder time, with the approved wording", async () => {
+		const jobId = await spawnBackgrounded("sleep 30");
+		const tool = createJobToolDefinition(tmp);
+		expect(tool.description).toContain(
+			'remind: Set when to be reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
+		);
+
+		const in45 = await tool.execute(
+			"jr1",
+			{ action: "remind", job_id: jobId, after: "45m" },
+			undefined,
+			undefined,
+			ctx(),
+		);
+		expect((in45.content[0] as { text: string }).text).toBe(`You will be reminded about job ${jobId} in 45 min.`);
+
+		const in3h = await tool.execute(
+			"jr2",
+			{ action: "remind", job_id: jobId, after: "3h" },
+			undefined,
+			undefined,
+			ctx(),
+		);
+		expect((in3h.content[0] as { text: string }).text).toBe(`You will be reminded about job ${jobId} in 3 h 0 min.`);
+
+		const never = await tool.execute(
+			"jr3",
+			{ action: "remind", job_id: jobId, after: "never" },
+			undefined,
+			undefined,
+			ctx(),
+		);
+		expect((never.content[0] as { text: string }).text).toBe(
+			`You will not be reminded about job ${jobId} while it is quiet.`,
+		);
+		expect(registry.getJob(jobId)?.remindOverride).toEqual({ kind: "never" });
+
+		await expect(
+			tool.execute("jr4", { action: "remind", job_id: jobId }, undefined, undefined, ctx()),
+		).rejects.toThrow("after is required");
+		await expect(
+			tool.execute("jr5", { action: "remind", job_id: jobId, after: "soon" }, undefined, undefined, ctx()),
+		).rejects.toThrow('Invalid after "soon"');
+	});
+
+	it("remind on a finished job is an error", async () => {
+		const jobId = await spawnBackgrounded("true");
+		fake.emitExit(jobId, 0);
+		await vi.waitFor(() => expect(registry.getJob(jobId)?.exit).toBeDefined());
+		const tool = createJobToolDefinition(tmp);
+		await expect(
+			tool.execute("jr6", { action: "remind", job_id: jobId, after: "45m" }, undefined, undefined, ctx()),
+		).rejects.toThrow("already finished");
+	});
+
 	it("unknown jobs are named plainly", async () => {
 		const tool = createJobToolDefinition(tmp);
 		await expect(
