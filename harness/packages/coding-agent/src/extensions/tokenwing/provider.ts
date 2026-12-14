@@ -158,6 +158,7 @@ function createEngineFetch(
 	sideRequest: boolean,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
 	onTapDone: () => void,
+	continueFinalMessage?: "content" | "reasoning_content",
 ): typeof globalThis.fetch {
 	return async (input, init) => {
 		let body = init?.body;
@@ -185,6 +186,13 @@ function createEngineFetch(
 				const kwargs = tokenWingChatTemplateKwargs(settings);
 				if (kwargs) json.chat_template_kwargs = kwargs;
 				if (sideRequest) json.cache_disk_save = false;
+				// Continuation of the trailing assistant message (steering cut into
+				// thinking): the engine rejects both flags together, so the
+				// generation prompt must be off explicitly.
+				if (continueFinalMessage !== undefined) {
+					json.continue_final_message = continueFinalMessage;
+					json.add_generation_prompt = false;
+				}
 				body = JSON.stringify(json);
 			} catch {
 				// Leave non-JSON bodies untouched.
@@ -332,6 +340,7 @@ export function createTokenWingProvider(): Provider {
 				isTokenWingSideRequest(options),
 				emitTimings,
 				resolveTapDone,
+				options?.continueFinalMessage,
 			);
 			const signal = options?.signal;
 			// Stop must land: with X-Conversation-Id the engine ignores a closed

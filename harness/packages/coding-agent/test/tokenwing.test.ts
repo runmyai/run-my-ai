@@ -855,6 +855,45 @@ describe("tokenwing engine provider", () => {
 		expect(completion.headers["x-conversation-id"]).toBe("chat-1");
 	});
 
+	it("sends continue_final_message only when asked, and keeps a thinking-only trailing assistant", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "qwen3.8-flash-next")!;
+		const continuationContext = {
+			messages: [
+				{ role: "user" as const, content: "hi", timestamp: 0 },
+				{
+					role: "assistant" as const,
+					content: [{ type: "thinking" as const, thinking: "partial thought", thinkingSignature: "reasoning_content" }],
+					api: "openai-completions",
+					provider: "tokenwing",
+					model: "qwen3.8-flash-next",
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop" as const,
+					timestamp: 1,
+				},
+			],
+		};
+		await runtime
+			.streamSimple(model, continuationContext as never, {
+				sessionId: "sess-1",
+				continueFinalMessage: "reasoning_content",
+			})
+			.result();
+		const post = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(post.body?.continue_final_message).toBe("reasoning_content");
+		expect(post.body?.add_generation_prompt).toBe(false);
+		const sentMessages = post.body?.messages as Array<Record<string, unknown>> | undefined;
+		expect(sentMessages?.[sentMessages.length - 1]?.reasoning_content).toContain("partial thought");
+
+		captured.length = 0;
+		await runtime.streamSimple(model, context, { sessionId: "sess-1" }).result();
+		const plainPost = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(plainPost.body).not.toHaveProperty("continue_final_message");
+		expect(plainPost.body).not.toHaveProperty("add_generation_prompt");
+	});
+
 	it("binds the engine for the current session over RPC set_engine", async () => {
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
 		const tempDir = join(tmpdir(), `pi-tokenwing-rpc-${Date.now()}-${Math.random().toString(36).slice(2)}`);

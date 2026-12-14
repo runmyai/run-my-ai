@@ -1294,7 +1294,12 @@ export function convertMessages(
 				content !== null &&
 				content !== undefined &&
 				(typeof content === "string" ? content.length > 0 : content.length > 0);
-			if (!hasContent && !assistantMsg.tool_calls) {
+			// A thinking-only assistant message (e.g. one being continued via
+			// continueFinalMessage) still carries content: its reasoning.
+			const hasReasoning =
+				(typeof assistantMsg.reasoning_content === "string" && assistantMsg.reasoning_content.length > 0) ||
+				assistantMsg.reasoning_details !== undefined;
+			if (!hasContent && !hasReasoning && !assistantMsg.tool_calls) {
 				continue;
 			}
 			params.push(assistantMsg);
