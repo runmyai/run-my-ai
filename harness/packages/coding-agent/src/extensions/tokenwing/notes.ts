@@ -6,18 +6,18 @@ import { findGitPaths } from "../../core/footer-data-provider.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { getResourcePathKey } from "../../core/source-info.ts";
 import { canonicalizePath, isPathWithin, pathsEqual } from "../../utils/paths.ts";
-import { estimateTextTokens } from "./context-fit.ts";
+import { CONTEXT_FIT_MESSAGE_OVERHEAD, estimateTextTokens } from "./context-fit.ts";
 
-// FOR HARIN'S REVIEW — the notes block wording below is not approved yet;
-// it is kept in this one place so a wording change is a single edit.
+// The notes block wording (approved harness texts, section 4), kept in
+// this one place so a wording change is a single edit.
 const notesHeader = (mainFolderName: string): string => `Project notes for ${mainFolderName}:`;
 const notesListLine = (path: string, heading: string | undefined): string => `- ${path} — ${heading ?? "no heading"}`;
 const notesTruncationLine = (path: string, headings: readonly { text: string; line: number }[]): string => {
 	const list = headings.length > 0 ? headings.map((h) => `${h.text} (line ${h.line})`).join(", ") : "none";
 	return (
-		`… (the rest of ${path} is not shown: it is over the notes size limit. ` +
-		`Its headings: ${list}. Keep this file under 200 lines: ` +
-		`merge or remove old lines rather than adding new ones.)`
+		`(The rest of ${path} is cut here: notes have a size limit. ` +
+		`Its sections: ${list}, ... Keep this file short - under about 200 lines - ` +
+		`by merging or removing old lines rather than adding new ones.)`
 	);
 };
 
@@ -37,14 +37,21 @@ export function notesBudgetTokens(contextWindow: number | undefined): number {
 }
 
 /**
- * The context length the fit should aim at so the notes (added after it)
- * still fit under the real one: with a main folder, the notes budget is
- * reserved up front instead of relying on the fit's headroom.
+ * What the fit must hold back for the notes assembled for this same
+ * call: their estimated size plus a margin, or zero when there are no
+ * notes (a project chat with no notes file fits exactly as before).
+ * The margin is 10% of the estimate plus one message overhead: the fit
+ * counts history with the engine's `/tokenize` when reachable while the
+ * notes are sized with the estimator, and 10% covers that divergence
+ * for typical text (the estimator is conservative at 3.6 chars/token
+ * for narrow text); the overhead covers the system message's own
+ * framing.
  */
-export function reservedContextLength(contextLength: number, mainFolder: string | null | undefined): number {
-	if (!mainFolder || !Number.isFinite(contextLength) || contextLength <= 0) return contextLength;
-	const budget = notesBudgetTokens(contextLength);
-	return budget < contextLength ? contextLength - budget : contextLength;
+export function notesReserveTokens(options: ProjectNotesOptions): number {
+	const text = assembleProjectNotesText(options);
+	if (!text) return 0;
+	const estimate = estimateTextTokens(text);
+	return estimate + Math.ceil(estimate * 0.1) + CONTEXT_FIT_MESSAGE_OVERHEAD;
 }
 
 interface NotesFile {
@@ -187,6 +194,8 @@ function touchedSubfolders(entries: readonly SessionEntry[], cwd: string, main: 
 export interface ProjectNotesOptions {
 	/** The chat's main folder from its snapshot; no folder, no notes. */
 	mainFolder: string | null | undefined;
+	/** The chat's kind from its snapshot; a Chat-kind chat never gets notes, even with a main folder stored. */
+	kind: "chat" | "code" | null;
 	/** The session cwd, for resolving relative tool paths. */
 	cwd: string;
 	/** Shown-path entries, for touched subfolders. */
@@ -195,8 +204,8 @@ export interface ProjectNotesOptions {
 }
 
 /**
- * The notes block for one model call, or undefined when the chat has no
- * main folder or no notes file with content. Rebuilt from disk and the
+ * The notes block for one model call, or undefined when the chat is
+ * Chat-kind, has no main folder, or has no notes file with content. Rebuilt from disk and the
  * entries on every call: the main-folder chain (git top to the folder)
  * is always in; touched subfolders follow the window/count rule.
  * Allocation is closest-first within the notes budget; a file that does
@@ -204,8 +213,8 @@ export interface ProjectNotesOptions {
  * while budget remains.
  */
 export function assembleProjectNotesText(options: ProjectNotesOptions): string | undefined {
-	const { mainFolder, cwd, entries, contextWindow } = options;
-	if (!mainFolder || !isAbsolute(mainFolder)) return undefined;
+	const { mainFolder, kind, cwd, entries, contextWindow } = options;
+	if (kind === "chat" || !mainFolder || !isAbsolute(mainFolder)) return undefined;
 	const main = canonicalizePath(mainFolder);
 
 	const chainDirs = mainChainDirs(main);

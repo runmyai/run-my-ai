@@ -912,7 +912,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(messages.slice(0, notesIndex).every((m) => m.role === "system")).toBe(true);
 	});
 
-	it("sends no project notes for a Chat-kind chat, even with an AGENTS.md in its files folder", async () => {
+	it("sends no project notes for a Chat-kind chat, even with an AGENTS.md in its files folder and a stored main folder", async () => {
 		const { chatPath, filesDir } = await makeHost({ withExtensions: true });
 		writeFileSync(join(filesDir, "AGENTS.md"), "chat-files-marker\n");
 		send({
@@ -924,7 +924,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			pcId: "pc-1",
 		});
 		expect((await waitResponse("ns1")).success).toBe(true);
-		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "chat" } });
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "chat", mainFolder: filesDir } });
 		expect((await waitResponse("mc1")).success).toBe(true);
 		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
 		await waitResponse("se1");

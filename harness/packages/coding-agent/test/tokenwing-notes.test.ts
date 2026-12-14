@@ -9,7 +9,7 @@ import {
 	assembleProjectNotesText,
 	insertProjectNotes,
 	notesBudgetTokens,
-	reservedContextLength,
+	notesReserveTokens,
 } from "../src/extensions/tokenwing/notes.ts";
 
 const BIG_CTX = 200_000;
@@ -66,8 +66,9 @@ function assemble(
 	entries: readonly SessionEntry[],
 	cwd: string,
 	contextWindow = BIG_CTX,
+	kind: "chat" | "code" | null = "code",
 ) {
-	return assembleProjectNotesText({ mainFolder, cwd, entries, contextWindow });
+	return assembleProjectNotesText({ mainFolder, kind, cwd, entries, contextWindow });
 }
 
 describe("project notes assembly", () => {
@@ -153,6 +154,16 @@ describe("project notes assembly", () => {
 		writeFileSync(join(cwd, "AGENTS.md"), "chat-files-marker\n");
 		expect(assemble(null, [], cwd)).toBeUndefined();
 		expect(assemble(undefined, [], cwd)).toBeUndefined();
+	});
+
+	it("has no notes for a Chat-kind chat, even with a main folder stored", () => {
+		const main = join(root, "proj");
+		mkdirSync(main, { recursive: true });
+		writeFileSync(join(main, "AGENTS.md"), "marker\n");
+		expect(assemble(main, [], main, BIG_CTX, "chat")).toBeUndefined();
+		expect(
+			notesReserveTokens({ mainFolder: main, kind: "chat", cwd: main, entries: [], contextWindow: BIG_CTX }),
+		).toBe(0);
 	});
 
 	it("treats an empty notes file as no notes", () => {
@@ -271,8 +282,10 @@ describe("project notes assembly", () => {
 		const text = assemble(main, [], main, 10_000);
 		expect(text).toBeDefined();
 		expect(estimateTextTokens(text!)).toBeLessThanOrEqual(budget);
-		expect(text).toContain(`… (the rest of ${file} is not shown: it is over the notes size limit. Its headings:`);
-		expect(text).toContain("Keep this file under 200 lines: merge or remove old lines rather than adding new ones.)");
+		expect(text).toContain(`(The rest of ${file} is cut here: notes have a size limit. Its sections:`);
+		expect(text).toContain(
+			"Keep this file short - under about 200 lines - by merging or removing old lines rather than adding new ones.)",
+		);
 		// The headings list covers headings past the kept first part.
 		expect(text).toContain("Section 12 (line ");
 		expect(text).not.toContain("line 1200 content here");
@@ -334,23 +347,84 @@ describe("project notes assembly", () => {
 		const failingFetch = (async () => {
 			throw new Error("offline");
 		}) as unknown as typeof globalThis.fetch;
+		const notes = assemble(main, [], main, ctxLen);
+		expect(notes).toBeDefined();
+		expect(estimateTextTokens(notes!)).toBeLessThanOrEqual(notesBudgetTokens(ctxLen));
+		const reserve = notesReserveTokens({
+			mainFolder: main,
+			kind: "code",
+			cwd: main,
+			entries: [],
+			contextWindow: ctxLen,
+		});
+		// The reserve covers the assembled block (plus its margin), not the whole budget blindly.
+		expect(reserve).toBeGreaterThanOrEqual(estimateTextTokens(notes!));
+		expect(reserve).toBeLessThan(notesBudgetTokens(ctxLen) * 1.2);
+
 		const fitted = await applyContextFit(
 			messages,
 			undefined,
-			reservedContextLength(ctxLen, main),
+			ctxLen - reserve,
 			"notes-budget-session",
 			"http://engine.test",
 			failingFetch,
 		);
 		expect(fitted.length).toBeLessThan(messages.length);
 
-		const notes = assemble(main, [], main, ctxLen);
-		expect(notes).toBeDefined();
-		expect(estimateTextTokens(notes!)).toBeLessThanOrEqual(notesBudgetTokens(ctxLen));
-
 		const tokenize = async (t: string) => estimateTextTokens(t);
 		let total = estimateTextTokens(notes!);
 		for (const m of fitted) total += (await countMessageTokens(m, tokenize)) + 8;
 		expect(total).toBeLessThanOrEqual(ctxLen);
+	});
+
+	it("reserves nothing for a project chat with no notes file, so it fits exactly as before", async () => {
+		const ctxLen = 32_768;
+		const main = join(root, "proj");
+		mkdirSync(main, { recursive: true });
+
+		const reserve = notesReserveTokens({
+			mainFolder: main,
+			kind: "code",
+			cwd: main,
+			entries: [],
+			contextWindow: ctxLen,
+		});
+		expect(reserve).toBe(0);
+
+		const messages: AgentMessage[] = [];
+		for (let i = 0; i < 40; i++) {
+			messages.push({ role: "user", content: `question ${i} ${"x ".repeat(1000)}`, timestamp: i } as AgentMessage);
+			messages.push({
+				role: "assistant",
+				content: [{ type: "text", text: `answer ${i} ${"y ".repeat(1000)}` }],
+				api: "openai-completions",
+				provider: "tokenwing",
+				model: "flint-40b",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				},
+				stopReason: "stop",
+				timestamp: i,
+			} as unknown as AgentMessage);
+		}
+		const failingFetch = (async () => {
+			throw new Error("offline");
+		}) as unknown as typeof globalThis.fetch;
+		const plain = await applyContextFit(messages, undefined, ctxLen, "s1", "http://engine.test", failingFetch);
+		const reserved = await applyContextFit(
+			messages,
+			undefined,
+			ctxLen - reserve,
+			"s2",
+			"http://engine.test",
+			failingFetch,
+		);
+		expect(reserved).toEqual(plain);
+		expect(plain.length).toBeLessThan(messages.length);
 	});
 });

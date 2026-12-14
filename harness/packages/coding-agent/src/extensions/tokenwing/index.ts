@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
-import { assembleProjectNotesText, insertProjectNotes, reservedContextLength } from "./notes.ts";
+import { assembleProjectNotesText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
 
 /**
@@ -40,7 +40,8 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
-		const entryIds = alignedEntryIds(manager.buildContextEntries(), event.messages);
+		const contextEntries = manager.buildContextEntries();
+		const entryIds = alignedEntryIds(contextEntries, event.messages);
 		const restored = restoreUnfinishedReply(event.messages, entries, entryIds, ctx.model);
 		const restoreChanged = restored !== event.messages;
 
@@ -50,13 +51,22 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		const contextLength = ctx.model?.contextWindow;
 		if (settings && contextLength) {
 			// The project notes are added after this fit (context_with_system
-			// below); reserve their budget here so fitted history plus the
-			// largest notes block stays under the real context length.
-			const mainFolder = chatMetaFromEntries(entries).mainFolder;
+			// below): assemble them first (cheap; file reads are cached) and
+			// reserve their estimated size, so fitted history plus the notes
+			// stays under the real context length — and a chat with no notes
+			// reserves nothing and fits exactly as before.
+			const meta = chatMetaFromEntries(entries);
+			const reserve = notesReserveTokens({
+				mainFolder: meta.mainFolder,
+				kind: meta.kind,
+				cwd: manager.getCwd(),
+				entries: contextEntries,
+				contextWindow: contextLength,
+			});
 			const fitted = await applyContextFit(
 				messages,
 				restoreChanged ? undefined : entryIds,
-				reservedContextLength(contextLength, mainFolder),
+				reserve > 0 && reserve < contextLength ? contextLength - reserve : contextLength,
 				manager.getSessionId(),
 				settings.baseUrl,
 			);
@@ -80,10 +90,11 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
-		const mainFolder = chatMetaFromEntries(entries).mainFolder;
-		if (!mainFolder) return undefined;
+		const meta = chatMetaFromEntries(entries);
+		if (!meta.mainFolder) return undefined;
 		const text = assembleProjectNotesText({
-			mainFolder,
+			mainFolder: meta.mainFolder,
+			kind: meta.kind,
 			cwd: manager.getCwd(),
 			entries: manager.buildContextEntries(),
 			contextWindow: ctx.model?.contextWindow,
