@@ -95,6 +95,8 @@ kill -KILL -"$1" 2>/dev/null
 /// Until the tools and the model's instructions land (each reviewed, and the safe workspace built), the harness runs
 /// as a plain chat: no tools, no system prompt, no project notes, skills or prompt templates - the model gets the chat
 /// only, exactly like the direct engine path did.
+/// `--no-context-files` stays even when the other plain-chat flags go: Pi's loader must never load notes (it would
+/// take the global and ancestor files); ours are assembled per call by the TokenWing extension instead.
 const plainChatArgs = ['--no-tools', '--no-context-files', '--no-skills', '--no-prompt-templates', '--system-prompt', ''];
 
 class HarnessManager {

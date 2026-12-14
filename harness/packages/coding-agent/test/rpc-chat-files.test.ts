@@ -245,6 +245,9 @@ async function makeHost(options?: {
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
+				// Like the app (--no-context-files): Pi's loader never loads notes;
+				// the TokenWing extension is the only notes source.
+				noContextFiles: true,
 				...(options?.withExtensions ? { extensionFactories: [tokenWingExtension] } : {}),
 			},
 		});
@@ -862,5 +865,107 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(gitRevParse(repoB, `${bFolder!.commit}^`)).toBe(bCommit1);
 		expect(gitRevParse(repoA, "HEAD")).toBe(aCommit1);
 		expect(later.some((e) => (e.data.folders as Array<{ path: string }>).some((f) => f.path === canonA))).toBe(false);
+	});
+
+	function sentMessages(): ParsedLine[][] {
+		return captured
+			.filter((r) => r.method === "POST" && Array.isArray(r.body?.messages))
+			.map((r) => r.body!.messages as ParsedLine[]);
+	}
+
+	it("sends the project notes as a system message after the existing system messages, for a Code chat", async () => {
+		const { chatPath } = await makeHost({ withExtensions: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "AGENTS.md"), "# Proj\nproj-notes-marker\n");
+		writeFileSync(join(projectDir, "AGENTS.override.md"), "override-marker\n");
+		mkdirSync(join(tempDir, "harness", "agent"), { recursive: true });
+		writeFileSync(join(tempDir, "harness", "agent", "AGENTS.md"), "global-marker\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		expect((await waitResponse("mc1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "hello");
+
+		const posts = sentMessages();
+		expect(posts.length).toBeGreaterThanOrEqual(1);
+		const messages = posts.at(-1)!;
+		const notesIndex = messages.findIndex(
+			(m) => m.role === "system" && String(m.content).includes("Project notes for project:"),
+		);
+		expect(notesIndex).toBeGreaterThanOrEqual(0);
+		const notes = messages[notesIndex];
+		expect(notes.role).toBe("system");
+		expect(String(notes.content)).toContain("proj-notes-marker");
+		expect(String(notes.content)).not.toContain("override-marker");
+		expect(String(notes.content)).not.toContain("global-marker");
+		const firstUser = messages.findIndex((m) => m.role === "user");
+		expect(notesIndex).toBeLessThan(firstUser);
+		expect(messages.slice(0, notesIndex).every((m) => m.role === "system")).toBe(true);
+	});
+
+	it("sends no project notes for a Chat-kind chat, even with an AGENTS.md in its files folder", async () => {
+		const { chatPath, filesDir } = await makeHost({ withExtensions: true });
+		writeFileSync(join(filesDir, "AGENTS.md"), "chat-files-marker\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: filesDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "chat" } });
+		expect((await waitResponse("mc1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "hello");
+
+		const posts = sentMessages();
+		expect(posts.length).toBeGreaterThanOrEqual(1);
+		for (const messages of posts) {
+			expect(messages.some((m) => String(m.content ?? "").includes("Project notes for"))).toBe(false);
+			expect(messages.some((m) => String(m.content ?? "").includes("chat-files-marker"))).toBe(false);
+		}
+	});
+
+	it("includes a subfolder's notes in the call after the model reads there", async () => {
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const sub = join(projectDir, "sub");
+		mkdirSync(sub, { recursive: true });
+		writeFileSync(join(sub, "notes.txt"), "sub file\n");
+		writeFileSync(join(sub, "AGENTS.md"), "sub-notes-marker\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		expect((await waitResponse("mc1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		toolCallPlan = { name: "read", args: JSON.stringify({ path: "sub/notes.txt" }) };
+		await promptAndSettle("p1", "read it");
+
+		const posts = sentMessages();
+		expect(posts.length).toBeGreaterThanOrEqual(2);
+		const hasSubNotes = (messages: ParsedLine[]) =>
+			messages.some((m) => m.role === "system" && String(m.content).includes("sub-notes-marker"));
+		expect(hasSubNotes(posts[0])).toBe(false);
+		expect(hasSubNotes(posts.at(-1)!)).toBe(true);
 	});
 });

@@ -1,8 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
+import { assembleProjectNotesText, insertProjectNotes, reservedContextLength } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
 
 /**
@@ -47,10 +49,14 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		const settings = getTokenWingEngine(manager.getSessionId());
 		const contextLength = ctx.model?.contextWindow;
 		if (settings && contextLength) {
+			// The project notes are added after this fit (context_with_system
+			// below); reserve their budget here so fitted history plus the
+			// largest notes block stays under the real context length.
+			const mainFolder = chatMetaFromEntries(entries).mainFolder;
 			const fitted = await applyContextFit(
 				messages,
 				restoreChanged ? undefined : entryIds,
-				contextLength,
+				reservedContextLength(contextLength, mainFolder),
 				manager.getSessionId(),
 				settings.baseUrl,
 			);
@@ -60,5 +66,29 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			}
 		}
 		return restoreChanged || fitChanged ? { messages } : undefined;
+	});
+
+	// After the fit, with the full transcript: the project notes as one
+	// system message right after the existing system messages. Pi's own
+	// loader never loads notes for our sessions (--no-context-files); this
+	// extension is the only notes source, rebuilt per call from disk.
+	pi.on("context_with_system", (event, ctx) => {
+		const manager = ctx.sessionManager;
+		let entries: ReturnType<typeof manager.getEntries>;
+		try {
+			entries = manager.getEntries();
+		} catch {
+			return undefined;
+		}
+		const mainFolder = chatMetaFromEntries(entries).mainFolder;
+		if (!mainFolder) return undefined;
+		const text = assembleProjectNotesText({
+			mainFolder,
+			cwd: manager.getCwd(),
+			entries: manager.buildContextEntries(),
+			contextWindow: ctx.model?.contextWindow,
+		});
+		if (!text) return undefined;
+		return { messages: insertProjectNotes(event.messages, text) };
 	});
 }
