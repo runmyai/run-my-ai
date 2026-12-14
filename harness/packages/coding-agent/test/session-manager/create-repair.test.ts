@@ -262,3 +262,37 @@ describe("shown path helpers with interleaved hidden entries", () => {
 		expect(shownMessagePath(withShown).map((e) => e.id)).toEqual([u1, a1, u2]);
 	});
 });
+
+describe("system message entries are not places", () => {
+	it("the first user message after Pi's system entry sits at the chat start (place null), as the app reads it", () => {
+		const ts = "2026-12-15T00:00:00.000Z";
+		const entries = [
+			{
+				type: "message",
+				id: "s",
+				parentId: null,
+				timestamp: ts,
+				message: { role: "system", content: "", timestamp: 0 },
+			},
+			{
+				type: "message",
+				id: "u1",
+				parentId: "s",
+				timestamp: ts,
+				message: { role: "user", content: "hi", timestamp: 0 },
+			},
+			{
+				type: "message",
+				id: "u2",
+				parentId: "s",
+				timestamp: ts,
+				message: { role: "user", content: "hi again", timestamp: 0 },
+			},
+		] as unknown as SessionEntry[];
+		const byId = new Map(entries.map((e) => [e.id, e]));
+		expect(nearestMessageAncestorId(byId, entries[1])).toBeNull();
+		const groups = messageVersionsByPlace(entries);
+		expect(groups.get(null)?.map((e) => e.id)).toEqual(["u1", "u2"]);
+		expect(groups.has("s")).toBe(false);
+	});
+});

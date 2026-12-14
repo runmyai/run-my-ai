@@ -1006,13 +1006,15 @@ class ChatsNotifier extends Notifier<ChatsState> {
         vision = null;
       }
     }
-    await client.setEngine(
+    final bound = await client.setEngine(
       baseUrl: baseUrl,
       conversationId: conversationId,
       thinking: thinking,
       effort: effort,
       vision: vision,
     );
+    // The engine serves one model: select it for the session (set_engine only refreshes the list).
+    if (bound.models.isNotEmpty) await client.setModel(bound.models.first);
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
@@ -1055,8 +1057,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
         final opened = await client.openSession(path);
         if (opened.cancelled) return false;
       } else {
+        // The chat's working folder (as the converter lays it out): its own files/ in Chat, the shared
+        // Projects/Default/files for Code. Created first - the harness stores it and refuses to reopen a session
+        // whose folder is missing.
+        final folder = File(path).parent;
+        final files = Directory(
+          '${info.kind == ChatKind.chat ? folder.path : folder.parent.path}${Platform.pathSeparator}files',
+        )..createSync(recursive: true);
         await client.newSession(
           id: info.id,
+          cwd: files.path,
           sessionPath: path,
           pcId: installIdIn(ref.read(storageProvider).dir),
         );
@@ -1122,7 +1132,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (client == null || _harnessChatId != chatId) return _entryIds[chatId];
     try {
       final entries = await client.getEntries();
-      final ids = [for (final e in entries) if (e.type == 'message') e.id];
+      // Node numbers count only the chat's own messages (as the chat-file reader does): Pi also writes a system
+      // message entry, which is not one of them.
+      final ids = [for (final e in entries) if (e.type == 'message' && (e.role == 'user' || e.role == 'assistant')) e.id];
       return _entryIds[chatId] = ids;
     } catch (e) {
       debugPrint('Run My AI: the entries of chat $chatId could not be read: $e');

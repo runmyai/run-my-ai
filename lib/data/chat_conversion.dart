@@ -280,8 +280,22 @@ List<Map<String, Object?>> _entriesOf(
         'content': m.role == Role.user
             ? _userContent(m, attachmentsDir)
             : _assistantContent(m),
-        if (m.role == Role.assistant)
+        // A converted reply carries the fields Pi expects on every assistant message (it reads usage.totalTokens
+        // when the chat goes on); the old file never recorded token usage, so it is zero.
+        if (m.role == Role.assistant) ...{
+          'api': 'openai-completions',
+          'provider': 'tokenwing',
+          'model': old.model ?? '',
+          'usage': {
+            'input': 0,
+            'output': 0,
+            'cacheRead': 0,
+            'cacheWrite': 0,
+            'totalTokens': 0,
+            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'total': 0},
+          },
           'stopReason': m.stopped ? 'aborted' : 'stop',
+        },
         'timestamp': synthesizedMs(m.node),
       },
     });

@@ -49,10 +49,14 @@ class FakeHarnessClient extends HarnessChatClient {
   final commands = <String>[];
   final openedPaths = <String>[];
   final newSessionPaths = <String>[];
+  final newSessionCwds = <String?>[];
   final metas = <Map<String, Object?>>[];
   final registeredBranches =
       <({String entryId, String conversationId, String? forkedFrom})>[];
   final selectedVersions = <String>[];
+  /// The model ids passed to setModel, in order.
+  final selectedModels = <String>[];
+
   final setEngineCalls =
       <
         ({
@@ -150,6 +154,7 @@ class FakeHarnessClient extends HarnessChatClient {
   }) async {
     commands.add('new_session');
     if (sessionPath != null) newSessionPaths.add(sessionPath);
+    newSessionCwds.add(cwd);
     return false;
   }
 
@@ -238,7 +243,13 @@ class FakeHarnessClient extends HarnessChatClient {
       maxOutputTokens: maxOutputTokens,
       vision: vision,
     ));
-    return (conversationId: conversationId, models: const <String>[]);
+    return (conversationId: conversationId, models: const ['standin-model']);
+  }
+
+  @override
+  Future<void> setModel(String modelId) async {
+    commands.add('set_model');
+    selectedModels.add(modelId);
   }
 
   @override

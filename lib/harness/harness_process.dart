@@ -92,6 +92,11 @@ kill -KILL -"$1" 2>/dev/null
 /// Owns the harness process: starts it with our Node (never the PC's own),
 /// restarts it when it crashes (at the 4th crash within an hour it stops and
 /// reports an error state instead), and ends its whole process group on stop.
+/// Until the tools and the model's instructions land (each reviewed, and the safe workspace built), the harness runs
+/// as a plain chat: no tools, no system prompt, no project notes, skills or prompt templates - the model gets the chat
+/// only, exactly like the direct engine path did.
+const plainChatArgs = ['--no-tools', '--no-context-files', '--no-skills', '--no-prompt-templates', '--system-prompt', ''];
+
 class HarnessManager {
   HarnessManager({
     required this.bundleCli,
@@ -285,7 +290,7 @@ class HarnessManager {
     };
     Directory(agentDir).createSync(recursive: true);
     Directory(homeDir).createSync(recursive: true);
-    final process = await _starter(nodePath, [bundleCli, '--mode', 'rpc'], environment: environment, workingDirectory: workingDirectory);
+    final process = await _starter(nodePath, [bundleCli, '--mode', 'rpc', ...plainChatArgs], environment: environment, workingDirectory: workingDirectory);
     _process = process;
     // Stop during the spawn: end what was just started and stay stopped.
     Future<bool> abortedByStop() async {
