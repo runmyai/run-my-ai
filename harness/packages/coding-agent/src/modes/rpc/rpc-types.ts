@@ -19,12 +19,38 @@ import type { SourceInfo } from "../../core/source-info.ts";
 
 export type RpcCommand =
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp";
+			/** Verbatim user content parts (order preserved); takes precedence over message/images. */
+			content?: RpcPromptContentPart[];
+			/** Send as a new version under this user message's place (edit-and-resend). */
+			atEntryId?: string;
+	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
-	| { id?: string; type: "new_session"; parentSession?: string }
+	| {
+			id?: string;
+			type: "new_session";
+			parentSession?: string;
+			/** Session id for a session created at sessionPath (not the envelope id). */
+			sessionId?: string;
+			cwd?: string;
+			sessionPath?: string;
+			pcId?: string;
+	  }
+	| { id?: string; type: "open_session"; path: string; cwd?: string }
+	| { id?: string; type: "set_chat_meta"; patch: RpcChatMetaPatch }
+	| { id?: string; type: "get_chat_meta" }
+	| { id?: string; type: "register_branch"; entryId: string; conversationId: string; forkedFrom?: string }
+	| { id?: string; type: "select_version"; entryId: string }
+	| { id?: string; type: "regenerate"; entryId: string }
+	| { id?: string; type: "retry"; entryId: string }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -83,6 +109,36 @@ export type RpcCommand =
 			/** Reply-length cap in tokens; absent means no cap is sent to the engine. */
 			maxOutputTokens?: number;
 	  };
+
+/** One user-content part of a verbatim prompt (order preserved). */
+export type RpcPromptContentPart =
+	| { type: "text"; text: string }
+	| { type: "image"; data: string; mimeType: string; detail?: string; maxTokens?: number };
+
+/** The app-kept chat metadata stored in the chat's session file. */
+export interface RpcChatMeta {
+	title?: string;
+	createdAt: string;
+	updatedAt: string;
+	kind: "chat" | "code" | null;
+	pin: number | null;
+	archivedAt: string | null;
+	sort: number | null;
+	modelFileId: string | null;
+	contextLength: number | null;
+}
+
+/** A partial update for `set_chat_meta`; absent keys stay unchanged, null clears. */
+export interface RpcChatMetaPatch {
+	title?: string;
+	pin?: number | null;
+	archived?: boolean;
+	sort?: number | null;
+	kind?: "chat" | "code";
+	modelFileId?: string | null;
+	contextLength?: number | null;
+	bookmark?: { entryId: string; value: boolean };
+}
 
 // ============================================================================
 // RPC Slash Command (for get_commands response)
@@ -144,6 +200,29 @@ export type RpcResponse =
 			data: { steering: string[]; followUp: string[] };
 	  }
 	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "open_session";
+			success: true;
+			data: {
+				cancelled: boolean;
+				sessionId: string;
+				repaired: { droppedLines: number; synthesizedHeader: boolean };
+			};
+	  }
+	| { id?: string; type: "response"; command: "set_chat_meta"; success: true; data: { chat: RpcChatMeta } }
+	| { id?: string; type: "response"; command: "get_chat_meta"; success: true; data: { chat: RpcChatMeta } }
+	| { id?: string; type: "response"; command: "register_branch"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "select_version";
+			success: true;
+			data: { leafId: string | null; pathEntryIds: string[] };
+	  }
+	| { id?: string; type: "response"; command: "regenerate"; success: true }
+	| { id?: string; type: "response"; command: "retry"; success: true }
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
