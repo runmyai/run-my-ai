@@ -495,6 +495,41 @@ void main() {
     });
   });
 
+  group('local python downloads index libc per OS', () {
+    Future<Map<String, dynamic>> indexFor(String os) async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-python-index-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final paths = RuntimePaths('${tmp.path}/runtime', os);
+      File(paths.pythonArchive).parent.createSync(recursive: true);
+      File(paths.pythonArchive).writeAsBytesSync([7, 7, 7]);
+      final indexPath = await writeLocalPythonDownloadsIndex(paths);
+      return jsonDecode(File(indexPath).readAsStringSync()) as Map<String, dynamic>;
+    }
+
+    test('windows and macos entries use libc none (uv rejects an empty libc)', () async {
+      // uv's Libc parser knows "none" (its metadata generator emits it for
+      // every non-Linux triple); "" fails to parse and uv skips the entry.
+      final windows = await indexFor('windows');
+      final wKey = windows.keys.single;
+      expect(wKey, endsWith('-x86_64-windows-none'));
+      expect(windows[wKey], containsPair('os', 'windows'));
+      expect(windows[wKey], containsPair('libc', 'none'));
+
+      final macos = await indexFor('macos');
+      final mKey = macos.keys.single;
+      expect(mKey, endsWith('-x86_64-macos-none'));
+      expect(macos[mKey], containsPair('os', 'macos'));
+      expect(macos[mKey], containsPair('libc', 'none'));
+    });
+
+    test('linux entries keep libc gnu', () async {
+      final linux = await indexFor('linux');
+      final key = linux.keys.single;
+      expect(key, endsWith('-x86_64-linux-gnu'));
+      expect(linux[key], containsPair('libc', 'gnu'));
+    });
+  });
+
   group('installPython from the local archive', () {
     test('points uv at the local downloads index with confined env', () async {
       final tmp = await Directory.systemTemp.createTemp('runmyai-python-test-');

@@ -307,13 +307,16 @@ Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
   final sha = await sha256OfFile(paths.pythonArchive);
   final parts = pinnedPythonVersion.split('.');
   final os = paths.os;
-  final libc = os == 'windows' ? '' : 'gnu';
+  // uv's libc words: "gnu" on Linux, "none" everywhere else (uv's metadata
+  // generator emits "none" for every non-Linux triple; "" does not parse and
+  // uv skips the entry entirely — verified against uv 0.13.15).
+  final libc = os == 'linux' ? 'gnu' : 'none';
   // uv's arch families, not the release asset words.
   final archFamily = switch (thisArch) {
     'arm64' => 'aarch64',
     _ => 'x86_64',
   };
-  final key = 'cpython-$pinnedPythonVersion-$archFamily-$os${libc.isEmpty ? '' : '-$libc'}';
+  final key = 'cpython-$pinnedPythonVersion-$archFamily-$os-$libc';
   final index = {
     key: {
       'name': 'cpython',
