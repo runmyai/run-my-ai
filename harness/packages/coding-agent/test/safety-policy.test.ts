@@ -191,6 +191,7 @@ describe("decline lines (word for word)", () => {
 		[{ kind: "device", place: "/dev/video0" }, `using the /dev/video0`],
 		[{ kind: "connector-read", place: "weather" }, `looking things up in weather`],
 		[{ kind: "connector-write", place: "mail" }, `making changes in mail`],
+		[{ kind: "run", place: "/var/run/docker.sock" }, `using Docker`],
 		[{ kind: "other", place: "some socket" }, `some socket`],
 	];
 	it("builds each settled line", () => {

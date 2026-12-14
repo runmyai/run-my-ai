@@ -202,6 +202,59 @@ describe("safety channel over the fake helper", () => {
 		);
 	});
 
+	it("a background job's failed notice carries its decline lines", async () => {
+		const record = await spawnCommand();
+		registry.markBackgrounded(record.jobId);
+		const id = fake.emitPermissionRequest(record.jobId, {
+			kind: "read",
+			place: "/outside",
+			path: "/outside/x.txt",
+		});
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+		expect(registry.answerPermission(id, "deny")).toBe(true);
+		fake.emitOutput(record.jobId, "partial\n");
+		fake.emitExit(record.jobId, 1);
+		await vi.waitFor(() =>
+			expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true),
+		);
+		const notice = registry.pendingNotices("sess-1").find((n) => n.jobId === record.jobId)!;
+		expect(notice.text).toContain("Background job failed");
+		expect(notice.text).toContain(
+			"The user declined: reading /outside/x.txt. Don't try another way to get it. Carry on without it, or ask the user.",
+		);
+	});
+
+	it("a background job's finished notice carries its decline lines", async () => {
+		// Switch 3 (websites) asks in this snapshot, so the ask cards.
+		registry.setSafety(
+			{
+				...DEFAULT_SAFETY_SNAPSHOT,
+				switches: DEFAULT_SAFETY_SNAPSHOT.switches.map((v, i) => (i === 2 ? ("asks" as const) : v)),
+			},
+			"sess-1",
+		);
+		const record = await spawnCommand("cat /outside/x.txt; true");
+		registry.markBackgrounded(record.jobId);
+		const id = fake.emitPermissionRequest(record.jobId, {
+			kind: "website",
+			place: "no.example",
+			host: "no.example",
+		});
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_request" && e.id === id)).toBe(true),
+		);
+		expect(registry.answerPermission(id, "deny")).toBe(true);
+		fake.emitExit(record.jobId, 0);
+		await vi.waitFor(() =>
+			expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true),
+		);
+		const notice = registry.pendingNotices("sess-1").find((n) => n.jobId === record.jobId)!;
+		expect(notice.text).toContain("Background job finished");
+		expect(notice.text).toContain(
+			"The user declined: visiting no.example. Don't try another way to get it. Carry on without it, or ask the user.",
+		);
+	});
+
 	it("drops answers for unknown ids with one stderr line", () => {
 		const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		try {

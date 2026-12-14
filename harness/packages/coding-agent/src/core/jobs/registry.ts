@@ -587,6 +587,12 @@ export class JobRegistry {
 		return denied.map((d) => declineLineFor({ kind: d.kind, place: d.place, path: d.path, host: d.host }));
 	}
 
+	/** A finished/failed notice text plus the job's decline lines, when it has any. */
+	private noticeWithDeclines(jobId: string, text: string): string {
+		const lines = this.declineLinesFor(jobId);
+		return lines.length ? `${text}\n${lines.join("\n")}` : text;
+	}
+
 	/**
 	 * Decide one helper ask: auto-allow (free switch, Always entry, Full)
 	 * answers at once; anything else becomes a card for the app. Returns
@@ -1261,11 +1267,16 @@ export class JobRegistry {
 					this.createNotice(
 						record.sessionId,
 						"finished",
-						finishedNoticeText(record.command, exit, tail),
+						this.noticeWithDeclines(event.jobId, finishedNoticeText(record.command, exit, tail)),
 						event.jobId,
 					);
 				} else {
-					this.createNotice(record.sessionId, "failed", failedNoticeText(record.command, exit, tail), event.jobId);
+					this.createNotice(
+						record.sessionId,
+						"failed",
+						this.noticeWithDeclines(event.jobId, failedNoticeText(record.command, exit, tail)),
+						event.jobId,
+					);
 				}
 				break;
 			}
@@ -1412,14 +1423,14 @@ export class JobRegistry {
 						this.createNotice(
 							record.sessionId,
 							"finished",
-							finishedNoticeText(record.command, record.exit, tail),
+							this.noticeWithDeclines(record.jobId, finishedNoticeText(record.command, record.exit, tail)),
 							record.jobId,
 						);
 					} else {
 						this.createNotice(
 							record.sessionId,
 							"failed",
-							failedNoticeText(record.command, record.exit, tail),
+							this.noticeWithDeclines(record.jobId, failedNoticeText(record.command, record.exit, tail)),
 							record.jobId,
 						);
 					}

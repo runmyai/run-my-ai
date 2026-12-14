@@ -261,6 +261,9 @@ export function declineLineFor(ask: PermissionAskLike): string {
 		case "connector write":
 			what = `making changes in ${ask.place}`;
 			break;
+		case "docker":
+			what = "using Docker";
+			break;
 		default:
 			what = ask.place;
 			break;
