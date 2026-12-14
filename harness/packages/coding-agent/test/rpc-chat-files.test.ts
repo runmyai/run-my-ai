@@ -1,0 +1,489 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import {
+	type CreateAgentSessionRuntimeFactory,
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+} from "../src/core/agent-session-runtime.ts";
+import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions/tokenwing/engine-state.ts";
+import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
+import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
+
+const rpcIo = vi.hoisted(() => ({
+	outputLines: [] as string[],
+	lineHandler: undefined as ((line: string) => void) | undefined,
+}));
+
+vi.mock("../src/core/output-guard.js", () => ({
+	flushRawStdout: vi.fn(async () => {}),
+	takeOverStdout: vi.fn(),
+	waitForRawStdoutBackpressure: vi.fn(async () => {}),
+	writeRawStdout: (line: string) => {
+		rpcIo.outputLines.push(line);
+	},
+}));
+
+vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
+
+vi.mock("../src/modes/rpc/jsonl.js", () => ({
+	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
+		rpcIo.lineHandler = onLine;
+		return () => {};
+	}),
+	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
+}));
+
+interface CapturedRequest {
+	method: string;
+	url: string;
+	headers: Record<string, string>;
+	body: Record<string, unknown> | undefined;
+}
+
+function sseText(text: string): string {
+	const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+	return (
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: { role: "assistant", content: text } }],
+		}) +
+		chunk({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+		}) +
+		"data: [DONE]\n\n"
+	);
+}
+
+const captured: CapturedRequest[] = [];
+let failMode = false;
+let hold: Promise<void> | null = null;
+
+function fakeFetch(): typeof globalThis.fetch {
+	return (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const method = (init?.method ?? "GET").toUpperCase();
+		const headers: Record<string, string> = {};
+		const raw = init?.headers;
+		if (raw instanceof Headers) for (const [k, v] of raw) headers[k.toLowerCase()] = v;
+		let body: Record<string, unknown> | undefined;
+		if (typeof init?.body === "string") {
+			try {
+				body = JSON.parse(init.body) as Record<string, unknown>;
+			} catch {}
+		}
+		captured.push({ method, url, headers, body });
+		if (url.includes("/v1/models")) {
+			return Response.json({
+				object: "list",
+				data: [{ id: "flint-40b", capabilities: ["vision"], meta: { n_ctx: 65536, n_ctx_train: 262144 } }],
+			});
+		}
+		if (method === "DELETE") return new Response(null, { status: 200 });
+		if (failMode) return Response.json({ error: { message: "engine broke" } }, { status: 500 });
+		if (hold) {
+			const gate = hold;
+			const stream = new ReadableStream<Uint8Array>({
+				async start(controller) {
+					controller.enqueue(new TextEncoder().encode(sseText("hello").split("\n\n")[0] + "\n\n"));
+					await gate;
+					controller.enqueue(new TextEncoder().encode(sseText("hello").split("\n\n").slice(1).join("\n\n")));
+					controller.close();
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		}
+		return new Response(sseText("hello"), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+	}) as typeof globalThis.fetch;
+}
+
+type ParsedLine = Record<string, any>;
+
+function parsedLines(): ParsedLine[] {
+	return rpcIo.outputLines
+		.flatMap((l) => l.split("\n"))
+		.filter((l) => l.trim())
+		.map((l) => JSON.parse(l) as ParsedLine);
+}
+
+let tempDir: string;
+let host: AgentSessionRuntime | undefined;
+let originalFetch: typeof globalThis.fetch;
+
+async function makeHost(): Promise<{ chatDir: string; filesDir: string; chatPath: string }> {
+	const runtime = await ModelRuntime.create({
+		credentials: inMemoryCredentialStore(),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerNativeProvider(createTokenWingProvider());
+	setTokenWingEngine("bootstrap", { baseUrl: "http://engine.test", conversationId: "boot" });
+	await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+	const model = runtime.getModel("tokenwing", "flint-40b")!;
+	const agentDir = join(tempDir, "agent");
+	const projectDir = join(tempDir, "project");
+	mkdirSync(projectDir, { recursive: true });
+	const factory: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			modelRuntime: runtime,
+			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+		});
+		return {
+			...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: [] })),
+			services,
+			diagnostics: services.diagnostics,
+		};
+	};
+	const initial = SessionManager.create(projectDir, join(tempDir, "sessions"));
+	host = await createAgentSessionRuntime(factory, { cwd: projectDir, agentDir, sessionManager: initial });
+	void runRpcMode(host);
+	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+	const chatDir = join(tempDir, "chats", "Chat", "chat-1");
+	const filesDir = join(chatDir, "files");
+	mkdirSync(filesDir, { recursive: true });
+	return { chatDir, filesDir, chatPath: join(chatDir, "chat.jsonl") };
+}
+
+function send(obj: Record<string, unknown>): void {
+	rpcIo.lineHandler!(JSON.stringify(obj));
+}
+
+async function waitResponse(id: string): Promise<ParsedLine> {
+	let found: ParsedLine | undefined;
+	await vi.waitFor(
+		() => {
+			found = parsedLines().find((r) => r.type === "response" && r.id === id);
+			expect(found, `${id} response`).toBeDefined();
+		},
+		{ timeout: 15000, interval: 25 },
+	);
+	return found!;
+}
+
+function settledCount(): number {
+	return parsedLines().filter((r) => r.type === "agent_settled").length;
+}
+
+async function waitSettledSince(before: number): Promise<void> {
+	await vi.waitFor(() => expect(settledCount()).toBeGreaterThan(before), { timeout: 30000, interval: 25 });
+}
+
+let entriesCounter = 0;
+
+function messageTexts(messages: ParsedLine[]): string[] {
+	return messages
+		.filter((m) => m.role === "user" || m.role === "assistant")
+		.map((m) =>
+			typeof m.content === "string"
+				? m.content
+				: ((m.content as ParsedLine[]) ?? [])
+						.filter((c) => c.type === "text")
+						.map((c) => c.text)
+						.join(""),
+		);
+}
+
+async function entries(): Promise<ParsedLine[]> {
+	const id = `ge${++entriesCounter}`;
+	send({ id, type: "get_entries" });
+	const res = await waitResponse(id);
+	return res.data.entries as ParsedLine[];
+}
+
+async function promptAndSettle(id: string, message: string): Promise<void> {
+	const before = settledCount();
+	send({ id, type: "prompt", message });
+	await waitResponse(id);
+	await waitSettledSince(before);
+}
+
+beforeEach(() => {
+	resetTokenWingEngineState();
+	captured.length = 0;
+	failMode = false;
+	hold = null;
+	rpcIo.outputLines = [];
+	rpcIo.lineHandler = undefined;
+	originalFetch = globalThis.fetch;
+	globalThis.fetch = fakeFetch();
+	tempDir = mkdtempSync(join(tmpdir(), "pi-rpc-chat-files-"));
+});
+
+afterEach(async () => {
+	globalThis.fetch = originalFetch;
+	await host?.dispose();
+	host = undefined;
+	rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe("RPC chat files surface", { timeout: 30000 }, () => {
+	it("new_session at a path creates chat.jsonl with the given id/cwd and runmyai-header", async () => {
+		const { chatPath, filesDir } = await makeHost();
+		send({ id: "ns1", type: "new_session", sessionId: "chat-1", cwd: filesDir, sessionPath: chatPath, pcId: "pc-1" });
+		const res = await waitResponse("ns1");
+		expect(res.success, JSON.stringify(res)).toBe(true);
+		send({ id: "gs1", type: "get_state" });
+		const state = await waitResponse("gs1");
+		expect(state.data.sessionId).toBe("chat-1");
+		expect(state.data.sessionFile).toBe(chatPath);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		expect((await waitResponse("se1")).success).toBe(true);
+		await promptAndSettle("p1", "hello");
+		expect(existsSync(chatPath)).toBe(true);
+		const lines = readFileSync(chatPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l));
+		expect(lines[0]).toMatchObject({ type: "session", version: 3, id: "chat-1", cwd: filesDir });
+		expect(lines[1]).toMatchObject({
+			type: "custom",
+			customType: "runmyai-header",
+			data: { formatVersion: 1, pcId: "pc-1" },
+		});
+	});
+
+	it("open_session repairs a damaged file and reports the repair", async () => {
+		const { chatPath, filesDir } = await makeHost();
+		const header = {
+			type: "session",
+			version: 3,
+			id: "chat-2",
+			timestamp: "2026-01-01T00:00:00.000Z",
+			cwd: filesDir,
+		};
+		const user = {
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: "2026-01-01T00:00:01.000Z",
+			message: { role: "user", content: [{ type: "text", text: "recovered question" }], timestamp: 1 },
+		};
+		const assistant = {
+			type: "message",
+			id: "a1",
+			parentId: "missing-id",
+			timestamp: "2026-01-01T00:00:02.000Z",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "recovered answer" }],
+				api: "openai-completions",
+				provider: "tokenwing",
+				model: "flint-40b",
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			},
+		};
+		mkdirSync(join(tempDir, "chats", "Chat", "chat-2"), { recursive: true });
+		const path2 = join(tempDir, "chats", "Chat", "chat-2", "chat.jsonl");
+		void chatPath;
+		void filesDir;
+		const { writeFileSync: write } = await import("node:fs");
+		write(
+			path2,
+			[JSON.stringify(header), JSON.stringify(user), "{damaged", JSON.stringify(assistant)].join("\n") + "\n",
+			"utf8",
+		);
+		send({ id: "op1", type: "open_session", path: path2, cwd: filesDir });
+		const res = await waitResponse("op1");
+		expect(res.success, JSON.stringify(res)).toBe(true);
+		expect(res.data.repaired.droppedLines).toBe(1);
+		expect(res.data.sessionId).toBe("chat-2");
+		send({ id: "gm1", type: "get_messages" });
+		const msgs = await waitResponse("gm1");
+		const texts = (msgs.data.messages as ParsedLine[]).map((m) => (m.content as ParsedLine[])[0]?.text);
+		expect(texts).toContain("recovered question");
+		expect(texts).toContain("recovered answer");
+	});
+
+	it("set_chat_meta / get_chat_meta round-trip with pin clear and bookmark", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-x" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "hello");
+		const setRes = await waitResponse(
+			await (async () => {
+				send({
+					id: "mc1",
+					type: "set_chat_meta",
+					patch: { pin: 3, contextLength: 65536, modelFileId: "m1", sort: 1.5 },
+				});
+				return "mc1";
+			})(),
+		);
+		expect(setRes.data.chat.pin).toBe(3);
+		expect(setRes.data.chat.contextLength).toBe(65536);
+		send({ id: "mc2", type: "set_chat_meta", patch: { pin: null, title: "My Chat" } });
+		const cleared = await waitResponse("mc2");
+		expect(cleared.data.chat.pin).toBeNull();
+		expect(cleared.data.chat.title).toBe("My Chat");
+		send({ id: "mc3", type: "get_chat_meta" });
+		const got = await waitResponse("mc3");
+		expect(got.data.chat.modelFileId).toBe("m1");
+		expect(got.data.chat.sort).toBe(1.5);
+		expect(got.data.chat.createdAt).toBeTypeOf("string");
+	});
+
+	it("register_branch is idempotent and select_version moves the shown path", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "first question");
+		let ents = await entries();
+		const u1 = ents.find((e) => e.type === "message" && e.message.role === "user")!.id as string;
+		const a1 = ents.find((e) => e.type === "message" && e.message.role === "assistant")!.id as string;
+		send({ id: "rb1", type: "register_branch", entryId: a1, conversationId: "chat-1-b1", forkedFrom: "chat-1" });
+		expect((await waitResponse("rb1")).success).toBe(true);
+		send({ id: "rb2", type: "register_branch", entryId: a1, conversationId: "chat-1-b1", forkedFrom: "chat-1" });
+		expect((await waitResponse("rb2")).success).toBe(true);
+		ents = await entries();
+		expect(ents.filter((e) => e.customType === "runmyai-branch")).toHaveLength(1);
+
+		// Edit: new version of u1 under the same place, with its own reply.
+		const settledBeforeEdit = settledCount();
+		send({ id: "p2", type: "prompt", message: "edited question", atEntryId: u1 });
+		await waitResponse("p2");
+		await waitSettledSince(settledBeforeEdit);
+		ents = await entries();
+		const users = ents.filter((e) => e.type === "message" && e.message.role === "user");
+		expect(users.map((e) => (e.message.content as ParsedLine[])[0].text)).toEqual([
+			"first question",
+			"edited question",
+		]);
+		send({ id: "gm1", type: "get_messages" });
+		let msgs = await waitResponse("gm1");
+		expect(messageTexts(msgs.data.messages as ParsedLine[])).toEqual(["edited question", "hello"]);
+		// Flip back to the first version.
+		send({ id: "sv1", type: "select_version", entryId: u1 });
+		const sv = await waitResponse("sv1");
+		expect(sv.success, JSON.stringify(sv)).toBe(true);
+		expect(sv.data.pathEntryIds.slice(-2)).toEqual([u1, a1]); // path may lead with Pi's system entry
+		send({ id: "gm2", type: "get_messages" });
+		msgs = await waitResponse("gm2");
+		expect(messageTexts(msgs.data.messages as ParsedLine[])).toEqual(["first question", "hello"]);
+		// Errors.
+		send({ id: "p3", type: "prompt", message: "x", atEntryId: a1 });
+		const badAt = await waitResponse("p3");
+		expect(badAt.success).toBe(false);
+		send({ id: "sv2", type: "select_version", entryId: "nope" });
+		expect((await waitResponse("sv2")).success).toBe(false);
+	});
+
+	it("regenerate writes a new version of the reply; retry re-asks a failed reply in its conv", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-r" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "question");
+		let ents = await entries();
+		const a1 = ents.find((e) => e.type === "message" && e.message.role === "assistant")!.id as string;
+		const u1 = ents.find((e) => e.type === "message" && e.message.role === "user")!.id as string;
+		send({ id: "rg0", type: "regenerate", entryId: u1 });
+		expect((await waitResponse("rg0")).success).toBe(false);
+		const settledBeforeRegen = settledCount();
+		send({ id: "rg1", entryId: a1, type: "regenerate" });
+		expect((await waitResponse("rg1")).success, JSON.stringify(await waitResponse("rg1"))).toBe(true);
+		await waitSettledSince(settledBeforeRegen);
+		ents = await entries();
+		const assistants = ents.filter((e) => e.type === "message" && e.message.role === "assistant");
+		expect(assistants).toHaveLength(2);
+		expect(assistants[1].id).not.toBe(a1);
+
+		// Failure + retry.
+		failMode = true;
+		await promptAndSettle("p2", "will fail");
+		ents = await entries();
+		const failed = [...ents].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+		expect(failed.message.stopReason).toBe("error");
+		failMode = false;
+		send({ id: "rt0", type: "retry", entryId: assistants[0].id });
+		expect((await waitResponse("rt0")).success).toBe(false);
+		const settledBeforeRetry = settledCount();
+		send({ id: "rt1", type: "retry", entryId: failed.id });
+		expect((await waitResponse("rt1")).success, JSON.stringify(await waitResponse("rt1"))).toBe(true);
+		await waitSettledSince(settledBeforeRetry);
+		ents = await entries();
+		const lastAssistant = [...ents].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+		expect(lastAssistant.message.stopReason).toBe("stop");
+		expect(ents.some((e) => e.customType === "runmyai-shown")).toBe(true);
+	});
+
+	it("guards switch/open/select/new while a reply is in progress, and prompt content keeps part order", async () => {
+		const { chatPath } = await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-g" });
+		await waitResponse("se1");
+		let release!: () => void;
+		hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		send({ id: "p1", type: "prompt", message: "slow reply" });
+		await waitResponse("p1");
+		await vi.waitFor(() => expect(captured.some((r) => r.method === "POST")).toBe(true), {
+			timeout: 10000,
+			interval: 25,
+		});
+		for (const cmd of [
+			{ id: "g1", type: "switch_session", sessionPath: chatPath },
+			{ id: "g2", type: "open_session", path: chatPath },
+			{ id: "g3", type: "select_version", entryId: "whatever" },
+			{ id: "g4", type: "new_session" },
+		]) {
+			send(cmd);
+			const res = await waitResponse(cmd.id);
+			expect(res.success, `${cmd.type}: ${JSON.stringify(res)}`).toBe(false);
+			expect(res.error).toContain("A reply is in progress");
+		}
+		const settledBeforeRelease = settledCount();
+		release();
+		hold = null;
+		await waitSettledSince(settledBeforeRelease);
+		rpcIo.outputLines = [];
+		const settledBeforeContent = settledCount();
+		send({
+			id: "pc1",
+			type: "prompt",
+			message: "",
+			content: [
+				{ type: "text", text: "before" },
+				{
+					type: "image",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+					mimeType: "image/png",
+				},
+				{ type: "text", text: "after" },
+			],
+		});
+		await waitResponse("pc1");
+		await waitSettledSince(settledBeforeContent);
+		const post = [...captured].reverse().find((r) => r.method === "POST")!;
+		const messages = post.body!.messages as ParsedLine[];
+		const lastUser = messages.at(-1)!;
+		const parts = lastUser.content as ParsedLine[];
+		expect(parts.map((part) => part.type)).toEqual(["text", "image_url", "text"]);
+		expect(parts[0].text).toBe("before");
+		expect(parts[2].text).toBe("after");
+		expect(parts[1].image_url.url).toMatch(/^data:image\/png;base64,/);
+	});
+});
