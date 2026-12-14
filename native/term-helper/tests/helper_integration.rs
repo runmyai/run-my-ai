@@ -1373,6 +1373,197 @@ print('PASSED', got)
     assert!(out.spool.contains("PASSED b'FD42"), "spool: {}", out.spool);
 }
 
+
+// ---- Review 3 tests: thread ids, connected sends, worker pool, bind-port timing ----
+
+#[test]
+fn box_thread_syscalls_work() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("thr.py");
+    let py = format!(r#"
+import socket, threading, os, struct
+srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(8); port = srv.getsockname()[1]
+def connect_thread():
+    try:
+        s = socket.socket(); s.connect(('127.0.0.1', port)); print('THREAD-CONNECT-OK', flush=True)
+    except OSError as e: print('THREAD-CONNECT-ERR', e.errno, flush=True)
+def bind_thread():
+    try:
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); print('THREAD-BIND-OK', s.getsockname()[1] > 0, flush=True)
+    except OSError as e: print('THREAD-BIND-ERR', e.errno, flush=True)
+t = threading.Thread(target=connect_thread); t.start(); t.join()
+t = threading.Thread(target=bind_thread); t.start(); t.join()
+# sendto with an address from a second thread (UDP socket created in main)
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', 0)); uport = u.getsockname()[1]
+def sendto_thread():
+    try:
+        u.sendto(b'udp!', ('127.0.0.1', uport)); print('THREAD-SENDTO-OK', flush=True)
+    except OSError as e: print('THREAD-SENDTO-ERR', e.errno, flush=True)
+u.settimeout(3)
+sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def sendto_thread2():
+    try:
+        sender.sendto(b'udp!', ('127.0.0.1', uport)); print('THREAD-SENDTO2-OK', flush=True)
+    except OSError as e: print('THREAD-SENDTO2-ERR', e.errno, flush=True)
+t = threading.Thread(target=sendto_thread2); t.start()
+try:
+    data, frm = u.recvfrom(100); print('UDP-RECV', data, flush=True)
+except OSError as e: print('UDP-RECV-ERR', e.errno, flush=True)
+t.join()
+# SCM_RIGHTS sendmsg from a second thread over a unix pair made in main
+us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); us.bind('{u}'); us.listen(1)
+def rights_thread():
+    try:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect('{u}')
+        fd = os.open('{f}', os.O_RDONLY)
+        c.sendmsg([b'go'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', fd))])
+        print('THREAD-RIGHTS-SENT', flush=True)
+    except OSError as e: print('THREAD-RIGHTS-ERR', e.errno, flush=True)
+t = threading.Thread(target=rights_thread); t.start()
+us.settimeout(5)
+try:
+    conn, _ = us.accept()
+except OSError as e:
+    print('ACCEPT-ERR', e.errno, flush=True); raise SystemExit(1)
+conn.settimeout(3)
+try:
+    data, anc, flags, addr = conn.recvmsg(100, socket.CMSG_LEN(4))
+    for level, typ, cdata in anc:
+        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            (rfd,) = struct.unpack('i', cdata[:4])
+            print('RIGHTS-RECV', os.read(rfd, 100), flush=True)
+except OSError as e: print('RIGHTS-RECV-ERR', e.errno, flush=True)
+t.join()
+"#, u = fx.project.join("thr.sock").to_str().unwrap(), f = fx.project.join("passed.txt").to_str().unwrap());
+    std::fs::write(fx.project.join("passed.txt"), "FD42\n").unwrap();
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(&mut h, "b1", "j1", vec!["python3".into(), script.to_str().unwrap().into()], &fx.project,
+        box_obj(&fx, &[], vec![]), |_| "allow_once".to_string());
+    for marker in ["THREAD-CONNECT-OK", "THREAD-BIND-OK True", "THREAD-SENDTO2-OK", "UDP-RECV b'udp!'", "THREAD-RIGHTS-SENT", "RIGHTS-RECV b'FD42"] {
+        assert!(out.spool.contains(marker), "missing {marker}; spool: {}", out.spool);
+    }
+}
+
+#[test]
+fn box_connected_sends_large() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("bigsend.py");
+    let py = format!(r#"
+import socket, threading
+# 4 MB sendall over loopback TCP (connected send: no address, no supervisor)
+srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(1); port = srv.getsockname()[1]
+got = [0]
+def rd():
+    c, _ = srv.accept()
+    while True:
+        b = c.recv(1 << 20)
+        if not b: break
+        got[0] += len(b)
+t = threading.Thread(target=rd); t.start()
+k = socket.create_connection(('127.0.0.1', port))
+try:
+    k.sendall(b'x' * (4 << 20)); print('SENDALL-4MB OK', flush=True)
+except OSError as e: print('SENDALL-4MB ERR', e.errno, flush=True)
+k.close(); t.join(); print('RECEIVED', got[0], flush=True)
+# 64 MB over a project unix stream socket
+us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); us.bind('{u}'); us.listen(1)
+got2 = [0]
+def rd2():
+    c, _ = us.accept()
+    while True:
+        b = c.recv(1 << 20)
+        if not b: break
+        got2[0] += len(b)
+t2 = threading.Thread(target=rd2); t2.start()
+c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c2.connect('{u}')
+try:
+    c2.sendall(b'y' * (64 << 20)); print('SENDALL-64MB OK', flush=True)
+except OSError as e: print('SENDALL-64MB ERR', e.errno, flush=True)
+c2.close(); t2.join(); print('RECEIVED64', got2[0], flush=True)
+"#, u = fx.project.join("big.sock").to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(&mut h, "b1", "j1", vec!["python3".into(), script.to_str().unwrap().into()], &fx.project,
+        box_obj(&fx, &[], vec![]), |_| "allow_once".to_string());
+    assert!(out.spool.contains("SENDALL-4MB OK"), "spool: {}", out.spool);
+    assert!(out.spool.contains(&format!("RECEIVED {}", 4 << 20)), "spool: {}", out.spool);
+    assert!(out.spool.contains("SENDALL-64MB OK"), "spool: {}", out.spool);
+    assert!(out.spool.contains(&format!("RECEIVED64 {}", 64 << 20)), "spool: {}", out.spool);
+}
+
+#[test]
+fn box_blocking_connect_does_not_freeze_job() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("blk.py");
+    let py = format!(r#"
+import socket, threading, time, os, sys
+t0 = time.time()
+srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(0); port = srv.getsockname()[1]
+def b():
+    time.sleep(0.5)
+    open('{f}', 'w').write('x')
+    print('B file write done at', round(time.time()-t0, 2), flush=True)
+threading.Thread(target=b, daemon=True).start()
+held = []
+for i in range(4):
+    s = socket.socket(); s.settimeout(None); s.connect(('127.0.0.1', port)); held.append(s)
+    print('A connect', i, 'done at', round(time.time()-t0, 2), flush=True)
+"#, f = fx.project.join("b.txt").to_str().unwrap());
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["timeout".into(), "12".into(), "python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    // B's write landed at ~0.5s while A's connects were still blocked.
+    let b_secs: f64 = out
+        .spool
+        .lines()
+        .find_map(|l| l.strip_prefix("B file write done at "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect(&format!("B write line missing; spool: {}", out.spool));
+    assert!(b_secs < 2.0, "B write landed at {b_secs}s; spool: {}", out.spool);
+    assert!(fx.project.join("b.txt").exists());
+    assert_eq!(out.exit.get("code").and_then(Value::as_i64), Some(124), "spool: {}", out.spool);
+}
+
+#[test]
+fn box_bind_port_recorded_only_on_success() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    // Occupy a port outside the job; the job's bind to it must fail, and a
+    // later connect to it must ask (not be treated as the job's own port).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = fx.project.join("bindport.py");
+    let py = format!(r#"
+import socket
+s = socket.socket()
+try:
+    s.bind(('127.0.0.1', {port})); print('BIND-UNEXPECTED-OK', flush=True)
+except OSError as e: print('BIND-FAILED', e.errno, flush=True)
+c = socket.socket(); c.settimeout(3)
+try:
+    c.connect(('127.0.0.1', {port})); print('CONNECT-UNEXPECTED-OK', flush=True)
+except OSError as e: print('CONNECT-ERR', e.errno, flush=True)
+"#);
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(&mut h, "b1", "j1", vec!["python3".into(), script.to_str().unwrap().into()], &fx.project,
+        box_obj(&fx, &[], vec![]), |_| "deny".to_string());
+    assert!(out.spool.contains("BIND-FAILED 98"), "spool: {}", out.spool);
+    assert!(
+        out.permissions.iter().any(|p| p.get("place").and_then(Value::as_str) == Some(&format!("127.0.0.1:{port}"))),
+        "connect to a merely-attempted port must ask; asks: {:?}",
+        out.permissions
+    );
+}
+
 #[test]
 fn unknown_job_is_an_error_reply() {
     let mut h = Helper::start();

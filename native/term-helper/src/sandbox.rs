@@ -654,24 +654,50 @@ pub fn recv_listener_number(sock: i32) -> Result<i32, String> {
 /// Grabs the child's listener fd via pidfd (the supervisor is the child's
 /// parent, so ptrace access checks pass).
 pub fn grab_fd(pid: u32, target_fd: i32) -> io::Result<RawFd> {
-    unsafe {
-        let pidfd = libc::syscall(libc::SYS_pidfd_open as libc::c_long, pid as libc::c_long, 0usize);
-        if pidfd < 0 {
-            return Err(io::Error::last_os_error());
+    // req.pid in a seccomp notification is the calling THREAD's id, and
+    // pidfd_open(tid) fails for non-leader threads. Threads share the fd
+    // table, so grab through the thread-group leader's pidfd instead.
+    let tgid = read_tgid(pid);
+    let mut last_err: Option<io::Error> = None;
+    for (target, flags) in [(tgid.map(|t| t as u32).unwrap_or(pid), 0u32), (pid, 1u32)] {
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_open as libc::c_long,
+                target as libc::c_long,
+                flags as libc::c_long,
+            )
+        };
+        if r < 0 {
+            last_err = Some(io::Error::last_os_error());
+            continue;
         }
-        let fd = libc::syscall(
-            libc::SYS_pidfd_getfd as libc::c_long,
-            pidfd as libc::c_long,
-            target_fd as libc::c_long,
-            0usize,
-        );
-        libc::close(pidfd as i32);
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(fd as i32)
+        let pidfd = r as i32;
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_getfd as libc::c_long,
+                pidfd as libc::c_long,
+                target_fd as libc::c_long,
+                0usize,
+            )
+        };
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(pidfd) };
+        if fd >= 0 {
+            return Ok(fd as i32);
+        }
+        last_err = Some(err);
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "pidfd_open failed")))
+}
+
+fn read_tgid(pid: u32) -> Option<i32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse::<i32>().ok();
         }
     }
+    None
 }
 
 // ---- supervisor -----------------------------------------------------------
@@ -712,6 +738,7 @@ struct DialJob {
     child_fd: i32,
     raw: Vec<u8>,
     bind: bool,
+    bind_port: u16,
     kind: String,
     place: String,
 }
@@ -1599,6 +1626,9 @@ impl Supervisor {
             }
         };
         let result = if r == 0 {
+            if job.bind && job.bind_port != 0 {
+                self.bind_ports.lock().unwrap().insert(job.bind_port);
+            }
             (0, 0)
         } else {
             (0, -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES))
@@ -1696,10 +1726,15 @@ impl Supervisor {
     }
 
     fn dial_action(&self, child_fd: i32, raw: Vec<u8>, bind: bool, kind: &str, place: &str) -> Action {
+        self.dial_action_port(child_fd, raw, bind, 0, kind, place)
+    }
+
+    fn dial_action_port(&self, child_fd: i32, raw: Vec<u8>, bind: bool, bind_port: u16, kind: &str, place: &str) -> Action {
         Action::DialDup(DialJob {
             child_fd,
             raw,
             bind,
+            bind_port,
             kind: kind.to_string(),
             place: place.to_string(),
         })
@@ -1850,24 +1885,15 @@ impl Supervisor {
             }
             SockAddr::Inet { ip, port, loopback } => {
                 if loopback {
-                    if port != 0 {
-                        self.bind_ports.lock().unwrap().insert(port);
-                    }
-                    return self.dial_action(child_fd, raw, true, "other", &ip);
+                    return self.dial_action_port(child_fd, raw, true, port, "other", &ip);
                 }
                 let place = format!("bind:{ip}:{port}");
                 if full {
-                    if port != 0 {
-                        self.bind_ports.lock().unwrap().insert(port);
-                    }
-                    return self.dial_action(child_fd, raw, true, "other", &place);
+                    return self.dial_action_port(child_fd, raw, true, port, "other", &place);
                 }
                 let d = self.ask(req.id, "other", &place, None, Some(&ip), pid);
                 if d.allows() {
-                    if port != 0 {
-                        self.bind_ports.lock().unwrap().insert(port);
-                    }
-                    self.dial_action(child_fd, raw, true, "other", &place)
+                    self.dial_action_port(child_fd, raw, true, port, "other", &place)
                 } else {
                     self.state.record_denied("other", &place);
                     Action::Error(libc::EACCES)
@@ -1898,12 +1924,12 @@ impl Supervisor {
         let args = req.data.args;
         let child_fd = args[0] as i32;
         let is_sendto = req.data.nr as i64 == libc::SYS_sendto;
-        // Copied at judge time: address bytes, payload bytes, control data.
+        // Address bytes and control data are copied first, at judge time.
         let mut rights: Vec<i32> = Vec::new();
-        let (addr_raw, payload): (Option<Vec<u8>>, Result<Vec<u8>, i32>) = if is_sendto {
+        let addr_raw: Option<Vec<u8>> = if is_sendto {
             let addr_ptr = args[4];
-            let addr_len = args[3 + 2] as u32;
-            let addr = if addr_ptr == 0 || addr_len == 0 {
+            let addr_len = args[5] as u32;
+            if addr_ptr == 0 || addr_len == 0 {
                 None
             } else {
                 match read_mem_vec(pid, addr_ptr, (addr_len as usize).min(256)) {
@@ -1913,20 +1939,9 @@ impl Supervisor {
                         return Action::Error(libc::EACCES);
                     }
                 }
-            };
-            let plen = args[2] as usize;
-            if plen > 1_048_576 {
-                return Action::Error(libc::EMSGSIZE);
             }
-            let payload = match read_mem_vec(pid, args[1], plen) {
-                Some(p) => Ok(p),
-                None => {
-                    self.state.record_denied("other", "unreadable-payload");
-                    return Action::Error(libc::EACCES);
-                }
-            };
-            (addr, payload)
         } else {
+            // sendmsg: msghdr is args[1] (args[2] is the flags word).
             let mut hdr = [0u8; 56];
             if !read_mem(pid, args[1], &mut hdr) {
                 self.state.record_denied("other", "unreadable-address");
@@ -1986,54 +2001,79 @@ impl Supervisor {
                     return Action::Error(libc::EPERM);
                 }
             }
+            addr
+        };
+        // A plain send on a connected socket has nothing to judge: its
+        // destination was judged at connect time, there is no control
+        // data, and the kernel re-reading the payload is no risk. Let it
+        // run (no supervisor round trip, no size cap).
+        if addr_raw.is_none() && rights.is_empty() {
+            return Action::Continue;
+        }
+        // Payload copied at judge time (never re-read by the kernel).
+        let payload: Vec<u8> = if is_sendto {
+            let plen = args[2] as usize;
+            if plen > 1_048_576 {
+                return Action::Error(libc::EMSGSIZE);
+            }
+            match read_mem_vec(pid, args[1], plen) {
+                Some(p) => p,
+                None => {
+                    self.state.record_denied("other", "unreadable-payload");
+                    return Action::Error(libc::EACCES);
+                }
+            }
+        } else {
+            let mut hdr = [0u8; 56];
+            if !read_mem(pid, args[1], &mut hdr) {
+                self.state.record_denied("other", "unreadable-payload");
+                return Action::Error(libc::EACCES);
+            }
             let iov_ptr = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
             let iov_len = usize::from_le_bytes(hdr[24..32].try_into().unwrap()).min(1024);
             let mut total: Vec<u8> = Vec::new();
-            let mut payload_res: Result<Vec<u8>, i32> = Ok(Vec::new());
+            let mut failure: Option<i32> = None;
             for i in 0..iov_len {
                 let mut iov = [0u8; 16];
                 if !read_mem(pid, iov_ptr + (i as u64) * 16, &mut iov) {
-                    payload_res = Err(libc::EACCES);
+                    failure = Some(libc::EACCES);
                     break;
                 }
                 let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
                 let len = usize::from_le_bytes(iov[8..16].try_into().unwrap());
                 if total.len() + len > 1_048_576 {
-                    payload_res = Err(libc::EMSGSIZE);
+                    failure = Some(libc::EMSGSIZE);
                     break;
                 }
                 match read_mem_vec(pid, base, len) {
                     Some(chunk) => total.extend_from_slice(&chunk),
                     None => {
-                        payload_res = Err(libc::EACCES);
+                        failure = Some(libc::EACCES);
                         break;
                     }
                 }
             }
-            if payload_res.is_ok() {
-                payload_res = Ok(total);
-            }
-            (addr, payload_res)
-        };
-        let payload = match payload {
-            Ok(p) => p,
-            Err(libc::EMSGSIZE) => return Action::Error(libc::EMSGSIZE),
-            Err(_) => {
-                self.state.record_denied("other", "unreadable-payload");
-                return Action::Error(libc::EACCES);
+            match failure {
+                None => total,
+                Some(libc::EMSGSIZE) => return Action::Error(libc::EMSGSIZE),
+                Some(_) => {
+                    self.state.record_denied("other", "unreadable-payload");
+                    return Action::Error(libc::EACCES);
+                }
             }
         };
+        let flags = if is_sendto { args[3] as i32 } else { args[2] as i32 };
         let Some(raw) = addr_raw else {
-            // Connected socket: no address to judge, but the payload (and
-            // any SCM_RIGHTS control data) is still performed by the
-            // supervisor on a duplicate — the kernel must not re-read
-            // either from the child's memory, and Landlock refuses the
-            // child's own fd-passing sendmsg outright.
+            // Connected socket carrying control data: destination was judged
+            // at connect, but the supervisor performs the send (and the fd
+            // translation) itself — Landlock refuses the child's own
+            // fd-passing sendmsg outright, and the kernel must not re-read
+            // the control buffer from the child's memory.
             return Action::UdpDup(UdpJob {
                 child_fd,
                 payload,
                 addr: None,
-                flags: if is_sendto { args[3] as i32 } else { args[2] as i32 },
+                flags,
                 use_sendmsg: !is_sendto,
                 rights,
                 kind: "other".to_string(),
@@ -2044,7 +2084,6 @@ impl Supervisor {
             self.state.record_denied("other", "unreadable-address");
             return Action::Error(libc::EACCES);
         };
-        let flags = if is_sendto { args[3] as i32 } else { args[2] as i32 };
         let make_job = |kind: &str, place: &str| -> Action {
             Action::UdpDup(UdpJob {
                 child_fd,
