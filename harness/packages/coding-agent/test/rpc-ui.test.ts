@@ -284,7 +284,9 @@ describe("RPC extension UI transport", () => {
 			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, width: 60 }));
 			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id, key: "q" }));
 			await vi.waitFor(() => expect(seen.custom).toBe("done"));
-			expect(harness.records().some((r) => r.method === "custom" && (r.lines ?? []).includes("width-60"))).toBe(true);
+			expect(harness.records().some((r) => r.method === "custom" && (r.lines ?? []).includes("width-60"))).toBe(
+				true,
+			);
 		} finally {
 			await harness.cleanup();
 		}
