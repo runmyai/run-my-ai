@@ -116,6 +116,10 @@ class ChatStore {
   void setChoices(String chatId, String? modelId, int? contextLength) =>
       _requests.send(_SetChoices(_id, chatId, modelId, contextLength));
 
+  /// The chat's folders: its main folder (Projects only) and its extras.
+  void setFolders(String chatId, String? mainFolder, List<String> extraFolders) =>
+      _requests.send(_SetFolders(_id, chatId, mainFolder, extraFolders));
+
   /// Removes message [node] of the chat and any message after it.
   void removeMessage(String chatId, int node) => _requests.send(_RemoveMessage(_id, chatId, node));
   void setUpdated(String chatId, DateTime updatedAt) => _requests.send(_SetUpdated(_id, chatId, updatedAt));
@@ -242,6 +246,8 @@ Future<void> _worker((SendPort, String, String) start) async {
           replies.send((id, db.benchmarks()));
         case _SetChoices(:final chatId, :final modelId, :final contextLength):
           db.setChoices(chatId, modelId, contextLength);
+        case _SetFolders(:final chatId, :final mainFolder, :final extraFolders):
+          db.setFolders(chatId, mainFolder, extraFolders);
         case _RemoveMessage(:final chatId, :final node):
           db.removeMessage(chatId, node);
         case _SetUpdated(:final chatId, :final updatedAt):
@@ -358,6 +364,13 @@ class _SetChoices extends _Request {
   final String chatId;
   final String? modelId;
   final int? contextLength;
+}
+
+class _SetFolders extends _Request {
+  const _SetFolders(super.id, this.chatId, this.mainFolder, this.extraFolders);
+  final String chatId;
+  final String? mainFolder;
+  final List<String> extraFolders;
 }
 
 class _RemoveMessage extends _Request {

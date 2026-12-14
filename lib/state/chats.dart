@@ -167,6 +167,25 @@ class ChatsState {
   List<ChatInfo> get shownArchived =>
       [for (final c in chats) if (c.kind == kind && c.archived) c]..sort((a, b) => b.lastActive.compareTo(a.lastActive));
 
+  /// The Projects section's groups: its shown chats by main folder (the folder's name as the heading;
+  /// "Default" for chats with none), each group in list order, the groups in the order their chats come.
+  List<({String key, String heading, List<ChatInfo> chats})> get projectGroups {
+    final byKey = <String, ({String key, String heading, List<ChatInfo> chats})>{};
+    final groups = <({String key, String heading, List<ChatInfo> chats})>[];
+    for (final c in shown) {
+      final main = c.mainFolder;
+      final key = main ?? 'Default';
+      var group = byKey[key];
+      if (group == null) {
+        group = (key: key, heading: main == null ? 'Default' : folderNameOf(main), chats: <ChatInfo>[]);
+        byKey[key] = group;
+        groups.add(group);
+      }
+      group.chats.add(c);
+    }
+    return groups;
+  }
+
   ChatsState copyWith({
     ChatKind? kind,
     List<ChatInfo>? chats,
@@ -261,6 +280,14 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// A flip made while another chat (or a reply) held the harness: the node to show there, applied when the
   /// harness is next opened on that chat (or the reply ends).
   final _pendingFlip = <String, int>{};
+
+  /// A main-folder change made while a reply held the harness: the new cwd, applied (the session
+  /// reopened there) when the reply ends, like a pending flip.
+  final _pendingCwd = <String, String>{};
+
+  /// A hidden line for the next message sent in a chat (the project folder moved): its first prompt
+  /// part, not part of the saved message.
+  final _pendingFolderNote = <String, String>{};
 
   /// A branch whose conversation id the harness has not been told yet, with the node of its first message.
   ({String chatId, String branch, String forkFrom, int node})? _pendingRegistration;
@@ -655,6 +682,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
       speed: () => null,
     );
     final promptContent = _promptParts(sent);
+    // A folder-moved line rides hidden as the prompt's first part, with the next sent message only
+    // (the saved message stays the user's own text).
+    final folderNote = sent == null ? null : _pendingFolderNote.remove(chat.id);
+    final withNote =
+        folderNote == null ? promptContent : [HarnessTextPart(folderNote), ...(promptContent ?? [HarnessTextPart(sent!.text)])];
     unawaited(_startTurn(chat, model, thinking.on, thinking.effort, run, (client) async {
       if (regenerateEntryId != null) {
         final entryId = await regenerateEntryId;
@@ -670,7 +702,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (atEntryId != null && atId == null) {
         throw const EngineFailure('The message being edited could not be found in the harness.');
       }
-      return client.sendPrompt(message: sent?.text ?? '', content: promptContent, atEntryId: atId);
+      return client.sendPrompt(message: sent?.text ?? '', content: withNote, atEntryId: atId);
     }));
   }
 
@@ -1053,20 +1085,20 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
     try {
       final path = _chatPathOf(info);
+      // A Projects chat with a main folder works in it; Chat chats and Default ones in the files/
+      // the converter lays out (their own in Chat, the shared Projects/Default/files in Code).
+      final main = info.kind == ChatKind.code ? info.mainFolder : null;
       if (File(path).existsSync()) {
-        final opened = await client.openSession(path);
+        final opened = await client.openSession(path, cwd: main);
         if (opened.cancelled) return false;
       } else {
-        // The chat's working folder (as the converter lays it out): its own files/ in Chat, the shared
-        // Projects/Default/files for Code. Created first - the harness stores it and refuses to reopen a session
-        // whose folder is missing.
         final folder = File(path).parent;
         final files = Directory(
           '${info.kind == ChatKind.chat ? folder.path : folder.parent.path}${Platform.pathSeparator}files',
         )..createSync(recursive: true);
         await client.newSession(
           id: info.id,
-          cwd: files.path,
+          cwd: main ?? files.path,
           sessionPath: path,
           pcId: installIdIn(ref.read(storageProvider).dir),
         );
@@ -1095,6 +1127,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
         'sort': info.sort,
         'modelFileId': info.modelId,
         'contextLength': info.contextLength,
+        // Projects chats carry their folders in the snapshot (Chat chats never have any).
+        if (info.kind == ChatKind.code) ...{'mainFolder': info.mainFolder, 'extraFolders': info.extraFolders},
       });
     } catch (e) {
       debugPrint('Run My AI: the metadata of chat ${info.id} was not saved to the harness: $e');
@@ -1106,6 +1140,124 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final id = _harnessChatId;
     final info = id == null ? null : state.byId(id);
     if (info != null) unawaited(_syncMeta(info));
+  }
+
+  /// Sets [chatId]'s main folder (Projects chats only). It never changes once set — another project
+  /// is a new chat — unless [replaceMissing] and the old folder is gone (the find-it path). The
+  /// first pick silently creates an empty AGENTS.md in it when it has no notes file yet. While the
+  /// harness is on the chat it reopens there (now, or at the reply's end while one is written).
+  Future<void> setMainFolder(String chatId, String path, {bool replaceMissing = false}) async {
+    final info = state.byId(chatId);
+    if (info == null || info.kind != ChatKind.code) return;
+    if (!_isAbsolutePath(path) || !Directory(path).existsSync()) return;
+    final current = info.mainFolder;
+    if (current == path) return;
+    if (current != null && !(replaceMissing && !Directory(current).existsSync())) return;
+    if (current == null) _createAgentsMd(path);
+    _applyFolders(info, mainFolder: path, extraFolders: info.extraFolders);
+    await _reopenForCwd(chatId, path);
+  }
+
+  /// Adds extra folders (access only) to a Projects chat, skipping duplicates, its main folder and
+  /// folders that are not there; ignored while a reply is being written.
+  void addExtraFolders(String chatId, List<String> paths) {
+    final info = state.byId(chatId);
+    if (info == null || info.kind != ChatKind.code || state.replyingId != null) return;
+    final extras = [...info.extraFolders];
+    for (final path in paths) {
+      if (_isAbsolutePath(path) && path != info.mainFolder && !extras.contains(path) && Directory(path).existsSync()) {
+        extras.add(path);
+      }
+    }
+    if (extras.length == info.extraFolders.length) return;
+    _applyFolders(info, mainFolder: info.mainFolder, extraFolders: extras);
+  }
+
+  /// Stops using one extra folder of a Projects chat; ignored while a reply is being written.
+  void removeExtraFolder(String chatId, String path) {
+    final info = state.byId(chatId);
+    if (info == null || info.kind != ChatKind.code || state.replyingId != null) return;
+    if (!info.extraFolders.contains(path)) return;
+    _applyFolders(info, mainFolder: info.mainFolder, extraFolders: [for (final f in info.extraFolders) if (f != path) f]);
+  }
+
+  /// Drops [chatId]'s extra folders that are no longer there (silently; the main folder stays).
+  void pruneMissingExtras(String chatId) {
+    final info = state.byId(chatId);
+    if (info == null || info.kind != ChatKind.code) return;
+    final kept = [for (final f in info.extraFolders) if (Directory(f).existsSync()) f];
+    if (kept.length == info.extraFolders.length) return;
+    _applyFolders(info, mainFolder: info.mainFolder, extraFolders: kept);
+  }
+
+  /// Creates a fresh empty folder beside the chat's files (`<chatDir>/project`), makes it the main
+  /// folder (the old one is gone) and leaves the folder-moved line for the next message sent there.
+  /// Its path is returned.
+  Future<String> useNewMainFolder(String chatId) async {
+    final info = state.byId(chatId);
+    if (info == null) return '';
+    final dir = Directory('${File(_chatPathOf(info)).parent.path}${Platform.pathSeparator}project')..createSync(recursive: true);
+    _pendingFolderNote[chatId] =
+        'The project folder moved or was deleted, so this chat now works in a new folder: ${dir.path}. '
+        'Files from the old folder may be missing.';
+    await setMainFolder(chatId, dir.path, replaceMissing: true);
+    return dir.path;
+  }
+
+  /// The chat's new folders everywhere they live: the index, the list on screen, the harness snapshot.
+  void _applyFolders(ChatInfo info, {required String? mainFolder, required List<String> extraFolders}) {
+    ref.read(chatStoreProvider).setFolders(info.id, mainFolder, extraFolders);
+    state = state.copyWith(
+      chats: [for (final c in state.chats) c.id == info.id ? c.withFolders(mainFolder, extraFolders) : c],
+    );
+    _syncHarnessMeta();
+  }
+
+  /// Creates an empty AGENTS.md in [folder] unless a notes file (AGENTS.md or CLAUDE.md, any casing)
+  /// is already there. Silent when it cannot.
+  void _createAgentsMd(String folder) {
+    try {
+      final dir = Directory(folder);
+      final hasNotes = dir.listSync(followLinks: false).whereType<File>().any((f) {
+        final name = folderNameOf(f.path).toLowerCase();
+        return name == 'agents.md' || name == 'claude.md';
+      });
+      if (!hasNotes) File('${dir.path}${Platform.pathSeparator}AGENTS.md').createSync();
+    } catch (_) {
+      // Best effort: the folder still works without it.
+    }
+  }
+
+  /// Reopens the harness session of [chatId] in [cwd] (its new main folder): now when idle, or at
+  /// the reply's end while one is written there.
+  Future<void> _reopenForCwd(String chatId, String cwd) async {
+    if (_harnessChatId != chatId) return;
+    if (state.replyingId != null) {
+      _pendingCwd[chatId] = cwd;
+      return;
+    }
+    await _reopenNow(chatId, cwd);
+  }
+
+  Future<void> _reopenNow(String chatId, String cwd) async {
+    final client = _harness;
+    final info = state.byId(chatId);
+    if (client == null || info == null || _harnessChatId != chatId) return;
+    try {
+      final opened = await client.openSession(_chatPathOf(info), cwd: cwd);
+      if (opened.cancelled) return;
+      await _syncMeta(info);
+      await _applyPendingFlip(chatId);
+    } catch (e) {
+      debugPrint('Run My AI: the chat $chatId could not be reopened in its folder: $e');
+    }
+  }
+
+  /// Applies a main-folder reopen waiting for [chatId] (see [_pendingCwd]), at its reply's end.
+  Future<void> _applyPendingCwd(String chatId) async {
+    final cwd = _pendingCwd.remove(chatId);
+    if (cwd == null || _harnessChatId != chatId || state.replyingId != null) return;
+    await _reopenNow(chatId, cwd);
   }
 
   /// One metadata patch to the harness-open chat (or to [chatId]'s when it is the open one), best effort
@@ -1458,6 +1610,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       _harnessChatId = null;
       _entryIds.remove(id);
       _pendingFlip.remove(id);
+      _pendingCwd.remove(id);
+      _pendingFolderNote.remove(id);
       if (_pendingRegistration?.chatId == id) _pendingRegistration = null;
       final client = _harness;
       if (client != null) unawaited(client.newSession().catchError((_) => true));
@@ -1776,6 +1930,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     unawaited(_maybeRegisterBranch());
     unawaited(_fetchEntryIds(chat.id));
     unawaited(_applyPendingFlip(chat.id));
+    unawaited(_applyPendingCwd(chat.id));
     if (finished) _sendNextQueued(done);
     _drainOtherQueues();
   }
@@ -1809,6 +1964,22 @@ final harnessChatClientProvider = Provider<HarnessChatClient?>((ref) {
   final manager = ref.read(harnessManagerProvider);
   return manager == null ? null : HarnessChatClient(manager);
 });
+
+/// The last segment of [path] (a folder's name), over either separator.
+String folderNameOf(String path) {
+  var p = path;
+  while (p.length > 1 && (p.endsWith('/') || p.endsWith('\\'))) {
+    p = p.substring(0, p.length - 1);
+  }
+  final at = max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  return at < 0 ? p : p.substring(at + 1);
+}
+
+/// Whether [path] is absolute (POSIX or Windows form); the harness refuses relative folders.
+bool _isAbsolutePath(String path) =>
+    path.startsWith('/') ||
+    path.startsWith('\\') ||
+    (path.length > 2 && path[1] == ':' && (path[2] == '/' || path[2] == '\\'));
 
 /// Sorts [chats] the way the list shows them: by the day each was last used, the newest day first; within a day
 /// by [ChatInfo.order] (where the user dragged it, else when it was last used), the highest first.

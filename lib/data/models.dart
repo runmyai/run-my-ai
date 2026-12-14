@@ -251,6 +251,10 @@ class ChatInfo {
   ChatInfo withTitle(String title) => ChatInfo(
       id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders);
 
+  /// The chat's folders (Projects only): its main folder and its extras.
+  ChatInfo withFolders(String? mainFolder, List<String> extraFolders) => ChatInfo(
+      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, sort: sort, archivedAt: archivedAt, modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders);
+
   ChatInfo withSort(double sort) => ChatInfo(
       id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders);
 
