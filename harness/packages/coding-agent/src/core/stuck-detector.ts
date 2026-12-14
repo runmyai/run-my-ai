@@ -3,13 +3,10 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 /** The progress question injected by the fix-and-test rule and every ~30 steps. */
 export const STUCK_PROGRESS_QUESTION = "Are you making progress, or stuck in a loop?";
 
-/** User-facing line when a run is stopped for repeating itself. */
-export const STUCK_STOP_PATTERN_TEXT = "Stopped: the same step repeated too many times without progress.";
-
 /** User-facing line when a reply is stopped for repeating its own text. */
 export const STUCK_STOP_TEXT_TEXT = "Stopped: the reply repeated the same text over and over.";
 
-export type StuckStopReason = "pattern" | "text";
+export type StuckStopReason = "text";
 
 export interface StuckStop {
 	reason: StuckStopReason;
@@ -70,7 +67,8 @@ interface FixTestEntry {
 /**
  * The stuck detector: watches one run's tool executions and streamed text and
  * queues notes for the model (pattern repeats, fix-and-test loops, every-30-
- * steps) or stops the run (pattern at the 10th repeat, repeated reply text).
+ * steps) or stops the run (repeated reply text mid-reply). Repeated steps
+ * are only ever noted, never stopped: some loops are real work.
  * Pure observation: the session layer delivers notes at turn boundaries and
  * acts on stops.
  */
@@ -96,18 +94,10 @@ export class StuckDetector {
 		return this._stopReason;
 	}
 
-	/** Whether the run should stop at the next turn boundary (pattern rule). */
-	shouldStopAtTurnEnd(): boolean {
-		return this._stopReason === "pattern";
-	}
-
 	/** Take the stop to report (once), with its user-facing line. */
 	consumeStop(): StuckStop | undefined {
 		if (!this._stopReason) return undefined;
-		const stop: StuckStop =
-			this._stopReason === "pattern"
-				? { reason: "pattern", text: STUCK_STOP_PATTERN_TEXT }
-				: { reason: "text", text: STUCK_STOP_TEXT_TEXT };
+		const stop: StuckStop = { reason: "text", text: STUCK_STOP_TEXT_TEXT };
 		this._stopReason = undefined;
 		return stop;
 	}
@@ -124,8 +114,8 @@ export class StuckDetector {
 		const noun = cycleLength === 1 ? "step" : "steps";
 		const text =
 			repeats === 5
-				? `Stuck detector: you have repeated the same ${noun} ${repeats} times in a row with the same result (${steps}). Break the loop: try a different approach, or tell the user you are stuck and stop.`
-				: `Stuck detector: the same ${noun} ${cycleLength === 1 ? "has" : "have"} now repeated ${repeats} times in a row with the same result (${steps}). This is the second warning; the task will be stopped if the same steps repeat again.`;
+				? `Note: you have run the same ${noun} ${repeats} times in a row with the same result (${steps}). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.`
+				: `Note: the same ${noun} ${cycleLength === 1 ? "has" : "have"} now run ${repeats} times in a row with the same result (${steps}). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.`;
 		// A pattern warning replaces any progress question queued this turn.
 		this.notes = this.notes.filter((n) => n.kind !== "question");
 		this.notes.push({ kind: "pattern", text });
@@ -153,8 +143,7 @@ export class StuckDetector {
 				repeats++;
 			}
 			if (repeats >= 5) {
-				if (repeats === 5 || repeats === 8) this.queuePatternNote(repeats, cycleLength);
-				if (repeats >= 10) this._stopReason = "pattern";
+				if (repeats === 5 || repeats === 10) this.queuePatternNote(repeats, cycleLength);
 				break;
 			}
 		}

@@ -18,12 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import {
-	STUCK_PROGRESS_QUESTION,
-	STUCK_STOP_PATTERN_TEXT,
-	STUCK_STOP_TEXT_TEXT,
-	StuckDetector,
-} from "../src/core/stuck-detector.ts";
+import { STUCK_PROGRESS_QUESTION, STUCK_STOP_TEXT_TEXT, StuckDetector } from "../src/core/stuck-detector.ts";
 import { createModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./suite/harness.ts";
 import { createTestResourceLoader, fixtureModel } from "./utilities.ts";
@@ -39,26 +34,26 @@ function toolEnd(overrides: Partial<{ toolName: string; args: unknown; resultTex
 }
 
 describe("StuckDetector pattern rule", () => {
-	it("tells at the 5th and 8th repeat and stops at the 10th", () => {
+	it("tells at the 5th and 10th repeat and never stops", () => {
 		const detector = new StuckDetector();
 		detector.resetRun();
 		for (let i = 0; i < 4; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
 		detector.observeToolEnd(toolEnd());
 		const [first] = detector.takeNotes();
-		expect(first).toContain("repeated the same step 5 times");
-		expect(first).toContain("Break the loop");
-		for (let i = 0; i < 2; i++) detector.observeToolEnd(toolEnd());
+		expect(first).toBe(
+			"Note: you have run the same step 5 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
+		);
+		for (let i = 0; i < 4; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
 		detector.observeToolEnd(toolEnd());
 		const [second] = detector.takeNotes();
-		expect(second).toContain("now repeated 8 times");
-		expect(second).toContain("second warning");
-		expect(second).toContain("will be stopped");
-		detector.observeToolEnd(toolEnd());
-		expect(detector.shouldStopAtTurnEnd()).toBe(false);
-		detector.observeToolEnd(toolEnd());
-		expect(detector.shouldStopAtTurnEnd()).toBe(true);
+		expect(second).toBe(
+			"Note: the same step has now run 10 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
+		);
+		for (let i = 0; i < 3; i++) detector.observeToolEnd(toolEnd());
+		expect(detector.takeNotes()).toEqual([]);
+		expect(detector.consumeStop()).toBeUndefined();
 	});
 
 	it("counts 2-step cycles and resets when a different step intervenes", () => {
@@ -73,7 +68,7 @@ describe("StuckDetector pattern rule", () => {
 		expect(detector.takeNotes()).toEqual([]);
 		detector.observeToolEnd(a);
 		detector.observeToolEnd(b);
-		expect(detector.takeNotes()[0]).toContain("repeated the same steps 5 times");
+		expect(detector.takeNotes()[0]).toContain("you have run the same steps 5 times");
 		detector.observeToolEnd(toolEnd({ toolName: "other" }));
 		for (let i = 0; i < 4; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
@@ -184,8 +179,7 @@ describe("StuckDetector repeated-text rule", () => {
 });
 
 describe("stop texts", () => {
-	it("are the decided lines", () => {
-		expect(STUCK_STOP_PATTERN_TEXT).toBe("Stopped: the same step repeated too many times without progress.");
+	it("are the decided lines (broken-reply stop only; repeated steps never stop)", () => {
 		expect(STUCK_STOP_TEXT_TEXT).toBe("Stopped: the reply repeated the same text over and over.");
 		expect(STUCK_PROGRESS_QUESTION).toBe("Are you making progress, or stuck in a loop?");
 	});
@@ -242,7 +236,7 @@ describe("AgentSession stuck integration", () => {
 		harness = undefined;
 	});
 
-	it("tells at 5 and 8 repeats, then stops the run at the 10th", async () => {
+	it("tells at 5 and 10 repeats and never stops the run", async () => {
 		const echoSchema = Type.Object({ value: Type.String() });
 		const echo: AgentTool<typeof echoSchema> = {
 			name: "echo",
@@ -272,13 +266,10 @@ describe("AgentSession stuck integration", () => {
 			];
 		});
 		expect(noteTexts).toHaveLength(2);
-		expect(noteTexts[0]).toContain("repeated the same step 5 times");
-		expect(noteTexts[1]).toContain("now repeated 8 times");
-		expect(harness.session.consumeStuckStop()).toEqual({
-			reason: "pattern",
-			text: "Stopped: the same step repeated too many times without progress.",
-		});
-		expect(getAssistantTexts(harness)).not.toContain("finished");
+		expect(noteTexts[0]).toContain("you have run the same step 5 times");
+		expect(noteTexts[1]).toContain("has now run 10 times");
+		expect(harness.session.consumeStuckStop()).toBeUndefined();
+		expect(getAssistantTexts(harness)).toContain("finished");
 		expect(getUserTexts(harness)).toEqual(["start"]);
 	});
 });

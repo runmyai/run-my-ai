@@ -564,7 +564,7 @@ function stableStringify(value: unknown): string {
 }
 
 function heldResultText(toolCall: AgentToolCall, heldId: string): string {
-	return `Held — not run yet. You sent a new message while this was being written, so this step was not run. To run it exactly as written, call ${toolCall.name} again with run_held: "${heldId}" (other arguments are ignored), or send the call again, change it, or drop it.`;
+	return `Held — not run yet. The user sent a new message while this step was being written, so it was not run. To run it exactly as written, call ${toolCall.name} again with run_held: "${heldId}" (other arguments are ignored), or send the call again, change it, or drop it.`;
 }
 
 function unknownHeldText(heldId: string): string {

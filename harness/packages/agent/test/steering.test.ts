@@ -413,8 +413,9 @@ describe("held tool calls", () => {
 		expect(seen.filter((s) => s.startsWith("edit:"))).toEqual(['edit:{"path":"b.py","content":"new"}']);
 		const heldResult = messages.find((m) => m.role === "toolResult" && m.toolCallId === "e1");
 		expect(heldResult).toBeDefined();
-		expect(textOf(heldResult!)).toContain("h1");
-		expect(textOf(heldResult!)).toContain("run_held");
+		expect(textOf(heldResult!)).toBe(
+			'Held — not run yet. The user sent a new message while this step was being written, so it was not run. To run it exactly as written, call edit again with run_held: "h1" (other arguments are ignored), or send the call again, change it, or drop it.',
+		);
 		const steer = messages.find((m) => m.role === "user" && textOf(m).startsWith("The user sent a new message"));
 		expect(steer).toBeDefined();
 		expect(textOf(steer!)).toContain("Planned but not run yet:");

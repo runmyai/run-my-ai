@@ -52,6 +52,12 @@ const bashSchema = Type.Object({
 	ready_text: Type.Optional(
 		Type.String({ description: "Text to watch for in the output; you will be told when it appears" }),
 	),
+	run_held: Type.Optional(
+		Type.String({
+			description:
+				"`run_held` (optional): id of a held step from an earlier message in this turn (shown in that step's held result). When given, the harness runs that held step exactly as written and ignores your other arguments.",
+		}),
+	),
 });
 
 export const bashToolSystemPromptContribution = {
