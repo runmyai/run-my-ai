@@ -592,7 +592,11 @@ class FileAttachmentExtractor {
               name: '$name (page ${i + 1})',
               sizeBytes: 0,
               // PDF pages always contain document text: route through high-text unless user chose compact.
-              mode: imageMode == ImageQualityMode.compact ? ImageQualityMode.compact : ImageQualityMode.highText,
+              mode: imageMode == ImageQualityMode.compact
+                  ? ImageQualityMode.compact
+                  : imageMode == ImageQualityMode.maximum
+                  ? ImageQualityMode.maximum
+                  : ImageQualityMode.highText,
               patchAlign: patchAlign,
               modelMaxTokens: pageCap,
               maxTiles: 1,

@@ -1022,6 +1022,33 @@ void main() {
       expect(b8k.maxPdfImagePages, 1);
     });
 
+    test('Maximum quality uses the model ceiling beyond High Text, still room-bounded', () {
+      expect(ImageQualityMode.maximum.label, 'Maximum');
+      expect(ImageQualityMode.highText.next, ImageQualityMode.maximum);
+      expect(ImageQualityMode.maximum.next, ImageQualityMode.compact);
+      final plan = SmartImageProcessor.computeSmartImagePlan(
+        width: 2000,
+        height: 2000,
+        mode: ImageQualityMode.maximum,
+        detectedTextHeavy: false,
+        modelMaxTokens: 8192,
+      );
+      expect(plan.effectiveHighText, isTrue);
+      expect(plan.totalEstimatedTokens, greaterThan(SmartImageProcessor.highTextMaxTokens));
+      expect(plan.totalEstimatedTokens, lessThanOrEqualTo(8192));
+      expect(plan.slices.single.detail, 'high');
+      // The room (total budget) still caps Maximum.
+      final capped = SmartImageProcessor.computeSmartImagePlan(
+        width: 2000,
+        height: 2000,
+        mode: ImageQualityMode.maximum,
+        detectedTextHeavy: false,
+        modelMaxTokens: 8192,
+        maxTotalTokens: 2000,
+      );
+      expect(capped.totalEstimatedTokens, lessThanOrEqualTo(2000));
+    });
+
     test('multi-attachment batches and existing drafts share the turn token budget', () {
       final batch5 = AttachmentBudget.compute(contextLength: 16384, incomingCount: 5);
       expect(batch5.maxTotalImageTokens * 5, lessThanOrEqualTo(batch5.turnVisionTokenCap));

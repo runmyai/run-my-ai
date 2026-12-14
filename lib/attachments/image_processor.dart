@@ -208,6 +208,7 @@ class SmartImageProcessor {
     final singleCap = totalBudget != null ? min(capModel, totalBudget) : capModel;
     final effectiveHighText = switch (mode) {
       ImageQualityMode.highText => true,
+      ImageQualityMode.maximum => true,
       ImageQualityMode.compact => false,
       ImageQualityMode.auto => detectedTextHeavy,
     };
@@ -215,12 +216,15 @@ class SmartImageProcessor {
     final targetMaxTokens = switch (mode) {
       ImageQualityMode.compact => min(compactMaxTokens, singleCap),
       ImageQualityMode.highText => min(highTextMaxTokens, singleCap),
+      // Maximum: the model's own ceiling (already bounded by the room via singleCap).
+      ImageQualityMode.maximum => singleCap,
       ImageQualityMode.auto => effectiveHighText ? min(highTextMaxTokens, singleCap) : min(autoPhotoMaxTokens, singleCap),
     };
 
     final detail = switch (mode) {
       ImageQualityMode.compact => 'low',
       ImageQualityMode.highText => 'high',
+      ImageQualityMode.maximum => 'high',
       ImageQualityMode.auto => effectiveHighText ? 'high' : 'auto',
     };
 
@@ -254,7 +258,10 @@ class SmartImageProcessor {
       }
 
       // Per-tile budget so all slices together stay comfortably inside totalBudget (and context).
-      var perTileCap = min(capModel, max(512, min(1600, targetMaxTokens)));
+      // Maximum lifts the usual 1,600 tile sharpness cap (the total still binds).
+      var perTileCap = mode == ImageQualityMode.maximum
+          ? min(capModel, targetMaxTokens)
+          : min(capModel, max(512, min(1600, targetMaxTokens)));
       if (totalBudget != null && rects.isNotEmpty) {
         perTileCap = min(perTileCap, max(256, totalBudget ~/ rects.length));
       }
