@@ -92,6 +92,7 @@ type TokenizeText = (text: string) => Promise<number>;
 interface ContentPartLike {
 	type?: string;
 	text?: unknown;
+	thinking?: unknown;
 	estimatedTokens?: unknown;
 	maxTokens?: unknown;
 	name?: unknown;
@@ -104,9 +105,12 @@ function imageEstimate(part: ContentPartLike): number {
 }
 
 /**
- * One message's token count the way the app counts today: user text parts
- * tokenized separately, image parts at their stored estimate + 8, assistant
- * text tokenized (thinking excluded).
+ * One message's token count: user text parts tokenized separately, image
+ * parts at their stored estimate + 8, assistant text and thinking tokenized
+ * like text. Thinking counts because through the harness earlier thinking
+ * is sent to the engine (reasoning_content; each template decides what it
+ * keeps), unlike the direct-engine app, which never resent it — counting it
+ * is the conservative side when a template drops old thinking.
  */
 export async function countMessageTokens(message: AgentMessage, tokenize: TokenizeText): Promise<number> {
 	const content = (message as { content?: unknown }).content;
@@ -118,6 +122,8 @@ export async function countMessageTokens(message: AgentMessage, tokenize: Tokeni
 	for (const part of content as ContentPartLike[]) {
 		if (part.type === "text" && typeof part.text === "string" && part.text) {
 			total += await tokenize(part.text);
+		} else if (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) {
+			total += await tokenize(part.thinking);
 		} else if (part.type === "image") {
 			total += imageEstimate(part) + CONTEXT_FIT_MESSAGE_OVERHEAD;
 		} else if (part.type === "toolCall") {
@@ -138,6 +144,7 @@ function surelyFits(messages: readonly AgentMessage[], contextLength: number): b
 		} else if (Array.isArray(content)) {
 			for (const part of content as ContentPartLike[]) {
 				if (part.type === "text" && typeof part.text === "string") textChars += part.text.length;
+				else if (part.type === "thinking" && typeof part.thinking === "string") textChars += part.thinking.length;
 				else if (part.type === "image") most += imageEstimate(part) + 16;
 			}
 		}

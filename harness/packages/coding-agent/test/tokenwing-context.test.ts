@@ -149,7 +149,7 @@ describe("wide-rune estimator (engine-unreachable fallback)", () => {
 });
 
 describe("message token counting", () => {
-	it("counts user text parts and assistant text (thinking excluded), images at estimate plus 8", async () => {
+	it("counts user text parts and assistant text and thinking, images at estimate plus 8", async () => {
 		const count = async (text: string) => Math.ceil(text.length / 2);
 		const user = {
 			role: "user",
@@ -161,8 +161,9 @@ describe("message token counting", () => {
 			timestamp: 1,
 		} as never;
 		expect(await countMessageTokens(user, count)).toBe(2 + 1 + 108);
-		const assistant = assistantMsg("abcd", "stop", "thinking is not counted");
-		expect(await countMessageTokens(assistant as never, count)).toBe(2);
+		const assistant = assistantMsg("abcd", "stop", "t".repeat(24));
+		// Text 4 chars and thinking 24 chars, at one token per two chars.
+		expect(await countMessageTokens(assistant as never, count)).toBe(2 + 12);
 	});
 });
 
@@ -246,6 +247,21 @@ describe("context hook: the fit", () => {
 		// Second call: counts come from the per-entry cache.
 		await handler({ type: "context", messages: shownMessages(manager) }, ctx);
 		expect(tokenizeCalls.length).toBe(callsAfterFirst);
+	});
+
+	it("drops oldest messages when thinking alone pushes the chat over the limit", async () => {
+		const manager = SessionManager.inMemory(tempDir);
+		manager.appendMessage(userMsg("u".repeat(100)));
+		manager.appendMessage(assistantMsg("ok", "stop", "t".repeat(2000)));
+		manager.appendMessage(userMsg("last question"));
+		setTokenWingEngine(manager.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const handler = captureHandler();
+		const result = await handler({ type: "context", messages: shownMessages(manager) }, ctxFor(manager, 1000));
+		const kept = result!.messages as UserMessage[];
+		// Thinking is resent through the harness, so it counts: 50 + (1000 + 1) + 7 tokens
+		// plus overheads exceeds the 875 budget, and the drop lands on the last user message.
+		expect(kept).toHaveLength(1);
+		expect(JSON.stringify(kept[0].content)).toContain("last question");
 	});
 
 	it("falls back to the estimator when /tokenize is unreachable, logging once per session", async () => {
