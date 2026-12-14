@@ -498,7 +498,9 @@ describe("thinking steering display entry in session", () => {
 			(e) =>
 				e.type === "message" &&
 				e.message.role === "user" &&
-				JSON.stringify(e.message.content).includes("The user sent a new message while you were working: 'change course'."),
+				JSON.stringify(e.message.content).includes(
+					"The user sent a new message while you were working: 'change course'.",
+				),
 		);
 		expect(noteEntry).toBeDefined();
 		// ...and a hidden runmyai-steer-text entry records what the user typed, pointing at it.
@@ -506,6 +508,8 @@ describe("thinking steering display entry in session", () => {
 		expect(typed).toHaveLength(1);
 		expect(typed[0]).toMatchObject({ data: { entryId: noteEntry!.id, text: "change course" } });
 		const context = sessionManager.buildSessionContext();
-		expect(JSON.stringify(context.messages)).toContain("The user sent a new message while you were working: 'change course'.");
+		expect(JSON.stringify(context.messages)).toContain(
+			"The user sent a new message while you were working: 'change course'.",
+		);
 	});
 });
