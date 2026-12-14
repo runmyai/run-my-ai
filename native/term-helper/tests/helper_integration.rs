@@ -499,6 +499,67 @@ fn box_preallowed_and_deny_paths_win() {
     assert!(!run2.spool.contains("KEY"), "spool: {}", run2.spool);
 }
 
+fn set_box_field(v: &mut Value, key: &str, val: Value) {
+    if let Value::Obj(fields) = v {
+        for f in fields.iter_mut() {
+            if f.0 == key {
+                f.1 = val;
+                return;
+            }
+        }
+        fields.push((key.to_string(), val));
+    }
+}
+
+#[test]
+fn box_deny_folder_covers_every_file_inside() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let secrets_dir = fx.outside.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let inside = secrets_dir.join("x.txt");
+    std::fs::write(&inside, "FOLDERKEY\n").unwrap();
+    for (i, profile) in ["ask", "full"].iter().enumerate() {
+        let mut boxv = box_obj(&fx, &[secrets_dir.to_str().unwrap()], vec![]);
+        set_box_field(&mut boxv, "profile", s(profile));
+        let run = run_boxed(
+            &mut h,
+            &format!("b{i}"),
+            &format!("j{i}"),
+            vec!["head".into(), inside.to_str().unwrap().into()],
+            &fx.project,
+            boxv,
+            |_| "allow_once".to_string(),
+        );
+        assert!(run.permissions.is_empty(), "{profile} deny folder must never ask: {:?}", run.permissions);
+        assert!(!run.spool.contains("FOLDERKEY"), "{profile} deny folder leaked: {}", run.spool);
+    }
+}
+
+#[test]
+fn box_admin_profile_runs_unboxed() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let target = fx.outside.join("ok.txt");
+    std::fs::write(&target, "ADMINOK\n").unwrap();
+    let mut boxv = box_obj(&fx, &[], vec![]);
+    set_box_field(&mut boxv, "profile", s("admin"));
+    set_box_field(&mut boxv, "admin", Value::Bool(true));
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), target.to_str().unwrap().into()],
+        &fx.project,
+        boxv,
+        |_| "deny".to_string(),
+    );
+    assert!(run.permissions.is_empty(), "admin profile must never ask: {:?}", run.permissions);
+    assert!(run.spool.contains("ADMINOK"), "admin profile must read freely: {}", run.spool);
+    assert_eq!(run.spawn_reply.get("adminProfile"), Some(&Value::Bool(true)), "spawn reply: {:?}", run.spawn_reply);
+    assert_eq!(run.spawn_reply.get("boxUnavailable"), None, "spawn reply: {:?}", run.spawn_reply);
+}
+
 #[test]
 fn box_python_and_git_work_in_project() {
     let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);

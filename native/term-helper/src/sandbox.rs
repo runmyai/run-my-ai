@@ -149,19 +149,22 @@ const ETC_READ_FILES: &[&str] = &[
     "/etc/group",
     "/etc/hosts",
 ];
-const SENSITIVE_DIMS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gh",
-    ".gnupg",
-    ".password-store",
-    ".kube",
-    ".config/gcloud",
-    ".config/google-chrome",
-    ".config/chromium",
-    ".mozilla",
-    ".docker",
-];
+// The sensitive place list is shared data: the harness tool gate reads the
+// same JSON file (its policy module imports it), so the box judge and the
+// gate can never drift apart.
+const SENSITIVE_JSON: &str =
+    include_str!("../../../harness/packages/coding-agent/src/core/jobs/sensitive-places.json");
+
+fn sensitive_dims() -> &'static Vec<String> {
+    static DIMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    DIMS.get_or_init(|| match crate::protocol::parse(SENSITIVE_JSON) {
+        Ok(v) => v
+            .as_seq()
+            .map(|items| items.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    })
+}
 
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -256,7 +259,7 @@ pub fn build_effective(spec: &BoxSpec, path_env: Option<&str>) -> EffectiveSpec 
         preallowed,
         gate_port: spec.gate_port,
         offline: supported && spec.offline,
-        sensitive_dirs: SENSITIVE_DIMS.iter().map(|d| home.join(d)).collect(),
+        sensitive_dirs: sensitive_dims().iter().map(|d| home.join(d)).collect(),
         home,
         read_roots,
         write_roots,
@@ -315,7 +318,9 @@ impl EffectiveSpec {
     }
 
     fn is_denied(&self, check: &Path, resolved: &Path) -> bool {
-        self.deny_paths.iter().any(|d| d == check || d == resolved)
+        // A deny entry that is a folder covers everything inside it, like
+        // is_sensitive: the store folder must deny its files, not just itself.
+        self.deny_paths.iter().any(|d| check.starts_with(d) || resolved.starts_with(d))
     }
 }
 
