@@ -64,7 +64,7 @@ impl Helper {
             std::thread::sleep(Duration::from_millis(25));
         }
         let stream = UnixStream::connect(&socket).expect("connect helper socket");
-        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let writer = stream.try_clone().unwrap();
         Helper {
             child,
@@ -303,16 +303,33 @@ fn run_boxed<F: FnMut(&Value) -> String>(
     argv: Vec<String>,
     cwd: &PathBuf,
     boxv: Value,
+    answer: F,
+) -> JobRun {
+    run_boxed_env(h, req_id, job_id, argv, cwd, boxv, &[], answer)
+}
+
+fn run_boxed_env<F: FnMut(&Value) -> String>(
+    h: &mut Helper,
+    req_id: &str,
+    job_id: &str,
+    argv: Vec<String>,
+    cwd: &PathBuf,
+    boxv: Value,
+    extra_env: &[(String, String)],
     mut answer: F,
 ) -> JobRun {
     let argv_v = Value::Arr(argv.iter().map(|a| s(a)).collect());
+    let mut env_fields = vec![("PATH".to_string(), s("/usr/bin:/bin"))];
+    for (k, v) in extra_env {
+        env_fields.push((k.clone(), s(v)));
+    }
     h.send(obj(vec![
         ("id".into(), s(req_id)),
         ("type".into(), s("spawn")),
         ("jobId".into(), s(job_id)),
         ("kind".into(), s("command")),
         ("argv".into(), argv_v),
-        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("env".into(), obj(env_fields)),
         ("cwd".into(), s(cwd.to_str().unwrap())),
         ("spoolPath".into(), s(h.spool_dir().join(format!("{job_id}.out")).to_str().unwrap())),
         ("cols".into(), n(120)),
@@ -1686,6 +1703,347 @@ os._exit(0)
         .and_then(|v| v.trim().parse().ok())
         .expect(&format!("seventh connect did not succeed; spool: {}", out.spool));
     assert!(secs < 2.5, "seventh connect took {secs}s; spool: {}", out.spool);
+}
+
+
+// ---- H10-T3 gate tests ----
+
+fn gate_log(h: &Helper) -> String {
+    std::fs::read_to_string(h.dir.join("agent").join("gate.log")).unwrap_or_default()
+}
+
+fn box_obj_offline(fx: &Fixture) -> Value {
+    obj(vec![
+        ("version".into(), n(1)),
+        ("profile".into(), s("ask")),
+        ("projectRoots".into(), Value::Arr(vec![s(fx.project.to_str().unwrap())])),
+        ("tmpDir".into(), s(fx.tmp.to_str().unwrap())),
+        ("backupDir".into(), s(fx.backups.to_str().unwrap())),
+        ("denyPaths".into(), Value::Arr(vec![])),
+        ("preallowed".into(), Value::Arr(vec![])),
+        ("offline".into(), Value::Bool(true)),
+    ])
+}
+
+#[test]
+fn box_gate_curl_allowed_and_denied() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let allowed = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["curl".into(), "-sS".into(), "--max-time".into(), "20".into(), "https://example.com".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(allowed.spool.contains("Example Domain"), "spool: {}", allowed.spool);
+    assert!(allowed.permissions.iter().any(|p| p.get("host").and_then(Value::as_str) == Some("example.com")), "asks: {:?}", allowed.permissions);
+    assert!(gate_log(&h).contains("example.com"), "gate.log: {}", gate_log(&h));
+
+    let denied = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["curl".into(), "-sS".into(), "--max-time".into(), "20".into(), "https://example.com".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert_ne!(denied.exit.get("code").and_then(Value::as_i64), Some(0), "curl must fail on deny; spool: {}", denied.spool);
+    assert!(denied.permissions.iter().any(|p| p.get("host").and_then(Value::as_str) == Some("example.com")), "asks: {:?}", denied.permissions);
+    assert!(gate_log(&h).contains("deny"), "gate.log: {}", gate_log(&h));
+}
+
+#[test]
+fn box_gate_two_jobs_own_cards() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let spool_dir = h.spool_dir();
+    let spawn = |id: &str, job: &str| {
+        obj(vec![
+            ("id".into(), s(id)),
+            ("type".into(), s("spawn")),
+            ("jobId".into(), s(job)),
+            ("kind".into(), s("command")),
+            ("argv".into(), Value::Arr(vec![s("curl"), s("-sS"), s("--max-time"), s("20"), s("https://example.com")])),
+            ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+            ("cwd".into(), s(fx.project.to_str().unwrap())),
+            ("spoolPath".into(), s(spool_dir.join(format!("{job}.out")).to_str().unwrap())),
+            ("cols".into(), n(120)),
+            ("rows".into(), n(30)),
+            ("box".into(), box_obj(&fx, &[], vec![])),
+        ])
+    };
+    h.send(spawn("b1", "j1"));
+    // Wait until j1's first ask appears (proves j1 is in flight), then spawn j2.
+    let first = h.recv_until(|v| v.get("type").and_then(Value::as_str) == Some("permission_request"));
+    assert_eq!(first.get("jobId").and_then(Value::as_str), Some("j1"));
+    h.send(spawn("b2", "j2"));
+    // Answer one ask at a time as they come: j1's website ask is denied,
+    // everything else (file reads, j2's website ask) is allowed. The first
+    // captured ask may be a file read; capture website asks per job first.
+    let mut website_asks: Vec<Value> = vec![first.clone()];
+    let mut exits: Vec<Value> = Vec::new();
+    let answer_one = |h: &mut Helper, ev: &Value| {
+        let is_j1_website = ev.get("jobId").and_then(Value::as_str) == Some("j1")
+            && matches!(ev.get("kind").and_then(Value::as_str), Some("website") | Some("send") | Some("account"));
+        h.send(obj(vec![
+            ("type".into(), s("permission_reply")),
+            ("permissionId".into(), ev.get("id").cloned().unwrap_or(Value::Null)),
+            ("decision".into(), s(if is_j1_website { "deny" } else { "allow_once" })),
+        ]));
+    };
+    // Collect j2's website ask while answering others, until both website asks seen.
+    let mut j2_website_seen = false;
+    answer_one(&mut h, &first);
+    while exits.len() < 2 {
+        let v = h.recv();
+        if v.get("type").and_then(Value::as_str) == Some("permission_request") {
+            if v.get("jobId").and_then(Value::as_str) == Some("j2")
+                && matches!(v.get("kind").and_then(Value::as_str), Some("website"))
+            {
+                j2_website_seen = true;
+            }
+            if matches!(v.get("kind").and_then(Value::as_str), Some("website") | Some("send") | Some("account")) {
+                website_asks.push(v.clone());
+            }
+            answer_one(&mut h, &v);
+        }
+        if v.get("type").and_then(Value::as_str) == Some("exit") {
+            exits.push(v);
+        }
+    }
+    assert!(j2_website_seen, "j2 website ask never seen");
+    assert!(
+        website_asks.iter().any(|a| a.get("jobId").and_then(Value::as_str) == Some("j1") && a.get("host").and_then(Value::as_str) == Some("example.com")),
+        "j1 website ask missing: {website_asks:?}"
+    );
+    assert!(
+        website_asks.iter().any(|a| a.get("jobId").and_then(Value::as_str) == Some("j2") && a.get("host").and_then(Value::as_str) == Some("example.com")),
+        "j2 website ask missing: {website_asks:?}"
+    );
+    let _ = &website_asks;
+    let mut snap = |job: &str| {
+        let r = h.request(obj(vec![
+            ("id".into(), s("snap")),
+            ("type".into(), s("snapshot")),
+            ("jobId".into(), s(job)),
+            ("maxBytes".into(), n(1_000_000)),
+        ]));
+        r.get("dataB64").and_then(Value::as_str).map(|b| String::from_utf8_lossy(&b64_decode(b).unwrap_or_default()).into_owned()).unwrap_or_default()
+    };
+    assert!(!snap("j1").contains("Example Domain"), "denied job must not fetch");
+    assert!(snap("j2").contains("Example Domain"), "allowed job must fetch");
+}
+
+#[test]
+fn box_gate_git_ls_remote_https() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["git".into(), "ls-remote".into(), "https://github.com/git/git".into(), "HEAD".into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(
+        out.spool.lines().any(|l| l.trim().len() >= 40 && l.trim().chars().take(40).all(|c| c.is_ascii_hexdigit())),
+        "ls-remote HEAD line missing; spool: {}",
+        out.spool
+    );
+}
+
+#[test]
+fn box_ssh_shim_splices_to_local_server() {
+    use std::io::Read as _;
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let banner = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let banner_c = std::sync::Arc::clone(&banner);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok((mut st, _)) = listener.accept() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = st.read(&mut buf) {
+                    *banner_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                drop(st);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![
+            "ssh".into(),
+            "-T".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            "StrictHostKeyChecking=no".into(),
+            "-p".into(),
+            port.to_string(),
+            "127.0.0.1".into(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    let _ = server.join();
+    assert!(banner.lock().unwrap().starts_with("SSH-"), "echo fixture must receive the ssh banner through the shim+gate splice; spool: {}", out.spool);
+}
+
+#[test]
+fn box_node_fetch_through_gate() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![
+            "node".into(),
+            "-e".into(),
+            "fetch('https://example.com').then(r=>console.log('STATUS',r.status)).catch(e=>console.log('FETCH-ERR', e.message))".into(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    let plain: String = out.spool.chars().filter(|c| *c != '\u{1b}').collect();
+    assert!(plain.contains("STATUS") && plain.contains("200"), "spool: {}", out.spool);
+    assert!(
+        out.permissions.iter().any(|p| p.get("host").and_then(Value::as_str) == Some("example.com")),
+        "card must name the hostname; asks: {:?}",
+        out.permissions
+    );
+}
+
+#[test]
+fn box_raw_socket_public_allow_connects() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("rawconn.py");
+    std::fs::write(
+        &script,
+        "import socket\ns = socket.create_connection(('example.com', 80), timeout=10)\nprint('CONNECTED', s.getpeername())\n",
+    )
+    .unwrap();
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(out.spool.contains("CONNECTED"), "spool: {}", out.spool);
+}
+
+#[test]
+fn box_offline_gate_and_judge_refuse_without_card() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["curl".into(), "-sS".into(), "--max-time".into(), "15".into(), "https://example.com".into()],
+        &fx.project,
+        box_obj_offline(&fx),
+        |_| "allow_once".to_string(),
+    );
+    assert_ne!(out.exit.get("code").and_then(Value::as_i64), Some(0), "offline curl must fail; spool: {}", out.spool);
+    // No NETWORK card offline (file-read asks from curl's startup are fine).
+    assert!(
+        out.permissions
+            .iter()
+            .all(|p| !matches!(p.get("kind").and_then(Value::as_str), Some("website") | Some("send") | Some("account"))),
+        "offline must not card for network: {:?}",
+        out.permissions
+    );
+    assert!(gate_log(&h).contains("offline"), "gate.log: {}", gate_log(&h));
+
+    // Loopback stays reachable offline (direct, via no_proxy).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lport = listener.local_addr().unwrap().port();
+    let serve = std::thread::spawn(move || {
+        use std::io::Read as _;
+        if let Ok((mut st, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = st.read(&mut buf);
+            let _ = st.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        }
+    });
+    let local = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec![
+            "curl".into(),
+            "-sS".into(),
+            "--max-time".into(),
+            "10".into(),
+            format!("http://127.0.0.1:{lport}/").into(),
+        ],
+        &fx.project,
+        box_obj_offline(&fx),
+        |_| "allow_once".to_string(),
+    );
+    assert!(local.spool.contains("hello"), "loopback must work offline; spool: {}", local.spool);
+    let _ = serve.join();
+}
+
+#[test]
+fn box_npm_view_through_gate() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let cache = fx.tmp.join("npm-cache");
+    let boxv = box_obj(&fx, &[], vec![]);
+    let out = run_boxed_env(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["npm".into(), "view".into(), "is-number".into(), "version".into()],
+        &fx.project,
+        boxv,
+        &[("npm_config_cache".to_string(), cache.to_str().unwrap().to_string())],
+        |_| "allow_once".to_string(),
+    );
+    // npm's spinner glues escape junk around the version; look for a
+    // digit.digit.digit token anywhere in the output.
+    let has_version = out.spool.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|tok| {
+        let parts: Vec<&str> = tok.split('.').collect();
+        parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    });
+    assert!(has_version, "version line missing; spool: {}", out.spool);
+    fn count_files(dir: &std::path::Path) -> usize {
+        let mut n = 0;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    n += count_files(&e.path());
+                } else {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+    assert_eq!(count_files(&fx.home), 0, "nothing may be written under HOME");
 }
 
 #[test]
