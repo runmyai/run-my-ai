@@ -35,6 +35,7 @@ class PrefsData {
     this.harnessBundlePath,
     this.keepAwake = true,
     this.backgroundNotifications = true,
+    this.jobsPanelWidth = 300,
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -97,6 +98,8 @@ class PrefsData {
 
   /// Show system pop-ups and sidebar dots for finished/needs-you moments while the app is in the background.
   final bool backgroundNotifications;
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
 
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
@@ -124,6 +127,7 @@ class PrefsData {
     harnessBundlePath: harnessBundlePath,
     keepAwake: keepAwake,
     backgroundNotifications: backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth,
   );
 }
 
@@ -223,6 +227,7 @@ class Storage {
       harnessBundlePath: json['harnessBundlePath'] as String?,
       keepAwake: json['keepAwake'] as bool? ?? true,
       backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
+      jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
     );
   }
 
@@ -247,6 +252,7 @@ class Storage {
     if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
     if (!data.keepAwake) 'keepAwake': false,
     if (!data.backgroundNotifications) 'backgroundNotifications': false,
+    'jobsPanelWidth': data.jobsPanelWidth,
   });
 
   WindowData? readWindow() {

@@ -236,4 +236,73 @@ describe("bash tool on the helper", () => {
 		expect(sent[0]!.content).toContain("e2e-done");
 		realRegistry.dispose();
 	});
+
+	it("a user '!' command at a password prompt notifies the app, keeps waiting, and finishes after the answer", async () => {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const bin = join(here, "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+		if (!existsSync(bin)) return; // built separately (cargo build in native/term-helper)
+		const sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-userpw-"));
+		e2eSockDir = sockDir;
+		const sock = join(sockDir, "s.sock");
+		realHelper = spawn(bin, ["--agent-dir", join(sockDir, "agent"), "--socket", sock], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		while (!existsSync(sock)) await new Promise((r) => setTimeout(r, 25));
+		setJobRegistryForTest(undefined);
+		const realRegistry = new JobRegistry({
+			client: new HelperClient(sock),
+			agentDir: join(sockDir, "agent"),
+			bundleWindowMs: 5,
+		});
+		setJobRegistryForTest(realRegistry);
+		const rpcEvents: Array<Record<string, unknown>> = [];
+		realRegistry.setRpcEventSink((e) => rpcEvents.push(e));
+		realRegistry.registerSession({
+			sessionId: "sess-1",
+			getSessionFile: () => join(tmp, "chat.jsonl"),
+			getCwd: () => tmp,
+			isStreaming: () => false,
+			appendJobEntry: () => {},
+			sendNotice: async (content, opts) => {
+				sent.push({ content, opts });
+			},
+		});
+		await realRegistry.start();
+
+		// The user's own command (kind "user", as `!` runs it): hides typed
+		// input, then reads a line.
+		const record = await realRegistry.spawnJob({
+			sessionId: "user",
+			kind: "user",
+			command: "stty -echo; read x; echo got",
+			argv: ["/bin/bash", "-c", "stty -echo; read x; echo got"],
+			env: {},
+			cwd: tmp,
+		});
+		let settled = false;
+		const chunks: Buffer[] = [];
+		const waited = realRegistry
+			.waitForJob(record.jobId, Number.POSITIVE_INFINITY, { onData: (c) => chunks.push(c) })
+			.then((o) => {
+				settled = true;
+				return o;
+			});
+		// The app is told (job_password_wait) — and nothing else happens:
+		// no model notice, the foreground wait does not settle.
+		await vi.waitFor(
+			() => expect(rpcEvents.some((e) => e.type === "job_password_wait" && e.jobId === record.jobId)).toBe(true),
+			{ timeout: 15000, interval: 50 },
+		);
+		await new Promise((r) => setTimeout(r, 300));
+		expect(settled).toBe(false);
+		expect(sent).toEqual([]);
+		expect(realRegistry.pendingNotices("user")).toEqual([]);
+
+		// Typing the answer lets it finish.
+		await realRegistry.helperClient.write(record.jobId, Buffer.from("secret\n").toString("base64"));
+		const outcome = await waited;
+		expect(outcome.status).toBe("exited");
+		expect(Buffer.concat(chunks).toString()).toContain("got");
+		realRegistry.dispose();
+	});
 });

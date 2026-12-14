@@ -176,8 +176,8 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
     let mut echo_on = true;
     let mut ever_listened = false;
     let mut seen_ports: HashSet<u16> = HashSet::new();
-    let mut cpu_sample: Option<(Instant, u64)> = None;
-    let mut last_seen_output: Option<Instant> = None;
+    // Rolling CPU-usage samples (last ~65 s) for the shared cpu_percent.
+    let mut cpu_samples: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::new();
     let mut tick_count: u64 = 0;
 
     loop {
@@ -222,12 +222,25 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
 
         let last_output = *job.shared.last_output_at.lock().unwrap();
         let quiet_for = last_output.elapsed();
-        let output_seen_now = last_seen_output != Some(last_output);
-        if output_seen_now {
-            last_seen_output = Some(last_output);
-            // Re-baseline CPU sampling at each burst of output.
-            if let Some(us) = platform.cpu_usage_us(&job) {
-                cpu_sample = Some((Instant::now(), us));
+        // Rolling last-minute CPU use (shared.cpu_percent), sampled per tick.
+        if let Some(us) = platform.cpu_usage_us(&job) {
+            let now = Instant::now();
+            cpu_samples.push_back((now, us));
+            while let Some((at, _)) = cpu_samples.front() {
+                if now.duration_since(*at) > Duration::from_secs(65) {
+                    cpu_samples.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let (Some((first_at, first_us)), Some((last_at, last_us))) =
+                (cpu_samples.front(), cpu_samples.back())
+            {
+                let span_us = last_at.duration_since(*first_at).as_micros() as u64;
+                if span_us >= 1_000_000 && *last_us >= *first_us {
+                    *job.shared.cpu_percent.lock().unwrap() =
+                        (((*last_us - *first_us) as f64 / span_us as f64) * 1000.0).round() / 10.0;
+                }
             }
         }
 
@@ -318,28 +331,23 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
         }
 
         // Quiet for a long stretch (once per stretch; note_output re-arms).
+        // The registry owns the reminder ladder from here: this event syncs
+        // its last-output time and CPU figure, it does not tell the model.
         {
             let quiet_fired = *job.shared.quiet_fired.lock().unwrap();
             let waiting_now = *job.shared.waiting_fired.lock().unwrap();
             if !quiet_fired && !ever_listened && !waiting_now && quiet_for >= config.quiet_after {
-                let cpu_percent = match (cpu_sample, platform.cpu_usage_us(&job)) {
-                    (Some((at, before)), Some(now_us)) => {
-                        let elapsed_us = at.elapsed().as_micros() as u64;
-                        if elapsed_us > 0 && now_us >= before {
-                            ((now_us - before) as f64 / elapsed_us as f64 * 1000.0).round() / 10.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    _ => 0.0,
-                };
                 *job.shared.quiet_fired.lock().unwrap() = true;
                 emit(
                     &events,
                     Value::Obj(vec![
                         ("type".into(), Value::Str("quiet".into())),
                         ("jobId".into(), Value::Str(job.job_id.clone())),
-                        ("cpuPercent".into(), Value::Num(cpu_percent)),
+                        ("cpuPercent".into(), Value::Num(*job.shared.cpu_percent.lock().unwrap())),
+                        (
+                            "lastOutputAtMs".into(),
+                            Value::Num(*job.shared.last_output_at_ms.lock().unwrap() as f64),
+                        ),
                     ]),
                 );
             }

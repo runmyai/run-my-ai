@@ -24,6 +24,9 @@ export interface HelperJobInfo {
 	durationMs?: number;
 	spoolSize: number;
 	listeningPorts: number[];
+	lastOutputAtMs?: number;
+	cpuPercent?: number;
+	waiting?: boolean;
 }
 
 export interface HelperWelcome {
@@ -40,7 +43,7 @@ export type HelperEvent =
 	| { type: "waiting_input"; jobId: string; tailText: string }
 	| { type: "echo_off" | "echo_on"; jobId: string; tailText: string }
 	| { type: "listening"; jobId: string; port: number }
-	| { type: "quiet"; jobId: string; cpuPercent: number };
+	| { type: "quiet"; jobId: string; cpuPercent: number; lastOutputAtMs?: number };
 
 export interface HelperSpawnSpec {
 	jobId: string;

@@ -4,7 +4,7 @@
 // instance per harness process (the tokenwing engine-state pattern):
 // rpc-mode wires the RPC event sink and session handles into it.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
@@ -39,6 +39,16 @@ export interface JobRecord {
 	readyText?: string;
 	/** Marked "needs admin" by the model; permission/sandbox effects are later chunks'. */
 	admin?: boolean;
+	/** Last output time (epoch ms) driving the quiet-reminder ladder. */
+	lastOutputAt: number;
+	/** Ladder points already fired in the current silence stretch. */
+	quietStage: number;
+	/** The model's own next-reminder choice for this job, if any. */
+	remindOverride?: { kind: "at"; atMs: number } | { kind: "never" };
+	quietTimer?: ReturnType<typeof setTimeout>;
+	/** Waiting for input / a password right now (suppresses quiet reminders). */
+	waiting: boolean;
+	cpuPercent?: number;
 	exit?: HelperExitInfo;
 	newestLine?: string;
 	listeningPorts?: number[];
@@ -134,8 +144,18 @@ export function readyTextNoticeText(jobId: string, command: string, readyText: s
 	return `Background job ${jobId} (${commandPreview(command)}) now shows the text you asked for: "${readyText}".`;
 }
 
-export function quietNoticeText(jobId: string, command: string, cpuPercent: number): string {
-	return `Background job ${jobId} (${commandPreview(command)}) has produced no output for 10 minutes. CPU use in the last minute: ${cpuPercent}%. It may be stuck, or simply waiting. Check it with the job tool if you need it.`;
+export function quietReminderText(
+	jobId: string,
+	command: string,
+	silenceMs: number,
+	totalMs: number,
+	cpuPercent: number,
+	nextInMs: number | null,
+): string {
+	const head = `Background job ${jobId} (${commandPreview(command)}) has produced no output for ${formatDuration(silenceMs)} (running ${formatDuration(totalMs)} in all). CPU use in the last minute: ${cpuPercent}%. Check it, leave it, or stop it`;
+	return nextInMs === null
+		? `${head}.`
+		: `${head}; you will be reminded again in ${formatDuration(nextInMs)} unless you set your own time with the job tool.`;
 }
 
 export function takeoverNoticeText(jobs: { jobId: string; command: string; startedAt: number }[], now: number): string {
@@ -161,13 +181,21 @@ export interface RegistryOptions {
 	agentDir?: string;
 	bundleWindowMs?: number;
 	now?: () => number;
+	/** Quiet-reminder ladder points in ms (default 10m, 30m, 1h, 2h, 3h, 5h, then every 5h). */
+	quietLadderMs?: number[];
+	/** Step between ladder points past the last listed one. */
+	quietStepMs?: number;
 }
+
+const DEFAULT_QUIET_LADDER_MS = [10 * 60_000, 30 * 60_000, 3_600_000, 7_200_000, 10_800_000, 18_000_000];
 
 export class JobRegistry {
 	private readonly client: HelperClient;
 	private readonly agentDir: string;
 	private readonly bundleWindowMs: number;
 	private readonly now: () => number;
+	private readonly quietLadderMs: number[];
+	private readonly quietStepMs: number;
 	private rpcEventSink: (event: Record<string, unknown>) => void = () => {};
 	private readonly handles = new Map<string, SessionHandle>();
 	private readonly jobs = new Map<string, JobRecord>();
@@ -188,6 +216,12 @@ export class JobRegistry {
 		this.agentDir = opts.agentDir ?? getAgentDir();
 		this.bundleWindowMs = opts.bundleWindowMs ?? 1500;
 		this.now = opts.now ?? Date.now;
+		this.quietLadderMs = opts.quietLadderMs ?? DEFAULT_QUIET_LADDER_MS;
+		this.quietStepMs =
+			opts.quietStepMs ??
+			(this.quietLadderMs.length > 1
+				? this.quietLadderMs[this.quietLadderMs.length - 1]! - this.quietLadderMs[this.quietLadderMs.length - 2]!
+				: (this.quietLadderMs[0] ?? 600_000));
 	}
 
 	get helperClient(): HelperClient {
@@ -234,6 +268,9 @@ export class JobRegistry {
 	}
 
 	dispose(): void {
+		for (const record of this.jobs.values()) {
+			if (record.quietTimer) clearTimeout(record.quietTimer);
+		}
 		for (const timer of this.bundleTimers.values()) clearTimeout(timer);
 		this.bundleTimers.clear();
 		for (const off of this.unsubscribers) off();
@@ -292,13 +329,33 @@ export class JobRegistry {
 				try {
 					const rec = JSON.parse(line) as Record<string, unknown>;
 					const jobId = rec.jobId as string;
+					if (rec.backgrounded === true && this.jobs.has(jobId)) {
+						this.jobs.get(jobId)!.backgrounded = true;
+						continue;
+					}
+					if ((rec.remindNever === true || typeof rec.remindInMs === "number") && this.jobs.has(jobId)) {
+						this.jobs.get(jobId)!.remindOverride =
+							rec.remindNever === true
+								? { kind: "never" }
+								: { kind: "at", atMs: Number(rec.remindSetAt ?? 0) + Number(rec.remindInMs) };
+						continue;
+					}
+					if (rec.remindClear === true && this.jobs.has(jobId)) {
+						this.jobs.get(jobId)!.remindOverride = undefined;
+						continue;
+					}
 					if (rec.ended === true && this.jobs.has(jobId)) {
 						const existing = this.jobs.get(jobId)!;
-						existing.exit = {
-							code: rec.exitCode as number | undefined,
-							signal: rec.signal as string | undefined,
-							durationMs: rec.durationMs as number | undefined,
-						};
+						if (existing.backgrounded || existing.kind === "terminal") {
+							existing.exit = {
+								code: rec.exitCode as number | undefined,
+								signal: rec.signal as string | undefined,
+								durationMs: rec.durationMs as number | undefined,
+							};
+						} else {
+							// Never backgrounded: drop it like the live path does.
+							this.jobs.delete(jobId);
+						}
 						continue;
 					}
 					if (typeof jobId === "string" && !this.jobs.has(jobId)) {
@@ -311,7 +368,10 @@ export class JobRegistry {
 							spoolPath: String(rec.spoolPath ?? ""),
 							pid: rec.pid as number | undefined,
 							helperPid: rec.helperPid as number | undefined,
-							backgrounded: true,
+							backgrounded: false,
+							lastOutputAt: Number(rec.startedAt ?? 0),
+							quietStage: 0,
+							waiting: false,
 						});
 					}
 				} catch {
@@ -403,6 +463,9 @@ export class JobRegistry {
 			backgrounded: false,
 			readyText: opts.readyText,
 			admin: opts.admin,
+			lastOutputAt: this.now(),
+			quietStage: 0,
+			waiting: false,
 		};
 		this.jobs.set(jobId, record);
 		this.appendLine(this.jobsLogPath, {
@@ -432,13 +495,130 @@ export class JobRegistry {
 			sessionId: opts.sessionId,
 			kind: opts.kind,
 			command: opts.command,
+			spoolPath: record.spoolPath,
+			startedAt: record.startedAt,
+			backgrounded: false,
 		});
 		return record;
 	}
 
+	/**
+	 * The moment a job becomes a background job (only model commands can):
+	 * flips the flag, persists it for the takeover fold, and tells the app.
+	 */
 	markBackgrounded(jobId: string): void {
 		const record = this.jobs.get(jobId);
-		if (record) record.backgrounded = true;
+		if (!record || record.backgrounded || record.kind !== "command") return;
+		record.backgrounded = true;
+		this.appendLine(this.jobsLogPath, { jobId, backgrounded: true });
+		this.rpcEvent({ type: "job_backgrounded", jobId, sessionId: record.sessionId });
+		this.scheduleQuiet(record);
+	}
+
+	// -- quiet reminders --------------------------------------------------------
+	// The ladder lives here (registry): the helper only reports output times
+	// and CPU. Points: ladder…, then every quietStepMs. Any new output
+	// restarts the schedule from the first point and clears a pending
+	// model override; servers and waiting jobs are never reminded.
+
+	private ladderPoint(stage: number): number {
+		if (stage < this.quietLadderMs.length) return this.quietLadderMs[stage]!;
+		const last = this.quietLadderMs[this.quietLadderMs.length - 1] ?? 600_000;
+		return last + (stage - this.quietLadderMs.length + 1) * this.quietStepMs;
+	}
+
+	/** First ladder point strictly after [silenceMs], and its stage. */
+	private nextLadderPoint(silenceMs: number): { pointMs: number; stage: number } {
+		let stage = 0;
+		while (this.ladderPoint(stage) <= silenceMs) stage++;
+		return { pointMs: this.ladderPoint(stage), stage };
+	}
+
+	private quietEligible(record: JobRecord): boolean {
+		return (
+			record.kind === "command" &&
+			record.backgrounded &&
+			!record.exit &&
+			!record.waiting &&
+			!record.listeningPorts?.length
+		);
+	}
+
+	private scheduleQuiet(record: JobRecord): void {
+		if (record.quietTimer) {
+			clearTimeout(record.quietTimer);
+			record.quietTimer = undefined;
+		}
+		if (!this.quietEligible(record)) return;
+		const now = this.now();
+		let fireAt: number;
+		if (record.remindOverride?.kind === "never") return;
+		else if (record.remindOverride?.kind === "at") fireAt = record.remindOverride.atMs;
+		else fireAt = record.lastOutputAt + this.ladderPoint(record.quietStage);
+		const delay = Math.min(Math.max(fireAt - now, 0), 2_147_483_647);
+		record.quietTimer = setTimeout(() => {
+			record.quietTimer = undefined;
+			if (fireAt > this.now()) {
+				this.scheduleQuiet(record); // clamped timer: re-evaluate
+				return;
+			}
+			void this.fireQuiet(record);
+		}, delay);
+	}
+
+	private async fireQuiet(record: JobRecord): Promise<void> {
+		if (!this.quietEligible(record)) return;
+		const now = this.now();
+		const silenceMs = Math.max(0, now - record.lastOutputAt);
+		let cpuPercent = record.cpuPercent ?? 0;
+		try {
+			const snap = await this.client.snapshot(record.jobId, 0);
+			if (snap.job.cpuPercent !== undefined) cpuPercent = snap.job.cpuPercent;
+		} catch {
+			// Snapshot unavailable: quote the last known CPU figure.
+		}
+		record.cpuPercent = cpuPercent;
+		const viaOverride = record.remindOverride?.kind === "at";
+		if (viaOverride) {
+			record.remindOverride = undefined;
+			// Persist the clear, or a restart fold would resurrect the
+			// spent override and fire it again at once.
+			this.appendLine(this.jobsLogPath, { jobId: record.jobId, remindClear: true });
+		}
+		// The ladder resumes from this point: the next due point is the
+		// first one strictly after the silence so far. (Without this, an
+		// early override would leave quietStage at a point already past
+		// and refire immediately.)
+		record.quietStage = this.nextLadderPoint(silenceMs).stage;
+		const next = this.nextLadderPoint(silenceMs);
+		const nextAt = record.lastOutputAt + next.pointMs;
+		const nextInMs = record.remindOverride?.kind === "never" ? null : Math.max(0, nextAt - now);
+		this.createNotice(
+			record.sessionId,
+			"quiet",
+			quietReminderText(record.jobId, record.command, silenceMs, now - record.startedAt, cpuPercent, nextInMs),
+			record.jobId,
+		);
+		this.scheduleQuiet(record);
+	}
+
+	/**
+	 * The model's own quiet reminder choice for one job (job tool `remind`):
+	 * replaces only the next reminder; after it fires, the default ladder
+	 * resumes from that point. Persisted so a restart keeps it.
+	 */
+	setReminder(jobId: string, reminder: { kind: "never" } | { kind: "in"; ms: number }): void {
+		const record = this.jobs.get(jobId);
+		if (!record) throw new Error(`Unknown background job ${jobId}. Use list to see the running jobs.`);
+		if (reminder.kind === "never") {
+			record.remindOverride = { kind: "never" };
+			this.appendLine(this.jobsLogPath, { jobId, remindNever: true });
+		} else {
+			const setAt = this.now();
+			record.remindOverride = { kind: "at", atMs: setAt + reminder.ms };
+			this.appendLine(this.jobsLogPath, { jobId, remindInMs: reminder.ms, remindSetAt: setAt });
+		}
+		this.scheduleQuiet(record);
 	}
 
 	getJob(jobId: string): JobRecord | undefined {
@@ -494,8 +674,7 @@ export class JobRegistry {
 		this.waiters.delete(jobId);
 		if (waiter.timer) clearTimeout(waiter.timer);
 		if (outcome.status === "background") {
-			const record = this.jobs.get(jobId);
-			if (record) record.backgrounded = true;
+			this.markBackgrounded(jobId);
 		}
 		waiter.resolve(outcome);
 	}
@@ -528,14 +707,16 @@ export class JobRegistry {
 
 	async openTerminal(
 		sessionId: string,
-		spec: { argv: string[]; cwd: string },
-	): Promise<{ jobId: string; created: boolean }> {
+		spec: { argv: string[]; cwd: string; spoolPath?: string },
+	): Promise<{ jobId: string; created: boolean; spoolPath: string }> {
 		const existingId = this.terminals.get(sessionId);
 		const existing = existingId ? this.jobs.get(existingId) : undefined;
-		if (existing && !existing.exit) return { jobId: existing.jobId, created: false };
+		if (existing && !existing.exit) return { jobId: existing.jobId, created: false, spoolPath: existing.spoolPath };
 		const handle = this.handle(sessionId);
 		const chatDir = handle?.getSessionFile() ? dirname(handle.getSessionFile()!) : join(this.agentDir, "jobs");
-		const spoolPath = join(chatDir, "jobs", "terminal.out");
+		// The app names the spool when the chat is not the loaded session
+		// (its folder is the authority then); otherwise derive it as before.
+		const spoolPath = spec.spoolPath ?? join(chatDir, "jobs", "terminal.out");
 		const record = await this.spawnJob({
 			sessionId,
 			kind: "terminal",
@@ -546,7 +727,7 @@ export class JobRegistry {
 			spoolPath,
 		});
 		this.terminals.set(sessionId, record.jobId);
-		return { jobId: record.jobId, created: true };
+		return { jobId: record.jobId, created: true, spoolPath: record.spoolPath };
 	}
 
 	terminalJobId(sessionId: string): string | undefined {
@@ -654,6 +835,16 @@ export class JobRegistry {
 		if (!record) return;
 		switch (event.type) {
 			case "output": {
+				// New output restarts the quiet ladder (and clears a pending
+				// model override and any waiting state).
+				record.lastOutputAt = this.now();
+				record.quietStage = 0;
+				record.waiting = false;
+				if (record.remindOverride) {
+					record.remindOverride = undefined;
+					this.appendLine(this.jobsLogPath, { jobId: record.jobId, remindClear: true });
+				}
+				this.scheduleQuiet(record);
 				const chunk = Buffer.from(event.dataB64, "base64");
 				const text = toModelText(chunk);
 				const lines = text.split("\n").filter((l) => l.length > 0);
@@ -686,6 +877,10 @@ export class JobRegistry {
 				break;
 			}
 			case "exit": {
+				if (record.quietTimer) {
+					clearTimeout(record.quietTimer);
+					record.quietTimer = undefined;
+				}
 				const exit: HelperExitInfo = { code: event.code, signal: event.signal, durationMs: event.durationMs };
 				const hadWaiter = this.waiters.has(event.jobId);
 				record.exit = exit;
@@ -706,7 +901,22 @@ export class JobRegistry {
 				if (record.stopBy) {
 					this.rpcEvent({ type: "job_stopped", jobId: event.jobId });
 				}
-				if (record.kind === "terminal" || hadWaiter || !record.backgrounded) break;
+				if (!record.backgrounded && record.kind !== "terminal") {
+					// A quick foreground command (or a `!` user command): its
+					// output is already in the tool result / the chat, and
+					// Pi's own full-output file covers truncation. Drop the
+					// spool and the record so the list, marks and disk only
+					// carry real background jobs. The ended log line above
+					// keeps the fold honest across restarts.
+					try {
+						rmSync(record.spoolPath, { force: true });
+					} catch {
+						// Already gone.
+					}
+					this.jobs.delete(event.jobId);
+					break;
+				}
+				if (record.kind === "terminal" || hadWaiter) break;
 				const tail = await this.tailText(event.jobId).catch(() => "");
 				if (record.stopBy === "user") {
 					this.createNotice(record.sessionId, "stopped", stoppedByUserNoticeText(record.command), event.jobId);
@@ -725,8 +935,13 @@ export class JobRegistry {
 				break;
 			}
 			case "waiting_input": {
-				if (record.kind === "terminal") break;
+				// The app always hears about it (password box / input line);
+				// model notices and settling waits are for model commands
+				// only — a foreground `!` command keeps waiting in its call.
 				this.rpcEvent({ type: "job_waiting_input", jobId: event.jobId, tailText: event.tailText });
+				record.waiting = true;
+				this.scheduleQuiet(record);
+				if (record.kind !== "command") break;
 				if (this.waiters.has(event.jobId)) {
 					this.settleWaiter(event.jobId, {
 						status: "background",
@@ -743,8 +958,10 @@ export class JobRegistry {
 				break;
 			}
 			case "echo_off": {
-				if (record.kind === "terminal") break;
 				this.rpcEvent({ type: "job_password_wait", jobId: event.jobId, promptTail: event.tailText });
+				record.waiting = true;
+				this.scheduleQuiet(record);
+				if (record.kind !== "command") break;
 				if (this.waiters.has(event.jobId)) {
 					this.settleWaiter(event.jobId, {
 						status: "background",
@@ -756,12 +973,17 @@ export class JobRegistry {
 				break;
 			}
 			case "echo_on": {
+				if (record.waiting) {
+					record.waiting = false;
+					this.scheduleQuiet(record);
+				}
 				break;
 			}
 			case "listening": {
 				if (record.kind === "terminal") break;
 				record.listeningPorts ??= [];
 				if (!record.listeningPorts.includes(event.port)) record.listeningPorts.push(event.port);
+				this.scheduleQuiet(record); // servers never get quiet reminders
 				this.createNotice(
 					record.sessionId,
 					"listening",
@@ -771,13 +993,10 @@ export class JobRegistry {
 				break;
 			}
 			case "quiet": {
-				if (record.kind === "terminal") break;
-				this.createNotice(
-					record.sessionId,
-					"quiet",
-					quietNoticeText(event.jobId, record.command, event.cpuPercent),
-					event.jobId,
-				);
+				// Silence sync only: the ladder here owns reminder notices.
+				if (typeof event.lastOutputAtMs === "number") record.lastOutputAt = event.lastOutputAtMs;
+				if (typeof event.cpuPercent === "number") record.cpuPercent = event.cpuPercent;
+				this.scheduleQuiet(record);
 				break;
 			}
 		}
@@ -807,6 +1026,22 @@ export class JobRegistry {
 			if (live) {
 				record.pid = live.pid;
 				record.helperPid = helperPid;
+				// Resume the quiet ladder from the helper's last-output time:
+				// points already passed count as fired, the next one is due next.
+				if (typeof live.lastOutputAtMs === "number") record.lastOutputAt = live.lastOutputAtMs;
+				if (typeof live.cpuPercent === "number") record.cpuPercent = live.cpuPercent;
+				// Servers and waiting jobs stay excluded from quiet reminders
+				// across the restart too.
+				if (live.listeningPorts?.length) record.listeningPorts = [...live.listeningPorts];
+				if (typeof live.waiting === "boolean") record.waiting = live.waiting;
+				record.quietStage = this.nextLadderPoint(Math.max(0, this.now() - record.lastOutputAt)).stage;
+				// A job still running after a harness restart is a background
+				// job now (its foreground wait died with the old process).
+				if (!record.backgrounded) {
+					this.markBackgrounded(record.jobId);
+				} else {
+					this.scheduleQuiet(record);
+				}
 				if (!this.takeoverNoticed.has(record.jobId)) {
 					this.takeoverNoticed.add(record.jobId);
 					const list = takeoverBySession.get(record.sessionId) ?? [];
