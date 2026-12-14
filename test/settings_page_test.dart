@@ -241,19 +241,20 @@ void main() {
     final before = container.read(libraryProvider).contextLength;
 
     // A length's name is plain text: a click on it picks nothing.
-    await tester.tap(find.text('8k'));
+    await tester.tap(find.text('32k'));
     await tester.pump();
     expect(container.read(libraryProvider).contextLength, before);
 
-    // Every length has its cache type, with the memory it takes.
-    for (final tokens in [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144]) {
+    // Every length up to the longest context of the models present has its cache type (the stand-in runs to 65k).
+    for (final tokens in [32768, 65536]) {
       expect(find.byKey(Key('kv-$tokens')), findsOneWidget);
     }
-    await tester.tap(find.byKey(const Key('kv-100000')));
+    expect(find.byKey(const Key('kv-131072')), findsNothing, reason: 'beyond the longest present model');
+    await tester.tap(find.byKey(const Key('kv-65536')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Full Quality (F16)'));
     await tester.pumpAndSettle();
-    expect(container.read(profilesProvider)[_file.id]!.kv[100000], 'f16');
+    expect(container.read(profilesProvider)[_file.id]!.kv[65536], 'f16');
     expect(container.read(libraryProvider).contextLength, before, reason: 'the chat\'s length is chosen in its picker');
   });
 

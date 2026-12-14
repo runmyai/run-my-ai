@@ -217,6 +217,12 @@ void main() {
         startsWith('Context length: 32,768 tokens'),
       );
       expect(Storage(dir).readLibrary().contextLength, 32768);
+      expect(
+        (await ask('settings', ['context-length', '4096'])).lines.single,
+        startsWith('Context length: 32,768 tokens'),
+        reason: 'a saved length below 32k reads as 32k',
+      );
+      expect(Storage(dir).readLibrary().contextLength, 32768);
       expect((await ask('settings', ['share-usage-data', 'maybe'])).code, 1);
       expect(
         (await ask('settings', ['nope'])).errors.single,

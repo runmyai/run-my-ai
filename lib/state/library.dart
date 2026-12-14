@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../backend/backend.dart';
+import '../engine/commands.dart';
 import '../system/chime.dart';
 import '../system/downloads.dart';
 import 'chats.dart';
@@ -108,7 +109,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
     return LibraryState(
       downloaded: saved.downloaded,
       picked: saved.picked,
-      contextLength: saved.contextLength ?? defaultContextLength,
+      // (A length saved below the smallest offered one, by an older version, reads as that smallest.)
+      contextLength: saved.contextLength == null ? defaultContextLength : storedContextLength(saved.contextLength!),
     );
   }
 

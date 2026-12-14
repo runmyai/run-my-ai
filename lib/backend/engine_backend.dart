@@ -464,7 +464,8 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final read = modelContextLength(_modelPath(local));
     // (Not kept until the file is there: a model downloaded later is read then.)
     if (read != null) _maxContexts[file.id] = read;
-    return read ?? autoContextLengths.last;
+    // (Unreadable header: 262k, the longest the present models run with, not the top of the offered list.)
+    return read ?? 262144;
   }
 
   /// The longest context each model file says it can run with, once read.
