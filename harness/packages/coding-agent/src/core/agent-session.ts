@@ -2275,10 +2275,13 @@ export class AgentSession {
 	 * new user message (regenerate/retry): the leaf must already sit on the
 	 * user message to answer again. Runs the same loop as a prompt run, so
 	 * persistence, events and agent_settled behave identically.
+	 * `preflightResult` fires once the turn has started (model and auth
+	 * validated, run marked active), before the first request — the same
+	 * point prompt reports "started"; later failures surface as events.
 	 */
-	async continueTurn(): Promise<void> {
+	async continueTurn(options?: { preflightResult?: (disposition: PromptDisposition) => void }): Promise<void> {
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.continueTurn());
+			this._deferredSettledActions.push(async () => await this.continueTurn(options));
 			return;
 		}
 		if (this.isStreaming) throw new Error("A reply is in progress");
@@ -2299,6 +2302,7 @@ export class AgentSession {
 		this._failedResponse = undefined;
 		this._recordSelection();
 		this._pendingToolNames.clear();
+		options?.preflightResult?.("started");
 		try {
 			await this.agent.continue();
 			while (!this._agentRunAbortRequested) {

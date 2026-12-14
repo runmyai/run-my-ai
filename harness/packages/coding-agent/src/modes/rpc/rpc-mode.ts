@@ -1153,12 +1153,26 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				session.sessionManager.branch(userEntryId);
 				session.refreshContext();
-				try {
-					await session.continueTurn();
-				} catch (e) {
-					return error(id, "regenerate", e instanceof Error ? e.message : String(e));
-				}
-				return success(id, "regenerate");
+				// Answer once the turn has started, like prompt; later failures arrive as events.
+				let preflightSucceeded = false;
+				activeCommands++;
+				void session
+					.continueTurn({
+						preflightResult: () => {
+							preflightSucceeded = true;
+							output(success(id, "regenerate"));
+						},
+					})
+					.catch((e) => {
+						if (!preflightSucceeded) {
+							output(error(id, "regenerate", e instanceof Error ? e.message : String(e)));
+						}
+					})
+					.finally(() => {
+						activeCommands--;
+						checkShutdownRequested();
+					});
+				return undefined;
 			}
 
 			case "retry": {
@@ -1179,18 +1193,35 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				session.sessionManager.branch(userEntryId);
 				session.refreshContext();
-				try {
-					await session.continueTurn();
-				} catch (e) {
-					return error(id, "retry", e instanceof Error ? e.message : String(e));
-				}
-				const fresh = [...session.sessionManager.getEntries()]
-					.reverse()
-					.find((e) => e.type === "message" && e.message.role === "assistant");
-				if (fresh) {
-					session.sessionManager.appendCustomEntry("runmyai-shown", { parent: userEntryId, child: fresh.id });
-				}
-				return success(id, "retry");
+				// Answer once the turn has started, like prompt; the shown-version
+				// entry is appended when the turn ends, failures before that as an error.
+				let preflightSucceeded = false;
+				activeCommands++;
+				void session
+					.continueTurn({
+						preflightResult: () => {
+							preflightSucceeded = true;
+							output(success(id, "retry"));
+						},
+					})
+					.then(() => {
+						const fresh = [...session.sessionManager.getEntries()]
+							.reverse()
+							.find((e) => e.type === "message" && e.message.role === "assistant");
+						if (fresh) {
+							session.sessionManager.appendCustomEntry("runmyai-shown", { parent: userEntryId, child: fresh.id });
+						}
+					})
+					.catch((e) => {
+						if (!preflightSucceeded) {
+							output(error(id, "retry", e instanceof Error ? e.message : String(e)));
+						}
+					})
+					.finally(() => {
+						activeCommands--;
+						checkShutdownRequested();
+					});
+				return undefined;
 			}
 
 			// =================================================================

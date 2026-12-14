@@ -402,9 +402,18 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const u1 = ents.find((e) => e.type === "message" && e.message.role === "user")!.id as string;
 		send({ id: "rg0", type: "regenerate", entryId: u1 });
 		expect((await waitResponse("rg0")).success).toBe(false);
+		let releaseRegen!: () => void;
+		hold = new Promise<void>((resolve) => {
+			releaseRegen = resolve;
+		});
 		const settledBeforeRegen = settledCount();
 		send({ id: "rg1", entryId: a1, type: "regenerate" });
-		expect((await waitResponse("rg1")).success, JSON.stringify(await waitResponse("rg1"))).toBe(true);
+		const rgRes = await waitResponse("rg1");
+		expect(rgRes.success, JSON.stringify(rgRes)).toBe(true);
+		// Answered once the turn started, while the held reply has not ended.
+		expect(settledCount()).toBe(settledBeforeRegen);
+		releaseRegen();
+		hold = null;
 		await waitSettledSince(settledBeforeRegen);
 		ents = await entries();
 		const assistants = ents.filter((e) => e.type === "message" && e.message.role === "assistant");
@@ -420,9 +429,17 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		failMode = false;
 		send({ id: "rt0", type: "retry", entryId: assistants[0].id });
 		expect((await waitResponse("rt0")).success).toBe(false);
+		let releaseRetry!: () => void;
+		hold = new Promise<void>((resolve) => {
+			releaseRetry = resolve;
+		});
 		const settledBeforeRetry = settledCount();
 		send({ id: "rt1", type: "retry", entryId: failed.id });
-		expect((await waitResponse("rt1")).success, JSON.stringify(await waitResponse("rt1"))).toBe(true);
+		const rtRes = await waitResponse("rt1");
+		expect(rtRes.success, JSON.stringify(rtRes)).toBe(true);
+		expect(settledCount()).toBe(settledBeforeRetry);
+		releaseRetry();
+		hold = null;
 		await waitSettledSince(settledBeforeRetry);
 		ents = await entries();
 		const lastAssistant = [...ents].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
