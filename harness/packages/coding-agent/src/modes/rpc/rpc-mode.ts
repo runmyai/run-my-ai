@@ -1697,6 +1697,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					pid: j.pid,
 					spoolPath: j.spoolPath,
 					newestLine: j.newestLine,
+					backgrounded: j.backgrounded,
 				}));
 				return success(id, "get_jobs", { jobs });
 			}

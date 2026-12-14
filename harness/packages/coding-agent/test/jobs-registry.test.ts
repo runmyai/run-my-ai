@@ -235,4 +235,64 @@ describe("job registry", () => {
 		// The seeded record is in the log file the registry folded.
 		expect(readFileSync(join(agentDir, "job-registry.jsonl"), "utf8")).toContain("jseeded1");
 	});
+
+	it("a quick foreground command leaves no record and no spool behind", async () => {
+		const registry = makeRegistry();
+		registry.registerSession(handle());
+		await registry.start();
+		const record = await spawnVia(registry, "echo quick");
+		expect(existsSync(record.spoolPath)).toBe(true);
+		const waited = registry.waitForJob(record.jobId, 5000);
+		fake.emitOutput(record.jobId, "quick\n");
+		fake.emitExit(record.jobId, 0);
+		const outcome = await waited;
+		expect(outcome.status).toBe("exited");
+		// Never backgrounded: spool deleted, record dropped, list/get_jobs clean.
+		await vi.waitFor(() => expect(existsSync(record.spoolPath)).toBe(false));
+		expect(registry.getJob(record.jobId)).toBeUndefined();
+		expect(registry.listJobs()).toEqual([]);
+		expect(registry.pendingNotices("sess-1")).toEqual([]);
+	});
+
+	it("backgrounding emits job_backgrounded and keeps the spool and record", async () => {
+		const registry = makeRegistry();
+		const rpcEvents: Array<Record<string, unknown>> = [];
+		registry.setRpcEventSink((e) => rpcEvents.push(e));
+		registry.registerSession(handle());
+		await registry.start();
+		const record = await spawnVia(registry, "sleep 30");
+		const outcome = await registry.waitForJob(record.jobId, 30);
+		expect(outcome.status).toBe("background");
+		const bgEvent = rpcEvents.find((e) => e.type === "job_backgrounded");
+		expect(bgEvent).toMatchObject({ jobId: record.jobId, sessionId: "sess-1" });
+		fake.emitExit(record.jobId, 0);
+		await vi.waitFor(() => expect(registry.getJob(record.jobId)?.exit).toBeDefined());
+		expect(existsSync(record.spoolPath)).toBe(true);
+		expect(registry.listJobs().map((j) => j.jobId)).toEqual([record.jobId]);
+	});
+
+	it("a user-kind job's waiting prompt does not end its foreground wait", async () => {
+		const registry = makeRegistry();
+		registry.registerSession(handle());
+		await registry.start();
+		const record = await registry.spawnJob({
+			sessionId: "user",
+			kind: "user",
+			command: "read x",
+			argv: ["/bin/bash", "-c", "read x"],
+			env: {},
+			cwd: tmp,
+		});
+		let settled = false;
+		const waited = registry.waitForJob(record.jobId, Number.POSITIVE_INFINITY).then((o) => {
+			settled = true;
+			return o;
+		});
+		fake.emitWaitingInput(record.jobId, "Name? ");
+		await new Promise((r) => setTimeout(r, 80));
+		expect(settled).toBe(false);
+		fake.emitExit(record.jobId, 0);
+		const outcome = await waited;
+		expect(outcome.status).toBe("exited");
+	});
 });

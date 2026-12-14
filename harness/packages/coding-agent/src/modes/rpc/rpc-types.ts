@@ -489,6 +489,8 @@ export interface RpcJobInfo {
 	/** Spool file with the job's full output (newest 5 MB); read directly. */
 	spoolPath: string;
 	newestLine?: string;
+	/** True only once the job carried on past its wait (a background job). */
+	backgrounded: boolean;
 }
 
 /** A job notice waiting for the model (the "Let the model continue" bar). */
@@ -508,6 +510,13 @@ export interface RpcJobStartedEvent {
 	command: string;
 	spoolPath: string;
 	startedAt: number;
+	backgrounded: boolean;
+}
+
+export interface RpcJobBackgroundedEvent {
+	type: "job_backgrounded";
+	jobId: string;
+	sessionId: string;
 }
 
 export interface RpcJobUpdatedEvent {

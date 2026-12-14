@@ -4,7 +4,7 @@
 // instance per harness process (the tokenwing engine-state pattern):
 // rpc-mode wires the RPC event sink and session handles into it.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
@@ -292,13 +292,22 @@ export class JobRegistry {
 				try {
 					const rec = JSON.parse(line) as Record<string, unknown>;
 					const jobId = rec.jobId as string;
+					if (rec.backgrounded === true && this.jobs.has(jobId)) {
+						this.jobs.get(jobId)!.backgrounded = true;
+						continue;
+					}
 					if (rec.ended === true && this.jobs.has(jobId)) {
 						const existing = this.jobs.get(jobId)!;
-						existing.exit = {
-							code: rec.exitCode as number | undefined,
-							signal: rec.signal as string | undefined,
-							durationMs: rec.durationMs as number | undefined,
-						};
+						if (existing.backgrounded || existing.kind === "terminal") {
+							existing.exit = {
+								code: rec.exitCode as number | undefined,
+								signal: rec.signal as string | undefined,
+								durationMs: rec.durationMs as number | undefined,
+							};
+						} else {
+							// Never backgrounded: drop it like the live path does.
+							this.jobs.delete(jobId);
+						}
 						continue;
 					}
 					if (typeof jobId === "string" && !this.jobs.has(jobId)) {
@@ -311,7 +320,7 @@ export class JobRegistry {
 							spoolPath: String(rec.spoolPath ?? ""),
 							pid: rec.pid as number | undefined,
 							helperPid: rec.helperPid as number | undefined,
-							backgrounded: true,
+							backgrounded: false,
 						});
 					}
 				} catch {
@@ -434,13 +443,21 @@ export class JobRegistry {
 			command: opts.command,
 			spoolPath: record.spoolPath,
 			startedAt: record.startedAt,
+			backgrounded: false,
 		});
 		return record;
 	}
 
+	/**
+	 * The moment a job becomes a background job (only model commands can):
+	 * flips the flag, persists it for the takeover fold, and tells the app.
+	 */
 	markBackgrounded(jobId: string): void {
 		const record = this.jobs.get(jobId);
-		if (record) record.backgrounded = true;
+		if (!record || record.backgrounded || record.kind !== "command") return;
+		record.backgrounded = true;
+		this.appendLine(this.jobsLogPath, { jobId, backgrounded: true });
+		this.rpcEvent({ type: "job_backgrounded", jobId, sessionId: record.sessionId });
 	}
 
 	getJob(jobId: string): JobRecord | undefined {
@@ -496,8 +513,7 @@ export class JobRegistry {
 		this.waiters.delete(jobId);
 		if (waiter.timer) clearTimeout(waiter.timer);
 		if (outcome.status === "background") {
-			const record = this.jobs.get(jobId);
-			if (record) record.backgrounded = true;
+			this.markBackgrounded(jobId);
 		}
 		waiter.resolve(outcome);
 	}
@@ -710,7 +726,22 @@ export class JobRegistry {
 				if (record.stopBy) {
 					this.rpcEvent({ type: "job_stopped", jobId: event.jobId });
 				}
-				if (record.kind === "terminal" || hadWaiter || !record.backgrounded) break;
+				if (!record.backgrounded && record.kind !== "terminal") {
+					// A quick foreground command (or a `!` user command): its
+					// output is already in the tool result / the chat, and
+					// Pi's own full-output file covers truncation. Drop the
+					// spool and the record so the list, marks and disk only
+					// carry real background jobs. The ended log line above
+					// keeps the fold honest across restarts.
+					try {
+						rmSync(record.spoolPath, { force: true });
+					} catch {
+						// Already gone.
+					}
+					this.jobs.delete(event.jobId);
+					break;
+				}
+				if (record.kind === "terminal" || hadWaiter) break;
 				const tail = await this.tailText(event.jobId).catch(() => "");
 				if (record.stopBy === "user") {
 					this.createNotice(record.sessionId, "stopped", stoppedByUserNoticeText(record.command), event.jobId);
@@ -729,7 +760,9 @@ export class JobRegistry {
 				break;
 			}
 			case "waiting_input": {
-				if (record.kind === "terminal") break;
+				// Only model commands become background jobs/notices; a
+				// foreground `!` command keeps waiting in its tool call.
+				if (record.kind !== "command") break;
 				this.rpcEvent({ type: "job_waiting_input", jobId: event.jobId, tailText: event.tailText });
 				if (this.waiters.has(event.jobId)) {
 					this.settleWaiter(event.jobId, {
@@ -747,7 +780,7 @@ export class JobRegistry {
 				break;
 			}
 			case "echo_off": {
-				if (record.kind === "terminal") break;
+				if (record.kind !== "command") break;
 				this.rpcEvent({ type: "job_password_wait", jobId: event.jobId, promptTail: event.tailText });
 				if (this.waiters.has(event.jobId)) {
 					this.settleWaiter(event.jobId, {
@@ -811,6 +844,11 @@ export class JobRegistry {
 			if (live) {
 				record.pid = live.pid;
 				record.helperPid = helperPid;
+				// A job still running after a harness restart is a background
+				// job now (its foreground wait died with the old process).
+				if (!record.backgrounded) {
+					this.markBackgrounded(record.jobId);
+				}
 				if (!this.takeoverNoticed.has(record.jobId)) {
 					this.takeoverNoticed.add(record.jobId);
 					const list = takeoverBySession.get(record.sessionId) ?? [];

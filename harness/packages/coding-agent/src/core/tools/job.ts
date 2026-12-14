@@ -66,7 +66,7 @@ export function createJobToolDefinition(
 			if (signal?.aborted) throw new Error("Operation aborted");
 
 			if (action === "list") {
-				const running = registry.listJobs().filter((j) => !j.exit);
+				const running = registry.listJobs().filter((j) => !j.exit && j.backgrounded);
 				if (running.length === 0) {
 					return { content: [{ type: "text", text: "No background jobs are running." }], details: { action } };
 				}
