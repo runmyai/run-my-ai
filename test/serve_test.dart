@@ -34,6 +34,7 @@ import 'package:runmyai/state/today.dart';
 import 'package:runmyai/state/tuning_runs.dart';
 import 'package:runmyai/system/watch.dart';
 
+import 'fake_harness_client.dart';
 import 'serve_net/fake_net.dart';
 
 /// Answers chats with a reply that never ends, and hosts without an engine.
@@ -81,10 +82,8 @@ class _Backend implements Backend, ServeControl, EngineControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    asked.add(messages.last.text);
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<void> startServing(
@@ -150,6 +149,7 @@ void main() {
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
+  late FakeHarnessClient client;
   late ProviderContainer container;
   late FakeDoors doors;
   late FakeNet fakeNet;
@@ -182,6 +182,8 @@ void main() {
       storageProvider.overrideWithValue(Storage(dir)),
       chatStoreProvider.overrideWithValue(store),
       backendProvider.overrideWithValue(backend),
+      harnessChatClientProvider.overrideWithValue(client),
+      foldersProvider.overrideWith(() => FakeFolders(dir.path)),
       serveNetProvider.overrideWithValue(fakeNet.net),
     ],
   );
@@ -192,6 +194,7 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-serve-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    client = FakeHarnessClient();
     doors = FakeDoors();
     fakeNet = FakeNet(doors, null);
     container = open();
@@ -507,13 +510,13 @@ void main() {
     await serve().host(entry, 65536);
     chats.send('hello', file);
     await settle();
-    expect(backend.asked, isEmpty);
+    expect(client.promptTexts, isEmpty);
     expect(container.read(chatsProvider).replyingId, isNull);
 
     await serve().stop();
     chats.send('hello', file);
     await settle();
-    expect(backend.asked, ['hello']);
+    expect(client.promptTexts, ['hello']);
   });
 
   test('hosting does not start while a reply is being written', () async {
@@ -575,7 +578,7 @@ void main() {
       final chats = container.read(chatsProvider.notifier);
       chats.send('hello', file);
       await settle();
-      expect(backend.asked, ['hello']);
+      expect(client.promptTexts, ['hello']);
     },
   );
 
@@ -673,7 +676,7 @@ void main() {
     await container.read(benchmarkProvider.notifier).start(file, model.name, 65536);
     await serve().host(entry, 65536);
     await settle();
-    expect(backend.asked, isEmpty);
+    expect(client.promptTexts, isEmpty);
     expect(container.read(benchmarkProvider).running, isFalse);
     expect(backend.engineStarts, isEmpty);
 

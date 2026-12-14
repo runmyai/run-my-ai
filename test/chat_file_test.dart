@@ -294,6 +294,22 @@ void main() {
       expect(shown.shownByPlace, {1: 2, 2: 3});
     });
 
+    test('a shown choice for the start (parent null) is keyed by null', () {
+      final chat = ChatFile.parse([
+        '{"type":"session","version":3,"id":"chat-start","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/files"}',
+        '{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z",'
+            '"customType":"runmyai-header","data":{"formatVersion":1,"pcId":"pc-1"}}',
+        '{"type":"message","id":"u1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z",'
+            '"message":{"role":"user","content":"hi","timestamp":0}}',
+        '{"type":"message","id":"u2","parentId":"h1","timestamp":"2026-01-01T10:00:03.000Z",'
+            '"message":{"role":"user","content":"hi again","timestamp":0}}',
+        '{"type":"custom","id":"sh1","parentId":"u2","timestamp":"2026-01-01T10:00:04.000Z",'
+            '"customType":"runmyai-shown","data":{"parent":null,"child":"u1"}}',
+      ].join('\n'));
+      expect(chat.shownByPlace, {null: 0});
+      expect(chat.path.messages.single.text, 'hi');
+    });
+
     test(
       'without decoding images the parts keep their records but carry no bytes',
       () {

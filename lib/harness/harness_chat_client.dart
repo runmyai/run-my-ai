@@ -1,0 +1,690 @@
+import 'dart:async';
+import 'dart:convert';
+
+import '../backend/backend.dart';
+import '../data/models.dart';
+import '../engine/engine_process.dart';
+import '../engine/live_speed.dart';
+import 'harness_process.dart';
+
+/// A harness command answered with failure (`success: false`): [message] is the harness's own words.
+class HarnessCommandException implements Exception {
+  const HarnessCommandException(this.message, {this.command});
+
+  final String message;
+  final String? command;
+
+  @override
+  String toString() => message;
+}
+
+/// The chat metadata the harness keeps in the open chat's file (the `runmyai-chat` snapshot plus its derived
+/// title and times), as `set_chat_meta`/`get_chat_meta` answer it. Wrong-typed fields read as absent.
+class HarnessChatMeta {
+  const HarnessChatMeta({
+    this.title,
+    required this.createdAt,
+    required this.updatedAt,
+    this.kind,
+    this.pin,
+    this.archivedAt,
+    this.sort,
+    this.modelFileId,
+    this.contextLength,
+  });
+
+  final String? title;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final ChatKind? kind;
+  final int? pin;
+  final DateTime? archivedAt;
+  final double? sort;
+  final String? modelFileId;
+  final int? contextLength;
+
+  factory HarnessChatMeta.fromJson(Map<String, Object?> json) {
+    DateTime time(Object? v) => v is String
+        ? DateTime.tryParse(v) ?? DateTime.fromMillisecondsSinceEpoch(0)
+        : DateTime.fromMillisecondsSinceEpoch(0);
+    return HarnessChatMeta(
+      title: json['title'] is String ? json['title'] as String : null,
+      createdAt: time(json['createdAt']),
+      updatedAt: time(json['updatedAt']),
+      kind: switch (json['kind']) {
+        'code' => ChatKind.code,
+        'chat' => ChatKind.chat,
+        _ => null,
+      },
+      pin: (json['pin'] as num?)?.toInt(),
+      archivedAt: json['archivedAt'] is String
+          ? DateTime.tryParse(json['archivedAt'] as String)
+          : null,
+      sort: (json['sort'] as num?)?.toDouble(),
+      modelFileId: json['modelFileId'] as String?,
+      contextLength: (json['contextLength'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// One part of a verbatim prompt (order preserved, as the app sends it today): text, or an image.
+sealed class HarnessPromptPart {
+  const HarnessPromptPart();
+
+  Map<String, Object?> toJson();
+}
+
+/// A text part of a prompt.
+class HarnessTextPart extends HarnessPromptPart {
+  const HarnessTextPart(this.text);
+
+  final String text;
+
+  @override
+  Map<String, Object?> toJson() => {'type': 'text', 'text': text};
+}
+
+/// An image part of a prompt: [data] is base64, [detail] the OpenAI detail, [maxTokens] the token cap.
+class HarnessImagePart extends HarnessPromptPart {
+  const HarnessImagePart(
+    this.data,
+    this.mimeType, {
+    this.detail,
+    this.maxTokens,
+  });
+
+  final String data;
+  final String mimeType;
+  final String? detail;
+  final int? maxTokens;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'image',
+    'data': data,
+    'mimeType': mimeType,
+    'detail': ?detail,
+    'maxTokens': ?maxTokens,
+  };
+}
+
+/// Talks to the harness over [HarnessManager]: commands answered by id (one request, one response), and one
+/// broadcast stream of every parsed line the harness sends (events). The reply stream ([sendPrompt],
+/// [regenerate], [retry]) maps the harness's events onto today's [ReplyEvent] surface, with the live-speed
+/// and word-time derivation of the direct engine stream fed by the harness's per-chunk timings events.
+class HarnessChatClient {
+  HarnessChatClient(this._manager) {
+    _sub = _manager.stdoutLines.listen(_onLine);
+    _stateSub = _manager.states.listen((s) {
+      if (s.phase == HarnessPhase.stopped || s.phase == HarnessPhase.error) {
+        _failPending('The harness is not running.');
+      }
+    });
+  }
+
+  final HarnessManager _manager;
+  StreamSubscription<String>? _sub;
+  StreamSubscription<HarnessState>? _stateSub;
+
+  final _events = StreamController<Map<String, Object?>>.broadcast();
+  final _pending = <String, Completer<Map<String, Object?>>>{};
+  var _nextId = 0;
+  var _disposed = false;
+  _Turn? _turn;
+  String? _sessionId;
+
+  /// Every parsed line the harness sends, responses included.
+  Stream<Map<String, Object?>> get events => _events.stream;
+
+  /// The open session's id, once an [openSession] or [getState] has named it.
+  String? get sessionId => _sessionId;
+
+  /// The harness's last log lines (its stderr and lifecycle lines), for a failure message.
+  List<String> get logTail {
+    final log = _manager.log;
+    return log.length <= 12 ? log : log.sublist(log.length - 12);
+  }
+
+  /// Stops listening and fails anything still waiting for an answer.
+  Future<void> dispose() async {
+    _disposed = true;
+    await _sub?.cancel();
+    await _stateSub?.cancel();
+    _failPending('The harness client was closed.');
+    _turn?.kill();
+    await _events.close();
+  }
+
+  void _onLine(String line) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } on FormatException {
+      return;
+    }
+    if (decoded is! Map) return;
+    final msg = decoded.cast<String, Object?>();
+    if (!_events.isClosed) _events.add(msg);
+    final id = msg['id'];
+    if (msg['type'] == 'response' && id is String && _pending.containsKey(id)) {
+      final completer = _pending.remove(id)!;
+      if (msg['success'] == true) {
+        if (!completer.isCompleted) completer.complete(msg);
+      } else if (!completer.isCompleted) {
+        completer.completeError(
+          HarnessCommandException(
+            msg['error'] is String
+                ? msg['error'] as String
+                : 'The harness refused the command.',
+            command: msg['command'] is String ? msg['command'] as String : null,
+          ),
+        );
+      }
+      return;
+    }
+    _turn?.onEvent(msg);
+  }
+
+  void _failPending(String message) {
+    for (final completer in _pending.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(HarnessCommandException(message));
+      }
+    }
+    _pending.clear();
+  }
+
+  /// Sends one command and waits for its answer by id; a `success: false` answer throws
+  /// [HarnessCommandException] with the harness's words.
+  Future<Map<String, Object?>> _command(
+    String type,
+    Map<String, Object?> fields,
+  ) {
+    if (_disposed || !_manager.running) {
+      throw HarnessCommandException(
+        'The harness is not running.',
+        command: type,
+      );
+    }
+    final id = 'c${_nextId++}';
+    final completer = Completer<Map<String, Object?>>();
+    _pending[id] = completer;
+    _manager.send({'id': id, 'type': type, ...fields});
+    return completer.future;
+  }
+
+  Map<String, Object?> _dataOf(Map<String, Object?> response) =>
+      response['data'] is Map
+      ? (response['data'] as Map).cast<String, Object?>()
+      : const {};
+
+  /// Creates a session at [sessionPath] (its id [id], in [cwd], stamped with this PC's [pcId]), or a plain new
+  /// session. True when the harness cancelled.
+  Future<bool> newSession({
+    String? id,
+    String? cwd,
+    String? sessionPath,
+    String? pcId,
+    String? parentSession,
+  }) async {
+    final r = await _command('new_session', {
+      'sessionId': ?id,
+      'cwd': ?cwd,
+      'sessionPath': ?sessionPath,
+      'pcId': ?pcId,
+      'parentSession': ?parentSession,
+    });
+    return _dataOf(r)['cancelled'] == true;
+  }
+
+  /// Opens the chat file at [path], repairing it first if needed; the answer names its session and what the
+  /// repair dropped or synthesized.
+  Future<
+    ({
+      bool cancelled,
+      String sessionId,
+      ({int droppedLines, bool synthesizedHeader})? repaired,
+    })
+  >
+  openSession(String path, {String? cwd}) async {
+    final r = await _command('open_session', {'path': path, 'cwd': ?cwd});
+    final data = _dataOf(r);
+    final sessionId = data['sessionId'] is String
+        ? data['sessionId'] as String
+        : '';
+    if (sessionId.isNotEmpty) _sessionId = sessionId;
+    final repaired = data['repaired'] is Map
+        ? (data['repaired'] as Map).cast<String, Object?>()
+        : null;
+    return (
+      cancelled: data['cancelled'] == true,
+      sessionId: sessionId,
+      repaired: repaired == null
+          ? null
+          : (
+              droppedLines: (repaired['droppedLines'] as num?)?.toInt() ?? 0,
+              synthesizedHeader: repaired['synthesizedHeader'] == true,
+            ),
+    );
+  }
+
+  /// The open session's state, as far as the app reads it.
+  Future<({String sessionId, bool isStreaming, String? sessionFile})>
+  getState() async {
+    final data = _dataOf(await _command('get_state', {}));
+    final sessionId = data['sessionId'] is String
+        ? data['sessionId'] as String
+        : '';
+    if (sessionId.isNotEmpty) _sessionId = sessionId;
+    return (
+      sessionId: sessionId,
+      isStreaming: data['isStreaming'] == true,
+      sessionFile: data['sessionFile'] is String
+          ? data['sessionFile'] as String
+          : null,
+    );
+  }
+
+  /// Patches the open chat's metadata (absent keys unchanged, null clears; a `bookmark` patch toggles one
+  /// message's bookmark). Answers the full snapshot afterwards.
+  Future<HarnessChatMeta> setChatMeta(Map<String, Object?> patch) async {
+    final data = _dataOf(await _command('set_chat_meta', {'patch': patch}));
+    return HarnessChatMeta.fromJson(
+      data['chat'] is Map
+          ? (data['chat'] as Map).cast<String, Object?>()
+          : const {},
+    );
+  }
+
+  /// The open chat's metadata snapshot.
+  Future<HarnessChatMeta> getChatMeta() async {
+    final data = _dataOf(await _command('get_chat_meta', {}));
+    return HarnessChatMeta.fromJson(
+      data['chat'] is Map
+          ? (data['chat'] as Map).cast<String, Object?>()
+          : const {},
+    );
+  }
+
+  /// Records a branch's conversation id at its first message [entryId].
+  Future<void> registerBranch(
+    String entryId,
+    String conversationId, {
+    String? forkedFrom,
+  }) => _command('register_branch', {
+    'entryId': entryId,
+    'conversationId': conversationId,
+    'forkedFrom': ?forkedFrom,
+  });
+
+  /// Shows [entryId]'s version at its place; answers the new leaf and the shown path's entry ids.
+  Future<({String? leafId, List<String> pathEntryIds})> selectVersion(
+    String entryId,
+  ) async {
+    final data = _dataOf(
+      await _command('select_version', {'entryId': entryId}),
+    );
+    return (
+      leafId: data['leafId'] is String ? data['leafId'] as String : null,
+      pathEntryIds: [
+        for (final e in data['pathEntryIds'] as List? ?? const [])
+          if (e is String) e,
+      ],
+    );
+  }
+
+  /// Binds the open session to the app's engine: where it answers, under which conversation id, thinking on or
+  /// off (with its effort), the reply-length cap and whether it takes images.
+  Future<({String conversationId, List<String> models})> setEngine({
+    required String baseUrl,
+    required String conversationId,
+    bool? thinking,
+    String? effort,
+    int? maxOutputTokens,
+    bool? vision,
+  }) async {
+    final data = _dataOf(
+      await _command('set_engine', {
+        'baseUrl': baseUrl,
+        'conversationId': conversationId,
+        if (thinking != null)
+          'thinking': {'enabled': thinking, 'effort': ?effort},
+        'maxOutputTokens': ?maxOutputTokens,
+        'vision': ?vision,
+      }),
+    );
+    return (
+      conversationId: data['conversationId'] is String
+          ? data['conversationId'] as String
+          : conversationId,
+      models: [
+        for (final m in data['models'] as List? ?? const [])
+          if (m is String) m,
+      ],
+    );
+  }
+
+  /// The session's entries, for finding a message's entry id by its place in the file (message entries in file
+  /// order are the chat's messages in order, so an entry's index among them is its node number).
+  Future<List<({String id, String type, String? role})>> getEntries() async {
+    final data = _dataOf(await _command('get_entries', {}));
+    final entries = data['entries'] as List? ?? const [];
+    return [
+      for (final e in entries)
+        if (e is Map && e['id'] is String)
+          (
+            id: e['id'] as String,
+            type: e['type'] is String ? e['type'] as String : '',
+            role: e['message'] is Map && (e['message'] as Map)['role'] is String
+                ? (e['message'] as Map)['role'] as String
+                : null,
+          ),
+    ];
+  }
+
+  /// Stops the reply in progress.
+  Future<void> abort() => _command('abort', {});
+
+  /// Drops the queued steering/follow-up messages; answers what was dropped.
+  Future<({List<String> steering, List<String> followUp})> clearQueue() async {
+    final data = _dataOf(await _command('clear_queue', {}));
+    List<String> textsOf(Object? v) => [
+      for (final e in v as List? ?? const [])
+        if (e is String) e,
+    ];
+    return (
+      steering: textsOf(data['steering']),
+      followUp: textsOf(data['followUp']),
+    );
+  }
+
+  /// Sends a message, as today's reply stream: its pieces (`content` parts verbatim when given, else the plain
+  /// [message]), its thinking, prompt progress and speeds, ending with [ReplyDone] — or an [EngineFailure]
+  /// stream error. [atEntryId] sends it as a new version under that user message's place (edit-and-resend).
+  /// Cancelling the subscription stops the reply. One turn at a time.
+  Stream<ReplyEvent> sendPrompt({
+    required String message,
+    List<HarnessPromptPart>? content,
+    String? atEntryId,
+  }) => _startTurn('prompt', {
+    'message': message,
+    if (content != null) 'content': [for (final p in content) p.toJson()],
+    'atEntryId': ?atEntryId,
+  });
+
+  /// Writes the reply at [entryId] again, as a new version; the answer comes once the turn has started.
+  Stream<ReplyEvent> regenerate(String entryId) =>
+      _startTurn('regenerate', {'entryId': entryId});
+
+  /// Re-asks after a failed reply at [entryId], in its conversation; answers once the turn has started.
+  Stream<ReplyEvent> retry(String entryId) =>
+      _startTurn('retry', {'entryId': entryId});
+
+  Stream<ReplyEvent> _startTurn(String command, Map<String, Object?> fields) {
+    if (_turn != null) throw StateError('A reply is already in progress.');
+    final turn = _Turn(this, command, fields);
+    _turn = turn;
+    turn.start();
+    return turn.stream;
+  }
+
+  /// The engine log tail for a failure message (the harness's own last lines).
+  List<String> _logTail() {
+    final log = _manager.log;
+    return log.length <= 12 ? log : log.sublist(log.length - 12);
+  }
+}
+
+/// One reply turn: the command is sent, then the harness's events become [ReplyEvent]s until the turn ends.
+class _Turn {
+  _Turn(this._client, this._command, this._fields) {
+    _out = StreamController<ReplyEvent>(onCancel: _cancelled);
+  }
+
+  final HarnessChatClient _client;
+  final String _command;
+  final Map<String, Object?> _fields;
+  late final StreamController<ReplyEvent> _out;
+
+  Stream<ReplyEvent> get stream => _out.stream;
+
+  final _speed = LiveSpeed();
+  final _clock = Stopwatch()..start();
+  Timer? _ticks;
+  var _done = false;
+  var _text = '';
+  var _thinking = '';
+
+  // The word-time derivation of the direct engine stream (ChatStreamReader), fed by the per-chunk timings.
+  var _written = 0;
+  var _lastWords = 0;
+  var _lastMillis = 0.0;
+  final _wordMillis = <double>[];
+  var _timings = <String, Object?>{};
+  var _finalTimings = <String, Object?>{};
+  double? _average;
+
+  Future<void> start() async {
+    _ticks = Timer.periodic(LiveSpeed.every, (_) {
+      final live = _speed.tick(_clock.elapsed);
+      if (live != null && !_done) {
+        _out.add(ReplySpeed(live: live, average: _average));
+      }
+    });
+    try {
+      await _client._command(_command, _fields);
+    } catch (e) {
+      _fail(
+        EngineFailure(
+          e is HarnessCommandException ? e.message : '$e',
+          log: _client._logTail(),
+        ),
+      );
+    }
+  }
+
+  void _cancelled() {
+    if (_done) return;
+    _finish();
+    try {
+      _client._command('abort', {}).ignore();
+    } catch (_) {
+      // (Not running any more: nothing to stop.)
+    }
+  }
+
+  /// Ends the stream with an error (the client went away).
+  void kill() =>
+      _fail(EngineFailure('The harness ended.', log: _client._logTail()));
+
+  void _finish() {
+    _done = true;
+    _ticks?.cancel();
+    if (identical(_client._turn, this)) _client._turn = null;
+  }
+
+  void _fail(EngineFailure failure) {
+    if (_done) return;
+    _finish();
+    _out.addError(failure);
+    unawaited(_out.close());
+  }
+
+  void _close() {
+    if (_done) return;
+    _finish();
+    unawaited(_out.close());
+  }
+
+  bool _forThisSession(Map<String, Object?> msg) {
+    final session = msg['sessionId'];
+    final mine = _client._sessionId;
+    return session == null || mine == null || session == mine;
+  }
+
+  void onEvent(Map<String, Object?> msg) {
+    if (_done) return;
+    switch (msg['type']) {
+      case 'agent_start':
+        _text = '';
+        _thinking = '';
+      case 'message_start':
+        final m = msg['message'];
+        if (m is Map && m['role'] == 'assistant') {
+          _text = '';
+          _thinking = '';
+        }
+      case 'message_update':
+        final m = msg['message'];
+        if (m is Map) {
+          final content = m.cast<String, Object?>()['content'];
+          if (content is List) {
+            final parts = [
+              for (final p in content)
+                if (p is Map) p.cast<String, Object?>(),
+            ];
+            _thinking = _emitSuffix(
+              _thinking,
+              [
+                for (final p in parts)
+                  if (p['type'] == 'thinking' && p['thinking'] is String)
+                    p['thinking'] as String,
+              ].join(),
+              ReplyThinking.new,
+            );
+            _text = _emitSuffix(
+              _text,
+              [
+                for (final p in parts)
+                  if (p['type'] == 'text' && p['text'] is String)
+                    p['text'] as String,
+              ].join(),
+              ReplyText.new,
+            );
+          }
+        }
+      case 'engine_progress':
+        if (!_forThisSession(msg)) return;
+        _out.add(
+          ReplyProgress(
+            processed: (msg['processed'] as num?)?.toInt() ?? 0,
+            total: (msg['total'] as num?)?.toInt() ?? 0,
+            cached: (msg['cache'] as num?)?.toInt() ?? 0,
+            millis: (msg['timeMs'] as num?)?.toInt() ?? 0,
+          ),
+        );
+      case 'engine_timings_partial':
+        if (!_forThisSession(msg)) return;
+        final timings = msg['timings'];
+        if (timings is Map) {
+          _readTimings(timings.cast<String, Object?>());
+          _speed.add(_clock.elapsed, _written);
+        }
+      case 'engine_timings':
+        if (!_forThisSession(msg)) return;
+        final timings = msg['timings'];
+        if (timings is Map) {
+          _finalTimings = timings.cast<String, Object?>();
+          _readTimings(_finalTimings);
+          _speed.add(_clock.elapsed, _written);
+        }
+      case 'extension_error':
+        _fail(EngineFailure(_errorTextOf(msg), log: _client._logTail()));
+      case 'agent_end':
+        _agentEnd(msg);
+    }
+  }
+
+  /// Emits what [now] adds over [before] (the partial message only grows) and returns [now] as the new total.
+  String _emitSuffix(
+    String before,
+    String now,
+    ReplyEvent Function(String) make,
+  ) {
+    if (now.startsWith(before) && now.length > before.length) {
+      _out.add(make(now.substring(before.length)));
+    }
+    return now;
+  }
+
+  void _agentEnd(Map<String, Object?> msg) {
+    Map<String, Object?>? lastAssistant;
+    final messages = msg['messages'];
+    if (messages is List) {
+      for (final raw in messages.reversed) {
+        if (raw is Map && raw['role'] == 'assistant') {
+          lastAssistant = raw.cast<String, Object?>();
+          break;
+        }
+      }
+    }
+    if (lastAssistant == null) {
+      _fail(
+        EngineFailure(
+          'The harness ended the reply without an answer.',
+          log: _client._logTail(),
+        ),
+      );
+      return;
+    }
+    switch (lastAssistant['stopReason']) {
+      case 'error':
+        final text = lastAssistant['errorMessage'];
+        _fail(
+          EngineFailure(
+            text is String && text.isNotEmpty
+                ? text
+                : 'The engine could not answer.',
+            log: _client._logTail(),
+          ),
+        );
+      case 'aborted':
+        // Stopped on purpose (see abort): the stream simply ends, with no done (as a cancelled direct reply).
+        _close();
+      case 'stop' || 'length':
+        if (_average != null) _out.add(ReplySpeed(average: _average));
+        _out.add(
+          ReplyDone(
+            _finalTimings.isNotEmpty ? _finalTimings : _timings,
+            wordMillis: List.of(_wordMillis),
+            finishReason: lastAssistant['stopReason'] as String,
+          ),
+        );
+        _close();
+      default:
+        // Tool turns and the like do not end the app's reply here (no tools in a chat).
+        _close();
+    }
+  }
+
+  String _errorTextOf(Map<String, Object?> msg) {
+    final error = msg['error'] ?? msg['message'];
+    if (error is String && error.isNotEmpty) return error;
+    if (error is Map && error['message'] is String) {
+      return error['message'] as String;
+    }
+    return 'The harness reported an error.';
+  }
+
+  /// The timings derivation of the direct engine stream: tokens written, the average speed, and each word's
+  /// share of the time since the one before (a chunk bringing several words shares its time evenly).
+  void _readTimings(Map<String, Object?> timings) {
+    _timings = timings;
+    if (timings['predicted_n'] case final int written) {
+      _written = written;
+      if (timings['predicted_ms'] case final num millis
+          when written > _lastWords) {
+        final each = (millis - _lastMillis) / (written - _lastWords);
+        for (var i = _lastWords; i < written; i++) {
+          _wordMillis.add(each < 0 ? 0 : each);
+        }
+        _lastWords = written;
+        _lastMillis = millis.toDouble();
+      }
+    }
+    if (timings['predicted_per_second'] case final num speed
+        when speed.isFinite && speed > 0) {
+      _average = speed.toDouble();
+    }
+  }
+}

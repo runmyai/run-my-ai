@@ -4,7 +4,7 @@
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
@@ -14,11 +14,15 @@ import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/profiles.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/watch.dart';
+
+import 'fake_harness_client.dart';
 
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 
-/// A backend with the app's real Auto commands, for a model that runs up to 262k; it records what each reply ran with.
-class _Backend implements Backend {
+/// A backend with the app's real Auto commands, for a model that runs up to 262k; it records what each engine
+/// start ran with (replies go through the fake harness client in these tests now).
+class _Backend implements Backend, EngineControl {
   final runs = <EngineRun>[];
 
   @override
@@ -30,10 +34,25 @@ class _Backend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    runs.add(run);
-    return Stream.value(const ReplyText('ok'));
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
+
+  @override
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
+  @override
+  List<String> get logLines => const [];
+  @override
+  Changes get logChanged => Signal();
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async => runs.add(run);
+  @override
+  Future<void> stopEngine() async {}
+  @override
+  Future<void> eraseChatState(String chatId) async {}
+  @override
+  Future<void> setPinnedChats(List<String> chatIds) async {}
+  @override
+  Future<String?> reportedVersion() async => null;
 
   @override
   Map<int, String> autoCommands(ModelFile file) => {for (final n in autoContextLengths) n: autoCommand(n)};
@@ -67,6 +86,8 @@ void main() {
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(FakeHarnessClient()..autoComplete = true),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
       ],
     );
     container.listen(shownContextProvider, (_, _) {});

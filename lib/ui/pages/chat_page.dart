@@ -369,7 +369,10 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     final benchmarking = ref.watch(benchmarkProvider.select((s) => s.running));
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
     final blocked = ref.watch(chatsProvider.select((s) => _sendBlock(s, benchmarking, hosting: hosting))) ??
-        (model == null ? noModelText : null);
+        (model == null ? noModelText : null) ??
+        (chat != null && ref.watch(chatStoreProvider).legacyChats.contains(chat.id)
+            ? 'This chat is read-only until it can be converted.'
+            : null);
     final editedNode = ref.watch(chatsProvider.select((s) => s.editing?.chatId == s.openId ? s.editing?.node : null));
     final latestReply = messages.lastIndexWhere((m) => m.role == Role.assistant);
     final motion = ref.watch(motionProvider);
@@ -450,7 +453,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                   ? () => ref.read(chatsProvider.notifier).beginEdit(index, model?.file)
                   : null,
               onRegenerate: _answers(messages, index) != null
-                  ? () => ref.read(chatsProvider.notifier).regenerate(index, model!.file)
+                  ? () => unawaited(ref.read(chatsProvider.notifier).regenerate(index, model!.file))
                   : null,
               child: _Message(
                 message,
@@ -1942,11 +1945,15 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final text = _text.text;
     final key = _draft;
     final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
-    if (_sending || model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
+    if (_sending || model == null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
+    // (In the chat being replied to, Enter does nothing (Ctrl+Enter queues there); a reply elsewhere does not
+    // block: the message waits in this chat's queue. A legacy chat takes no sends.)
+    if (chats.replyingId != null && chats.replyingId == chats.openId) return;
+    if (chats.openId != null && ref.read(chatStoreProvider).legacyChats.contains(chats.openId)) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
-      if (text.trim().isNotEmpty) ref.read(chatsProvider.notifier).sendEdit(text, model.file);
+      if (text.trim().isNotEmpty) unawaited(ref.read(chatsProvider.notifier).sendEdit(text, model.file));
       _focus.requestFocus();
       return;
     }
@@ -2054,14 +2061,17 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     // Why Send cannot be pressed now: the engine is busy with something else.
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
     final String? busy = _sendBlock(chats, benchmarking, hereToo: false, hosting: hosting);
+    final legacyOpen = chats.openId != null && ref.watch(chatStoreProvider).legacyChats.contains(chats.openId);
     final String? hint = model == null
         ? noModelText
         : hosting
         ? _hostingHint
         : benchmarking
         ? 'A benchmark is running.'
+        : legacyOpen
+        ? 'This chat is read-only until it can be converted.'
         : replyingElsewhere
-        ? 'Wait for the reply in "${chats.byId(chats.replyingId)?.title}" to finish.'
+        ? 'A message sent here waits until the reply in "${chats.byId(chats.replyingId)?.title}" finishes.'
         : null;
 
     final failure = chats.replyingId == null && chats.failure?.chatId == chats.openId ? chats.failure : null;
@@ -2240,11 +2250,15 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                           )
                         : AppIconButton(
                             key: const Key('send'),
-                            tooltip: busy ?? 'Send',
+                            tooltip: replyingElsewhere && !legacyOpen && !benchmarking && !hosting
+                                ? 'Send (waits for the other reply)'
+                                : busy ?? 'Send',
                             icon: Icons.arrow_upward,
                             look: IconButtonLook.main,
                             round: true,
-                            onTap: busy == null && hint == null ? _send : null,
+                            onTap: !legacyOpen && (busy == null && hint == null || replyingElsewhere && !benchmarking && !hosting)
+                                ? _send
+                                : null,
                           ),
                   ],
                 ),
@@ -2416,7 +2430,7 @@ class _EngineFailureCard extends ConsumerWidget {
               AppButton(
                 key: const Key('engine-try-again'),
                 label: 'Try again',
-                onTap: benchmarking ? null : () => ref.read(chatsProvider.notifier).retry(),
+                onTap: benchmarking ? null : () => unawaited(ref.read(chatsProvider.notifier).retry()),
               ),
             ],
           ),

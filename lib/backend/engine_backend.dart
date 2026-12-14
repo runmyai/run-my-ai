@@ -480,6 +480,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   @override
   Watchable<EngineState> get engineState => _engineState;
 
+  /// The running engine's address, for binding the harness to it; null while no engine is running.
+  String? get engineBaseUrl => _engine?.uri('').toString();
+
   @override
   List<String> get logLines => _lastEngine?.log ?? const [];
 

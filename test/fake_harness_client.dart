@@ -1,0 +1,249 @@
+// A fake HarnessChatClient for tests that drive the chats state: the turn streams are controllers the test
+// feeds (like the old fake backends' reply controllers), and every command is recorded.
+import 'dart:async';
+
+import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/models.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
+import 'package:runmyai/harness/harness_process.dart';
+import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/folders.dart';
+
+/// The app's folders inside a test's temp data folder.
+class FakeFolders extends FoldersNotifier {
+  FakeFolders(this.root);
+
+  final String root;
+
+  @override
+  FolderSet build() => FolderSet(
+    main: root,
+    models: '$root/models',
+    chats: '$root/chats',
+    cache: '$root/cache',
+  );
+}
+
+class FakeHarnessClient extends HarnessChatClient {
+  FakeHarnessClient() : super(_makeManager());
+
+  static HarnessManager _makeManager() => HarnessManager(
+    bundleCli: 'unused-cli.js',
+    nodePath: 'node',
+    agentDir: '/nonexistent-agent',
+    homeDir: '/nonexistent-home',
+  );
+
+  /// What each turn was asked: prompt texts, and the entry ids of regenerate/retry turns.
+  final asked = <String>[];
+  final promptTexts = <String>[];
+  final contents = <List<HarnessPromptPart>?>[];
+  final atEntryIds = <String?>[];
+  final regenEntryIds = <String>[];
+  final retryEntryIds = <String>[];
+
+  /// The open turn streams, in order (the last is being written).
+  final replies = <StreamController<ReplyEvent>>[];
+
+  /// Every command name, in order.
+  final commands = <String>[];
+  final openedPaths = <String>[];
+  final newSessionPaths = <String>[];
+  final metas = <Map<String, Object?>>[];
+  final registeredBranches =
+      <({String entryId, String conversationId, String? forkedFrom})>[];
+  final selectedVersions = <String>[];
+  final setEngineCalls =
+      <
+        ({
+          String baseUrl,
+          String conversationId,
+          bool? thinking,
+          String? effort,
+          int? maxOutputTokens,
+          bool? vision,
+        })
+      >[];
+
+  /// How many message entries the fake harness file holds (entry `e<i>` is message number i).
+  var entryCount = 0;
+
+  /// Turns finish by themselves with an "ok" (for tests that never drive a reply).
+  bool autoComplete = false;
+
+  /// While set, turns stream from this controller instead (for tests that hold a reply open by hand).
+  StreamController<ReplyEvent>? Function()? heldOf;
+
+  /// Called with each prompt text as it goes out (for tests recording call order across seams).
+  void Function(String text)? onPrompt;
+
+  Stream<ReplyEvent> _turn(String askedText) {
+    asked.add(askedText);
+    final held = heldOf?.call();
+    if (held != null) {
+      replies.add(held);
+      return held.stream;
+    }
+    final reply = StreamController<ReplyEvent>();
+    replies.add(reply);
+    if (autoComplete) {
+      scheduleMicrotask(() {
+        reply.add(const ReplyText('ok'));
+        unawaited(reply.close());
+      });
+    }
+    return reply.stream;
+  }
+
+  @override
+  Stream<ReplyEvent> sendPrompt({
+    required String message,
+    List<HarnessPromptPart>? content,
+    String? atEntryId,
+  }) {
+    onPrompt?.call(message);
+    promptTexts.add(message);
+    contents.add(content);
+    atEntryIds.add(atEntryId);
+    entryCount += 2;
+    return _turn(message);
+  }
+
+  @override
+  Stream<ReplyEvent> regenerate(String entryId) {
+    regenEntryIds.add(entryId);
+    entryCount += 1;
+    return _turn(entryId);
+  }
+
+  @override
+  Stream<ReplyEvent> retry(String entryId) {
+    retryEntryIds.add(entryId);
+    entryCount += 1;
+    return _turn(entryId);
+  }
+
+  @override
+  Future<bool> newSession({
+    String? id,
+    String? cwd,
+    String? sessionPath,
+    String? pcId,
+    String? parentSession,
+  }) async {
+    commands.add('new_session');
+    if (sessionPath != null) newSessionPaths.add(sessionPath);
+    return false;
+  }
+
+  @override
+  Future<
+    ({
+      bool cancelled,
+      String sessionId,
+      ({int droppedLines, bool synthesizedHeader})? repaired,
+    })
+  >
+  openSession(String path, {String? cwd}) async {
+    commands.add('open_session');
+    openedPaths.add(path);
+    return (cancelled: false, sessionId: 'sess-fake', repaired: null);
+  }
+
+  @override
+  Future<({String sessionId, bool isStreaming, String? sessionFile})>
+  getState() async =>
+      (sessionId: 'sess-fake', isStreaming: false, sessionFile: null);
+
+  @override
+  Future<HarnessChatMeta> setChatMeta(Map<String, Object?> patch) async {
+    commands.add('set_chat_meta');
+    metas.add(patch);
+    return _meta(patch);
+  }
+
+  @override
+  Future<HarnessChatMeta> getChatMeta() async => _meta(const {});
+
+  HarnessChatMeta _meta(Map<String, Object?> patch) => HarnessChatMeta(
+    title: patch['title'] as String?,
+    createdAt: DateTime.utc(2026),
+    updatedAt: DateTime.utc(2026),
+    kind: patch['kind'] == 'code'
+        ? ChatKind.code
+        : patch['kind'] == 'chat'
+        ? ChatKind.chat
+        : null,
+    pin: (patch['pin'] as num?)?.toInt(),
+    sort: (patch['sort'] as num?)?.toDouble(),
+    modelFileId: patch['modelFileId'] as String?,
+    contextLength: (patch['contextLength'] as num?)?.toInt(),
+  );
+
+  @override
+  Future<void> registerBranch(
+    String entryId,
+    String conversationId, {
+    String? forkedFrom,
+  }) async {
+    commands.add('register_branch');
+    registeredBranches.add((
+      entryId: entryId,
+      conversationId: conversationId,
+      forkedFrom: forkedFrom,
+    ));
+  }
+
+  @override
+  Future<({String? leafId, List<String> pathEntryIds})> selectVersion(
+    String entryId,
+  ) async {
+    commands.add('select_version');
+    selectedVersions.add(entryId);
+    return (leafId: entryId, pathEntryIds: [entryId]);
+  }
+
+  @override
+  Future<({String conversationId, List<String> models})> setEngine({
+    required String baseUrl,
+    required String conversationId,
+    bool? thinking,
+    String? effort,
+    int? maxOutputTokens,
+    bool? vision,
+  }) async {
+    commands.add('set_engine');
+    setEngineCalls.add((
+      baseUrl: baseUrl,
+      conversationId: conversationId,
+      thinking: thinking,
+      effort: effort,
+      maxOutputTokens: maxOutputTokens,
+      vision: vision,
+    ));
+    return (conversationId: conversationId, models: const <String>[]);
+  }
+
+  @override
+  Future<void> abort() async {
+    commands.add('abort');
+  }
+
+  @override
+  Future<({List<String> steering, List<String> followUp})> clearQueue() async =>
+      (steering: const <String>[], followUp: const <String>[]);
+
+  @override
+  Future<List<({String id, String type, String? role})>> getEntries() async {
+    commands.add('get_entries');
+    return [
+      for (var i = 0; i < entryCount; i++)
+        (id: 'e$i', type: 'message', role: i.isEven ? 'user' : 'assistant'),
+    ];
+  }
+
+  @override
+  Future<void> dispose() async {
+    await super.dispose();
+  }
+}

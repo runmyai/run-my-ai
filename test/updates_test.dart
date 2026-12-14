@@ -34,6 +34,8 @@ import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/update_page.dart';
 import 'package:runmyai/system/watch.dart';
 
+import 'fake_harness_client.dart';
+
 import 'signing.dart';
 
 class _Folders extends FoldersNotifier {
@@ -104,10 +106,8 @@ class _Backend implements Backend, EngineControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -343,6 +343,7 @@ void main() {
           storageProvider.overrideWithValue(Storage(Directory('${dir.path}/data'))),
           chatStoreProvider.overrideWithValue(store),
           backendProvider.overrideWithValue(backend),
+          harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
           chimeProvider.overrideWith(_Chime.new),
           foldersProvider.overrideWith(() => _Folders(main)),
           gitHubApiProvider.overrideWithValue(hub.uri),

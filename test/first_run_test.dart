@@ -36,6 +36,8 @@ import 'package:runmyai/ui/thinking_toggle.dart';
 import 'package:runmyai/ui/sidebar.dart';
 import 'package:runmyai/ui/welcome.dart';
 
+import 'fake_harness_client.dart';
+
 /// Today's date with no clock ticking behind it.
 class _Today extends TodayNotifier {
   @override
@@ -53,7 +55,8 @@ class _Backend extends DummyBackend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) => held?.stream ?? Stream.value(const ReplyText('ok'));
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 }
 
 /// While set, a reply is written until the test closes it.
@@ -108,6 +111,12 @@ void main() {
         storageProvider.overrideWithValue(storage),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(_Backend()),
+        harnessChatClientProvider.overrideWithValue(
+          FakeHarnessClient()
+            ..autoComplete = true
+            ..heldOf = (() => held),
+        ),
+        foldersProvider.overrideWith(() => _Folders(dir.path)),
         todayProvider.overrideWith(_Today.new),
         starCardForcedProvider.overrideWithValue(starForced),
         linkOpenerProvider.overrideWithValue((url) async {
