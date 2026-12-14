@@ -1,9 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
-import '../harness/harness_process.dart';
+// NOTE: this file must stay free of Flutter imports — the command-line
+// program reaches it through hosting (test/cli_test.dart guards the graph).
+// The job-events wiring that needs the harness manager lives in
+// harness/harness_process.dart (attachJobsToKeepAwake there).
 
 /// Keeps the PC from going to sleep until the returned function is called. Linux: a `systemd-inhibit` child that holds
 /// a sleep lock while its `cat` reads the app's pipe: closing the pipe ends both, and so does the app ending (crashed or
@@ -116,53 +118,4 @@ class KeepAwakeGate {
     _syncChain = run.catchError((Object _) {});
     return run;
   }
-}
-
-/// Keeps the PC awake while any background job runs (Topic 2.3: servers
-/// included), driven by the harness's job events: one gate hold per
-/// running job, released when it finishes or is stopped. Also syncs once
-/// at attach for jobs already running (harness restart takeover).
-void attachJobsToKeepAwake(HarnessManager manager, KeepAwakeGate gate) {
-  final releases = <String, Future<void> Function()>{};
-  Future<void> acquireFor(String jobId) async {
-    if (releases.containsKey(jobId)) return;
-    releases[jobId] = await gate.acquire();
-  }
-
-  Future<void> releaseFor(String jobId) async {
-    final release = releases.remove(jobId);
-    await release?.call();
-  }
-
-  unawaited(
-    manager.stdoutLines.listen((line) async {
-      Object? decoded;
-      try {
-        decoded = jsonDecode(line);
-      } catch (_) {
-        return;
-      }
-      if (decoded is! Map) return;
-      final type = decoded['type'];
-      final jobId = decoded['jobId'] as String?;
-      if ((type == 'job_started' || type == 'job_finished' || type == 'job_stopped') && jobId != null) {
-        if (type == 'job_started') {
-          await acquireFor(jobId);
-        } else {
-          await releaseFor(jobId);
-        }
-        return;
-      }
-      if (type == 'response' && decoded['id'] == 'keepawake-sync' && decoded['success'] == true) {
-        final data = decoded['data'] as Map?;
-        final jobs = data?['jobs'] as List? ?? const [];
-        for (final job in jobs) {
-          if (job is Map && job['state'] == 'running' && job['jobId'] is String) {
-            await acquireFor(job['jobId'] as String);
-          }
-        }
-      }
-    }).asFuture<void>().catchError((Object _) {}),
-  );
-  manager.send({'id': 'keepawake-sync', 'type': 'get_jobs'});
 }
