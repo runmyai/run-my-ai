@@ -5,17 +5,18 @@ import 'buttons.dart';
 
 /// Asks for a locked PDF's password; returns the entered password, or null when cancelled. The password is
 /// handed back to the caller only — it is not stored anywhere by this dialog.
-Future<String?> showPdfPasswordDialog(BuildContext context, {required bool wrongPassword}) => showDialog<String>(
-  context: context,
-  builder: (_) => PdfPasswordBox(wrongPassword: wrongPassword),
-);
+Future<String?> showPdfPasswordDialog(BuildContext context, {required bool wrongPassword, required String fileName}) =>
+    showDialog<String>(context: context, builder: (_) => PdfPasswordBox(wrongPassword: wrongPassword, fileName: fileName));
 
 /// The small password box for a locked PDF, in the shared dialog look.
 class PdfPasswordBox extends StatefulWidget {
-  const PdfPasswordBox({super.key, required this.wrongPassword});
+  const PdfPasswordBox({super.key, required this.wrongPassword, required this.fileName});
 
   /// True on a retry after a wrong entry: the box says the password didn't work, then asks again.
   final bool wrongPassword;
+
+  /// The locked file's name, shown so several locked PDFs in one drop are told apart.
+  final String fileName;
 
   @override
   State<PdfPasswordBox> createState() => _PdfPasswordBoxState();
@@ -59,7 +60,7 @@ class _PdfPasswordBoxState extends State<PdfPasswordBox> {
             const SizedBox(height: 8),
           ],
           Text(
-            'This PDF is locked. Enter its password.',
+            '"${widget.fileName}" is locked. Enter its password.',
             style: TextStyle(fontSize: 15, height: 1.5, color: c.text),
           ),
           const SizedBox(height: 14),

@@ -17,7 +17,7 @@ void main() {
             builder: (context) => Center(
               child: ElevatedButton(
                 onPressed: () async {
-                  onResult(await showPdfPasswordDialog(context, wrongPassword: wrongPassword));
+                  onResult(await showPdfPasswordDialog(context, wrongPassword: wrongPassword, fileName: 'report.pdf'));
                 },
                 child: const Text('open'),
               ),
@@ -33,7 +33,7 @@ void main() {
   testWidgets('shows the locked prompt and returns the entered password on Unlock', (tester) async {
     String? result = 'unset';
     await pumpOpener(tester, wrongPassword: false, onResult: (v) => result = v);
-    expect(find.text('This PDF is locked. Enter its password.'), findsOneWidget);
+    expect(find.text('"report.pdf" is locked. Enter its password.'), findsOneWidget);
     expect(tester.widget(find.byKey(const Key('pdf-password-unlock'))), isA<MainButton>());
     await tester.enterText(find.byKey(const Key('pdf-password-field')), 's3cret');
     await tester.pump();
@@ -47,7 +47,7 @@ void main() {
     String? result = 'unset';
     await pumpOpener(tester, wrongPassword: true, onResult: (v) => result = v);
     expect(find.text("That password didn't work."), findsOneWidget);
-    expect(find.text('This PDF is locked. Enter its password.'), findsOneWidget);
+    expect(find.text('"report.pdf" is locked. Enter its password.'), findsOneWidget);
     await tester.tap(find.byKey(const Key('pdf-password-cancel')));
     await tester.pumpAndSettle();
     expect(result, isNull);

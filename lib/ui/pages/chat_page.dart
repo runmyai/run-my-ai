@@ -1636,9 +1636,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
 
   /// Asks for a locked PDF's password in a small box; null (cancel) attaches nothing.
-  Future<String?> _askPdfPassword(bool wrongPassword) {
+  Future<String?> _askPdfPassword(bool wrongPassword, String fileName) {
     if (!mounted) return Future<String?>.value(null);
-    return showPdfPasswordDialog(context, wrongPassword: wrongPassword);
+    return showPdfPasswordDialog(context, wrongPassword: wrongPassword, fileName: fileName);
   }
 
   /// Computes context-aware budgets for incoming attachments in the current draft.

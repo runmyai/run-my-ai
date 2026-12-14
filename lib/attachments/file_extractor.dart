@@ -37,7 +37,7 @@ class PdfTextExtraction {
 /// Asks the user for a PDF's password: [wrongPassword] is true on a retry after a wrong entry.
 /// Returning null means cancel — the PDF is then simply not attached. The password is used only to open
 /// the file on this PC; it is never stored by the extractor.
-typedef PdfPasswordAsker = Future<String?> Function(bool wrongPassword);
+typedef PdfPasswordAsker = Future<String?> Function(bool wrongPassword, String fileName);
 
 /// The user cancelled the PDF password prompt.
 class PdfPasswordCancelled implements Exception {
@@ -589,7 +589,7 @@ class FileAttachmentExtractor {
         if (enteredPassword != null && !askedThisOpen) return enteredPassword;
         final asker = passwordAsker;
         if (asker == null) return null;
-        final entered = await asker(askedThisOpen);
+        final entered = await asker(askedThisOpen, name);
         askedThisOpen = true;
         if (entered == null) {
           passwordCancelled = true;

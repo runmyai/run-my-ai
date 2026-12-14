@@ -113,7 +113,7 @@ void main() {
             backgroundColor: Colors.white,
             body: RepaintBoundary(
               key: const Key('shot'),
-              child: const Center(child: PdfPasswordBox(wrongPassword: true)),
+              child: const Center(child: PdfPasswordBox(wrongPassword: true, fileName: 'report.pdf')),
             ),
           ),
         ),

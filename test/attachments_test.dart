@@ -947,7 +947,7 @@ void main() {
       final att = await FileAttachmentExtractor.fromFile(
         File('test/fixtures/restricted.pdf'),
         modelSupportsVision: false,
-        passwordAsker: (wrong) async {
+        passwordAsker: (wrong, fileName) async {
           asks++;
           return 'should-not-be-used';
         },
@@ -961,7 +961,7 @@ void main() {
       final att = await FileAttachmentExtractor.fromFile(
         File('test/fixtures/locked.pdf'),
         modelSupportsVision: false,
-        passwordAsker: (wrong) async {
+        passwordAsker: (wrong, fileName) async {
           wrongFlags.add(wrong);
           return 'secret123';
         },
@@ -978,7 +978,7 @@ void main() {
       final att = await FileAttachmentExtractor.fromFile(
         File('test/fixtures/locked.pdf'),
         modelSupportsVision: false,
-        passwordAsker: (wrong) async {
+        passwordAsker: (wrong, fileName) async {
           wrongFlags.add(wrong);
           return wrongFlags.length == 1 ? 'nope' : 'secret123';
         },
@@ -992,7 +992,7 @@ void main() {
         FileAttachmentExtractor.fromFile(
           File('test/fixtures/locked.pdf'),
           modelSupportsVision: false,
-          passwordAsker: (wrong) async => null,
+          passwordAsker: (wrong, fileName) async => null,
         ),
         throwsA(isA<PdfPasswordCancelled>()),
       );
@@ -1002,7 +1002,7 @@ void main() {
       final att = await FileAttachmentExtractor.fromFile(
         File('test/fixtures/locked_scanned.pdf'),
         modelSupportsVision: false,
-        passwordAsker: (wrong) async => 'secret123',
+        passwordAsker: (wrong, fileName) async => 'secret123',
       );
       expect(att.pdfScannedHint, isTrue);
       expect(att.extractedText, contains('appears to be scanned'));
