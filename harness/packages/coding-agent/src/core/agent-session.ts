@@ -463,6 +463,8 @@ export class AgentSession {
 	private _stuckStop: StuckStop | undefined;
 	/** Thinking-steered batches whose display entry lands after the assistant entry persists. */
 	private _pendingSteerDisplays: string[][] = [];
+	/** Note-carrying steering messages -> what the user typed, recorded as runmyai-steer-text when it persists. */
+	private _pendingSteerTexts = new Map<AgentMessage, string>();
 	/** Tool args by call id, remembered from tool_execution_start for the stuck detector. */
 	private _stuckToolArgs = new Map<string, unknown>();
 
@@ -1013,6 +1015,9 @@ export class AgentSession {
 			const entryId = this._entryIdsByMessage.get(message);
 			this.sessionManager.appendCustomEntry("runmyai-interrupted", { entryId });
 		};
+		this.agent.onSteeringNote = async ({ message, userText }) => {
+			this._pendingSteerTexts.set(message, userText);
+		};
 	}
 
 	/** The stuck stop decided in the last run, if any (taken once, e.g. by rpc-mode after agent_end). */
@@ -1308,6 +1313,15 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			// A note-carrying steering entry: record what the user typed right after it persists (the
+			// persisted entry keeps the model's note, for replay; the screen shows the typed words).
+			if (entryId && event.message.role === "user") {
+				const typed = this._pendingSteerTexts.get(event.message);
+				if (typed !== undefined) {
+					this._pendingSteerTexts.delete(event.message);
+					this.sessionManager.appendCustomEntry("runmyai-steer-text", { entryId, text: typed });
+				}
+			}
 			// Thinking-steered turns: the display-only steering entry lands right
 			// after the persisted assistant entry (leaf is there now).
 			if (entryId && event.message.role === "assistant" && this._pendingSteerDisplays.length > 0) {
