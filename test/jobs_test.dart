@@ -37,6 +37,8 @@ void main() {
       sentLog = File('${tmp.path}/sent.log')..writeAsStringSync('');
       final jobsJson =
           '{"jobId":"j1","kind":"command","command":"sleep 30","sessionId":"sess-1","state":"running","startedAt":1000,"spoolPath":"${spool.path}","newestLine":"booting","backgrounded":true}';
+      final userJson =
+          '{"jobId":"u1","kind":"user","command":"sudo apt update","sessionId":"user","state":"running","startedAt":1000,"spoolPath":"${spool.path}","backgrounded":false,"waiting":true}';
       final noticesJson =
           '[{"noticeId":"n1","kind":"finished","text":"done one","jobId":"j0","createdAt":1},'
           '{"noticeId":"n2","kind":"finished","text":"done two","jobId":"j9","createdAt":2}]';
@@ -46,6 +48,8 @@ printf "%s\\n" '{"id":"harness-boot","type":"response","command":"get_state","su
 printf "%s\\n" '{"type":"job_started","jobId":"j1","sessionId":"sess-1","kind":"command","command":"sleep 30","spoolPath":"${spool.path}","startedAt":1000}'
 printf "%s\\n" '{"type":"job_updated","jobId":"j1","state":"running","newestLine":"booting"}'
 printf "%s\\n" '{"type":"job_backgrounded","jobId":"j1","sessionId":"sess-1"}'
+printf "%s\\n" '{"type":"job_started","jobId":"u1","sessionId":"user","kind":"user","command":"sudo apt update","spoolPath":"${spool.path}","startedAt":1000,"backgrounded":false}'
+printf "%s\\n" '{"type":"job_password_wait","jobId":"u1","promptTail":"Password: "}'
 while IFS= read -r line; do
   printf "%s\\n" "\$line" >> "${sentLog.path}"
   id=\$(printf %s "\$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
@@ -55,7 +59,7 @@ while IFS= read -r line; do
     *terminal_open*) printf '{"id":"%s","type":"response","command":"terminal_open","success":true,"data":{"jobId":"term1","created":true,"cols":120,"rows":30,"spoolPath":"${spool.path}"}}\\n' "\$id";;
     *terminal_write*) printf '{"id":"%s","type":"response","command":"terminal_write","success":true,"data":{}}\\n' "\$id";;
     *terminal_resize*) printf '{"id":"%s","type":"response","command":"terminal_resize","success":true,"data":{}}\\n' "\$id";;
-    *get_jobs*) printf '{"id":"%s","type":"response","command":"get_jobs","success":true,"data":{"jobs":[$jobsJson]}}\\n' "\$id";;
+    *get_jobs*) printf '{"id":"%s","type":"response","command":"get_jobs","success":true,"data":{"jobs":[$jobsJson,$userJson]}}\\n' "\$id";;
     *) printf '{"id":"%s","type":"response","success":true,"data":{}}\\n' "\$id";;
   esac
 done
@@ -107,6 +111,18 @@ done
       final row = container.read(jobsProvider).jobs['j1']!;
       expect(row.command, 'sleep 30');
       expect(row.spoolPath, spool.path);
+    });
+
+    test('a user ! command at a password prompt is marked waiting but never a row', () async {
+      // The harness sends job_password_wait for the user's own foreground
+      // `!` commands too; today the app records the waiting flag on the row
+      // (surviving refresh via get_jobs) but shows no row/box for it — the
+      // `!` input UI is a later chunk's.
+      await until(() => container.read(jobsProvider).jobs['u1']?.waiting == true);
+      final row = container.read(jobsProvider).jobs['u1']!;
+      expect(row.kind, 'user');
+      expect(row.backgrounded, isFalse);
+      expect(container.read(jobsProvider).rows.map((j) => j.jobId), isNot(contains('u1')));
     });
 
     test('notices load per chat, mark it pending, and deliver clears them', () async {

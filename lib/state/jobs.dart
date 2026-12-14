@@ -99,6 +99,7 @@ class JobRow {
       spoolPath: raw['spoolPath'] as String? ?? '',
       newestLine: raw['newestLine'] as String?,
       backgrounded: raw['backgrounded'] == true,
+      waiting: raw['waiting'] == true,
     );
   }
 }
