@@ -186,6 +186,13 @@ void main() {
     // The engine's model is selected for the session (Pi refuses to send without a selected model).
     expect(client.selectedModels, ['standin-model']);
     expect(client.commands.indexOf('set_model'), greaterThan(client.commands.indexOf('set_engine')));
+    // The design pins both queue modes to "all" at every bind (right after the model): without them Pi's
+    // sentence-end steering cut never happens.
+    expect(
+      client.commands,
+      containsAllInOrder(['set_engine', 'set_model', 'set_steering_mode', 'set_follow_up_mode']),
+      reason: 'the queue modes are pinned at bind, after set_model',
+    );
     expect(client.promptTexts, ['hello']);
     expect(backend.started, ['m/f']);
     expect(

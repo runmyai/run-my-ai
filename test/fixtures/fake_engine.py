@@ -21,7 +21,7 @@ class H(http.server.BaseHTTPRequestHandler):
         try:
             if (body.get('chat_template_kwargs') or {}).get('enable_thinking'):
                 for p in ["Let me", " think."]: ev({"choices":[{"index":0,"delta":{"reasoning_content":p},"finish_reason":None}]}); time.sleep(0.05)
-            pieces=["Hello"," from"," the"," fake"," engine."]*(12 if slow else 1)
+            pieces=(["Hello"," from"," the"," fake"," engine. "] if 'spaced' in last else ["Hello"," from"," the"," fake"," engine."])*(12 if slow else 1)
             for i,piece in enumerate(pieces):
                 ev({"choices":[{"index":0,"delta":{"content":piece},"finish_reason":None}],"timings":{"predicted_n":i+1,"predicted_ms":10*(i+1)}}); time.sleep(0.3 if slow else 0.03)
             ev({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"predicted_n":len(pieces),"predicted_ms":50,"prompt_n":3,"prompt_ms":5}})

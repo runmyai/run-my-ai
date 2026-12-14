@@ -373,6 +373,17 @@ class HarnessChatClient {
     _dataOf(await _command('set_model', {'provider': 'tokenwing', 'modelId': modelId}));
   }
 
+  /// The steering mode Pi delivers queued steering in (`all` delivers every queued message together,
+  /// which the sentence-end cut needs; the default `one-at-a-time` only takes one per turn boundary).
+  Future<void> setSteeringMode(String mode) async {
+    _dataOf(await _command('set_steering_mode', {'mode': mode}));
+  }
+
+  /// The follow-up mode, as [setSteeringMode] for follow-ups.
+  Future<void> setFollowUpMode(String mode) async {
+    _dataOf(await _command('set_follow_up_mode', {'mode': mode}));
+  }
+
   /// The session's entries, for finding a message's entry id by its place in the file (message entries in file
   /// order are the chat's messages in order, so an entry's index among them is its node number).
   Future<List<({String id, String type, String? role})>> getEntries() async {
@@ -481,6 +492,14 @@ class _Turn {
   var _thinking = '';
   Map<String, Object?>? _lastAgentEnd;
 
+  // The breaks inside one run: the first user message is the prompt; a user message after it (steering
+  // delivered / a follow-up) is buffered until the next assistant starts, then emitted with that start,
+  // so a thinking-steer (no new assistant message) never breaks the bubble it continues.
+  var _sawUserInRun = false;
+  var _assistantStarts = 0;
+  final _pendingUserTexts = <String>[];
+  String? _lastAssistantStop;
+
   // The word-time derivation of the direct engine stream (ChatStreamReader), fed by the per-chunk timings.
   var _written = 0;
   var _lastWords = 0;
@@ -554,11 +573,35 @@ class _Turn {
       case 'agent_start':
         _text = '';
         _thinking = '';
+        _sawUserInRun = false;
+        _assistantStarts = 0;
+        _pendingUserTexts.clear();
+        _lastAssistantStop = null;
       case 'message_start':
         final m = msg['message'];
         if (m is Map && m['role'] == 'assistant') {
+          _assistantStarts++;
+          if (_assistantStarts > 1) {
+            for (final text in _pendingUserTexts) {
+              _out.add(ReplyUserMessage(text));
+            }
+            _pendingUserTexts.clear();
+            _out.add(ReplyNextMessage(interrupted: _lastAssistantStop == 'aborted'));
+          }
+          _lastAssistantStop = null;
           _text = '';
           _thinking = '';
+        } else if (m is Map && m['role'] == 'user') {
+          if (_sawUserInRun) {
+            _pendingUserTexts.add(_messageText(m));
+          } else {
+            _sawUserInRun = true;
+          }
+        }
+      case 'message_end':
+        final m = msg['message'];
+        if (m is Map && m['role'] == 'assistant') {
+          _lastAssistantStop = m['stopReason'] is String ? m['stopReason'] as String : null;
         }
       case 'message_update':
         // Pi's RPC mode sends each piece as a delta in assistantMessageEvent (no message content on the line).
@@ -639,6 +682,19 @@ class _Turn {
         final end = _lastAgentEnd;
         if (end != null) _agentEnd(end);
     }
+  }
+
+  /// The text of a user [message] (its string content, or its text parts joined).
+  static String _messageText(Map m) {
+    final content = m['content'];
+    if (content is String) return content;
+    if (content is List) {
+      return [
+        for (final p in content)
+          if (p is Map && p['type'] == 'text' && p['text'] is String) p['text'] as String,
+      ].join();
+    }
+    return '';
   }
 
   /// Emits what [now] adds over [before] (the partial message only grows) and returns [now] as the new total.

@@ -158,13 +158,45 @@ void main() {
     await settle();
     expect(state().pendingSteering, isEmpty);
 
+    // Delivery comes with the run's own breaks: the user message, then the next reply.
     held
       ..add(const ReplyText('the answer'))
+      ..add(const ReplyUserMessage('change course'))
+      ..add(const ReplyNextMessage())
+      ..add(const ReplyText(' and more'))
       ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
     await held.close();
     await settle(100);
-    expect(state().open!.messages.map((m) => m.text), ['hello', 'the answer', 'change course']);
-    expect(state().open!.messages.map((m) => m.role), [Role.user, Role.assistant, Role.user]);
+    expect(state().open!.messages.map((m) => m.text), ['hello', 'the answer', 'change course', ' and more']);
+    expect(state().open!.messages.map((m) => m.role), [Role.user, Role.assistant, Role.user, Role.assistant]);
+  });
+
+  test('a steered run’s live bubbles equal the file read back (roles, texts, interrupted, nodes)', () async {
+    expect(await chats().send('slow story', file), isTrue);
+    await settle(100);
+    const note = "The user sent a new message while you were working: 'please also add a line'.";
+    held
+      ..add(const ReplyText('Hello. '))
+      ..add(const ReplyUserMessage(note))
+      ..add(const ReplyNextMessage(interrupted: true))
+      ..add(const ReplyText('and more'))
+      ..add(const ReplyDone({'predicted_n': 2, 'predicted_ms': 200}, finishReason: 'stop'));
+    await held.close();
+    await settle(120);
+
+    final shown = state().open!.messages;
+    expect(shown.map((m) => m.role), [Role.user, Role.assistant, Role.user, Role.assistant]);
+    expect(shown.map((m) => m.text), ['slow story', 'Hello. ', note, 'and more']);
+    expect(shown[1].interrupted, isTrue, reason: 'the cut reply carries the Interrupted mark');
+    expect(shown[3].interrupted, isFalse);
+
+    final path = await store.path(state().openId!);
+    final readBack = path.messages;
+    expect(
+      readBack.map((m) => (m.role, m.text, m.interrupted, m.node)).toList(),
+      shown.map((m) => (m.role, m.text, m.interrupted, m.node)).toList(),
+      reason: 'the open chat after the run equals the file read back',
+    );
   });
 
   test('Ctrl+Enter while replying follows up, not the app queue', () async {
@@ -285,6 +317,69 @@ void main() {
       final steerShown = chat.path.messages.firstWhere((m) => m.text == 'change course');
       expect(steerShown.node, isNull, reason: 'a display-only entry has no node of its own');
     });
+
+    test('a note-carrying steering entry shows the user’s own words (runmyai-steer-text)', () {
+      final usage = {
+        'input': 0,
+        'output': 0,
+        'cacheRead': 0,
+        'cacheWrite': 0,
+        'totalTokens': 0,
+        'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'total': 0},
+      };
+      const note =
+          "The user sent a new message while you were working: 'please also add a line'. "
+          'Read it and adjust your work to it.';
+      final source = [
+        entry({'type': 'session', 'version': 3, 'id': 'chat-1', 'timestamp': '2026-01-01T10:00:00.000Z', 'cwd': '/tmp/chat-1/files'}),
+        line('m1', null, {
+          'type': 'message',
+          'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'slow story'}], 'timestamp': 0},
+        }),
+        line('m2', 'm1', {
+          'type': 'message',
+          'message': {
+            'role': 'assistant',
+            'content': [{'type': 'text', 'text': 'Hello. '}],
+            'api': 'openai-completions',
+            'provider': 'tokenwing',
+            'model': 'qwen3.8-flash-next',
+            'usage': usage,
+            'stopReason': 'aborted',
+            'timestamp': 1,
+          },
+        }),
+        line('x1', 'm2', {'type': 'custom', 'customType': 'runmyai-interrupted', 'data': {'entryId': 'm2'}}),
+        line('m3', 'x1', {
+          'type': 'message',
+          'message': {'role': 'user', 'content': [{'type': 'text', 'text': note}], 'timestamp': 2},
+        }),
+        line('x2', 'm3', {
+          'type': 'custom',
+          'customType': 'runmyai-steer-text',
+          'data': {'entryId': 'm3', 'text': 'please also add a line'},
+        }),
+        line('m4', 'x2', {
+          'type': 'message',
+          'message': {
+            'role': 'assistant',
+            'content': [{'type': 'text', 'text': 'and more'}],
+            'api': 'openai-completions',
+            'provider': 'tokenwing',
+            'model': 'qwen3.8-flash-next',
+            'usage': usage,
+            'stopReason': 'stop',
+            'timestamp': 3,
+          },
+        }),
+      ].join('\n');
+
+      final chat = ChatFile.parse(source);
+      expect(chat.path.messages.map((m) => m.text), ['slow story', 'Hello. ', 'please also add a line', 'and more']);
+      final steered = chat.messages.firstWhere((m) => m.node == 2);
+      expect(steered.text, 'please also add a line', reason: 'the persisted note stays for the model; the screen shows what the user typed');
+      expect(steered.node, 2);
+    });
   });
 
   group('notifications', () {
@@ -322,6 +417,14 @@ void main() {
       expect(c.read(notificationsProvider)['chat-1'], NeedsYouKind.stuck);
       c.read(notificationsProvider.notifier).clearFor('chat-1');
       expect(c.read(notificationsProvider), isEmpty);
+    });
+
+    test('the real platform never pops up under flutter test (no real notify-send)', () async {
+      // flutter test sets FLUTTER_TEST=true in the test process: the real platform must stay silent
+      // there, so no test can ever reach a real desktop pop-up (the review blocker).
+      expect(SystemNotificationsPlatform.inTest, isTrue);
+      await SystemNotificationsPlatform().showPopup('Done: x', '', chatId: 'c', onOpen: () {});
+      await SystemNotificationsPlatform().flash();
     });
 
     test('the background-notifications switch off silences pop-up and dot', () async {

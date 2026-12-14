@@ -272,6 +272,9 @@ class ChatFile {
     final partialOf = <String, (String, String)>{};
     final partialSeqOf = <String, int>{};
     final interruptedOf = <String>{};
+    // What the user actually typed for a note-carrying steering entry, by that entry's id: the persisted
+    // user entry keeps the model's steering note (replay stays byte-identical); the screen shows this.
+    final steerTextOf = <String, String>{};
     // Thinking-case steering display entries, by the assistant entry they follow.
     final steerAfter = <String, List<String>>{};
     for (final e in entries) {
@@ -317,6 +320,10 @@ class ChatFile {
           case 'runmyai-interrupted':
             final target = data['entryId'];
             if (target is String) interruptedOf.add(target);
+          case 'runmyai-steer-text':
+            final target = data['entryId'];
+            final typed = data['text'];
+            if (target is String && typed is String) steerTextOf[target] = typed;
           case 'runmyai-partial':
             final place = idOf(e) == null
                 ? null
@@ -493,6 +500,9 @@ class ChatFile {
         }
       }
       if (role == Role.assistant) stopped = m['stopReason'] == 'aborted';
+      // A steering entry carrying the model's note shows what the user typed instead (its file text
+      // stays the note, for replay); attachments and node are untouched.
+      if (role == Role.user && steerTextOf[id] != null) text = steerTextOf[id]!;
       final (stats, thinkingMillis) = statsOf[id] ?? (null, null);
       final place = placeOfMessage[id];
       parents.add(place == null ? null : nodeOf[place]);

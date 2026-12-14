@@ -280,8 +280,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Texts dismissed from the above-the-box list with their ✕ (local only).
   final _dismissedPending = <String>{};
 
-  /// Steering/follow-up texts delivered during this reply, in delivery order (shown after it on screen).
-  final _deliveredSteerTexts = <String>[];
+  /// The reply being written has more than one assistant message (a steering cut or a follow-up inside
+  /// the same run): its live bubbles are closed/opened at the run's breaks, saved segment by segment at
+  /// [_finish], and the open chat is then re-read from the file so it equals it exactly.
+  var _multiAssistantRun = false;
+
+  /// A [ReplyUserMessage] landed and its [ReplyNextMessage] has not yet: the last message is the empty
+  /// placeholder opened for the continuation (a second user break goes before it, not after).
+  var _awaitingNextAssistant = false;
+
+  /// The index in the replying chat's messages of the run's first assistant bubble (the segments after
+  /// it are this run's breaks).
+  int? _runSegmentStart;
 
   /// The stuck stop line reported for the reply being written, if any.
   String? _pendingStuckText;
@@ -892,27 +902,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
     });
   }
 
-  /// A harness queue_update: steering/follow-up texts still held there. Texts that left are delivered
-  /// (kept for the on-screen user messages at [_finish]); the rest stay above the box.
+  /// A harness queue_update: steering/follow-up texts still held there; the rest stay above the box.
+  /// (Delivered ones arrive through the run's own [ReplyUserMessage] break, not through here.)
   void _onQueueUpdate(Map<String, Object?> msg) {
     List<String> textsOf(Object? v) => [for (final e in v as List? ?? const []) if (e is String) e];
-    final steering = textsOf(msg['steering']);
-    final followUps = textsOf(msg['followUp']);
-    _deliveredSteerTexts.addAll(_leftOut(_rawSteering, steering));
-    _deliveredSteerTexts.addAll(_leftOut(_rawFollowUps, followUps));
-    _rawSteering = steering;
-    _rawFollowUps = followUps;
+    _rawSteering = textsOf(msg['steering']);
+    _rawFollowUps = textsOf(msg['followUp']);
     _publishPending();
-  }
-
-  /// Texts in [before] that [after] no longer holds (multiset difference, in order).
-  static List<String> _leftOut(List<String> before, List<String> after) {
-    final remaining = [...after];
-    final gone = <String>[];
-    for (final text in before) {
-      if (!remaining.remove(text)) gone.add(text);
-    }
-    return gone;
   }
 
   void _publishPending() {
@@ -1015,6 +1011,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
     if (bound.models.isNotEmpty) await client.setModel(bound.models.first);
+    // Both queue modes pinned to "all" at every bind (the design): without them Pi delivers one queued
+    // message per turn boundary and the sentence-end steering cut never happens.
+    await client.setSteeringMode('all');
+    await client.setFollowUpMode('all');
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
@@ -1512,12 +1512,77 @@ class ChatsNotifier extends Notifier<ChatsState> {
               speed: () => ShownSpeed(
                   chatId: chatId, tokensPerSecond: live, done: false, node: _replying?.messages.last.node));
         }
+      case ReplyUserMessage(:final text):
+        _onUserMessageInRun(text);
+      case ReplyNextMessage(:final interrupted):
+        _onNextMessageInRun(interrupted);
       case ReplyThinking(:final text):
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
       case ReplyText(:final text):
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
     }
+  }
+
+  /// Publishes [grown] as the reply being written (and on screen, unless the user looks elsewhere).
+  void _publishReplying(Chat grown) {
+    _replying = grown;
+    if (state.openId == grown.id && !_away) state = state.copyWith(open: () => grown);
+  }
+
+  /// A user message arrived inside the run (steering delivered / a follow-up starting): the assistant
+  /// bubble being written closes as it stands, the user's message follows, and an empty assistant
+  /// placeholder opens for the continuation (its [ReplyNextMessage] marks a cut bubble interrupted).
+  void _onUserMessageInRun(String text) {
+    final chat = _replying;
+    if (chat == null) return;
+    if (!_multiAssistantRun) {
+      _multiAssistantRun = true;
+      _runSegmentStart = chat.messages.length - 1;
+    }
+    final msgs = [...chat.messages];
+    // Close the bubble being written: its thinking time is fixed now.
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      final m = msgs[i];
+      if (m.role == Role.assistant && m.thinking.isNotEmpty && m.thinkingMillis == null) {
+        msgs[i] = m.copyWith(thinkingMillis: _thinkingMillis());
+        break;
+      }
+      if (m.role == Role.assistant) break;
+    }
+    if (!_awaitingNextAssistant) {
+      final last = msgs.last;
+      final base = last.node ?? msgs.length - 1;
+      msgs.add(ChatMessage(Role.user, text, node: base + 1, conv: last.conv));
+      msgs.add(ChatMessage(Role.assistant, '', node: base + 2, conv: last.conv));
+    } else {
+      // A second user break before the next reply starts: it goes before the empty placeholder.
+      final placeholder = msgs.removeLast();
+      final base = placeholder.node ?? msgs.length;
+      msgs.add(ChatMessage(Role.user, text, node: base, conv: placeholder.conv));
+      msgs.add(ChatMessage(Role.assistant, '', node: base + 1, conv: placeholder.conv));
+    }
+    _awaitingNextAssistant = true;
+    _publishReplying(chat.copyWith(messages: msgs));
+  }
+
+  /// The continuation reply starts: the bubble before the user message is marked interrupted when
+  /// steering cut it, and the continuation gets its own thinking clock.
+  void _onNextMessageInRun(bool interrupted) {
+    _awaitingNextAssistant = false;
+    _thinking = null;
+    if (!interrupted) return;
+    final chat = _replying;
+    if (chat == null) return;
+    final msgs = [...chat.messages];
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      final m = msgs[i];
+      if (m.role != Role.assistant) continue;
+      if (m.text.isEmpty && m.thinking.isEmpty) continue; // the just-opened placeholder
+      msgs[i] = m.copyWith(interrupted: true);
+      break;
+    }
+    _publishReplying(chat.copyWith(messages: msgs));
   }
 
   /// The model has started to think for the reply being written: its clock starts (once).
@@ -1550,16 +1615,23 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _saveTimer = null;
     final chat = _replying;
     final last = chat?.messages.last;
-    if (chat == null || last == null || (last.text.isEmpty && last.thinking.isEmpty)) return;
+    // A run with several assistant messages is saved segment by segment at [_finish] (the harness file
+    // already holds each completed segment); nothing is saved mid-run for it.
+    if (chat == null || last == null || _multiAssistantRun || (last.text.isEmpty && last.thinking.isEmpty)) return;
     _replySaved = true;
     // Until it ends it is saved as one that did not get to its end (the end saves it again as it is).
     _saveReply(chat, last.asStopped(thinkingMillis: _thinkingMillis()));
   });
 
-  /// Saves [reply], the last message of [chat], after the message before it.
-  void _saveReply(Chat chat, ChatMessage reply) => ref
+  /// Saves [reply], the message at [at] in [chat] (by default the last), after the message before it.
+  void _saveReply(Chat chat, ChatMessage reply, {int? at}) => ref
       .read(chatStoreProvider)
-      .addMessage(chat.id, reply.node ?? chat.messages.length - 1, reply, parent: _parentOf(chat.messages, chat.messages.length - 1));
+      .addMessage(
+        chat.id,
+        reply.node ?? at ?? chat.messages.length - 1,
+        reply,
+        parent: _parentOf(chat.messages, at ?? chat.messages.length - 1),
+      );
 
   /// Lets go of the reply being written: its stream, its thinking time, its speed and its pending save.
   void _forgetReply() {
@@ -1573,6 +1645,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _basis = null;
     _replySaved = false;
     _away = false;
+    _multiAssistantRun = false;
+    _awaitingNextAssistant = false;
+    _runSegmentStart = null;
     _saveTimer?.cancel();
     _saveTimer = null;
   }
@@ -1597,8 +1672,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final saved = _replySaved;
     final stuckText = _pendingStuckText;
     _pendingStuckText = null;
-    final deliveredSteer = List<String>.of(_deliveredSteerTexts);
-    _deliveredSteerTexts.clear();
+    final multi = _multiAssistantRun;
+    final segmentStart = _runSegmentStart;
     _rawSteering = const [];
     _rawFollowUps = const [];
     _dismissedPending.clear();
@@ -1636,10 +1711,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final done = chat.copyWith(messages: [
       ...chat.messages.sublist(0, chat.messages.length - 1),
       if (keep) message,
-      // Steering delivered mid-reply, shown as the user's messages after the reply (live view; the
-      // file's own entries take over on the next read).
-      for (final text in deliveredSteer) ChatMessage(Role.user, text, conv: message.conv),
     ]);
+    if (multi && segmentStart != null) {
+      // This run's earlier segments (cut reply, the user's message, ...) are saved in order; the last
+      // bubble follows below. In a harness-written file these saves write no entries back.
+      for (var i = segmentStart; i < chat.messages.length - 1; i++) {
+        final seg = chat.messages[i];
+        if (seg.role == Role.assistant && seg.text.isEmpty && seg.thinking.isEmpty) continue;
+        final segThought = seg.role == Role.assistant && seg.text.isEmpty && seg.thinking.isNotEmpty;
+        _saveReply(chat, segThought ? seg.asStopped(thinkingMillis: seg.thinkingMillis) : seg, at: i);
+      }
+    }
     if (keep) {
       _saveReply(chat, message);
     } else if (saved && last.node != null) {
@@ -1662,6 +1744,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
       pendingFollowUps: const [],
       open: state.openId == chat.id && !away ? () => done : null,
     );
+    if (multi && !away && state.openId == chat.id) {
+      // The run held several assistant messages: re-read the chat from its file so the open chat equals
+      // it exactly (roles, texts, interrupted marks, node numbers — edit/regenerate work on every bubble).
+      final store = ref.read(chatStoreProvider);
+      unawaited((() async {
+        final path = await store.path(chat.id);
+        final info = state.byId(chat.id);
+        if (!ref.mounted || info == null || state.openId != chat.id) return;
+        state = state.copyWith(open: () => _pathChat(info, path));
+      })());
+    }
     if (stuckText != null && _turnModel != null && _turnRun != null) {
       // The broken-reply stop: its line under the kept partial reply, queue held like a failure.
       ref.read(queueProvider.notifier).hold(chat.id, QueueHold.failed);

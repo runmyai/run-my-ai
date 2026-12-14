@@ -252,6 +252,22 @@ class FakeHarnessClient extends HarnessChatClient {
     selectedModels.add(modelId);
   }
 
+  /// The queue modes passed to setSteeringMode / setFollowUpMode, in order.
+  final steeringModes = <String>[];
+  final followUpModes = <String>[];
+
+  @override
+  Future<void> setSteeringMode(String mode) async {
+    commands.add('set_steering_mode');
+    steeringModes.add(mode);
+  }
+
+  @override
+  Future<void> setFollowUpMode(String mode) async {
+    commands.add('set_follow_up_mode');
+    followUpModes.add(mode);
+  }
+
   @override
   Future<void> abort() async {
     commands.add('abort');

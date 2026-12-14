@@ -31,6 +31,10 @@ abstract class NotificationsPlatform {
 /// where there is no window system — pop-up-free), pop-ups through the
 /// desktop's `notify-send` on Linux.
 class SystemNotificationsPlatform with WindowListener implements NotificationsPlatform {
+  /// Under `flutter test` (which sets FLUTTER_TEST=true in the test process): pop-ups and flashes are
+  /// silenced, so no test can ever reach a real desktop notification.
+  static bool get inTest => Platform.environment['FLUTTER_TEST'] == 'true';
+
   bool _focused = true;
   bool _listening = false;
 
@@ -61,6 +65,7 @@ class SystemNotificationsPlatform with WindowListener implements NotificationsPl
 
   @override
   Future<void> showPopup(String summary, String body, {required String chatId, required void Function() onOpen}) async {
+    if (inTest) return;
     if (Platform.isWindows) {
       await flash();
       return;
@@ -88,6 +93,7 @@ class SystemNotificationsPlatform with WindowListener implements NotificationsPl
 
   @override
   Future<void> flash() async {
+    if (inTest) return;
     if (!Platform.isWindows) return;
     try {
       final flashWindow = DynamicLibrary.open('user32.dll').lookupFunction<Int32 Function(IntPtr, Int32), int Function(int, int)>('FlashWindow');
