@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, rmSync } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { spawn } from "child_process";
@@ -15,6 +15,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { getJobRegistry } from "../jobs/registry.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -40,12 +41,25 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
-	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+	wait_seconds: Type.Optional(
+		Type.Number({
+			description:
+				"How long to wait for the command to finish before it carries on as a background job (default 10, at most 600; 0 starts it in the background at once)",
+		}),
+	),
+	timeout: Type.Optional(Type.Number({ description: "Alias of wait_seconds" })),
+	admin: Type.Optional(Type.Boolean({ description: "Set true only for commands that need administrator rights" })),
+	ready_text: Type.Optional(
+		Type.String({ description: "Text to watch for in the output; you will be told when it appears" }),
+	),
 });
 
 export const bashToolSystemPromptContribution = {
-	snippet: "Execute bash commands (ls, grep, find, etc.)",
-	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
+	snippet: "Run shell commands; long ones carry on as background jobs",
+	guidelines: [
+		"You can inspect PI_* environment variables for current model and session details.",
+		"Long-running commands: give them a wait you can use, then keep working on something else; the job tool shows a running job's output and can stop it. Never start the same long command twice because its first start was backgrounded.",
+	],
 } as const;
 
 export type BashToolInput = Static<typeof bashSchema>;
@@ -72,6 +86,9 @@ export interface BashToolDetails {
 	fullOutputPath?: string;
 	/** Why the full output could not be saved to a temp file, when it could not. */
 	fullOutputError?: string;
+	/** Set when the command carried on as a background job instead of finishing here. */
+	background?: boolean;
+	backgroundJobId?: string;
 }
 
 /**
@@ -219,7 +236,79 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * standard local shell behavior while wrapping or rewriting commands.
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
+	// With a terminal helper configured, commands run in its PTYs (the `!`
+	// user-bash path lands here; the bash tool itself goes through the
+	// registry directly so it can apply wait/background rules).
+	if (process.env.RUNMYAI_TERM_HELPER) {
+		return createHelperBashOperations(options?.shellPath);
+	}
 	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath));
+}
+
+/**
+ * Bash operations backed by the terminal helper: the command runs as a
+ * foreground "user" job, output streams through, and an abort stops the job
+ * for real (the user's own command — unlike the model tool's wait, an abort
+ * here means stop). The stdin command transport (legacy WSL bash) cannot
+ * run in a PTY job and falls back to the local spawn.
+ */
+export function createHelperBashOperations(shellPath?: string): BashOperations {
+	const local = createLocalShellOperations("bash", () => getShellConfig(shellPath));
+	return {
+		exec: async (command, cwd, { onData, signal, timeout, env }) => {
+			const shellConfig = getShellConfig(shellPath);
+			const transport = shellConfig.commandTransport ?? "argv";
+			if (transport === "stdin") {
+				return local.exec(command, cwd, { onData, signal, timeout, env });
+			}
+			const registry = getJobRegistry();
+			const shellEnv = env ?? getShellEnv();
+			const spawnEnv: Record<string, string> = {};
+			for (const [key, value] of Object.entries(shellEnv)) {
+				if (value !== undefined) spawnEnv[key] = value;
+			}
+			let argv: string[];
+			if (transport === "env") {
+				spawnEnv[SHELL_COMMAND_ENV_VAR] = command;
+				argv = [shellConfig.shell, ...shellConfig.args];
+			} else {
+				argv = [shellConfig.shell, ...shellConfig.args, command];
+			}
+			const record = await registry.spawnJob({
+				sessionId: "user",
+				kind: "user",
+				command,
+				argv,
+				env: spawnEnv,
+				cwd,
+			});
+			const cleanupSpool = () => {
+				try {
+					rmSync(record.spoolPath, { force: true });
+				} catch {
+					// Foreground spool is transient; a leftover is harmless.
+				}
+			};
+			const outcome = await registry.waitForJob(
+				record.jobId,
+				timeout !== undefined ? (resolveTimeoutMs(timeout) ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY,
+				{ signal, onData },
+			);
+			if (outcome.status === "background") {
+				await registry.stopJob(record.jobId, "user", 0).catch(() => {});
+				cleanupSpool();
+				throw new Error("aborted");
+			}
+			cleanupSpool();
+			return {
+				exitCode:
+					outcome.exit.code ??
+					(outcome.exit.signal
+						? 128 + ((osConstants.signals as Record<string, number | undefined>)[outcome.exit.signal] ?? 0)
+						: 1),
+			};
+		},
+	};
 }
 
 export interface BashSpawnContext {
@@ -299,7 +388,7 @@ export function createShellToolDefinition(
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+		description: `Run a ${config.shellName} command here and show its output. How long to wait before carrying on without it is wait_seconds (default 10, at most 600; 0 starts it in the background at once). A command that outlives the wait keeps running as a background job: you are told when it finishes, fails, or needs input — do not poll for it. To look at a background job, write to it, or stop it, use the job tool. Set admin: true only for commands that need administrator rights. Set ready_text to be told when a long-running command shows a text you are waiting for (for example a server's "ready" line). Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,
@@ -307,11 +396,19 @@ export function createShellToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
 			_toolCallId,
-			{ command, timeout }: { command: string; timeout?: number },
+			{ command, timeout, wait_seconds, admin, ready_text }: BashToolInput,
 			signal?: AbortSignal,
 			onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			const waitSecondsInput = wait_seconds ?? timeout;
+			if (
+				waitSecondsInput !== undefined &&
+				(!Number.isFinite(waitSecondsInput) || waitSecondsInput < 0 || waitSecondsInput > 600)
+			) {
+				throw new Error("Invalid wait_seconds: must be between 0 and 600 seconds");
+			}
+			const waitMs = (waitSecondsInput ?? 10) * 1000;
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
 			const spawnContext = resolveSpawnContext(
 				resolvedCommand,
@@ -412,31 +509,99 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
-				try {
-					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
-						onData: handleData,
-						signal,
-						timeout,
-						env: spawnContext.env,
+				// Shell config is resolved only on the helper path: with custom
+				// operations or no helper configured, resolution stays inside
+				// the local ops exactly as before (tests mock it there).
+				const helperMayRun = options?.operations === undefined && getJobRegistry().isConfigured;
+				const shellConfigForHelper = helperMayRun ? getShellConfig(options?.shellPath) : undefined;
+				const useHelper = helperMayRun && (shellConfigForHelper?.commandTransport ?? "argv") !== "stdin";
+				if (useHelper && shellConfigForHelper) {
+					const registry = getJobRegistry();
+					const transport = shellConfigForHelper.commandTransport ?? "argv";
+					const spawnEnv: Record<string, string> = {};
+					for (const [key, value] of Object.entries(spawnContext.env)) {
+						if (value !== undefined) spawnEnv[key] = value;
+					}
+					let argv: string[];
+					if (transport === "env") {
+						spawnEnv[SHELL_COMMAND_ENV_VAR] = spawnContext.command;
+						argv = [shellConfigForHelper.shell, ...shellConfigForHelper.args];
+					} else {
+						argv = [shellConfigForHelper.shell, ...shellConfigForHelper.args, spawnContext.command];
+					}
+					const record = await registry.spawnJob({
+						sessionId: ctx?.sessionManager.getSessionId() ?? "",
+						kind: "command",
+						command,
+						argv,
+						env: spawnEnv,
+						cwd: spawnContext.cwd,
+						readyText: ready_text,
+						admin,
 					});
-					exitCode = result.exitCode;
-				} catch (err) {
-					const snapshot = await finishOutput();
-					const { text } = formatOutput(snapshot, "");
-					if (err instanceof Error && err.message === "aborted") {
-						throw new Error(appendStatus(text, "Command aborted"));
+					if (waitMs === 0) {
+						registry.markBackgrounded(record.jobId);
+						await finishOutput();
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Started in the background as job ${record.jobId}. You will be told when it finishes, fails, or needs input.\nCommand: ${command}`,
+								},
+							],
+							details: { background: true, backgroundJobId: record.jobId },
+						};
 					}
-					if (err instanceof Error && err.message.startsWith("timeout:")) {
-						const timeoutSecs = err.message.split(":")[1];
-						let status = `Command timed out after ${timeoutSecs} seconds`;
-						if (err instanceof ShellTimeoutError && err.shellExit) {
-							// Both facts matter: the command's real result, and that its background processes
-							// were still writing output when the timeout hit (#11613).
-							status += `. The shell exited with code ${err.shellExit.exitCode} after ${err.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+					const outcome = await registry.waitForJob(record.jobId, waitMs, { signal, onData: handleData });
+					if (outcome.status === "background") {
+						const snapshot = await finishOutput();
+						const { text, details } = formatOutput(snapshot);
+						const secs = Math.round(outcome.elapsedMs / 100) / 10;
+						const header =
+							outcome.reason === "aborted"
+								? `You stopped waiting after ${secs} seconds; the command keeps running as background job ${record.jobId} and you will be told when it finishes.`
+								: outcome.reason === "waiting"
+									? `Still running after ${secs} seconds and waiting for input; it continues as background job ${record.jobId}. You will be told what it needs.`
+									: outcome.reason === "password"
+										? `Still running after ${secs} seconds and waiting for the user to type a password; it continues as background job ${record.jobId}.`
+										: `Still running after ${waitSecondsInput ?? 10} seconds; it continues as background job ${record.jobId} and you will be told when it finishes.`;
+						return {
+							content: [{ type: "text", text: `${header}\nCommand: ${command}\nOutput so far:\n${text}` }],
+							details: { ...details, background: true, backgroundJobId: record.jobId },
+						};
+					}
+					exitCode =
+						outcome.exit.code ??
+						(outcome.exit.signal
+							? 128 + ((osConstants.signals as Record<string, number | undefined>)[outcome.exit.signal] ?? 0)
+							: 1);
+				} else {
+					try {
+						const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
+							onData: handleData,
+							signal,
+							timeout: waitSecondsInput,
+							env: spawnContext.env,
+						});
+						exitCode = result.exitCode;
+					} catch (err) {
+						const snapshot = await finishOutput();
+						const { text } = formatOutput(snapshot, "");
+						if (err instanceof Error && err.message === "aborted") {
+							throw new Error(appendStatus(text, "Command aborted"));
 						}
-						throw new Error(appendStatus(text, status));
+						if (err instanceof Error && err.message.startsWith("timeout:")) {
+							const timeoutSecs = err.message.split(":")[1];
+							let status = `Command timed out after ${timeoutSecs} seconds`;
+							if (err instanceof ShellTimeoutError && err.shellExit) {
+								// Both facts matter: the command's real result, and that its background processes
+								// were still writing output when the timeout hit (#11613).
+								status += `. The shell exited with code ${err.shellExit.exitCode} after ${err.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+							}
+							throw new Error(appendStatus(text, status));
+						}
+						throw err;
 					}
-					throw err;
 				}
 
 				const snapshot = await finishOutput();

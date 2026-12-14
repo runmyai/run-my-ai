@@ -39,6 +39,8 @@ export function createAllToolRenderers(): Record<ToolName, ToolRenderers> {
 		grep: grepRenderers,
 		find: findRenderers,
 		ls: lsRenderers,
+		// No custom rendering yet: the default result text is the display.
+		job: {},
 	};
 }
 

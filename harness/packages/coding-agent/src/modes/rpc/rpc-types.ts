@@ -110,7 +110,20 @@ export type RpcCommand =
 			maxOutputTokens?: number;
 			/** Whether the engine takes images; absent leaves the decision to the engine's reported capabilities. */
 			vision?: boolean;
-	  };
+	  }
+
+	// Background jobs (the terminal helper): list/stop jobs, deliver their
+	// notices, tell the harness which chat is on screen, drive the Terminal tab.
+	| { id?: string; type: "get_jobs" }
+	| { id?: string; type: "stop_job"; jobId: string; graceMs?: number }
+	| { id?: string; type: "stop_all_jobs" }
+	| { id?: string; type: "get_job_notices"; sessionId?: string }
+	| { id?: string; type: "deliver_notices"; sessionId?: string }
+	| { id?: string; type: "set_focused"; sessionId: string | null }
+	| { id?: string; type: "set_hosting"; active: boolean }
+	| { id?: string; type: "terminal_open" }
+	| { id?: string; type: "terminal_write"; dataB64: string }
+	| { id?: string; type: "terminal_resize"; cols: number; rows: number };
 
 /** One user-content part of a verbatim prompt (order preserved). */
 export type RpcPromptContentPart = { type: "text"; text: string } | ImageContent;
@@ -455,6 +468,75 @@ export interface RpcEngineTimingsEvent {
 	model: string;
 	sessionId: string;
 	timings: Record<string, unknown>;
+}
+
+// ============================================================================
+// Background Job Events (stdout)
+// ============================================================================
+
+/** One background job as the app's Background tasks tab shows it. */
+export interface RpcJobInfo {
+	jobId: string;
+	kind: "command" | "user" | "terminal";
+	command: string;
+	sessionId: string;
+	state: "running" | "exited";
+	startedAt: number;
+	durationMs?: number;
+	exitCode?: number;
+	signal?: string;
+	pid?: number;
+	/** Spool file with the job's full output (newest 5 MB); read directly. */
+	spoolPath: string;
+	newestLine?: string;
+}
+
+/** A job notice waiting for the model (the "Let the model continue" bar). */
+export interface RpcJobNotice {
+	noticeId: string;
+	kind: string;
+	text: string;
+	jobId?: string;
+	createdAt: number;
+}
+
+export interface RpcJobStartedEvent {
+	type: "job_started";
+	jobId: string;
+	sessionId: string;
+	kind: string;
+	command: string;
+}
+
+export interface RpcJobUpdatedEvent {
+	type: "job_updated";
+	jobId: string;
+	state: "running";
+	newestLine: string;
+}
+
+export interface RpcJobFinishedEvent {
+	type: "job_finished";
+	jobId: string;
+	exitCode?: number;
+	signal?: string;
+}
+
+export interface RpcJobStoppedEvent {
+	type: "job_stopped";
+	jobId: string;
+}
+
+export interface RpcJobWaitingInputEvent {
+	type: "job_waiting_input";
+	jobId: string;
+	tailText: string;
+}
+
+export interface RpcJobPasswordWaitEvent {
+	type: "job_password_wait";
+	jobId: string;
+	promptTail: string;
 }
 
 // ============================================================================
