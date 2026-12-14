@@ -12,7 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
@@ -33,6 +33,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
+import { ShadowSnapshots, undoGitAvailable } from "../../core/undo/snapshots.ts";
 import {
 	clearTokenWingEngine,
 	onTokenWingEngineEvent,
@@ -917,6 +918,84 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
+	// Undo snapshots: before/after each tool execution (and at turn end) the tracked folders are snapshotted
+	// into per-chat shadow repositories; each new commit is recorded as a runmyai-snapshot entry keyed by the
+	// turn's user message and the step index. Nothing is taken while git is unavailable.
+	const snapshotRepos = new Map<string, ShadowSnapshots>();
+	let snapshotStep = 0;
+
+	const latestUserEntryId = (): string | undefined => {
+		const entries = session.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type === "message" && entry.message.role === "user") return entry.id;
+		}
+		return undefined;
+	};
+
+	const snapshotFolders = (): string[] => {
+		const folders = [session.sessionManager.getCwd()];
+		const meta = readChatMetaData();
+		if (meta.mainFolder && !folders.includes(meta.mainFolder)) folders.push(meta.mainFolder);
+		for (const folder of meta.extraFolders) {
+			if (!folders.includes(folder)) folders.push(folder);
+		}
+		return folders;
+	};
+
+	const takeSnapshots = (kind: "before" | "after" | "turn-end", step: number, toolCallId?: string): void => {
+		try {
+			if (!undoGitAvailable()) return;
+			const at = latestUserEntryId();
+			if (!at) return;
+			const undoRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "undo", session.sessionId);
+			const folders: Array<{ path: string; commit: string }> = [];
+			const tracked = snapshotFolders();
+			for (let i = 0; i < tracked.length; i++) {
+				const folder = tracked[i];
+				const key = resolve(folder);
+				let repo = snapshotRepos.get(key);
+				if (!repo) {
+					repo = new ShadowSnapshots(join(undoRoot, `f${i}`), folder);
+					snapshotRepos.set(key, repo);
+				}
+				try {
+					const result = repo.snapshot(kind);
+					if (!result.deduped) folders.push({ path: folder, commit: result.commit });
+				} catch (error) {
+					console.error(
+						`[undo] snapshot failed for ${folder}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+			if (folders.length > 0) {
+				session.sessionManager.appendCustomEntry("runmyai-snapshot", {
+					at,
+					step,
+					kind,
+					toolCallId: toolCallId ?? null,
+					folders,
+				});
+			}
+		} catch (error) {
+			console.error(`[undo] snapshot failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	};
+
+	const trackSnapshotEvent = (event: AgentSessionEvent): void => {
+		if (event.type === "agent_start") {
+			snapshotStep = 0;
+		} else if (event.type === "tool_execution_start") {
+			takeSnapshots("before", snapshotStep, event.toolCallId);
+		} else if (event.type === "tool_execution_end") {
+			takeSnapshots("after", snapshotStep, event.toolCallId);
+			snapshotStep++;
+		} else if (event.type === "agent_end") {
+			takeSnapshots("turn-end", snapshotStep);
+			snapshotStep = 0;
+		}
+	};
+
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
@@ -927,6 +1006,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		const previousJobSessionId = session.sessionId;
 		session = runtimeHost.session;
 		partialTurn = undefined;
+		snapshotRepos.clear();
+		snapshotStep = 0;
 		// Background jobs: point the registry at the live session (notices,
 		// job entries, spool paths). The previous session's handle is dropped.
 		if (previousJobSessionId && previousJobSessionId !== session.sessionId) {
@@ -951,6 +1032,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
 			trackPartialEvent(event);
+			trackSnapshotEvent(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||

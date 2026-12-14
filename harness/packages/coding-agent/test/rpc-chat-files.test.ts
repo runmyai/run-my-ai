@@ -11,6 +11,7 @@ import {
 } from "../src/core/agent-session-runtime.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { undoGitAvailable } from "../src/core/undo/snapshots.ts";
 import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions/tokenwing/engine-state.ts";
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
@@ -74,6 +75,36 @@ const captured: CapturedRequest[] = [];
 let failMode = false;
 let hold: Promise<void> | null = null;
 let chunkPlan: string[] | null = null;
+let toolCallPlan: { name: string; args: string } | null = null;
+
+function sseToolCall(name: string, args: string): string {
+	const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+	const base = { id: "chatcmpl-1", object: "chat.completion.chunk", created: 0, model: "flint-40b" };
+	return (
+		chunk({
+			...base,
+			choices: [
+				{
+					index: 0,
+					delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: "" } }] },
+					finish_reason: null,
+				},
+			],
+		}) +
+		chunk({
+			...base,
+			choices: [
+				{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args } }] }, finish_reason: null },
+			],
+		}) +
+		chunk({
+			...base,
+			choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+		}) +
+		"data: [DONE]\n\n"
+	);
+}
 let chunkGate: Promise<void> | null = null;
 let chunkDelayMs = 0;
 
@@ -120,6 +151,14 @@ function fakeFetch(): typeof globalThis.fetch {
 		}
 		if (method === "DELETE") return new Response(null, { status: 200 });
 		if (failMode) return Response.json({ error: { message: "engine broke" } }, { status: 500 });
+		if (toolCallPlan) {
+			const plan = toolCallPlan;
+			toolCallPlan = null;
+			return new Response(sseToolCall(plan.name, plan.args), {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		}
 		if (chunkPlan) {
 			const plan = chunkPlan;
 			const gate = chunkGate;
@@ -172,6 +211,7 @@ let originalFetch: typeof globalThis.fetch;
 
 async function makeHost(options?: {
 	withExtensions?: boolean;
+	withTools?: boolean;
 }): Promise<{ chatDir: string; filesDir: string; chatPath: string }> {
 	const runtime = await ModelRuntime.create({
 		credentials: inMemoryCredentialStore(),
@@ -182,7 +222,7 @@ async function makeHost(options?: {
 	setTokenWingEngine("bootstrap", { baseUrl: "http://engine.test", conversationId: "boot" });
 	await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 	const model = runtime.getModel("tokenwing", "flint-40b")!;
-	const agentDir = join(tempDir, "agent");
+	const agentDir = join(tempDir, "harness", "agent");
 	const projectDir = join(tempDir, "project");
 	mkdirSync(projectDir, { recursive: true });
 	const factory: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
@@ -199,7 +239,13 @@ async function makeHost(options?: {
 			},
 		});
 		return {
-			...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: [] })),
+			...(await createAgentSessionFromServices({
+				services,
+				sessionManager,
+				sessionStartEvent,
+				model,
+				tools: options?.withTools ? undefined : [],
+			})),
 			services,
 			diagnostics: services.diagnostics,
 		};
@@ -273,6 +319,7 @@ beforeEach(() => {
 	failMode = false;
 	hold = null;
 	chunkPlan = null;
+	toolCallPlan = null;
 	chunkGate = null;
 	chunkDelayMs = 0;
 	rpcIo.outputLines = [];
@@ -676,5 +723,35 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			.filter((m) => m.role === "assistant")
 			.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
 		expect(assistantTexts.join("\n")).toContain("a".repeat(5000) + "b".repeat(100));
+	});
+
+	it("snapshots the folder before and after a tool step, in a hidden repo", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		const { writeFileSync: write } = await import("node:fs");
+		write(join(projectDir, "a.txt"), "before\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "printf changed > a.txt" }) };
+		await promptAndSettle("p1", "change it");
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("changed");
+		expect(existsSync(join(projectDir, ".git"))).toBe(false);
+		const repoDir = join(tempDir, "undo", "chat-1", "f0");
+		expect(existsSync(join(repoDir, "HEAD"))).toBe(true);
+		const snaps = (await entries()).filter((e) => e.customType === "runmyai-snapshot");
+		expect(snaps.map((s) => s.data.kind)).toEqual(["before", "after"]);
+		expect(snaps[0].data.folders[0].commit).not.toBe(snaps[1].data.folders[0].commit);
+		expect(snaps[0].data.step).toBe(0);
+		expect(existsSync(chatPath)).toBe(true);
 	});
 });

@@ -51,6 +51,10 @@ export type RpcCommand =
 	| { id?: string; type: "select_version"; entryId: string }
 	| { id?: string; type: "regenerate"; entryId: string }
 	| { id?: string; type: "retry"; entryId: string }
+	| { id?: string; type: "snapshot_changes"; at: string; step?: number }
+	| { id?: string; type: "undo_file"; at: string; step: number; path: string }
+	| { id?: string; type: "restore_to"; at: string; phase: "before-turn" | "after-turn" }
+	| { id?: string; type: "files_changed_since"; at: string }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -157,6 +161,13 @@ export interface RpcChatMetaPatch {
 	bookmark?: { entryId: string; value: boolean };
 }
 
+/** One file a step changed, with its text diff when it has one. */
+export interface RpcFileChange {
+	path: string;
+	kind: "modified" | "created" | "deleted";
+	diff?: string;
+}
+
 // ============================================================================
 // RPC Slash Command (for get_commands response)
 // ============================================================================
@@ -240,6 +251,22 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "regenerate"; success: true }
 	| { id?: string; type: "response"; command: "retry"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "snapshot_changes";
+			success: true;
+			data: { changes: RpcFileChange[] };
+	  }
+	| { id?: string; type: "response"; command: "undo_file"; success: true }
+	| { id?: string; type: "response"; command: "restore_to"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "files_changed_since";
+			success: true;
+			data: { changed: boolean };
+	  }
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
