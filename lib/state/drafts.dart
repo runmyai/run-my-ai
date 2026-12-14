@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -56,18 +57,38 @@ final draftsProvider = NotifierProvider<DraftsNotifier, Map<String, String>>(Dra
 
 /// Pending image/file attachments per draft key (`chatId` or `new:chat` / `new:code`).
 class DraftAttachmentsNotifier extends Notifier<Map<String, List<ChatAttachment>>> {
+  /// Original unsaved clipboard image bytes by attachment id so cycling `Compact <-> High Text` before send always
+  /// re-encodes from the crisp original rather than an already-downscaled buffer. Never persisted to disk.
+  final Map<String, Uint8List> _rawSourceBytes = {};
+
   @override
   Map<String, List<ChatAttachment>> build() {
     ref.listen(chatsProvider.select((s) => s.chats), (_, chats) {
       final ids = {for (final c in chats) c.id};
       final gone = [for (final k in state.keys) if (!k.startsWith('new:') && !ids.contains(k)) k];
       if (gone.isEmpty) return;
+      for (final k in gone) {
+        _evictRawBytes(state[k]);
+      }
       state = {...state}..removeWhere((k, _) => gone.contains(k));
     });
     return const {};
   }
 
   List<ChatAttachment> of(String key) => state[key] ?? const [];
+
+  void rememberRawBytes(String attachmentId, Uint8List bytes) {
+    _rawSourceBytes[attachmentId] = bytes;
+  }
+
+  Uint8List? rawBytesOf(String attachmentId) => _rawSourceBytes[attachmentId];
+
+  void _evictRawBytes(List<ChatAttachment>? items) {
+    if (items == null) return;
+    for (final a in items) {
+      _rawSourceBytes.remove(a.id);
+    }
+  }
 
   void addAll(String key, List<ChatAttachment> items) {
     if (items.isEmpty) return;
@@ -84,6 +105,7 @@ class DraftAttachmentsNotifier extends Notifier<Map<String, List<ChatAttachment>
   }
 
   void remove(String key, String attachmentId) {
+    _rawSourceBytes.remove(attachmentId);
     final list = state[key];
     if (list == null) return;
     final next = [for (final a in list) if (a.id != attachmentId) a];
@@ -95,6 +117,7 @@ class DraftAttachmentsNotifier extends Notifier<Map<String, List<ChatAttachment>
   }
 
   void clear(String key) {
+    _evictRawBytes(state[key]);
     if (!state.containsKey(key)) return;
     state = {...state}..remove(key);
   }
