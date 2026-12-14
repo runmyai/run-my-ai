@@ -122,6 +122,30 @@ describe("repairSessionFile", () => {
 		expect(shownMessagePath(entries).map((e) => e.id)).toEqual(["u1", "a1", "u2"]);
 	});
 
+	it("does not move a following entry on another branch onto the note", () => {
+		const dir = tempDir();
+		const path = join(dir, "chat.jsonl");
+		writeEntries(path, [
+			header(),
+			messageEntry("u1", null, "user", "question"),
+			messageEntry("a1", "u1", "assistant", "answer on the shown branch"),
+			"{damaged",
+			// a2 is a sibling version under u1 (its parent is intact) — repair
+			// must not reparent it onto the note, which sits after a1.
+			messageEntry("a2", "u1", "assistant", "answer on another branch"),
+			messageEntry("u2", "a1", "user", "follow-up"),
+		]);
+		const result = repairSessionFile(path, { fallbackId: "chat-1", fallbackCwd: "/project/work" });
+		expect(result.droppedLines).toBe(1);
+		const entries = loadEntriesFromFile(path);
+		const a2 = entries.find((e) => e.id === "a2");
+		expect(a2 && a2.type !== "session" ? a2.parentId : undefined).toBe("u1");
+		const versions = messageVersionsByPlace(entries);
+		expect(versions.get("u1")?.map((e) => e.id)).toEqual(["a1", "a2"]);
+		// Default shown version at u1 is the newest (a2); a2 was not moved under a1.
+		expect(shownMessagePath(entries).map((e) => e.id)).toEqual(["u1", "a2"]);
+	});
+
 	it("synthesizes a header when the first line is damaged", () => {
 		const dir = tempDir();
 		const path = join(dir, "chat.jsonl");

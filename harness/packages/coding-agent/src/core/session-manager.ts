@@ -17,6 +17,7 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fsyncSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -822,6 +823,7 @@ export function repairSessionFile(
 		if (entry.type !== "session") originalById.set(entry.id, entry);
 	}
 	let changed = droppedLines > 0 || synthesizedHeader;
+	const relinkedIds = new Set<string>();
 	const keptIds = new Set<string>();
 	let lastKeptId: string | null = null;
 	for (const entry of entries) {
@@ -838,6 +840,7 @@ export function repairSessionFile(
 			if (current && keptIds.has(current.id)) resolvedParent = current.id;
 			if (resolvedParent !== sessionEntry.parentId) {
 				sessionEntry.parentId = resolvedParent;
+				relinkedIds.add(sessionEntry.id);
 				changed = true;
 			}
 		}
@@ -862,8 +865,16 @@ export function repairSessionFile(
 			display: true,
 		};
 		entries.splice(insertAt, 0, note);
+		// Chain the following entry onto the note only when it belongs after the
+		// note: its parent was the note's parent, or it was relinked because of
+		// the dropped lines. Otherwise it sits on another branch and moving it
+		// onto the note would change its place.
 		const following = entries[insertAt + 1];
-		if (following && following.type !== "session") {
+		if (
+			following &&
+			following.type !== "session" &&
+			((following as SessionEntry).parentId === note.parentId || relinkedIds.has(following.id))
+		) {
 			(following as SessionEntry).parentId = note.id;
 		}
 		changed = true;
@@ -875,6 +886,8 @@ export function repairSessionFile(
 		const fd = openSync(tmp, "w");
 		try {
 			writeFileSync(fd, body);
+			// Flush before the rename so a power cut can never leave an empty chat file.
+			fsyncSync(fd);
 		} finally {
 			closeSync(fd);
 		}
