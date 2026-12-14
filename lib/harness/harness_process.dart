@@ -233,11 +233,22 @@ class HarnessManager {
   /// RPC answers `get_state`. Crashes are restarted by [_onExit]; start itself
   /// only throws when the process cannot be spawned at all.
   Future<void> start() {
-    if (_process != null) return _startFuture ?? Future<void>.value();
-    return _startFuture = _start().whenComplete(() => _startFuture = null);
+    // A spawn still in flight counts as started: never spawn a second one.
+    if (_process != null || _startFuture != null) return _startFuture ?? Future<void>.value();
+    late final Future<void> future;
+    future = _start().whenComplete(() {
+      if (identical(_startFuture, future)) _startFuture = null;
+    });
+    _startFuture = future;
+    return future;
   }
 
+  /// Number of starts so far: a late exit from an older incarnation carries
+  /// its generation and must not touch the current process/watchdog/Job.
+  int _generation = 0;
+
   Future<void> _start() async {
+    final generation = ++_generation;
     _stopping = false;
     _setState(const HarnessState.starting());
     final existingPath = Platform.environment['PATH'] ?? '';
@@ -253,6 +264,16 @@ class HarnessManager {
     Directory(homeDir).createSync(recursive: true);
     final process = await _starter(nodePath, [bundleCli, '--mode', 'rpc'], environment: environment, workingDirectory: workingDirectory);
     _process = process;
+    // Stop during the spawn: end what was just started and stay stopped.
+    Future<bool> abortedByStop() async {
+      if (!_stopping) return false;
+      await _endGroup(process);
+      if (identical(_process, process)) _process = null;
+      _setState(const HarnessState.stopped());
+      return true;
+    }
+
+    if (await abortedByStop()) return;
     // Writing to a dead harness's stdin surfaces here; it is not an error worth failing on.
     unawaited(process.stdin.done.catchError((_) => null));
     if (Platform.isWindows) {
@@ -260,6 +281,7 @@ class HarnessManager {
     } else {
       _watchdog = await _startWatchdog(process.pid);
     }
+    if (await abortedByStop()) return;
     _ready = Completer<void>();
     process.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -288,7 +310,7 @@ class HarnessManager {
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen(_addLog, onError: (Object _) {});
-    process.exitCode.then(_onExit);
+    process.exitCode.then((code) => _onExit(code, generation, process));
     _sendBootPing(process);
     try {
       await _ready!.future.timeout(readyTimeout);
@@ -350,7 +372,11 @@ class HarnessManager {
     }
   }
 
-  Future<void> _onExit(int code) async {
+  Future<void> _onExit(int code, int generation, Process process) async {
+    // A late exit of a previous incarnation must not touch the current one:
+    // not its process reference, watchdog or Job Object, and not the command
+    // record the new incarnation may already have written to.
+    if (generation != _generation || !identical(_process, process)) return;
     // Commands the harness started detached (its bash tool, MCP servers) are
     // in their own groups: end the recorded ones whatever the exit reason.
     await cleanupRecordedCommandGroups(agentDir);
@@ -360,6 +386,11 @@ class HarnessManager {
     _job?.close();
     _job = null;
     _process = null;
+    // This incarnation's start may still be waiting for its ready answer
+    // (the process died before answering): detach it so the restart below
+    // can spawn the next incarnation instead of joining the dead wait. Its
+    // whenComplete clears _startFuture only if it is still that future.
+    _startFuture = null;
     try {
       await wasWatchdog?.stdin.close();
     } on IOException {

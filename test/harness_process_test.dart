@@ -112,6 +112,61 @@ void main() {
     await manager.stop();
   });
 
+  test('concurrent starts spawn one process; stop during spawn ends stopped', () async {
+    if (!Platform.isLinux) return;
+    final tmp = await Directory.systemTemp.createTemp('runmyai-harness-race-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    var spawns = 0;
+    final spawned = <Process>[];
+    Future<Process> slowStarter(String exe, List<String> args, {Map<String, String>? environment, String? workingDirectory}) async {
+      spawns++;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final p = await _sh(
+        'printf "%s\\n" \'{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{}}\'; sleep 30',
+        environment: environment,
+      );
+      spawned.add(p);
+      return p;
+    }
+
+    final manager = HarnessManager(
+      bundleCli: 'unused-cli.js',
+      nodePath: 'node',
+      agentDir: '${tmp.path}/agent',
+      homeDir: '${tmp.path}/home',
+      starter: slowStarter,
+    );
+    addTearDown(() async {
+      for (final p in spawned) {
+        p.kill(ProcessSignal.sigkill);
+      }
+      await manager.stop();
+      await manager.dispose();
+    });
+
+    // Two starts while the spawn is still in flight: one process only.
+    final first = manager.start();
+    final second = manager.start();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    // Stop lands during the spawn; a start after it (still spawning) must not
+    // resurrect a second process either.
+    final stopped = manager.stop();
+    final third = manager.start();
+    await Future.wait([first, second, third, stopped]);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(spawns, 1);
+    expect(manager.state.phase, HarnessPhase.stopped);
+    expect(manager.running, isFalse);
+    for (final p in spawned) {
+      var gone = false;
+      for (var i = 0; i < 30 && !gone; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        gone = (await Process.run('/bin/kill', ['-0', '${p.pid}'])).exitCode != 0;
+      }
+      expect(gone, isTrue, reason: 'the spawned process was ended, not left running');
+    }
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
   test('stopping the manager ends a long command it started (process group)', () async {
     if (!Platform.isLinux) return;
     final tmp = await Directory.systemTemp.createTemp('runmyai-harness-group-');
