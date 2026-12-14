@@ -159,6 +159,112 @@ describe("RPC extension UI transport", () => {
 		}
 	});
 
+	it("tells the app when a custom screen closes, however it ends", async () => {
+		const seen: { byKey?: string; byTimer?: string; byStop?: string } = {};
+		const harness = await startRpc({
+			extensionFactory: (pi) => {
+				pi.registerCommand("closetest", {
+					handler: async (_args: string, ctx: any) => {
+						seen.byKey = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => ({
+								render: () => ["key screen"],
+								handleInput: (data: string) => {
+									if (data === "x") done("by-key");
+								},
+							}),
+						);
+						seen.byTimer = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, done: (r: string) => void) => {
+								setTimeout(() => done("by-timer"), 30);
+								return { render: () => ["timer screen"] };
+							},
+						);
+						seen.byStop = await ctx.ui.custom(
+							(_tui: unknown, _theme: unknown, _kb: unknown, _done: (r: unknown) => void) => ({
+								render: () => ["stop screen"],
+							}),
+						);
+					},
+				});
+				pi.registerCommand("footertest", {
+					handler: async (_args: string, ctx: any) => {
+						let footerTui: any;
+						let version = 1;
+						ctx.ui.setFooter((tui: any) => {
+							footerTui = tui;
+							return { render: () => [`footer-v${version}`] };
+						});
+						await new Promise((r) => setTimeout(r, 50));
+						version = 2;
+						footerTui.requestRender();
+					},
+				});
+			},
+		});
+		try {
+			const closedIds: string[] = [];
+			const collectClosed = () => {
+				for (const r of harness.records()) {
+					if (r.method === "customClosed" && !closedIds.includes(r.id)) closedIds.push(r.id);
+				}
+			};
+			harness.lineHandler(JSON.stringify({ id: "p1", type: "prompt", message: "/closetest" }));
+			// 1) key-driven close -> customClosed with that screen's id.
+			await vi.waitFor(() => expect(harness.records().some((r) => r.method === "custom")).toBe(true));
+			const keyScreen = harness
+				.records()
+				.filter((r) => r.method === "custom")
+				.at(-1)!;
+			harness.lineHandler(JSON.stringify({ type: "extension_ui_response", id: keyScreen.id, key: "x" }));
+			await vi.waitFor(() => {
+				collectClosed();
+				expect(seen.byKey).toBe("by-key");
+				expect(closedIds).toContain(keyScreen.id);
+			});
+			// 2) timer-driven close: no key sent, done() alone must end the wait.
+			await vi.waitFor(() => {
+				collectClosed();
+				expect(seen.byTimer).toBe("by-timer");
+				expect(closedIds.length).toBe(2);
+			});
+			// 3) Stop while the third screen waits: closes it, settled normally.
+			await vi.waitFor(() =>
+				expect(
+					harness.records().some((r) => r.method === "custom" && (r.lines ?? []).includes("stop screen")),
+				).toBe(true),
+			);
+			const stopScreen = harness
+				.records()
+				.filter((r) => r.method === "custom")
+				.at(-1)!;
+			const mark = harness.records().length;
+			harness.lineHandler(JSON.stringify({ id: "ab1", type: "abort" }));
+			await vi.waitFor(() => {
+				collectClosed();
+				expect(seen.byStop).toBeUndefined();
+				expect(closedIds).toContain(stopScreen.id);
+				expect(
+					harness
+						.records()
+						.slice(mark)
+						.some((r) => r.type === "agent_settled" || (r.type === "response" && r.id === "p1")),
+				).toBe(true);
+			});
+			// 4) footer redraw forwards new lines.
+			harness.lineHandler(JSON.stringify({ id: "p2", type: "prompt", message: "/footertest" }));
+			await vi.waitFor(() => {
+				const footers = harness
+					.records()
+					.filter((r) => r.method === "setFooter")
+					.map((r) => r.footerLines);
+				expect(footers.some((l: string[]) => l?.includes("footer-v1"))).toBe(true);
+				expect(footers.some((l: string[]) => l?.includes("footer-v2"))).toBe(true);
+			});
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("enriches tool execution events with the tool display label", async () => {
 		let calls = 0;
 		const probeTool: AgentTool = {

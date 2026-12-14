@@ -87,6 +87,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		{ resolve: (value: any) => void; reject: (error: Error) => void }
 	>();
 
+	// ui.custom screens currently waiting for a key: done() fires these so the
+	// wait ends at once instead of hanging until the next app key press.
+	const customCloseWaiters = new Map<string, () => void>();
+
+	// Open ui.custom screens by id, for Stop: cancelling closes the screen
+	// (with the closed message) exactly like an app-side cancel.
+	const openCustomScreens = new Map<string, () => void>();
+
+	function cancelOpenCustomScreens(): void {
+		for (const cancel of [...openCustomScreens.values()]) cancel();
+	}
+
 	// --- Component transport for ui.custom/widgets/footers over RPC ---
 	// Components render to text lines (with ANSI colours); the client draws
 	// them and sends key presses back. Width is fixed; the client reflows.
@@ -386,18 +398,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				onBranchChange: () => () => {},
 			} as unknown as ReadonlyFooterDataProvider;
 			disposeRpcComponent(host.main);
+			let footerComponent: Component | undefined;
+			const sendFooter = () => {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setFooter",
+					footerLines: renderRpcComponent(footerComponent),
+				} as RpcExtensionUIRequest);
+			};
 			const made = (factory as (tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component)(
-				createRpcTuiStub(host, () => {}),
+				createRpcTuiStub(host, sendFooter),
 				theme,
 				footerData,
 			);
+			footerComponent = made;
 			host.main = made;
-			output({
-				type: "extension_ui_request",
-				id: crypto.randomUUID(),
-				method: "setFooter",
-				footerLines: renderRpcComponent(made),
-			} as RpcExtensionUIRequest);
+			sendFooter();
 		},
 
 		setHeader(factory: unknown): void {
@@ -411,17 +428,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return;
 			}
 			const host: RpcComponentHost = { overlayHidden: false, mainHidden: false };
-			const made = (factory as (tui: TUI, theme: Theme) => Component)(
-				createRpcTuiStub(host, () => {}),
-				theme,
-			);
+			let headerComponent: Component | undefined;
+			const sendHeader = () => {
+				output({
+					type: "extension_ui_request",
+					id: crypto.randomUUID(),
+					method: "setHeader",
+					headerLines: renderRpcComponent(headerComponent),
+				} as RpcExtensionUIRequest);
+			};
+			const made = (factory as (tui: TUI, theme: Theme) => Component)(createRpcTuiStub(host, sendHeader), theme);
+			headerComponent = made;
 			host.main = made;
-			output({
-				type: "extension_ui_request",
-				id: crypto.randomUUID(),
-				method: "setHeader",
-				headerLines: renderRpcComponent(made),
-			} as RpcExtensionUIRequest);
+			sendHeader();
 		},
 
 		setTitle(title: string): void {
@@ -442,11 +461,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			const donePromise = new Promise<never>((resolve) => {
 				resolveDone = resolve;
 			});
+			const notifyClosed = () => {
+				pendingExtensionRequests.delete(id);
+				output({
+					type: "extension_ui_request",
+					id,
+					method: "customClosed",
+				} as RpcExtensionUIRequest);
+			};
 			const done = (result: never) => {
 				if (closed) return;
 				closed = true;
+				openCustomScreens.delete(id);
+				notifyClosed();
+				customCloseWaiters.get(id)?.();
 				resolveDone?.(result);
 			};
+			openCustomScreens.set(id, () => done(undefined as never));
 			let queued = false;
 			const sendLines = () => {
 				if (closed) return;
@@ -482,26 +513,43 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				options.onHandle?.(rpcOverlayHandle(host, "main", requestRender));
 			}
 			sendLines();
-			while (!closed) {
-				const response = await new Promise<RpcExtensionUIResponse>((resolve, reject) => {
-					pendingExtensionRequests.set(id, { resolve, reject });
-				});
-				if ("cancelled" in response && response.cancelled) {
-					closed = true;
-					disposeRpcComponent(host.overlay);
-					disposeRpcComponent(component);
-					return undefined as never;
-				}
-				const key = "key" in response ? response.key : undefined;
-				if (key) {
-					try {
-						rpcTargetComponent(host)?.handleInput?.(key);
-					} catch {
-						// A throwing component handler must not kill the RPC loop.
+			// done() (from a timer, a key handler, or Stop) must win the wait at
+			// once, without another key from the app.
+			const closeWait = new Promise<"closed">((resolve) => {
+				customCloseWaiters.set(id, () => resolve("closed"));
+			});
+			try {
+				while (!closed) {
+					const keyPromise = new Promise<RpcExtensionUIResponse>((resolve, reject) => {
+						pendingExtensionRequests.set(id, { resolve, reject });
+					});
+					const winner = await Promise.race([
+						keyPromise.then((r) => ({ kind: "key" as const, r })),
+						closeWait.then(() => ({ kind: "closed" as const })),
+					]);
+					if (winner.kind === "closed") break;
+					const response = winner.r;
+					if ("cancelled" in response && response.cancelled) {
+						closed = true;
+						notifyClosed();
+						disposeRpcComponent(host.overlay);
+						disposeRpcComponent(component);
+						return undefined as never;
 					}
+					const key = "key" in response ? response.key : undefined;
+					if (key) {
+						try {
+							rpcTargetComponent(host)?.handleInput?.(key);
+						} catch {
+							// A throwing component handler must not kill the RPC loop.
+						}
+					}
+					if (!closed) sendLines();
 				}
-				if (!closed) sendLines();
+			} finally {
+				customCloseWaiters.delete(id);
 			}
+			if (!closed) return donePromise;
 			const result = await donePromise;
 			disposeRpcComponent(host.overlay);
 			disposeRpcComponent(component);
@@ -735,6 +783,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "abort": {
+				// Stop is a normal stop even while a custom screen waits for the
+				// user: close the screens (with their closed message) first.
+				cancelOpenCustomScreens();
 				await session.abort();
 				return success(id, "abort");
 			}
@@ -1050,6 +1101,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		cancelOpenCustomScreens();
 		unsubscribeEngineEvents();
 		unsubscribe?.();
 		unsubscribeBackpressure?.();

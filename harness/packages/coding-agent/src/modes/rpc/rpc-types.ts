@@ -339,7 +339,8 @@ export type RpcExtensionUIRequest =
 			id: string;
 			method: "custom";
 			lines: string[];
-	  };
+	  }
+	| { type: "extension_ui_request"; id: string; method: "customClosed" };
 
 // ============================================================================
 // Engine Events (stdout)
