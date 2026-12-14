@@ -6,9 +6,9 @@
 // permission channel. Active in RPC mode only; elsewhere (interactive,
 // Pi's own tests) the tools keep their stock behaviour.
 
-import { appendFileSync, copyFileSync, mkdirSync, realpathSync, type Stats, statSync } from "node:fs";
+import { appendFileSync, copyFileSync, lstatSync, mkdirSync, readlinkSync, type Stats, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type { ExtensionAPI, ToolCallEvent } from "../../core/extensions/types.ts";
 import { isToolCallEventType } from "../../core/extensions/types.ts";
@@ -82,23 +82,40 @@ function targetOf(event: ToolCallEvent, cwd: string): ToolTarget | undefined {
 }
 
 /**
- * Canonicalise a path by its nearest existing ancestor: symlinks in the
- * existing prefix resolve, the not-yet-existing rest stays lexical (the
- * write tools create files, and their parent folders may be new).
+ * Canonicalise a path component by component, following symlinks with
+ * lstat + readlink the way the kernel walks a lookup (relative targets
+ * against the link's folder, a 40-hop limit, a loop refused as null) —
+ * so a dangling link is judged by where it points, not where it sits.
+ * Components past the first that does not exist stay lexical.
  */
-function canonicalPath(target: string): string {
+function canonicalPath(target: string): string | null {
+	const MAX_HOPS = 40;
+	let hops = 0;
 	let current = resolve(target);
-	const rest: string[] = [];
 	for (;;) {
-		try {
-			const real = realpathSync(current);
-			return rest.length ? resolve(real, ...rest.reverse()) : real;
-		} catch {
-			const parent = dirname(current);
-			if (parent === current) return resolve(target);
-			rest.push(basename(current));
-			current = parent;
+		const parts = current.split(sep).filter((part) => part.length > 0);
+		let rebuilt = sep;
+		let restarted = false;
+		for (let i = 0; i < parts.length; i++) {
+			const part = parts[i]!;
+			const there = join(rebuilt, part);
+			let stat: Stats;
+			try {
+				stat = lstatSync(there);
+			} catch {
+				return resolve(join(rebuilt, ...parts.slice(i)));
+			}
+			if (stat.isSymbolicLink()) {
+				if (++hops > MAX_HOPS) return null;
+				const linkTarget = readlinkSync(there);
+				const absolute = isAbsolute(linkTarget) ? linkTarget : join(dirname(there), linkTarget);
+				current = resolve(absolute, ...parts.slice(i + 1));
+				restarted = true;
+				break;
+			}
+			rebuilt = there;
 		}
+		if (!restarted) return resolve(current);
 	}
 }
 
@@ -175,7 +192,11 @@ export default function safetyExtension(pi: ExtensionAPI): void {
 				isWrite: target.isWrite,
 				targetIsDirectory: target.targetIsDirectory,
 			});
-		const canonical = canonicalPath(resolveToCwd(target.rawPath, ctx.cwd));
+		const resolved = resolveToCwd(target.rawPath, ctx.cwd);
+		const canonical = canonicalPath(resolved);
+		if (canonical === null) {
+			return { block: true, reason: declineLineFor({ kind: "other", place: resolved }) };
+		}
 		const ask = classify(canonical);
 		const decision = await registry.requestPermission({
 			sessionId,
@@ -183,6 +204,7 @@ export default function safetyExtension(pi: ExtensionAPI): void {
 			place: ask.place,
 			path: ask.path,
 			commandLabel: target.label,
+			signal: ctx.signal ?? undefined,
 		});
 		if (decision === "deny") {
 			return { block: true, reason: declineLineFor(ask) };
@@ -191,6 +213,9 @@ export default function safetyExtension(pi: ExtensionAPI): void {
 		// for a symlink between the ask and now (by a running background
 		// job) must not redirect the write to the new target.
 		const canonicalNow = canonicalPath(resolveToCwd(target.rawPath, ctx.cwd));
+		if (canonicalNow === null) {
+			return { block: true, reason: declineLineFor({ kind: "other", place: resolved }) };
+		}
 		if (canonicalNow !== canonical) {
 			return { block: true, reason: declineLineFor(classify(canonicalNow)) };
 		}

@@ -276,6 +276,7 @@ export class JobRegistry {
 	private readonly unknownAnswersNoted = new Set<string>();
 	private readonly declinedByDeletedJob = new Map<string, DeniedAccess[]>();
 	private harnessAskSeq = 0;
+	private readonly withdrawnPermissionIds = new Set<string>();
 	private landlockAbi: number | undefined;
 
 	constructor(opts: RegistryOptions) {
@@ -359,6 +360,7 @@ export class JobRegistry {
 	}
 
 	unregisterSession(sessionId: string): void {
+		this.withdrawPendingForSession(sessionId);
 		this.handles.delete(sessionId);
 	}
 
@@ -530,6 +532,38 @@ export class JobRegistry {
 	}
 
 	/**
+	 * Withdraw one pending card: the app is told it is gone, a
+	 * harness-side waiter resolves deny (with no decline record — the
+	 * turn or session ended, nobody declined), and a helper-side ask
+	 * is answered deny so its frozen thread unblocks. Late answers
+	 * for withdrawn ids are ignored quietly (see answerPermission).
+	 */
+	private withdrawPending(pending: PendingPermission): void {
+		if (!this.pendingPermissions.delete(pending.id)) return;
+		this.withdrawnPermissionIds.add(pending.id);
+		while (this.withdrawnPermissionIds.size > 256) {
+			const oldest = this.withdrawnPermissionIds.values().next().value;
+			if (oldest === undefined) break;
+			this.withdrawnPermissionIds.delete(oldest);
+		}
+		this.rpcEvent({ type: "permission_withdrawn", id: pending.id, sessionId: pending.sessionId });
+		if (pending.onAnswer) pending.onAnswer("deny");
+		else this.client.permissionReply(pending.id, "deny").catch(() => {});
+	}
+
+	private withdrawPendingForJob(jobId: string): void {
+		for (const pending of [...this.pendingPermissions.values()]) {
+			if (pending.jobId === jobId) this.withdrawPending(pending);
+		}
+	}
+
+	private withdrawPendingForSession(sessionId: string): void {
+		for (const pending of [...this.pendingPermissions.values()]) {
+			if (pending.sessionId === sessionId) this.withdrawPending(pending);
+		}
+	}
+
+	/**
 	 * Route the app's answer for one permission id: to the waiting unboxed
 	 * card, or to the helper (recording an Always entry or a denial on the
 	 * way). Unknown ids are dropped with one stderr line. Returns whether
@@ -544,6 +578,7 @@ export class JobRegistry {
 		}
 		const pending = this.pendingPermissions.get(id);
 		if (!pending) {
+			if (this.withdrawnPermissionIds.has(id)) return true;
 			this.noteUnknownAnswer(id);
 			return false;
 		}
@@ -588,6 +623,8 @@ export class JobRegistry {
 		host?: string;
 		program?: string;
 		commandLabel: string;
+		/** The turn's abort signal: aborting withdraws the card and resolves deny. */
+		signal?: AbortSignal;
 	}): Promise<"allow_once" | "always" | "deny"> {
 		const ask: PermissionAskLike = {
 			kind: opts.kind,
@@ -607,6 +644,7 @@ export class JobRegistry {
 		const roots = handle?.getProjectRoots?.() ?? (handle ? [handle.getCwd()] : []);
 		const decision = decidePermission(this.safetySnapshotFor(opts.sessionId), ask, roots);
 		if (decision.action === "allow") return "allow_once";
+		if (opts.signal?.aborted) return "deny";
 		const id = `tool:${++this.harnessAskSeq}`;
 		return new Promise<"allow_once" | "always" | "deny">((resolve) => {
 			this.pendingPermissions.set(id, {
@@ -621,6 +659,14 @@ export class JobRegistry {
 				commandLabel: opts.commandLabel,
 				onAnswer: (d) => resolve(d),
 			});
+			opts.signal?.addEventListener(
+				"abort",
+				() => {
+					const pending = this.pendingPermissions.get(id);
+					if (pending) this.withdrawPending(pending);
+				},
+				{ once: true },
+			);
 			this.rpcEvent({
 				type: "permission_request",
 				id,
@@ -1069,6 +1115,7 @@ export class JobRegistry {
 		const record = this.jobs.get(jobId);
 		if (!record || record.exit) return;
 		record.stopBy ??= by;
+		this.withdrawPendingForJob(jobId);
 		try {
 			await this.client.stop(jobId, graceMs);
 		} catch {
@@ -1261,6 +1308,7 @@ export class JobRegistry {
 				break;
 			}
 			case "exit": {
+				this.withdrawPendingForJob(event.jobId);
 				if (record.quietTimer) {
 					clearTimeout(record.quietTimer);
 					record.quietTimer = undefined;

@@ -559,6 +559,7 @@ export function createShellToolDefinition(
 							kind: "admin",
 							place: command,
 							commandLabel: command,
+							signal,
 						});
 						if (decision === "deny") {
 							throw new Error(declineLineFor({ kind: "admin", place: command }));

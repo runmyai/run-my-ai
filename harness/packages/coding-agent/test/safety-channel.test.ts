@@ -319,6 +319,52 @@ describe("safety channel over the fake helper", () => {
 		await running;
 	});
 
+	it("stopping a job withdraws its pending card; a late answer is ignored quietly", async () => {
+		const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		try {
+			const record = await spawnCommand();
+			const id = fake.emitPermissionRequest(record.jobId, { kind: "read", place: "/outside" });
+			await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+			await registry.stopJob(record.jobId, "user");
+			await vi.waitFor(() =>
+				expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1")).toBe(true),
+			);
+			await vi.waitFor(() =>
+				expect(fake.permissionReplies.some((r) => r.permissionId === id && r.decision === "deny")).toBe(true),
+			);
+			fake.emitExit(record.jobId, 1);
+			await new Promise((r) => setTimeout(r, 80));
+			expect(events.filter((e) => e.type === "permission_withdrawn" && e.id === id)).toHaveLength(1);
+			expect(registry.answerPermission(id, "allow_once")).toBe(true);
+			const lines = stderrSpy.mock.calls.map((c) => String(c[0])).filter((s) => s.includes(id));
+			expect(lines).toEqual([]);
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("a job ending during its card withdraws the card exactly once", async () => {
+		const record = await spawnCommand();
+		const id = fake.emitPermissionRequest(record.jobId, { kind: "read", place: "/outside" });
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+		fake.emitExit(record.jobId, 1);
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id)).toBe(true),
+		);
+		expect(events.filter((e) => e.type === "permission_withdrawn" && e.id === id)).toHaveLength(1);
+	});
+
+	it("closing a session withdraws its pending cards", async () => {
+		const record = await spawnCommand();
+		const id = fake.emitPermissionRequest(record.jobId, { kind: "read", place: "/outside" });
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+		registry.unregisterSession("sess-1");
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_withdrawn" && e.id === id && e.sessionId === "sess-1")).toBe(true),
+		);
+		registry.registerSession(makeHandle(tmp, project));
+	});
+
 	it("keeps safety snapshots per session over the global fallback", () => {
 		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "full" }, "sess-1");
 		expect(registry.safetySnapshotFor("sess-1").mode).toBe("full");
