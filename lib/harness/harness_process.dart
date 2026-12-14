@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../engine/win32_job.dart';
+import 'command_groups.dart';
 
 /// The harness lifecycle phases a screen can show later.
 enum HarnessPhase { idle, starting, running, stopped, error }
@@ -93,12 +94,14 @@ class HarnessManager {
     required this.agentDir,
     required this.homeDir,
     this.pathEntries = const [],
+    this.uvEnvironment,
     this.workingDirectory,
     HarnessStarter? starter,
     DateTime Function()? clock,
     this.restartDelay = const Duration(seconds: 1),
     this.readyTimeout = const Duration(seconds: 30),
     this.logFile,
+    this.bridgeDir,
   }) : _starter = starter ?? startInOwnProcessGroup,
        _clock = clock ?? DateTime.now;
 
@@ -117,10 +120,18 @@ class HarnessManager {
   /// Folders put first on the harness's PATH (the runtime's ripgrep folder first).
   final List<String> pathEntries;
 
+  /// uv environment confined to our folders (cache/config/tools/Python), or null.
+  final Map<String, String>? uvEnvironment;
+
   final String? workingDirectory;
   final Duration restartDelay;
   final Duration readyTimeout;
   final File? logFile;
+
+  /// Dev/test bridge: when set, RPC lines are also read from `<bridgeDir>/in`
+  /// (a FIFO) forwarded to the harness stdin, and every stdout line is
+  /// appended to `<bridgeDir>/out`. Null in normal runs.
+  final String? bridgeDir;
 
   final HarnessStarter _starter;
   final DateTime Function() _clock;
@@ -131,6 +142,9 @@ class HarnessManager {
 
   Process? _process;
   Process? _watchdog;
+  StreamSubscription<String>? _bridgeSub;
+  IOSink? _bridgeSink;
+  var _bridgeStarted = false;
   Win32Job? _job;
   Completer<void>? _ready;
   Future<void>? _startFuture;
@@ -192,6 +206,8 @@ class HarnessManager {
       'PI_CODING_AGENT_DIR': agentDir,
       'HOME': homeDir,
       'PATH': [...pathEntries, if (existingPath.isNotEmpty) existingPath].join(Platform.isWindows ? ';' : ':'),
+      // uv (run later by skills/the harness) keeps its cache and config in our folders.
+      ...?uvEnvironment,
     };
     Directory(agentDir).createSync(recursive: true);
     Directory(homeDir).createSync(recursive: true);
@@ -211,10 +227,23 @@ class HarnessManager {
         .listen((line) {
           _addLog(line);
           if (!_stdoutLines.isClosed) _stdoutLines.add(line);
+          final bridge = bridgeDir;
+          if (bridge != null) {
+            try {
+              File('$bridge${Platform.pathSeparator}out').writeAsStringSync('$line\n', mode: FileMode.append);
+            } on FileSystemException {
+              // Bridge is a dev aid; never let it break the harness.
+            }
+          }
           if (_ready != null && !_ready!.isCompleted && line.contains('"harness-boot"')) {
             _ready!.complete();
           }
         }, onError: (Object _) {});
+    final bridge = bridgeDir;
+    if (bridge != null && !Platform.isWindows && !_bridgeStarted) {
+      _bridgeStarted = true;
+      unawaited(_startBridge(bridge));
+    }
     process.stderr
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
@@ -242,6 +271,34 @@ class HarnessManager {
     }
   }
 
+  Future<void> _startBridge(String bridge) async {
+    final dir = Directory(bridge)..createSync(recursive: true);
+    final fifo = File('$bridge${Platform.pathSeparator}in');
+    try {
+      if (!fifo.existsSync()) {
+        await Process.run('mkfifo', [fifo.path]);
+      }
+      final sub = fifo.openRead().transform(const Utf8Decoder(allowMalformed: true)).transform(const LineSplitter()).listen((line) {
+        final process = _process;
+        if (line.trim().isEmpty || process == null) return;
+        try {
+          process.stdin.writeln(line);
+        } on IOException {
+          // Harness gone; its exit path handles the rest.
+        }
+      }, onError: (Object _) {});
+      _bridgeSub = sub;
+      // Hold a dummy writer open so the FIFO never hits EOF between bridge
+      // writers (one-shot appenders would otherwise block forever).
+      _bridgeSink = fifo.openWrite(mode: FileMode.write);
+      _addLog('[harness bridge listening on ${dir.path}]');
+    } on ProcessException {
+      // No mkfifo: the bridge is optional.
+    } on FileSystemException {
+      // Optional dev aid.
+    }
+  }
+
   /// Sends one RPC command object as a JSON line.
   void send(Map<String, Object?> command) {
     final process = _process;
@@ -254,6 +311,10 @@ class HarnessManager {
   }
 
   Future<void> _onExit(int code) async {
+    // Commands the harness started detached (its bash tool, MCP servers) are
+    // in their own groups: end the recorded ones whatever the exit reason.
+    await cleanupRecordedCommandGroups(agentDir);
+    // The bridge subscription survives restarts: it forwards to _process.
     final wasWatchdog = _watchdog;
     _watchdog = null;
     _job?.close();
@@ -307,6 +368,7 @@ class HarnessManager {
     } on TimeoutException {
       await killProcessGroup(process.pid, force: true);
     }
+    await cleanupRecordedCommandGroups(agentDir);
     _setState(const HarnessState.stopped());
   }
 
@@ -329,6 +391,12 @@ class HarnessManager {
 
   /// Releases stream controllers (tests and app shutdown after [stop]).
   Future<void> dispose() async {
+    await _bridgeSub?.cancel();
+    try {
+      await _bridgeSink?.close();
+    } on IOException {
+      // Already gone.
+    }
     await _states.close();
     await _stdoutLines.close();
   }

@@ -41,6 +41,7 @@ import {
 import { VERSION } from "../../config.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
+import { recordCommandGroup, unrecordCommandGroup } from "../../utils/command-groups.ts";
 import type { McpServerEntry } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
 import { createMcpAuthProvider, type McpOAuthCredentialStore } from "./oauth.ts";
@@ -167,6 +168,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	/** Last OAuth challenge from the server; sign-in uses its resource metadata URL and scope. */
 	challenge: OAuthChallenge | undefined;
 	private client: McpClient | undefined;
+	private recordedStdioPid: number | undefined;
 	private opening: Promise<McpClient> | undefined;
 	/** Aborted by `close()`; cancels a connect in progress, including the wait between retries. */
 	private readonly shutdown = new AbortController();
@@ -410,6 +412,10 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		try {
 			transport = this.createTransport(this.entry, this.cwd, this.authProvider);
 			await client.connect(transport);
+			if (transport instanceof StdioTransport && transport.pid !== undefined) {
+				this.recordedStdioPid = transport.pid;
+				recordCommandGroup(transport.pid);
+			}
 			client.onNotification("notifications/tools/list_changed", () => {
 				void this.refreshTools(client);
 			});
@@ -433,6 +439,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			return client;
 		} catch (error) {
 			await closeClient();
+			this.unrecordStdioPid();
 			if (transport instanceof StdioTransport) {
 				this.stderrTail = sliceTail(transport.stderr.trim(), STDERR_TAIL_CHARS) || undefined;
 			}
@@ -454,7 +461,15 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	}
 
 	/** The transport dropped. The next call reconnects; until then the status shows why. */
+	private unrecordStdioPid(): void {
+		if (this.recordedStdioPid !== undefined) {
+			unrecordCommandGroup(this.recordedStdioPid);
+			this.recordedStdioPid = undefined;
+		}
+	}
+
 	private handleClientClose(client: McpClient, stdio: StdioTransport | undefined): void {
+		this.unrecordStdioPid();
 		if (this.client !== client || this.closed) return;
 		this.client = undefined;
 		this.state = "disconnected";
@@ -506,6 +521,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	/** Resolves once no transport of this server is open, including one that was still connecting. */
 	async close(): Promise<void> {
+		this.unrecordStdioPid();
 		this.shutdown.abort();
 		this.state = "closed";
 		this.changed();

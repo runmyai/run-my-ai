@@ -4,6 +4,7 @@ import { constants as osConstants } from "node:os";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
+import { recordCommandGroup, unrecordCommandGroup } from "../../utils/command-groups.ts";
 import {
 	getShellConfig,
 	getShellEnv,
@@ -145,7 +146,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);
 			}
-			if (child.pid) trackDetachedChildPid(child.pid);
+			if (child.pid) {
+				trackDetachedChildPid(child.pid);
+				recordCommandGroup(child.pid);
+			}
 			const startedAt = performance.now();
 			let shellExitedAfterMs: number | undefined;
 			child.once("exit", () => {
@@ -197,7 +201,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				}
 				return { exitCode: resolvedExitCode };
 			} finally {
-				if (child.pid) untrackDetachedChildPid(child.pid);
+				if (child.pid) {
+					untrackDetachedChildPid(child.pid);
+					unrecordCommandGroup(child.pid);
+				}
 				if (timeoutHandle) clearTimeout(timeoutHandle);
 				if (signal) signal.removeEventListener("abort", onAbort);
 			}
