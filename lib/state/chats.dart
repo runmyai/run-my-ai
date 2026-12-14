@@ -285,8 +285,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// reopened there) when the reply ends, like a pending flip.
   final _pendingCwd = <String, String>{};
 
-  /// A hidden line for the next message sent in a chat (the project folder moved): its first prompt
-  /// part, not part of the saved message.
+  /// A folder-moved line waiting for the next message sent in a chat: the new main folder's path,
+  /// appended as a custom entry just before that prompt (the harness folds it into that model
+  /// call; it never shows as part of the user's message).
   final _pendingFolderNote = <String, String>{};
 
   /// The missing-main-folder gate for queued sends (the message box gates its own sends): the page
@@ -688,11 +689,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
       speed: () => null,
     );
     final promptContent = _promptParts(sent);
-    // A folder-moved line rides hidden as the prompt's first part, with the next sent message only
-    // (the saved message stays the user's own text).
-    final folderNote = sent == null ? null : _pendingFolderNote.remove(chat.id);
-    final withNote =
-        folderNote == null ? promptContent : [HarnessTextPart(folderNote), ...(promptContent ?? [HarnessTextPart(sent!.text)])];
     unawaited(_startTurn(chat, model, thinking.on, thinking.effort, run, (client) async {
       if (regenerateEntryId != null) {
         final entryId = await regenerateEntryId;
@@ -708,7 +704,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (atEntryId != null && atId == null) {
         throw const EngineFailure('The message being edited could not be found in the harness.');
       }
-      return client.sendPrompt(message: sent?.text ?? '', content: withNote, atEntryId: atId);
+      // A folder-moved line waiting for this send: leave it as a custom entry first (the harness
+      // folds it into this call; it is never part of the user's message). Plain sends only — an
+      // edit-send branches the file, so the note waits for the next plain send instead.
+      if (sent != null && atEntryId == null) {
+        final movedPath = _pendingFolderNote[chat.id];
+        if (movedPath != null) {
+          try {
+            await client.appendFolderMoved(movedPath);
+            _pendingFolderNote.remove(chat.id);
+          } catch (e) {
+            debugPrint('Run My AI: the folder-moved note of chat ${chat.id} was not saved: $e');
+          }
+        }
+      }
+      return client.sendPrompt(message: sent?.text ?? '', content: promptContent, atEntryId: atId);
     }));
   }
 
@@ -1203,9 +1213,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final info = state.byId(chatId);
     if (info == null) return '';
     final dir = Directory('${File(_chatPathOf(info)).parent.path}${Platform.pathSeparator}project')..createSync(recursive: true);
-    _pendingFolderNote[chatId] =
-        'The project folder moved or was deleted, so this chat now works in a new folder: ${dir.path}. '
-        'Files from the old folder may be missing.';
+    _pendingFolderNote[chatId] = dir.path;
     await setMainFolder(chatId, dir.path, replaceMissing: true);
     return dir.path;
   }

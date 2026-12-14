@@ -314,6 +314,11 @@ class HarnessChatClient {
     );
   }
 
+  /// Leaves the folder-moved line for the next model call in the open chat: appends a custom
+  /// entry naming the chat's new main folder [path] (the harness folds the line into that call;
+  /// it never becomes part of a user message).
+  Future<void> appendFolderMoved(String path) => _command('folder_moved', {'path': path});
+
   /// Records a branch's conversation id at its first message [entryId].
   Future<void> registerBranch(
     String entryId,
