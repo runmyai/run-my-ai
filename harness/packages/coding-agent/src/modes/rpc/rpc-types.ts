@@ -10,6 +10,7 @@ import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import type { SafetyAlwaysAllow, SafetyMode, SafetySwitchValue } from "../../core/jobs/safety-policy.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 
@@ -127,7 +128,20 @@ export type RpcCommand =
 	| { id?: string; type: "set_hosting"; active: boolean }
 	| { id?: string; type: "terminal_open" }
 	| { id?: string; type: "terminal_write"; dataB64: string }
-	| { id?: string; type: "terminal_resize"; cols: number; rows: number };
+	| { id?: string; type: "terminal_resize"; cols: number; rows: number }
+
+	// Safety policy (the safe workspace): the app pushes its snapshot (mode
+	// per chat, the sixteen switches, offline, the Always-allow list) at
+	// every bind and on every change.
+	| {
+			id?: string;
+			type: "set_safety";
+			sessionId?: string;
+			mode: SafetyMode;
+			switches: SafetySwitchValue[];
+			offline?: boolean;
+			alwaysAllow?: SafetyAlwaysAllow[];
+	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
 export type RpcPromptContentPart = { type: "text"; text: string } | ImageContent;
@@ -384,6 +398,15 @@ export type RpcResponse =
 			data: { conversationId: string; models: string[] };
 	  }
 
+	// Safety policy (the safe workspace)
+	| {
+			id?: string;
+			type: "response";
+			command: "set_safety";
+			success: true;
+			data: { sessionId: string; mode: SafetyMode };
+	  }
+
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
 
@@ -568,6 +591,41 @@ export interface RpcJobPasswordWaitEvent {
 	type: "job_password_wait";
 	jobId: string;
 	promptTail: string;
+}
+
+// ============================================================================
+// Safety Events (stdout) and answers (stdin)
+// ============================================================================
+
+/** A permission card the app shows; answered with `permission_response`. */
+export interface RpcPermissionRequestEvent {
+	type: "permission_request";
+	id: string;
+	jobId: string;
+	sessionId: string;
+	kind: string;
+	place: string;
+	program?: string;
+	host?: string;
+	path?: string;
+	commandLabel: string;
+	/** Card line for the unboxed prompt (kind `unboxed` only). */
+	text?: string;
+}
+
+/** Informational: a judged access was refused (the model also gets the line). */
+export interface RpcSafetyDeniedEvent {
+	type: "safety_denied";
+	jobId: string;
+	kind: string;
+	place: string;
+}
+
+/** The app's answer to a permission card (`id` is the card's, not a command id). */
+export interface RpcPermissionResponse {
+	type: "permission_response";
+	id: string;
+	decision: "allow_once" | "always" | "deny";
 }
 
 // ============================================================================

@@ -25,6 +25,7 @@ import type {
 } from "../../core/extensions/index.ts";
 import type { ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
+import { projectRootsFor, validateSafetySnapshot } from "../../core/jobs/safety-policy.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
@@ -1027,6 +1028,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			sessionId: session.sessionId,
 			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
 			getCwd: () => session.sessionManager.getCwd(),
+			getProjectRoots: () => {
+				const meta = readChatMetaData();
+				return projectRootsFor({
+					cwd: session.sessionManager.getCwd(),
+					mainFolder: meta.mainFolder,
+					extraFolders: meta.extraFolders,
+					chatKind: meta.kind,
+				});
+			},
 			isStreaming: () => session.isStreaming,
 			appendJobEntry: (data) => {
 				session.sessionManager.appendCustomEntry("runmyai-job", data);
@@ -1879,6 +1889,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "terminal_resize", {});
 			}
 
+			case "set_safety": {
+				const validated = validateSafetySnapshot(command);
+				if (!validated.ok) return error(id, "set_safety", validated.error);
+				// No session named: this bind's chat (the app re-sends on every bind).
+				const sessionId = command.sessionId ?? session.sessionId;
+				jobRegistry.setSafety(validated.snapshot, sessionId);
+				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -1945,6 +1964,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		) {
 			const response = parsed as RpcExtensionUIResponse;
 			queueExtensionResponse(response);
+			return;
+		}
+
+		// Permission answers ride the same side channel (no command response;
+		// unknown ids are dropped by the registry with a stderr line).
+		if (typeof parsed === "object" && parsed !== null && "type" in parsed && parsed.type === "permission_response") {
+			const response = parsed as { id?: unknown; decision?: unknown };
+			const decision =
+				response.decision === "allow_once" || response.decision === "always" ? response.decision : "deny";
+			jobRegistry.answerPermission(typeof response.id === "string" ? response.id : "", decision);
 			return;
 		}
 

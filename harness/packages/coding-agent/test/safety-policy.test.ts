@@ -4,13 +4,13 @@
 
 import { describe, expect, it } from "vitest";
 import {
-	type PermissionAskLike,
-	DEFAULT_SAFETY_SNAPSHOT,
 	accountServiceForHost,
 	alwaysMatches,
+	DEFAULT_SAFETY_SNAPSHOT,
 	decidePermission,
 	declineLineFor,
 	effectivePermissionKind,
+	type PermissionAskLike,
 	permissionSwitch,
 	projectRootsFor,
 	secretsDenyPaths,
@@ -93,12 +93,7 @@ describe("the 16 switches x 3 modes table", () => {
 			const snapshot = { ...DEFAULT_SAFETY_SNAPSHOT, mode };
 			for (const rep of switched) {
 				const decision = decidePermission(snapshot, rep.ask, rep.roots ?? ROOTS);
-				const cards =
-					mode === "full"
-						? false
-						: mode === "ask_every_time"
-							? rep.switchNo !== 2
-							: rep.switchNo > 5;
+				const cards = mode === "full" ? false : mode === "ask_every_time" ? rep.switchNo !== 2 : rep.switchNo > 5;
 				expect(decision.action === "card", `${mode} switch ${rep.switchNo} (${rep.ask.kind})`).toBe(cards);
 			}
 		});
@@ -141,27 +136,25 @@ describe("always allow matching", () => {
 		expect(alwaysMatches(snap, "write", { kind: "write", place: "/outside" })).toBe(false);
 		// A matched ask never cards, even in ask-every-time mode.
 		expect(
-			decidePermission(
-				{ ...snap, mode: "ask_every_time" },
-				{ kind: "read", place: "/outside/sub" },
-				ROOTS,
-			).action,
+			decidePermission({ ...snap, mode: "ask_every_time" }, { kind: "read", place: "/outside/sub" }, ROOTS).action,
 		).toBe("allow");
 	});
 
 	it("matches hosts by exact value or a parent the user allowed, never the reverse", () => {
 		const parent = withAlways([{ kind: "website", value: "example.com" }]);
-		expect(alwaysMatches(parent, "website", { kind: "website", place: "api.example.com", host: "api.example.com" })).toBe(
-			true,
-		);
+		expect(
+			alwaysMatches(parent, "website", { kind: "website", place: "api.example.com", host: "api.example.com" }),
+		).toBe(true);
 		expect(alwaysMatches(parent, "website", { kind: "website", place: "example.com", host: "example.com" })).toBe(
 			true,
 		);
-		expect(alwaysMatches(parent, "send", { kind: "send", place: "api.example.com", host: "api.example.com" })).toBe(false);
+		expect(alwaysMatches(parent, "send", { kind: "send", place: "api.example.com", host: "api.example.com" })).toBe(
+			false,
+		);
 		const childOnly = withAlways([{ kind: "website", value: "api.example.com" }]);
-		expect(
-			alwaysMatches(childOnly, "website", { kind: "website", place: "example.com", host: "example.com" }),
-		).toBe(false);
+		expect(alwaysMatches(childOnly, "website", { kind: "website", place: "example.com", host: "example.com" })).toBe(
+			false,
+		);
 	});
 
 	it("matches account hosts through the reclassification", () => {
@@ -190,7 +183,10 @@ describe("decline lines (word for word)", () => {
 			`reaching priv.example on the local network`,
 		],
 		[{ kind: "account", place: "github.com", host: "github.com" }, `using the user's GitHub sign-in`],
-		[{ kind: "autostart", place: "/home/u/.config/autostart/x.desktop" }, `making /home/u/.config/autostart/x.desktop start by itself`],
+		[
+			{ kind: "autostart", place: "/home/u/.config/autostart/x.desktop" },
+			`making /home/u/.config/autostart/x.desktop start by itself`,
+		],
 		[{ kind: "window", place: "@/tmp/.X11-unix/X0" }, `opening a window`],
 		[{ kind: "device", place: "/dev/video0" }, `using the /dev/video0`],
 		[{ kind: "connector-read", place: "weather" }, `looking things up in weather`],
@@ -207,9 +203,7 @@ describe("decline lines (word for word)", () => {
 		expect(declineLineFor({ kind: "admin", place: "sudo apt" })).toBe(
 			`The user declined running this as admin. ${tail}`,
 		);
-		expect(unboxedDeclineLine()).toBe(
-			`The user declined: running this command without the safe workspace. ${tail}`,
-		);
+		expect(unboxedDeclineLine()).toBe(`The user declined: running this command without the safe workspace. ${tail}`);
 	});
 
 	it("names account services", () => {
@@ -221,15 +215,19 @@ describe("decline lines (word for word)", () => {
 
 describe("project roots per chat kind", () => {
 	it("a chat-kind chat has exactly its own folder: extras are ignored", () => {
-		expect(
-			projectRootsFor({ cwd: "/a", mainFolder: "/m", extraFolders: ["/x", "/y"], chatKind: "chat" }),
-		).toEqual(["/a", "/m"]);
+		expect(projectRootsFor({ cwd: "/a", mainFolder: "/m", extraFolders: ["/x", "/y"], chatKind: "chat" })).toEqual([
+			"/a",
+			"/m",
+		]);
 	});
 
 	it("a code/project chat adds its extra folders", () => {
-		expect(
-			projectRootsFor({ cwd: "/a", mainFolder: "/m", extraFolders: ["/x", "/y"], chatKind: "code" }),
-		).toEqual(["/a", "/m", "/x", "/y"]);
+		expect(projectRootsFor({ cwd: "/a", mainFolder: "/m", extraFolders: ["/x", "/y"], chatKind: "code" })).toEqual([
+			"/a",
+			"/m",
+			"/x",
+			"/y",
+		]);
 	});
 
 	it("no meta entry is treated like a chat (extras ignored), duplicates collapse", () => {
