@@ -78,7 +78,8 @@ ChatConversionReport convertOldChats(
 }
 
 /// Converts one old chat file and returns its id. Throws [_Problem] (after removing anything it created) when
-/// the chat cannot be converted whole.
+/// the chat cannot be converted whole: only the converter's own files (`chat.jsonl.tmp`, `chat.jsonl`) and
+/// folders it created that are still empty are removed; anything else in the target folder stays.
 String _convertChat(
   File oldFile,
   Directory chatsDir,
@@ -87,30 +88,38 @@ String _convertChat(
 ) {
   _OldChat? old;
   Directory? targetDir;
+  Directory? cwdDir;
+  var createdCwd = false;
   try {
     old = _OldChat.parse(oldFile.readAsStringSync(), kind);
     if (old.format != 1) {
       throw _Problem('format ${old.format} is not the supported old format 1');
     }
+    // 'files' is refused outright: for a Code chat it would name the shared Projects/Default/files folder
+    // itself as the chat's folder.
     if (old.id.isEmpty ||
         old.id.contains('/') ||
         old.id.contains('\\') ||
         old.id == '.' ||
-        old.id == '..') {
+        old.id == '..' ||
+        old.id == 'files') {
       throw _Problem('the chat id "${old.id}" cannot name a folder');
     }
     final attachmentsDir = Directory(
       '${chatsDir.path}${Platform.pathSeparator}attachments',
     );
     targetDir = _targetDirOf(chatsDir, kind, old.id);
+    cwdDir = _cwdDirOf(chatsDir, kind, targetDir);
     final entries = _entriesOf(old, chatsDir, attachmentsDir, pcId);
     final text = '${[for (final e in entries) jsonEncode(e)].join('\n')}\n';
 
     // A folder left by an attempt that stopped halfway is made again from the old file, which is still the
-    // source of truth (it is deleted only after a conversion matches).
-    if (targetDir.existsSync()) targetDir.deleteSync(recursive: true);
+    // source of truth (it is deleted only after a conversion matches). Only the converter's own files are
+    // removed from it; anything else there is not the converter's to delete.
+    _removeOwnFiles(targetDir);
     targetDir.createSync(recursive: true);
-    _cwdDirOf(chatsDir, kind, targetDir).createSync(recursive: true);
+    createdCwd = !cwdDir.existsSync();
+    cwdDir.createSync(recursive: true);
     final tmp = File(
       '${targetDir.path}${Platform.pathSeparator}chat.jsonl.tmp',
     );
@@ -136,15 +145,32 @@ String _convertChat(
     if (stored.existsSync()) stored.deleteSync(recursive: true);
     return old.id;
   } catch (_) {
-    // Nothing of the new chat stays behind: the old file and its stored images are the chat, untouched.
+    // Nothing of the new chat stays behind: the old file and its stored images are the chat, untouched. Only
+    // the converter's own files go, and a folder it created only when it is still empty (never recursively:
+    // a folder with anything else in it is not the converter's to remove).
     try {
-      if (targetDir?.existsSync() ?? false) {
-        targetDir!.deleteSync(recursive: true);
-      }
+      if (targetDir != null) _removeOwnFiles(targetDir);
+      if (createdCwd) _removeIfEmpty(cwdDir);
+      if (targetDir != null) _removeIfEmpty(targetDir);
     } on FileSystemException {
       // Left for the next try.
     }
     rethrow;
+  }
+}
+
+/// Removes the files this converter writes in [dir] (`chat.jsonl.tmp` and `chat.jsonl`), nothing else.
+void _removeOwnFiles(Directory dir) {
+  for (final name in ['chat.jsonl.tmp', 'chat.jsonl']) {
+    final file = File('${dir.path}${Platform.pathSeparator}$name');
+    if (file.existsSync()) file.deleteSync();
+  }
+}
+
+/// Removes [dir] when it exists and is empty; leaves it (and anything in it) otherwise.
+void _removeIfEmpty(Directory? dir) {
+  if (dir != null && dir.existsSync() && dir.listSync().isEmpty) {
+    dir.deleteSync();
   }
 }
 

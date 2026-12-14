@@ -196,6 +196,116 @@ void main() {
       expect(chat.path.messages.map((m) => m.text), ['one', 'two', 'three']);
     });
 
+    test('an id of files is refused: it would name the shared Projects/Default/files folder', () {
+      final chats = _chatsCopy();
+      final sharedFiles = Directory('${chats.path}/Projects/Default/files')
+        ..createSync(recursive: true);
+      File('${sharedFiles.path}/keep.txt').writeAsStringSync('keep me');
+      File('${chats.path}/Code/Files Chat.json').writeAsStringSync(
+        jsonEncode({
+          'format': 1,
+          'id': 'files',
+          'title': 'Files chat',
+          'kind': 'code',
+          'created': '2026-01-01T10:00:00.000Z',
+          'updated': '2026-01-01T10:00:00.000Z',
+          'messages': [
+            {'node': 0, 'role': 'user', 'text': 'hi'},
+          ],
+        }),
+      );
+
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.convertedIds, isNot(contains('files')));
+      expect(
+        report.failures.map((f) => f.path),
+        contains('${chats.path}/Code/Files Chat.json'),
+      );
+      expect(File('${chats.path}/Code/Files Chat.json').existsSync(), isTrue);
+      expect(
+        File('${sharedFiles.path}/keep.txt').readAsStringSync(),
+        'keep me',
+      );
+      expect(File('${sharedFiles.path}/chat.jsonl').existsSync(), isFalse);
+    });
+
+    test('a retry keeps a pre-existing target folders own files; only the converters are replaced', () {
+      final chats = _chatsCopy();
+      final target = Directory('${chats.path}/Chat/1001')
+        ..createSync(recursive: true);
+      File('${target.path}/extra.txt').writeAsStringSync('not the converters');
+      File('${target.path}/chat.jsonl').writeAsStringSync('stale');
+      File('${target.path}/chat.jsonl.tmp').writeAsStringSync('stale tmp');
+
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(report.failures, isEmpty);
+      expect(report.convertedIds, contains('1001'));
+      expect(
+        File('${target.path}/extra.txt').readAsStringSync(),
+        'not the converters',
+      );
+      expect(_converted(chats, 'Chat', '1001').info.id, '1001');
+    });
+
+    test('a failed conversion removes only its own files and keeps the rest of the folder', () {
+      final chats = _chatsCopy();
+      File('${chats.path}/Chat/Missing Image.json').writeAsStringSync(
+        jsonEncode({
+          'format': 1,
+          'id': '3002',
+          'title': 'Missing image',
+          'kind': 'chat',
+          'created': '2026-01-01T10:00:00.000Z',
+          'updated': '2026-01-01T10:00:00.000Z',
+          'messages': [
+            {
+              'node': 0,
+              'role': 'user',
+              'text': 'see',
+              'attachments': [
+                {
+                  'id': 'a',
+                  'name': 'gone.png',
+                  'kind': 'image',
+                  'mimeType': 'image/png',
+                  'sizeBytes': 3,
+                  'imageParts': [
+                    {
+                      'mimeType': 'image/png',
+                      'width': 1,
+                      'height': 1,
+                      'estimatedTokens': 1,
+                      'storagePath': '3002/gone.png',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      final target = Directory('${chats.path}/Chat/3002')
+        ..createSync(recursive: true);
+      File('${target.path}/extra.txt').writeAsStringSync('keep me too');
+      File('${target.path}/chat.jsonl').writeAsStringSync('stale');
+
+      final report = convertOldChats(chats, pcId: 'pc-test');
+      expect(
+        report.failures.map((f) => f.path),
+        contains('${chats.path}/Chat/Missing Image.json'),
+      );
+      expect(
+        File('${target.path}/extra.txt').readAsStringSync(),
+        'keep me too',
+      );
+      expect(
+        File('${target.path}/chat.jsonl').existsSync(),
+        isFalse,
+        reason: 'the converters own file from the earlier attempt is removed',
+      );
+      expect(target.existsSync(), isTrue);
+    });
+
     test(
       'a chat that cannot be converted is left exactly as it was and reported',
       () {
