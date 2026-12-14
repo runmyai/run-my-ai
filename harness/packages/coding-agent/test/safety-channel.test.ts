@@ -240,9 +240,7 @@ describe("safety channel over the fake helper", () => {
 			place: "no.example",
 			host: "no.example",
 		});
-		await vi.waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.id === id)).toBe(true),
-		);
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.id === id)).toBe(true));
 		expect(registry.answerPermission(id, "deny")).toBe(true);
 		fake.emitExit(record.jobId, 0);
 		await vi.waitFor(() =>
