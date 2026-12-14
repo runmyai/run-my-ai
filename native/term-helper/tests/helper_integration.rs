@@ -1768,6 +1768,19 @@ while True:
         c.close()
 "#;
 
+/// Answer closure for the service tests: plain reads are allowed (the caller
+/// decides everything else), so the program under test actually starts.
+fn read_allow(other: &str) -> impl FnMut(&Value) -> String {
+    let other = other.to_string();
+    move |p: &Value| {
+        if p.get("kind").and_then(Value::as_str) == Some("read") {
+            "allow_once".to_string()
+        } else {
+            other.clone()
+        }
+    }
+}
+
 fn spawn_py(h: &Helper, name: &str, src: &str, args: &[&str]) -> Child {
     let script = write_script(h, name, src);
     let mut cmd = Command::new("python3");
@@ -1817,10 +1830,14 @@ fn svc_ssh_agent_proxy_lists_fixture_key() {
         vec!["ssh-add".into(), "-l".into()],
         &fx.project,
         box_obj(&fx, &[], vec![]),
-        |_| "deny".to_string(),
+        read_allow("deny"),
     );
     let _ = Command::new("kill").arg(agent_pid.to_string()).output();
-    assert!(run.permissions.is_empty(), "ssh-agent needs no card: {:?}", run.permissions);
+    assert!(
+        run.permissions.iter().all(|p| p.get("kind").and_then(Value::as_str) == Some("read")),
+        "ssh-agent itself is card-free (only plain reads asked): {:?}",
+        run.permissions
+    );
     assert!(run.spool.contains("fixture-key"), "spool: {}", run.spool);
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -1831,7 +1848,8 @@ fn svc_docker_proxy_cards_then_pumps() {
     let dsock = probe.dir.join("docker.sock");
     let mut server = spawn_py(&probe, "docker_server.py", DOCKER_SERVER, &[dsock.to_str().unwrap()]);
     wait_for_path(&dsock);
-    drop(probe);
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
 
     let mut h = Helper::start_with_env(&[("DOCKER_HOST", format!("unix://{}", dsock.display()))]);
     let fx = fixture(&h);
@@ -1842,14 +1860,14 @@ fn svc_docker_proxy_cards_then_pumps() {
             "curl -s --unix-socket \"${DOCKER_HOST#unix://}\" http://localhost/version; echo; echo CURL_EXIT:$?".to_string(),
         ]
     };
-    let denied = run_boxed(&mut h, "d1", "j1", argv(), &fx.project, box_obj(&fx, &[], vec![]), |_| "deny".to_string());
+    let denied = run_boxed(&mut h, "d1", "j1", argv(), &fx.project, box_obj(&fx, &[], vec![]), read_allow("deny"));
     assert!(!denied.spool.contains("FAKE-DOCKER-OK"), "denied spool must not reach docker: {}", denied.spool);
     assert!(
         denied.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("run")),
         "docker asks kind run: {:?}",
         denied.permissions
     );
-    let allowed = run_boxed(&mut h, "d2", "j2", argv(), &fx.project, box_obj(&fx, &[], vec![]), |_| "allow_once".to_string());
+    let allowed = run_boxed(&mut h, "d2", "j2", argv(), &fx.project, box_obj(&fx, &[], vec![]), read_allow("allow_once"));
     assert!(allowed.spool.contains("FAKE-DOCKER-OK"), "allowed spool: {}", allowed.spool);
 
     let _ = server.kill();
@@ -1872,7 +1890,8 @@ fn svc_wayland_and_pipewire_proxy_cards() {
     wait_for_path(&wsock);
     wait_for_path(&psock);
     let xdg = realxdg.to_str().unwrap().to_string();
-    drop(probe);
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
 
     let mut h = Helper::start_with_env(&[("XDG_RUNTIME_DIR", xdg)]);
     let fx = fixture(&h);
@@ -1892,7 +1911,7 @@ fn svc_wayland_and_pipewire_proxy_cards() {
         client("ping-wayland", "os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY'])"),
         &fx.project,
         box_obj(&fx, &[], vec![]),
-        |_| "deny".to_string(),
+        read_allow("deny"),
     );
     assert!(wdeny.spool.contains("REFUSED"), "wayland denied spool: {}", wdeny.spool);
     assert!(
@@ -1907,7 +1926,7 @@ fn svc_wayland_and_pipewire_proxy_cards() {
         client("ping-wayland", "os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY'])"),
         &fx.project,
         box_obj(&fx, &[], vec![]),
-        |_| "allow_once".to_string(),
+        read_allow("allow_once"),
     );
     assert!(wallow.spool.contains("RECV:ECHO:ping-wayland"), "wayland allowed spool: {}", wallow.spool);
 
@@ -1918,7 +1937,7 @@ fn svc_wayland_and_pipewire_proxy_cards() {
         client("ping-pipewire", "os.path.join(os.environ['PIPEWIRE_RUNTIME_DIR'],'pipewire-0')"),
         &fx.project,
         box_obj(&fx, &[], vec![]),
-        |_| "allow_once".to_string(),
+        read_allow("allow_once"),
     );
     assert!(pallow.spool.contains("RECV:ECHO:ping-pipewire"), "pipewire spool: {}", pallow.spool);
     assert!(
@@ -1968,7 +1987,8 @@ fn svc_proxies_gone_after_job_ends() {
     let xdg = realxdg.to_str().unwrap().to_string();
     let ssh_env = probe.dir.join("ssh.sock").to_str().unwrap().to_string();
     let docker_env = format!("unix://{}", probe.dir.join("docker.sock").display());
-    drop(probe);
+    // probe stays alive until the test ends (its Drop removes the dir).
+    let _probe_keep = probe;
 
     let mut h = Helper::start_with_env(&[("SSH_AUTH_SOCK", ssh_env), ("DOCKER_HOST", docker_env), ("XDG_RUNTIME_DIR", xdg)]);
     let fx = fixture(&h);

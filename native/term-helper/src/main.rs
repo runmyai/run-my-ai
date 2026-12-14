@@ -111,7 +111,8 @@ fn handle(registry: &Registry, parsed: ParsedRequest) -> Value {
                 })?;
                 Ok(obj_fields(fields))
             }
-            Request::Write { job_id, data_b64, secret: _ } => Ok(obj_fields(registry.write(&job_id, &data_b64)?)),
+            Request::Write { job_id, data_b64, secret } => Ok(obj_fields(registry.write(&job_id, &data_b64, secret)?)),
+            Request::RegisterMasks { job_id, values } => Ok(obj_fields(registry.register_masks(&job_id, &values)?)),
             Request::PermissionReply { permission_id, decision } => {
                 #[cfg(unix)]
                 {

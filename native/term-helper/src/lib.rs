@@ -7,4 +7,6 @@ pub mod proc;
 pub mod protocol;
 #[cfg(unix)]
 pub mod sandbox;
+#[cfg(unix)]
+pub mod svc;
 pub mod spool;

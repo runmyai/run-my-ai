@@ -1007,6 +1007,13 @@ impl Supervisor {
         }
     }
 
+    /// Whether (kind, place) holds already for this job (a session grant or
+    /// the spawn's preallowed list) — the service proxies' accept-time check.
+    pub fn already_granted(&self, kind: &str, place: &str) -> bool {
+        let p = Path::new(place);
+        self.granted(kind, p, p)
+    }
+
     fn granted(&self, kind: &str, place: &Path, check: &Path) -> bool {
         if self.grants.lock().unwrap().contains(&(kind.to_string(), place.to_string_lossy().into_owned())) {
             return true;
