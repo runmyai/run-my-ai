@@ -249,8 +249,12 @@ class ChatDb {
       _db.userVersion = 14;
     }
     // Version 15: a reply cut by steering is marked interrupted (1; NULL = not one), like stopped.
+    // (Guarded like version 6's chapter check: a crash between the ALTER and the version bump must not
+    // wedge the next open on a duplicate column.)
     if (_db.userVersion < 15) {
-      _db.execute('ALTER TABLE messages ADD COLUMN interrupted INTEGER');
+      if (_db.select("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'interrupted'").isEmpty) {
+        _db.execute('ALTER TABLE messages ADD COLUMN interrupted INTEGER');
+      }
       _db.userVersion = 15;
     }
     _db.execute(
