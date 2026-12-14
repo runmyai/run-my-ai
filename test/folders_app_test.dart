@@ -22,6 +22,7 @@ import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/drafts.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/state/queue.dart';
 import 'package:runmyai/state/section.dart';
 import 'package:runmyai/state/today.dart';
 import 'package:runmyai/system/watch.dart';
@@ -401,6 +402,82 @@ void main() {
       expect(client.openedCwds, [proj.path]);
       await finishTurn();
     });
+
+    test('sendQueued passes the missing-folder gate and stays queued on hold when blocked', () async {
+      final id = await codeChat();
+      final proj = picked('queueproj');
+      await chats().setMainFolder(id, proj.path);
+      await settle();
+      container.read(queueProvider.notifier).add(id, 'queued one');
+      proj.deleteSync(recursive: true);
+
+      // No page up to ask (gate null): it stays queued, on hold, and nothing is prompted.
+      chats().sendQueued(file);
+      await settle(150);
+      expect([for (final m in container.read(queueProvider)[id]?.messages ?? const []) m.text], ['queued one']);
+      expect(container.read(queueProvider)[id]?.hold, QueueHold.stopped);
+      expect(client.promptTexts, isNot(contains('queued one')));
+
+      // The gate refuses (the dialog was dismissed): still queued, still nothing sent.
+      var allow = false;
+      final gated = <String>[];
+      chats().missingFolderGate = (chatId, main) async {
+        gated.add('$chatId|$main');
+        return allow;
+      };
+      chats().sendQueued(file);
+      await settle(150);
+      expect(gated, ['$id|${proj.path}']);
+      expect(client.promptTexts, isNot(contains('queued one')));
+      expect([for (final m in container.read(queueProvider)[id]?.messages ?? const []) m.text], ['queued one']);
+
+      // The gate allows (a choice was made): the queued message goes out.
+      allow = true;
+      chats().sendQueued(file);
+      await settle(150);
+      expect(client.promptTexts, contains('queued one'));
+      expect(container.read(queueProvider)[id]?.messages ?? const [], isEmpty);
+      await finishTurn();
+    });
+
+    test('a queued auto-send in another chat passes the gate at drain time', () async {
+      // A replies in a Chat chat; B (Projects) queues behind it.
+      expect(await chats().send('for a', file), isTrue);
+      await settle(100);
+      final a = state().openId!;
+      container.read(sectionProvider.notifier).select(Section.code);
+      await settle();
+      expect(await chats().send('for b', file), isTrue);
+      await settle(100);
+      final b = state().openId!;
+      expect(b, isNot(a));
+      expect(state().byId(b)!.kind, ChatKind.code);
+      final proj = picked('drainproj');
+      await chats().setMainFolder(b, proj.path);
+      await settle();
+      proj.deleteSync(recursive: true);
+
+      final gated = <String>[];
+      chats().missingFolderGate = (chatId, main) async {
+        gated.add(chatId);
+        return false;
+      };
+      await finishTurn();
+      await settle(200);
+      expect(gated, [b]);
+      expect(client.promptTexts, ['for a'], reason: 'B was not sent into a failing open');
+      expect([for (final m in container.read(queueProvider)[b]?.messages ?? const []) m.text], ['for b']);
+      expect(container.read(queueProvider)[b]?.hold, QueueHold.stopped);
+
+      // A choice exists now (the gate allows): Send next on the held queue sends it (the queue
+      // stays on hold — no auto-drain retries it — until the user acts).
+      chats().missingFolderGate = (chatId, main) async => true;
+      chats().sendQueued(file);
+      await settle(200);
+      expect(client.promptTexts, containsAllInOrder(['for a', 'for b']));
+      expect(container.read(queueProvider)[b]?.messages ?? const [], isEmpty);
+      await finishTurn();
+    });
   });
 
   group('folder button, drops and the missing-folder dialog (widgets)', () {
@@ -659,6 +736,41 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
       await tester.pump();
       expect(state().byId(id)!.extraFolders, isEmpty);
+      await closeApp(tester);
+    });
+
+    testWidgets('the queue-row Send next passes the same missing-folder gate', (tester) async {
+      await pumpApp(tester);
+      final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+      container.read(sectionProvider.notifier).select(Section.code);
+      await tester.pump();
+      await container.read(chatsProvider.notifier).send('hello code', dummy);
+      await finishTurn(tester);
+      final id = state().openId!;
+
+      final proj = picked('queueproj');
+      await chats().setMainFolder(id, proj.path);
+      await tester.pump();
+      container.read(queueProvider.notifier).add(id, 'queued later');
+      container.read(queueProvider.notifier).hold(id, QueueHold.stopped);
+      await tester.pump();
+      proj.deleteSync(recursive: true);
+
+      await tester.tap(find.byKey(const Key('queue-send-next')));
+      for (var i = 0; i < 40 && find.text("Can't find the project folder").evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+      }
+      expect(find.text("Can't find the project folder"), findsOneWidget);
+      expect(client.promptTexts, isNot(contains('queued later')), reason: 'still queued until a choice');
+      expect([for (final m in container.read(queueProvider)[id]?.messages ?? const []) m.text], ['queued later']);
+
+      await tester.tap(find.text('Use a new folder'));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 250)));
+      await tester.pump();
+      expect(client.promptTexts, contains('queued later'));
+      expect(container.read(queueProvider)[id]?.messages ?? const [], isEmpty);
+      await finishTurn(tester);
       await closeApp(tester);
     });
   });
