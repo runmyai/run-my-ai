@@ -1,7 +1,6 @@
 import { accessSync, constants } from "node:fs";
-import { delimiter, join, win32 } from "node:path";
+import { join, win32 } from "node:path";
 import { spawn, spawnSync } from "child_process";
-import { getBinDir } from "../config.ts";
 
 export interface ShellConfig {
 	shell: string;
@@ -222,17 +221,10 @@ export function getPowerShellConfig(): ShellConfig {
 }
 
 export function getShellEnv(): NodeJS.ProcessEnv {
-	const binDir = getBinDir();
-	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-	const currentPath = process.env[pathKey] ?? "";
-	const pathEntries = currentPath.split(delimiter).filter(Boolean);
-	const hasBinDir = pathEntries.includes(binDir);
-	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
-
-	return {
-		...process.env,
-		[pathKey]: updatedPath,
-	};
+	// The user's own environment, unchanged: commands the model runs see
+	// the user's normal PATH (the pinned runtime is for the harness
+	// itself and reaches its own tools by name — see tools-manager.ts).
+	return { ...process.env };
 }
 
 /**

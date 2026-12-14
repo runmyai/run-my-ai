@@ -120,6 +120,8 @@ export class HelperClient {
 		socket.setEncoding("utf8");
 		socket.on("data", (chunk: string) => this.onData(chunk));
 		const closed = new Promise<never>((_resolve, reject) => {
+			// Handled via the race below; this catch only marks the promise
+			// handled for the case where hello wins and close comes later.
 			socket.once("error", (err) => reject(err instanceof Error ? err : new Error(String(err))));
 			socket.once("close", () => {
 				if (this.socket === socket) this.socket = undefined;
@@ -129,6 +131,7 @@ export class HelperClient {
 				for (const handler of this.disconnectHandlers) handler();
 			});
 		});
+		closed.catch(() => {});
 		try {
 			await new Promise<void>((resolve, reject) => {
 				socket.once("connect", resolve);

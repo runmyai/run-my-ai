@@ -37,6 +37,8 @@ export interface JobRecord {
 	backgrounded: boolean;
 	stopBy?: StopBy;
 	readyText?: string;
+	/** Marked "needs admin" by the model; permission/sandbox effects are later chunks'. */
+	admin?: boolean;
 	exit?: HelperExitInfo;
 	newestLine?: string;
 }
@@ -371,6 +373,7 @@ export class JobRegistry {
 		cols?: number;
 		rows?: number;
 		readyText?: string;
+		admin?: boolean;
 		spoolPath?: string;
 	}): Promise<JobRecord> {
 		await this.client.ensureConnected();
@@ -398,6 +401,7 @@ export class JobRegistry {
 			helperPid: this.client.helperPid,
 			backgrounded: false,
 			readyText: opts.readyText,
+			admin: opts.admin,
 		};
 		this.jobs.set(jobId, record);
 		this.appendLine(this.jobsLogPath, {
@@ -416,6 +420,7 @@ export class JobRegistry {
 				kind: opts.kind,
 				command: opts.command,
 				startedAt: record.startedAt,
+				...(opts.admin ? { admin: true } : {}),
 			});
 		} catch {
 			// The registry log still carries ownership.

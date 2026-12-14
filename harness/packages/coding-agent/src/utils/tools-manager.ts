@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { spawnSync } from "child_process";
 import { platform } from "os";
 
@@ -35,10 +37,24 @@ function commandExists(cmd: string): boolean {
 	}
 }
 
-// Get the path to a tool found on PATH, or null when it is not available.
+/** Folders holding our shipped tools, named by the app (`RUNMYAI_RUNTIME_BIN`). */
+function runtimeBinDirs(): string[] {
+	const value = process.env.RUNMYAI_RUNTIME_BIN;
+	if (!value) return [];
+	return value.split(delimiter).filter(Boolean);
+}
+
+// Get the path to a tool: our shipped copy (named by the app, never via
+// PATH) first, then PATH; null when neither has it.
 export function getToolPath(tool: "fd" | "rg"): string | null {
 	const config = TOOLS[tool];
 	if (!config) return null;
+
+	const exeSuffix = platform() === "win32" ? ".exe" : "";
+	for (const dir of runtimeBinDirs()) {
+		const candidate = join(dir, `${config.binaryName}${exeSuffix}`);
+		if (existsSync(candidate)) return candidate;
+	}
 
 	const systemBinaryNames = config.systemBinaryNames ?? [config.binaryName];
 	for (const systemBinaryName of systemBinaryNames) {
