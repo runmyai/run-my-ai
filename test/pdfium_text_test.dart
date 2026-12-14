@@ -17,6 +17,7 @@ void main() {
       modelSupportsVision: false,
     );
     expect(att.extractedText, contains('quick brown fox'));
+    expect(att.extractedText, isNot(contains('\r')), reason: 'PDFium line breaks are normalized to newlines');
     expect(att.pdfScannedHint, isFalse);
   });
 

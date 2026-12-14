@@ -1024,14 +1024,16 @@ class FileAttachmentExtractor {
       for (final page in doc.pages) {
         final t = await page.loadText();
         if (t == null || t.fullText.isEmpty) continue;
-        totalChars += t.fullText.length + (totalChars > 0 ? 1 : 0);
+        // PDFium separates lines with \r; normalize so the head/tail snapping (which looks for \n) works.
+        final pageText = t.fullText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+        totalChars += pageText.length + (totalChars > 0 ? 1 : 0);
         if (!overflow) {
           if (head.isNotEmpty) head.writeln();
-          head.write(t.fullText);
+          head.write(pageText);
           if (head.length > maxChars) overflow = true;
         }
         if (overflow) {
-          tail = tail.isEmpty ? t.fullText : '$tail\n${t.fullText}';
+          tail = tail.isEmpty ? pageText : '$tail\n$pageText';
           if (tail.length > maxChars) tail = tail.substring(tail.length - maxChars);
         }
       }
