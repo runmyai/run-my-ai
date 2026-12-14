@@ -609,9 +609,14 @@ class FileAttachmentExtractor {
       maxChars: maxTextChars,
     );
     if (passwordCancelled) throw const PdfPasswordCancelled();
+    // PDFium opened the file (the password was accepted, or none was needed): for an encrypted PDF
+    // its empty text is the answer — the own reader cannot read encrypted streams, and its
+    // isEncrypted flag must not turn a correct password into a "password-protected" error. An
+    // unencrypted empty result still falls back to the own reader below.
+    final pdfiumOpened = pdfiumText != null;
     final PdfTextExtraction textResult;
     final int size;
-    if (pdfiumText != null && pdfiumText.text.trim().isNotEmpty) {
+    if (pdfiumText != null && (pdfiumText.text.trim().isNotEmpty || pdfiumText.isEncrypted)) {
       textResult = pdfiumText;
       size = sourcePath != null ? await File(sourcePath).length() : read().length;
     } else {
@@ -635,7 +640,7 @@ class FileAttachmentExtractor {
         rendered = await renderPdfPages(path: sourcePath, read: read, maxPages: maxPdfImagePages, passwordProvider: providerForOpen());
       } on Exception catch (e) {
         if (passwordCancelled) throw const PdfPasswordCancelled();
-        if (textResult.isEncrypted) {
+        if (!pdfiumOpened && textResult.isEncrypted) {
           throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
         }
         if (forceMode) throw FormatException('Could not draw the pages of "$name": $e');
@@ -694,7 +699,7 @@ class FileAttachmentExtractor {
         );
       }
       if (passwordCancelled) throw const PdfPasswordCancelled();
-      if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
+      if (!pdfiumOpened && textResult.isEncrypted && textResult.text.trim().isEmpty) {
         throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
       }
       if (forceMode) {
@@ -703,7 +708,7 @@ class FileAttachmentExtractor {
     }
 
     if (passwordCancelled) throw const PdfPasswordCancelled();
-    if (textResult.isEncrypted && textResult.text.trim().isEmpty) {
+    if (!pdfiumOpened && textResult.isEncrypted && textResult.text.trim().isEmpty) {
       throw FormatException('"$name" is password-protected and cannot be read. Unlock the PDF first and attach it again.');
     }
 

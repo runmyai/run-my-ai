@@ -119,5 +119,10 @@ plain_doc = pikepdf.open(src)
 plain_doc.save(str(OUT / "plain_flate.pdf"), compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.disable)
 plain_doc.close()
 
+# Locked + scanned: password-protected image-only PDF (no vision model path).
+ls = pikepdf.open(str(OUT / "scanned.pdf"))
+ls.save(str(OUT / "locked_scanned.pdf"), encryption=pikepdf.Encryption(owner="ownerpw", user="secret123"))
+ls.close()
+
 for f in sorted(OUT.glob("*.pdf")):
     print(f.name, f.stat().st_size)

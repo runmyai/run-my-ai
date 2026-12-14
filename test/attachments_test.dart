@@ -998,6 +998,16 @@ void main() {
       );
     });
 
+    test('a locked scanned PDF with the right password gives the scanned result, not a password error', () async {
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked_scanned.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong) async => 'secret123',
+      );
+      expect(att.pdfScannedHint, isTrue);
+      expect(att.extractedText, contains('appears to be scanned'));
+    });
+
     test('a locked PDF with no way to ask keeps the password-protected message', () async {
       await expectLater(
         FileAttachmentExtractor.fromFile(File('test/fixtures/locked.pdf'), modelSupportsVision: false),
