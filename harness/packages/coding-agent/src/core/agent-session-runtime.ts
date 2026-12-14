@@ -248,6 +248,10 @@ export class AgentSessionRuntime {
 
 	async newSession(options?: {
 		parentSession?: string;
+		cwdOverride?: string;
+		sessionPath?: string;
+		id?: string;
+		pcId?: string;
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 	}): Promise<{ cancelled: boolean }> {
@@ -258,17 +262,23 @@ export class AgentSessionRuntime {
 
 		const previousSessionFile = this.session.sessionFile;
 		const sessionDir = this.session.sessionManager.getCustomSessionDir();
-		const sessionManager = this.session.sessionManager.isPersisted()
-			? SessionManager.create(this.cwd, sessionDir)
-			: SessionManager.inMemory(this.cwd);
-		if (options?.parentSession) {
+		const sessionPath = options?.sessionPath;
+		const sessionManager = sessionPath
+			? SessionManager.createAtPath(options?.cwdOverride ?? this.cwd, sessionPath, {
+					id: options?.id,
+					pcId: options?.pcId,
+				})
+			: this.session.sessionManager.isPersisted()
+				? SessionManager.create(options?.cwdOverride ?? this.cwd, sessionDir)
+				: SessionManager.inMemory(options?.cwdOverride ?? this.cwd);
+		if (options?.parentSession && !options?.sessionPath) {
 			sessionManager.newSession({ parentSession: options.parentSession });
 		}
 
 		await this.teardownCurrent("new", sessionManager.getSessionFile());
 		this.apply(
 			await this.createRuntime({
-				cwd: this.cwd,
+				cwd: sessionManager.getCwd(),
 				agentDir: this.services.agentDir,
 				sessionManager,
 				sessionStartEvent: { type: "session_start", reason: "new", previousSessionFile },
