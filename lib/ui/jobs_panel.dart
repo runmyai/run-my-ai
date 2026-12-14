@@ -83,7 +83,6 @@ class JobsPanel extends ConsumerStatefulWidget {
 
 class _JobsPanelState extends ConsumerState<JobsPanel> {
   int _tab = 0;
-  bool _terminalRequested = false;
   late final JobsNotifier _jobs;
 
   @override
@@ -101,10 +100,6 @@ class _JobsPanelState extends ConsumerState<JobsPanel> {
 
   void _selectTab(int tab) {
     setState(() => _tab = tab);
-    if (tab == 1 && !_terminalRequested) {
-      _terminalRequested = true;
-      _jobs.openTerminal();
-    }
   }
 
   @override
@@ -148,7 +143,14 @@ class _JobsPanelState extends ConsumerState<JobsPanel> {
             ),
           ),
           Divider(height: 1, color: c.inputBorder),
-          Expanded(child: _tab == 0 ? const _TasksTab() : const _TerminalTab()),
+          Expanded(
+            child: _tab == 0
+                ? const _TasksTab()
+                : _TerminalTab(
+                    key: ValueKey('terminal-${ref.watch(chatsProvider.select((s) => s.openId))}'),
+                    sessionId: ref.watch(chatsProvider.select((s) => s.openId)),
+                  ),
+          ),
         ],
       ),
     );
@@ -240,8 +242,13 @@ class _TasksTab extends ConsumerWidget {
   }
 }
 
+/// The open chat's own terminal (data side: spool tail as plain text —
+/// no VT widget exists in the app yet). Keyed by session id from the
+/// panel, so switching chats re-opens that chat's shell, never another's.
 class _TerminalTab extends ConsumerStatefulWidget {
-  const _TerminalTab();
+  const _TerminalTab({super.key, required this.sessionId});
+
+  final String? sessionId;
 
   @override
   ConsumerState<_TerminalTab> createState() => _TerminalTabState();
@@ -251,6 +258,17 @@ class _TerminalTabState extends ConsumerState<_TerminalTab> {
   final _input = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    final sessionId = widget.sessionId;
+    if (sessionId != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) ref.read(jobsProvider.notifier).openTerminalForChat(sessionId);
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _input.dispose();
     super.dispose();
@@ -258,15 +276,19 @@ class _TerminalTabState extends ConsumerState<_TerminalTab> {
 
   void _send() {
     final line = _input.text;
-    if (line.isEmpty) return;
-    ref.read(jobsProvider.notifier).writeTerminal(line);
+    final sessionId = widget.sessionId;
+    if (line.isEmpty || sessionId == null) return;
+    ref.read(jobsProvider.notifier).writeTerminal(sessionId, line);
     _input.clear();
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final tail = ref.watch(jobsProvider.select((s) => s.terminalTail));
+    final sessionId = widget.sessionId;
+    final tail = sessionId == null
+        ? ''
+        : ref.watch(jobsProvider.select((s) => s.terminals[sessionId]?.tail ?? ''));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

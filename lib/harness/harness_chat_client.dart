@@ -213,6 +213,11 @@ class HarnessChatClient {
     return completer.future;
   }
 
+  /// Sends one command and waits for its answer (the public form of the
+  /// private request path above, for the jobs surfaces: they ride the same
+  /// id-matched loop instead of running a second one over the manager).
+  Future<Map<String, Object?>> request(String type, Map<String, Object?> fields) => _command(type, fields);
+
   Map<String, Object?> _dataOf(Map<String, Object?> response) =>
       response['data'] is Map
       ? (response['data'] as Map).cast<String, Object?>()
