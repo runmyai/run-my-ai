@@ -134,6 +134,8 @@ export interface AgentOptions {
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
+	onThinkingSteer?: AgentLoopConfig["onThinkingSteer"];
+	onSteeringTextCut?: AgentLoopConfig["onSteeringTextCut"];
 	sessionId?: string;
 	thinkingBudgets?: ThinkingBudgets;
 	transport?: Transport;
@@ -221,6 +223,8 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
+	public onThinkingSteer?: AgentLoopConfig["onThinkingSteer"];
+	public onSteeringTextCut?: AgentLoopConfig["onSteeringTextCut"];
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -252,6 +256,8 @@ export class Agent {
 		this.prepareRequest = runtimeOptions.prepareRequest;
 		this.prepareNextTurn = runtimeOptions.prepareNextTurn;
 		this.prepareNextTurnWithContext = runtimeOptions.prepareNextTurnWithContext;
+		this.onThinkingSteer = runtimeOptions.onThinkingSteer;
+		this.onSteeringTextCut = runtimeOptions.onSteeringTextCut;
 		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time");
 		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time");
 		this.sessionId = runtimeOptions.sessionId;
@@ -510,6 +516,8 @@ export class Agent {
 			getApiKey: this.getApiKey,
 			peekSteeringMessages: async () => this.steeringQueue.peek(),
 			steeringMode: this.steeringMode,
+			onThinkingSteer: this.onThinkingSteer,
+			onSteeringTextCut: this.onSteeringTextCut,
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;

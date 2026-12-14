@@ -522,6 +522,10 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [message];
 	}
 	if (entry.type === "custom_message") {
+		// Display-only steering records: shown in the chat as the user's message
+		// at that point, but the steering text already lives inside the
+		// assistant's thinking, so it must never reach the model context.
+		if (entry.customType === "runmyai-steer") return [];
 		return [
 			createCustomMessage(entry.customType, entry.content ?? [], entry.display, entry.details, entry.timestamp),
 		];

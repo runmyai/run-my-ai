@@ -938,6 +938,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
 			}
+			if (event.type === "agent_end") {
+				const stuck = session.consumeStuckStop();
+				if (stuck) output({ type: "runmyai_stuck", reason: stuck.reason, text: stuck.text });
+			}
 		});
 		unsubscribeBackpressure = session.agent.subscribe(async () => {
 			await waitForRawStdoutBackpressure();

@@ -139,6 +139,7 @@ import {
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
+import { StuckDetector, type StuckStop } from "./stuck-detector.ts";
 import {
 	buildSystemPrompt,
 	buildSystemPromptSections,
@@ -456,6 +457,15 @@ export class AgentSession {
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
 	private _pendingCustomMessages: CustomMessage[] = [];
 
+	/** Stuck detector for the current run (notes at turn boundaries, stops). */
+	private _stuck = new StuckDetector();
+	/** Stop decided by the stuck detector, waiting for rpc-mode to report it after agent_end. */
+	private _stuckStop: StuckStop | undefined;
+	/** Thinking-steered batches whose display entry lands after the assistant entry persists. */
+	private _pendingSteerDisplays: string[][] = [];
+	/** Tool args by call id, remembered from tool_execution_start for the stuck detector. */
+	private _stuckToolArgs = new Map<string, unknown>();
+
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
@@ -575,6 +585,8 @@ export class AgentSession {
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestProjection();
 		this._installAgentBoundaryHooks();
+		this._installStuckDetector();
+		this._installSteeringBookkeeping();
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
 
@@ -975,6 +987,52 @@ export class AgentSession {
 		};
 	}
 
+	private _installStuckDetector(): void {
+		const previousFinishTurn = this.agent.finishTurn;
+		this.agent.finishTurn = async (turn, signal) => {
+			const previousDecision = await previousFinishTurn?.(turn, signal);
+			if (this._stuck.shouldStopAtTurnEnd()) {
+				this._stuckStop = this._stuck.consumeStop();
+				return { action: "end" };
+			}
+			if (previousDecision?.action === "end") return previousDecision;
+			if (previousDecision?.action === "continue") return { action: "continue" };
+			return undefined;
+		};
+		const previousPrepareNextTurnWithContext = this.agent.prepareNextTurnWithContext;
+		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
+			const snapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
+			const notes = this._stuck.takeNotes();
+			if (notes.length === 0) return snapshot;
+			const messages = notes.map((text) => ({
+				role: "custom" as const,
+				customType: "runmyai-stuck",
+				content: text,
+				display: true,
+				details: {},
+				timestamp: Date.now(),
+			}));
+			return { ...snapshot, messages: [...(snapshot?.messages ?? []), ...messages] };
+		};
+	}
+
+	private _installSteeringBookkeeping(): void {
+		this.agent.onThinkingSteer = async ({ steering }) => {
+			this._pendingSteerDisplays.push(steering.map((m) => (m.role === "user" ? contentText(m.content, "") : "")));
+		};
+		this.agent.onSteeringTextCut = async (message) => {
+			const entryId = this._entryIdsByMessage.get(message);
+			this.sessionManager.appendCustomEntry("runmyai-interrupted", { entryId });
+		};
+	}
+
+	/** The stuck stop decided in the last run, if any (taken once, e.g. by rpc-mode after agent_end). */
+	consumeStuckStop(): StuckStop | undefined {
+		const stop = this._stuckStop;
+		this._stuckStop = undefined;
+		return stop;
+	}
+
 	private _installAgentNextTurnRefresh(): void {
 		const previousPrepareNextTurnWithContext =
 			this.agent.prepareNextTurnWithContext ??
@@ -1184,6 +1242,10 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+		if (event.type === "agent_start") {
+			this._stuck.resetRun();
+			this._stuckStop = undefined;
+		}
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -1227,6 +1289,14 @@ export class AgentSession {
 		await this._emitExtensionEvent(event);
 		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 
+		// Stuck detector: repeated reply text stops the stream mid-message.
+		if (event.type === "message_update" && event.message.role === "assistant") {
+			if (this._stuck.observePartial(event.message)) {
+				this._stuckStop = this._stuck.consumeStop();
+				this.agent.abort();
+			}
+		}
+
 		// Handle session persistence
 		if (event.type === "message_end") {
 			let entryId: string | undefined;
@@ -1249,6 +1319,15 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			// Thinking-steered turns: the display-only steering entry lands right
+			// after the persisted assistant entry (leaf is there now).
+			if (entryId && event.message.role === "assistant" && this._pendingSteerDisplays.length > 0) {
+				for (const texts of this._pendingSteerDisplays.splice(0)) {
+					this.sessionManager.appendCustomMessageEntry("runmyai-steer", texts.join("\n\n"), true, {
+						steeringCount: texts.length,
+					});
+				}
+			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
@@ -1269,6 +1348,25 @@ export class AgentSession {
 					this._retryAttempt = 0;
 				}
 			}
+		}
+
+		if (event.type === "tool_execution_start") {
+			this._stuckToolArgs.set(event.toolCallId, event.args);
+		}
+		if (event.type === "tool_execution_end") {
+			const resultText = Array.isArray(event.result?.content)
+				? event.result.content
+						.map((b: { type?: string; text?: string }) => (b.type === "text" ? (b.text ?? "") : ""))
+						.join("\n")
+				: "";
+			const args = this._stuckToolArgs.get(event.toolCallId);
+			this._stuckToolArgs.delete(event.toolCallId);
+			this._stuck.observeToolEnd({
+				toolName: event.toolName,
+				args,
+				resultText,
+				isError: event.isError,
+			});
 		}
 
 		// A turn ends after its assistant message and every tool result has been appended,
