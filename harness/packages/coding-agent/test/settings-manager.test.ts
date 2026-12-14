@@ -697,6 +697,7 @@ describe("SettingsManager", () => {
 				"read",
 				"bash",
 				"edit",
+				"job",
 				"codemode",
 			]);
 			expect(SettingsManager.inMemory({ defaultTools: ["read", "+grep", "+read"] }).getDefaultTools()).toEqual([
@@ -730,6 +731,7 @@ describe("SettingsManager", () => {
 				"bash",
 				"edit",
 				"write",
+				"job",
 				"codemode",
 			]);
 		});

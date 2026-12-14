@@ -509,12 +509,13 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
-				const shellConfigForHelper = getShellConfig(options?.shellPath);
-				const useHelper =
-					options?.operations === undefined &&
-					getJobRegistry().isConfigured &&
-					(shellConfigForHelper.commandTransport ?? "argv") !== "stdin";
-				if (useHelper) {
+				// Shell config is resolved only on the helper path: with custom
+				// operations or no helper configured, resolution stays inside
+				// the local ops exactly as before (tests mock it there).
+				const helperMayRun = options?.operations === undefined && getJobRegistry().isConfigured;
+				const shellConfigForHelper = helperMayRun ? getShellConfig(options?.shellPath) : undefined;
+				const useHelper = helperMayRun && (shellConfigForHelper?.commandTransport ?? "argv") !== "stdin";
+				if (useHelper && shellConfigForHelper) {
 					const registry = getJobRegistry();
 					const transport = shellConfigForHelper.commandTransport ?? "argv";
 					const spawnEnv: Record<string, string> = {};
