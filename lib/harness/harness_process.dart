@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
+
 import '../engine/win32_job.dart';
 import 'command_groups.dart';
 
@@ -101,9 +103,12 @@ class HarnessManager {
     this.restartDelay = const Duration(seconds: 1),
     this.readyTimeout = const Duration(seconds: 30),
     this.logFile,
-    this.bridgeDir,
+    String? bridgeDir,
   }) : _starter = starter ?? startInOwnProcessGroup,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now,
+       // The bridge is a dev/test aid: a release build ignores it entirely,
+       // so the environment variable can never open a FIFO there.
+       bridgeDir = kDebugMode ? bridgeDir : null;
 
   /// The built harness bundle's CLI (`<bundle>/cli.js`).
   final String bundleCli;
@@ -128,7 +133,8 @@ class HarnessManager {
   final Duration readyTimeout;
   final File? logFile;
 
-  /// Dev/test bridge: when set, RPC lines are also read from `<bridgeDir>/in`
+  /// Dev/test bridge (debug builds only; the constructor drops it in
+  /// release): when set, RPC lines are also read from `<bridgeDir>/in`
   /// (a FIFO) forwarded to the harness stdin, and every stdout line is
   /// appended to `<bridgeDir>/out`. Null in normal runs.
   final String? bridgeDir;

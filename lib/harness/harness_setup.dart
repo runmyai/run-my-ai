@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
+
 import '../data/storage.dart';
 import '../engine/engine_download.dart';
 import 'command_groups.dart';
@@ -40,7 +42,9 @@ HarnessManager startHarnessSetup(Storage storage) {
     homeDir: _join(harnessFolder, 'home'),
     pathEntries: paths.pathEntries,
     uvEnvironment: paths.uvEnvironment,
-    bridgeDir: Platform.environment['RUNMYAI_HARNESS_BRIDGE_DIR'],
+    // The dev bridge exists only in debug builds (the manager also drops
+    // it in release, so this is belt and braces, not the only gate).
+    bridgeDir: kDebugMode ? Platform.environment['RUNMYAI_HARNESS_BRIDGE_DIR'] : null,
     logFile: File(_join(harnessFolder, 'harness.log')),
   );
   unawaited(_setup(storage, manager, paths));
