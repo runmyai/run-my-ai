@@ -53,21 +53,37 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
   await cleanupRecordedCommandGroups(manager.agentDir);
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   try {
+    // A refresh staged in the background of an earlier run is applied now,
+    // before the harness starts: local work only, never under a running
+    // harness and never waiting for the network. A failed apply keeps the
+    // installed build (and the pending record, for the next start).
+    RuntimeStatus? applied;
+    try {
+      applied = await applyPendingRuntime(folder: paths.folder, os: paths.os, arch: thisArch);
+    } on DownloadFailure {
+      applied = null;
+    }
+    if (applied != null) writeRuntimeState(storage.dir, applied);
+    if (paths.runnable) {
+      // The installed runtime can run the harness: start at once, without
+      // asking the network anything. The refresh check runs afterwards in
+      // the background and only stages a changed build for the next start.
+      await manager.start();
+      unawaited(_backgroundRefresh(paths));
+      return;
+    }
+    // First setup: no runnable runtime yet, so installing waits for the
+    // release (an installed-but-incomplete runtime takes the same path).
     EngineRelease? release;
     try {
       release = await latestEngineRelease(client, engineReleases);
     } on DownloadFailure {
-      release = null; // offline or GitHub down: an installed runtime still starts below
+      release = null; // offline or GitHub down: nothing runnable to start
     }
     if (release == null) {
-      if (paths.nodeReady && paths.ripgrepReady) {
-        await manager.start();
-      } else {
-        manager.reportError('No engine release was found, so the harness runtime was not installed.');
-      }
+      manager.reportError('No engine release was found, so the harness runtime was not installed.');
       return;
     }
-    final installedBefore = _runtimeSnapshot(paths);
     final status = await ensureRuntime(
       client: client,
       release: release,
@@ -80,19 +96,12 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
       manager.reportError('Node and ripgrep are required for the harness, but they are not installed.');
       return;
     }
-    // Never replace files under a running harness: ensureRuntime already
-    // swapped the runtime folder, so a harness started earlier in this
-    // process keeps its already-loaded Node. Restarting is the next
-    // chunk's concern once screens drive the harness; here the harness
-    // has not been started yet in this process.
-    if (_runtimeChanged(installedBefore, paths)) {
-      await manager.stop();
-    }
     await manager.start();
   } on DownloadFailure catch (e) {
     // An installed runtime starts anyway; only a missing one is an error.
-    if (paths.nodeReady && paths.ripgrepReady) {
+    if (paths.runnable) {
       await manager.start();
+      unawaited(_backgroundRefresh(paths));
     } else {
       manager.reportError(e.message);
     }
@@ -103,13 +112,26 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
   }
 }
 
-/// The installed-checksum marker of the runtime folder (build.json), or null.
-String? _runtimeSnapshot(RuntimePaths paths) {
+/// The background runtime refresh: asks the release for its file list and,
+/// when it changed since the installed build, downloads the changed files
+/// beside the installed build and records them for the next start. It never
+/// swaps files under the running harness and never reports an error (the
+/// installed build keeps running; the next start retries the check).
+Future<void> _backgroundRefresh(RuntimePaths paths) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   try {
-    return File('${paths.folder}${Platform.pathSeparator}build.json').readAsStringSync();
-  } on FileSystemException {
-    return null;
+    final release = await latestEngineRelease(client, engineReleases);
+    if (release == null) return;
+    await stageRuntimeRefresh(
+      client: client,
+      release: release,
+      folder: paths.folder,
+      os: paths.os,
+      arch: thisArch,
+    );
+  } on Exception {
+    // Offline or the release is unreachable: the next start checks again.
+  } finally {
+    client.close(force: true);
   }
 }
-
-bool _runtimeChanged(String? before, RuntimePaths paths) => before != null && before != _runtimeSnapshot(paths) && (paths.nodeReady || paths.ripgrepReady);

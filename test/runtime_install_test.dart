@@ -274,6 +274,148 @@ void main() {
         client.close(force: true);
       }
     });
+
+    test('an unchanged second start installs nothing and does not unpack Python again; a changed Node is installed at the next start', () async {
+      final nodeV1 = _bytes(21, 4000);
+      final nodeV2 = _bytes(22, 5000);
+      final rgBytes = _bytes(23, 2000);
+      final uvBytes = _bytes(24, 3000);
+      final pyBytes = _bytes(25, 6000);
+      final folder = '${tmp.path}/runtime';
+      final paths = RuntimePaths(folder, 'linux');
+      Map<String, List<int>> runtimeList(List<int> node) => {
+        'node/bin/node': node,
+        'ripgrep/rg': rgBytes,
+        'uv/uv': uvBytes,
+        runtimePythonRel('linux'): pyBytes,
+      };
+      server.putRuntimeList(runtimeList(nodeV1));
+      var uvRuns = 0;
+      Future<ProcessResult> fakeRun(String program, List<String> args, {Map<String, String>? environment}) async {
+        if (program == 'git') return ProcessResult(1, 0, 'git version 2.0', '');
+        uvRuns++;
+        // Simulate uv unpacking Python beside (not inside) the build folder.
+        final bin = Directory('${paths.pythonDir}${Platform.pathSeparator}cpython-3.14.11-linux-x86_64-gnu${Platform.pathSeparator}bin')
+          ..createSync(recursive: true);
+        File('${bin.path}${Platform.pathSeparator}python3.14').writeAsBytesSync([9]);
+        return ProcessResult(1, 0, '', '');
+      }
+
+      String listSha() => sha256.convert(server.files['engine-files.json']!).toString();
+      final client = HttpClient();
+      Future<RuntimeStatus> ensure() => ensureRuntime(
+        client: client,
+        release: server.release(),
+        folder: folder,
+        os: 'linux',
+        arch: 'x64',
+        listSha256: listSha(),
+        runProcess: fakeRun,
+      );
+      try {
+        var status = await ensure();
+        expect(status.requiredReady, isTrue);
+        expect(status.pythonReady, isTrue);
+        expect(uvRuns, 1);
+        expect(await sha256OfFile(paths.node), sha256.convert(nodeV1).toString());
+        final pythonBin = '${paths.pythonDir}${Platform.pathSeparator}cpython-3.14.11-linux-x86_64-gnu${Platform.pathSeparator}bin${Platform.pathSeparator}python3.14';
+        final nodeMtime = File(paths.node).statSync().modified;
+        final buildMtime = Directory(paths.buildFolder).statSync().modified;
+        final recordMtime = File(paths.buildRecord).statSync().modified;
+        final pythonMtime = File(pythonBin).statSync().modified;
+
+        // Unchanged second start: no download, no copy/swap, no Python unpack.
+        server.storeAsked.clear();
+        status = await ensure();
+        expect(status.requiredReady, isTrue);
+        expect(uvRuns, 1, reason: 'unchanged Python must not be unpacked again');
+        expect(server.storeAsked, isEmpty, reason: 'an unchanged build must not download');
+        expect(File(paths.node).statSync().modified, nodeMtime, reason: 'node file must not be rewritten');
+        expect(Directory(paths.buildFolder).statSync().modified, buildMtime, reason: 'build folder must not be swapped');
+        expect(File(paths.buildRecord).statSync().modified, recordMtime);
+        expect(File(pythonBin).statSync().modified, pythonMtime);
+
+        // Changed Node, unchanged Python: applied at this (next) start.
+        server.putRuntimeList(runtimeList(nodeV2));
+        server.storeAsked.clear();
+        status = await ensure();
+        expect(await sha256OfFile(paths.node), sha256.convert(nodeV2).toString());
+        expect(server.storeAsked.contains(sha256.convert(rgBytes).toString()), isFalse, reason: 'unchanged ripgrep must not be downloaded again');
+        expect(server.storeAsked.contains(sha256.convert(nodeV2).toString()), isTrue);
+        expect(uvRuns, 1, reason: 'Python unchanged: still not unpacked again');
+        expect(File(pythonBin).statSync().modified, pythonMtime);
+      } finally {
+        client.close(force: true);
+      }
+    });
+
+    test('a staged refresh is applied at the next start and an unchanged list stages nothing', () async {
+      final nodeV1 = _bytes(31, 4000);
+      final nodeV2 = _bytes(32, 5000);
+      final rgBytes = _bytes(33, 2000);
+      final uvBytes = _bytes(34, 3000);
+      final pyBytes = _bytes(35, 6000);
+      final folder = '${tmp.path}/runtime';
+      final sep = Platform.pathSeparator;
+      final paths = RuntimePaths(folder, 'linux');
+      Map<String, List<int>> runtimeList(List<int> node) => {
+        'node/bin/node': node,
+        'ripgrep/rg': rgBytes,
+        'uv/uv': uvBytes,
+        runtimePythonRel('linux'): pyBytes,
+      };
+      server.putRuntimeList(runtimeList(nodeV1));
+      var uvRuns = 0;
+      Future<ProcessResult> fakeRun(String program, List<String> args, {Map<String, String>? environment}) async {
+        if (program == 'git') return ProcessResult(1, 0, 'git version 2.0', '');
+        uvRuns++;
+        final bin = Directory('${paths.pythonDir}${sep}cpython-3.14.11-linux-x86_64-gnu${sep}bin')..createSync(recursive: true);
+        File('${bin.path}${sep}python3.14').writeAsBytesSync([9]);
+        return ProcessResult(1, 0, '', '');
+      }
+
+      final client = HttpClient();
+      try {
+        final status = await ensureRuntime(
+          client: client,
+          release: server.release(),
+          folder: folder,
+          os: 'linux',
+          arch: 'x64',
+          runProcess: fakeRun,
+        );
+        expect(status.requiredReady, isTrue);
+        expect(uvRuns, 1);
+        final pendingFile = File('$folder$sep$runtimePendingFileName');
+
+        // Unchanged list: staging reads the record, downloads and writes nothing.
+        final nodeMtime = File(paths.node).statSync().modified;
+        expect(
+          await stageRuntimeRefresh(client: client, release: server.release(), folder: folder, os: 'linux', arch: 'x64'),
+          isFalse,
+        );
+        expect(pendingFile.existsSync(), isFalse);
+        expect(File(paths.node).statSync().modified, nodeMtime);
+
+        // Changed Node: staged beside the installed build, installed build untouched.
+        server.putRuntimeList(runtimeList(nodeV2));
+        expect(
+          await stageRuntimeRefresh(client: client, release: server.release(), folder: folder, os: 'linux', arch: 'x64'),
+          isTrue,
+        );
+        expect(pendingFile.existsSync(), isTrue);
+        expect(await sha256OfFile(paths.node), sha256.convert(nodeV1).toString(), reason: 'staging must not swap the running build');
+
+        // Applied at the next start.
+        final applied = await applyPendingRuntime(folder: folder, os: 'linux', arch: 'x64', runProcess: fakeRun);
+        expect(applied?.requiredReady, isTrue);
+        expect(await sha256OfFile(paths.node), sha256.convert(nodeV2).toString());
+        expect(pendingFile.existsSync(), isFalse);
+        expect(uvRuns, 1, reason: 'Python file unchanged: not unpacked again at apply');
+      } finally {
+        client.close(force: true);
+      }
+    });
   });
 
   group('git detection and install command', () {
@@ -357,9 +499,10 @@ void main() {
       final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-ensure-');
       addTearDown(() => tmp.deleteSync(recursive: true));
       final folder = '${tmp.path}/runtime';
-      // Node, uv and ripgrep already there (empty files): no download needed.
-      for (final rel in [runtimeNodeRel('linux'), runtimeUvRel('linux'), runtimeRipgrepRel('linux')]) {
-        final f = File('$folder${Platform.pathSeparator}${rel.replaceAll('/', Platform.pathSeparator)}');
+      // Node, uv and ripgrep already there in the build folder (empty files).
+      final laidOut = RuntimePaths(folder, 'linux');
+      for (final p in [laidOut.node, laidOut.uv, laidOut.ripgrep]) {
+        final f = File(p);
         f.parent.createSync(recursive: true);
         f.writeAsBytesSync([0]);
       }
@@ -387,7 +530,7 @@ void main() {
           return ProcessResult(1, 1, '', 'uv failed'); // python install fails
         },
       );
-      expect(installs, 1, reason: 'the signed list refresh runs even when programs are present');
+      expect(installs, 1, reason: 'no installed record yet: first setup installs through the signed list');
       expect(status.nodeReady, isTrue);
       expect(status.requiredReady, isTrue);
       expect(status.pythonReady, isFalse);
