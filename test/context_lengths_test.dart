@@ -80,8 +80,25 @@ void main() {
   });
 
   test('100k and 200k are among the lengths offered, in their place', () {
-    expect(contextOptions(262144).map(contextLabel), ['4k', '8k', '16k', '32k', '65k', '100k', '131k', '200k', '262k']);
-    expect(container.read(shownContextProvider)!.options, [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144]);
+    expect(contextOptions(262144).map(contextLabel), ['32k', '65k', '100k', '131k', '200k', '262k']);
+    expect(container.read(shownContextProvider)!.options, [32768, 65536, 100000, 131072, 200000, 262144]);
+  });
+
+  test('a length saved below 32k runs and shows as 32k', () async {
+    final run = container.read(profilesProvider.notifier).runFor(_file, 4096);
+    expect((run.contextLength, contextOf(run.flags)), (32768, 32768));
+
+    container.read(chatsProvider.notifier).pickContext(4096);
+    expect(container.read(shownContextProvider)!.value, 32768);
+  });
+
+  test('the last picked length below 32k reads as 32k when the app opens again', () async {
+    Storage(dir).writeLibrary(const LibraryData(downloaded: {'m/f'}, picked: 'm/f', contextLength: 8192));
+    final restarted = ProviderContainer(
+      overrides: [storageProvider.overrideWithValue(Storage(dir)), backendProvider.overrideWithValue(backend)],
+    );
+    addTearDown(restarted.dispose);
+    expect(restarted.read(libraryProvider).contextLength, 32768);
   });
 
   for (final length in [100000, 200000]) {

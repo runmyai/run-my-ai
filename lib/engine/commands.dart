@@ -18,21 +18,26 @@ int? contextOf(String command) {
 /// A context length as it is shown: 65536 as "65k", 10485760 as "10M".
 String contextLabel(int tokens) => tokens >= 1000000 ? '${tokens ~/ 1000000}M' : '${tokens ~/ 1000}k';
 
-const _standardContexts = [
-  4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144, 524288, 1048576, 2097152, 5242880, 10485760, //
-];
+/// The context lengths the app offers, smallest first: the chat's picker, the Auto profile and the
+/// Settings KV cache block all offer these (each model only up to its own longest).
+const standardContextLengths = [32768, 65536, 100000, 131072, 200000, 262144, 350000, 500000, 750000, 1048576];
+
+/// A stored context length as it is read: one below the smallest standard length (saved by an older
+/// version: 4k, 8k or 16k) reads as that smallest length.
+int storedContextLength(int length) => length < standardContextLengths.first ? standardContextLengths.first : length;
 
 /// The context lengths offered for a model whose longest is [maxContext]: the standard ones up to it. Above the last
 /// standard one the model's own longest is added; when the longest shows as a standard label, that one option is
-/// the full longest.
+/// the full longest. A longest below the smallest standard length is the model's only option.
 List<int> contextOptions(int maxContext) {
-  final options = [for (final n in _standardContexts) if (n <= maxContext) n];
+  final options = [for (final n in standardContextLengths) if (n <= maxContext) n];
+  if (options.isEmpty) return [maxContext];
   final label = contextLabel(maxContext);
-  final same = _standardContexts.where((n) => contextLabel(n) == label).firstOrNull;
+  final same = standardContextLengths.where((n) => contextLabel(n) == label).firstOrNull;
   if (same != null) {
     return [...options.where((n) => n != same), maxContext]..sort();
   }
-  if (maxContext > _standardContexts.last) options.add(maxContext);
+  if (maxContext > standardContextLengths.last) options.add(maxContext);
   return options;
 }
 
@@ -113,8 +118,8 @@ String withUserChoices(String row, String chosen) {
   return kv == null ? row : withKvType(row, kv[2]!);
 }
 
-/// The context lengths the Auto profile offers.
-const autoContextLengths = [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144];
+/// The context lengths the Auto profile offers: the standard ones ([standardContextLengths]).
+const autoContextLengths = standardContextLengths;
 
 /// The Auto command for [length]: the context length, the context cache type the app starts with, and
 /// `--moe-stream model`, with which the engine switches on its own speed-ups for prompts, replies, the CPU, the RAM
