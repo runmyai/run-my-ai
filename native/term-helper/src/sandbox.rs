@@ -639,7 +639,7 @@ pub fn recv_listener_number(sock: i32) -> Result<i32, String> {
 
 /// Grabs the child's listener fd via pidfd (the supervisor is the child's
 /// parent, so ptrace access checks pass).
-pub fn grab_listener_fd(pid: u32, target_fd: i32) -> io::Result<RawFd> {
+pub fn grab_fd(pid: u32, target_fd: i32) -> io::Result<RawFd> {
     unsafe {
         let pidfd = libc::syscall(libc::SYS_pidfd_open as libc::c_long, pid as libc::c_long, 0usize);
         if pidfd < 0 {
@@ -694,11 +694,18 @@ impl JobBoxState {
     }
 }
 
+struct UdpJob {
+    payload: Vec<u8>,
+    addr: Vec<u8>,
+    flags: i32,
+}
+
 enum Action {
     Continue,
     Error(i32),
     AddFd(i32, bool),
-    SetFd(i32, i32),
+    SetFd(i32, i32, String, String),
+    UdpSend(UdpJob),
     Done(i32),
 }
 
@@ -841,25 +848,32 @@ const O_ACCMODE_: i32 = 0o3;
 enum SockAddr {
     Unix(Vec<u8>),
     Inet { ip: String, port: u16, loopback: bool },
-    Other,
+    Other(u16),
 }
 
-fn read_sockaddr(pid: u32, addr_ptr: u64, len: u32) -> Option<SockAddr> {
-    if addr_ptr == 0 || len < 2 {
-        return None;
-    }
-    let want = (len as usize).min(128);
-    let mut buf = vec![0u8; want];
-    if !read_mem(pid, addr_ptr, &mut buf) {
+fn parse_sockaddr(buf: &[u8]) -> Option<SockAddr> {
+    if buf.len() < 2 {
         return None;
     }
     let family = u16::from_le_bytes([buf[0], buf[1]]);
     match family {
         1 => {
-            // AF_UNIX: sun_path follows (may start with \0 for abstract).
-            let path = if buf.len() > 2 { buf[2..].to_vec() } else { Vec::new() };
-            let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
-            Some(SockAddr::Unix(path[..end].to_vec()))
+            // AF_UNIX: sun_path follows; a leading \0 means abstract (kept, so
+            // the supervisor dials exactly the judged bytes).
+            if buf.len() <= 2 {
+                return Some(SockAddr::Unix(vec![0]));
+            }
+            if buf[2] == 0 {
+                let end = buf[3..]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| i + 3)
+                    .unwrap_or(buf.len());
+                Some(SockAddr::Unix(buf[..end].to_vec()))
+            } else {
+                let end = buf[2..].iter().position(|b| *b == 0).map(|i| i + 2).unwrap_or(buf.len());
+                Some(SockAddr::Unix(buf[2..end].to_vec()))
+            }
         }
         2 => {
             if buf.len() < 8 {
@@ -887,8 +901,19 @@ fn read_sockaddr(pid: u32, addr_ptr: u64, len: u32) -> Option<SockAddr> {
                 port,
             })
         }
-        _other => Some(SockAddr::Other),
+        other => Some(SockAddr::Other(other)),
     }
+}
+
+fn read_mem_vec(pid: u32, addr: u64, len: usize) -> Option<Vec<u8>> {
+    if addr == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if len == 0 {
+        return Some(buf);
+    }
+    read_mem(pid, addr, &mut buf).then_some(buf)
 }
 
 impl Supervisor {
@@ -1435,95 +1460,51 @@ impl Supervisor {
         false
     }
 
-    fn judge_connect(&self, req: &libc::seccomp_notif) -> Action {
-        let pid = req.pid;
-        let args = req.data.args;
-        let Some(addr) = read_sockaddr(pid, args[1], args[2] as u32) else {
-            return Action::Continue;
-        };
-        match addr {
-            SockAddr::Unix(path) => {
-                if path.first() == Some(&0) {
-                    let name = String::from_utf8_lossy(&path[1..]).into_owned();
-                    if name.starts_with("/tmp/.X11-unix/X") {
-                        if self.spec.profile == Profile::Full {
-                            return Action::Continue;
-                        }
-                        let d = self.ask(req.id, "window", &name, None, None, pid);
-                        if d.allows() {
-                            return Action::Continue;
-                        }
-                        self.state.record_denied("window", &name);
-                        return Action::Error(libc::EACCES);
-                    }
-                    let d = self.ask(req.id, "other", &name, None, None, pid);
-                    if d.allows() {
-                        return Action::Continue;
-                    }
-                    self.state.record_denied("other", &name);
-                    return Action::Error(libc::EACCES);
-                }
-                let path_s = String::from_utf8_lossy(&path).into_owned();
-                let p = Path::new(&path_s);
-                if self.spec.tmp_dir.as_deref().map(|t| p.starts_with(t)).unwrap_or(false)
-                    || self.spec.is_project(p)
-                {
-                    return Action::Continue;
-                }
-                // Direct well-known service sockets are refused: programs get
-                // proxy paths through env (service proxies judge at accept).
-                self.state.record_denied("other", &path_s);
-                Action::Error(libc::EACCES)
-            }
-            SockAddr::Inet { ip, port, .. } => {
-                let loopback = ip.starts_with("127.") || ip == "::1";
-                if loopback && (self.own_port(port) || (self.spec.gate_port != 0 && port == self.spec.gate_port)) {
-                    return Action::Continue;
-                }
-                if self.spec.profile == Profile::Full {
-                    return Action::Continue;
-                }
-                if loopback {
-                    let place = format!("{ip}:{port}");
-                    let d = self.ask(req.id, "other", &place, None, Some(&ip), pid);
-                    if d.allows() {
-                        return Action::Continue;
-                    }
-                    self.state.record_denied("other", &place);
-                    return Action::Error(libc::EACCES);
-                }
-                let d = self.ask(req.id, "website", &ip, None, Some(&ip), pid);
-                if !d.allows() {
-                    self.state.record_denied("website", &ip);
-                    return Action::Error(libc::EACCES);
-                }
-                // Allowed: the supervisor dials and hands the connected
-                // socket in at the child's fd (SETFD); on kernels without
-                // it, fall back to letting the child connect itself.
-                match self.dial_inet(pid, args[1], args[2]) {
-                    Ok(fd) => Action::SetFd(fd, args[0] as i32),
-                    Err(_) => Action::Continue,
+    fn socket_type_of(&self, pid: u32, child_fd: i32) -> i32 {
+        match grab_fd(pid, child_fd) {
+            Ok(dup) => {
+                let mut ty: libc::c_int = libc::SOCK_STREAM;
+                let mut len = std::mem::size_of::<libc::c_int>() as u32;
+                let r = unsafe {
+                    libc::getsockopt(
+                        dup,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        &mut ty as *mut libc::c_int as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                unsafe { libc::close(dup) };
+                if r == 0 {
+                    ty
+                } else {
+                    libc::SOCK_STREAM
                 }
             }
-            SockAddr::Other => Action::Continue,
+            Err(_) => libc::SOCK_STREAM,
         }
     }
 
-    fn dial_inet(&self, pid: u32, addr_ptr: u64, len: u64) -> io::Result<i32> {
-        let mut buf = vec![0u8; (len as usize).min(128)];
-        if !read_mem(pid, addr_ptr, &mut buf) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "addr unreadable"));
-        }
-        let family = u16::from_le_bytes([buf[0], buf[1]]) as i32;
+    /// Sockets to a well-known service the env proxies own (T4): direct
+    /// connects there are refused in ask profile (programs get proxy paths
+    /// via env), never silently continued.
+    fn is_wellknown_service(&self, p: &Path) -> bool {
+        let s = p.to_string_lossy();
+        s.contains("/.gnupg/")
+            || s.ends_with("/docker.sock")
+            || s.ends_with("/podman.sock")
+            || (s.starts_with("/run/user/") && (s.ends_with("/bus") || s.contains("/pipewire") || s.contains("/wayland-")))
+    }
+
+    fn dial_bytes(&self, pid: u32, child_fd: i32, raw: &[u8]) -> io::Result<i32> {
+        let family = u16::from_le_bytes([raw[0], raw[1]]) as i32;
+        let ty = self.socket_type_of(pid, child_fd);
         unsafe {
-            let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let fd = libc::socket(family, ty | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let tv = libc::timeval {
-                tv_sec: 10,
-                tv_usec: 0,
-            };
+            let tv = libc::timeval { tv_sec: 10, tv_usec: 0 };
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
@@ -1531,7 +1512,7 @@ impl Supervisor {
                 &tv as *const libc::timeval as *const libc::c_void,
                 std::mem::size_of::<libc::timeval>() as u32,
             );
-            let r = libc::connect(fd, buf.as_ptr() as *const libc::sockaddr, buf.len() as u32);
+            let r = libc::connect(fd, raw.as_ptr() as *const libc::sockaddr, raw.len() as u32);
             if r != 0 {
                 let e = io::Error::last_os_error();
                 libc::close(fd);
@@ -1541,23 +1522,204 @@ impl Supervisor {
         }
     }
 
-    fn judge_bind(&self, req: &libc::seccomp_notif) -> Action {
+    fn bind_bytes(&self, pid: u32, child_fd: i32, raw: &[u8]) -> io::Result<i32> {
+        let family = u16::from_le_bytes([raw[0], raw[1]]) as i32;
+        let ty = self.socket_type_of(pid, child_fd);
+        unsafe {
+            let fd = libc::socket(family, ty | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let r = libc::bind(fd, raw.as_ptr() as *const libc::sockaddr, raw.len() as u32);
+            if r != 0 {
+                let e = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
+            Ok(fd)
+        }
+    }
+
+    /// The one allowed-connect/bind exit: the supervisor dials/binds the
+    /// exact copied bytes and installs the socket at the child's fd.
+    /// A dial/bind failure answers its own errno (the natural error).
+    fn handin(&self, pid: u32, child_fd: i32, raw: &[u8], kind: &str, place: &str, bind: bool) -> Action {
+        let made = if bind {
+            self.bind_bytes(pid, child_fd, raw)
+        } else {
+            self.dial_bytes(pid, child_fd, raw)
+        };
+        match made {
+            Ok(fd) => Action::SetFd(fd, child_fd, kind.to_string(), place.to_string()),
+            Err(e) => Action::Error(e.raw_os_error().unwrap_or(libc::EACCES)),
+        }
+    }
+
+    fn perform_udp_send(&self, job: &UdpJob) -> (i64, i32) {
+        let family = u16::from_le_bytes([job.addr[0], job.addr[1]]) as i32;
+        unsafe {
+            let fd = libc::socket(family, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return (0, -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES));
+            }
+            let send_flags = job.flags & libc::MSG_DONTWAIT;
+            let r = libc::connect(fd, job.addr.as_ptr() as *const libc::sockaddr, job.addr.len() as u32);
+            if r != 0 {
+                let e = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
+                libc::close(fd);
+                return (0, -e);
+            }
+            let n = libc::send(fd, job.payload.as_ptr() as *const libc::c_void, job.payload.len(), send_flags);
+            let result = if n < 0 {
+                (0, -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES))
+            } else {
+                (n as i64, 0)
+            };
+            libc::close(fd);
+            result
+        }
+    }
+
+    fn judge_connect(&self, req: &libc::seccomp_notif) -> Action {
         let pid = req.pid;
         let args = req.data.args;
-        let Some(addr) = read_sockaddr(pid, args[1], args[2] as u32) else {
-            return Action::Continue;
+        let child_fd = args[0] as i32;
+        let Some(raw) = read_mem_vec(pid, args[1], (args[2] as usize).min(256)) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
         };
+        let Some(addr) = parse_sockaddr(&raw) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
+        };
+        let full = self.spec.profile == Profile::Full;
         match addr {
             SockAddr::Unix(path) => {
                 if path.first() == Some(&0) {
+                    let name = String::from_utf8_lossy(&path[1..]).into_owned();
+                    let kind = if name.starts_with("/tmp/.X11-unix/X") { "window" } else { "other" };
+                    if full {
+                        return self.handin(pid, child_fd, &raw, kind, &name, false);
+                    }
+                    let d = self.ask(req.id, kind, &name, None, None, pid);
+                    if d.allows() {
+                        return self.handin(pid, child_fd, &raw, kind, &name, false);
+                    }
+                    self.state.record_denied(kind, &name);
+                    return Action::Error(libc::EACCES);
+                }
+                let path_s = String::from_utf8_lossy(&path).into_owned();
+                let p = Path::new(&path_s);
+                let place = path_s.clone();
+                if self.spec.tmp_dir.as_deref().map(|t| p.starts_with(t)).unwrap_or(false) || self.spec.is_project(p) {
+                    return self.handin(pid, child_fd, &raw, "other", &place, false);
+                }
+                if self.is_wellknown_service(p) && !full {
+                    self.state.record_denied("other", &place);
+                    return Action::Error(libc::EACCES);
+                }
+                if full {
+                    return self.handin(pid, child_fd, &raw, "other", &place, false);
+                }
+                let kind = if self.spec.is_sensitive(p) { "private" } else { "other" };
+                let d = self.ask(req.id, kind, &place, Some(&place), None, pid);
+                if d.allows() {
+                    self.handin(pid, child_fd, &raw, kind, &place, false)
+                } else {
+                    self.state.record_denied(kind, &place);
+                    Action::Error(libc::EACCES)
+                }
+            }
+            SockAddr::Inet { ip, port, loopback } => {
+                if loopback && (self.own_port(port) || (self.spec.gate_port != 0 && port == self.spec.gate_port)) {
+                    return self.handin(pid, child_fd, &raw, "other", &ip, false);
+                }
+                if full {
+                    return self.handin(pid, child_fd, &raw, "website", &ip, false);
+                }
+                if loopback {
+                    let place = format!("{ip}:{port}");
+                    let d = self.ask(req.id, "other", &place, None, Some(&ip), pid);
+                    if d.allows() {
+                        return self.handin(pid, child_fd, &raw, "other", &place, false);
+                    }
+                    self.state.record_denied("other", &place);
+                    return Action::Error(libc::EACCES);
+                }
+                let d = self.ask(req.id, "website", &ip, None, Some(&ip), pid);
+                if !d.allows() {
+                    self.state.record_denied("website", &ip);
+                    return Action::Error(libc::EACCES);
+                }
+                self.handin(pid, child_fd, &raw, "website", &ip, false)
+            }
+            SockAddr::Other(family) => {
+                if family == 16 {
+                    // AF_NETLINK: getaddrinfo/getifaddrs need it; its address
+                    // carries no target a swap could redirect to.
                     return Action::Continue;
+                }
+                let kind = if family == 31 { "device" } else { "other" };
+                let place = format!("family:{family}");
+                if full {
+                    return self.handin(pid, child_fd, &raw, kind, &place, false);
+                }
+                let d = self.ask(req.id, kind, &place, None, None, pid);
+                if d.allows() {
+                    self.handin(pid, child_fd, &raw, kind, &place, false)
+                } else {
+                    self.state.record_denied(kind, &place);
+                    Action::Error(libc::EACCES)
+                }
+            }
+        }
+    }
+
+    fn judge_bind(&self, req: &libc::seccomp_notif) -> Action {
+        let pid = req.pid;
+        let args = req.data.args;
+        let child_fd = args[0] as i32;
+        let Some(raw) = read_mem_vec(pid, args[1], (args[2] as usize).min(256)) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
+        };
+        let Some(addr) = parse_sockaddr(&raw) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
+        };
+        let full = self.spec.profile == Profile::Full;
+        match addr {
+            SockAddr::Unix(path) => {
+                if path.first() == Some(&0) {
+                    let name = String::from_utf8_lossy(&path[1..]).into_owned();
+                    if full {
+                        return self.handin(pid, child_fd, &raw, "other", &name, true);
+                    }
+                    let d = self.ask(req.id, "other", &name, None, None, pid);
+                    if d.allows() {
+                        return self.handin(pid, child_fd, &raw, "other", &name, true);
+                    }
+                    self.state.record_denied("other", &name);
+                    return Action::Error(libc::EACCES);
                 }
                 let path_s = String::from_utf8_lossy(&path).into_owned();
                 let p = Path::new(&path_s);
                 if self.spec.tmp_dir.as_deref().map(|t| p.starts_with(t)).unwrap_or(false) || self.spec.is_project(p) {
-                    Action::Continue
-                } else {
+                    return self.handin(pid, child_fd, &raw, "other", &path_s, true);
+                }
+                if self.is_wellknown_service(p) && !full {
                     self.state.record_denied("other", &path_s);
+                    return Action::Error(libc::EACCES);
+                }
+                if full {
+                    return self.handin(pid, child_fd, &raw, "other", &path_s, true);
+                }
+                let kind = if self.spec.is_sensitive(p) { "private" } else { "other" };
+                let d = self.ask(req.id, kind, &path_s, Some(&path_s), None, pid);
+                if d.allows() {
+                    self.handin(pid, child_fd, &raw, kind, &path_s, true)
+                } else {
+                    self.state.record_denied(kind, &path_s);
                     Action::Error(libc::EACCES)
                 }
             }
@@ -1566,71 +1728,178 @@ impl Supervisor {
                     if port != 0 {
                         self.bind_ports.lock().unwrap().insert(port);
                     }
-                    return Action::Continue;
+                    return self.handin(pid, child_fd, &raw, "other", &ip, true);
                 }
-                if self.spec.profile == Profile::Full {
+                let place = format!("bind:{ip}:{port}");
+                if full {
                     if port != 0 {
                         self.bind_ports.lock().unwrap().insert(port);
                     }
-                    return Action::Continue;
+                    return self.handin(pid, child_fd, &raw, "other", &place, true);
                 }
-                let place = format!("bind:{ip}:{port}");
                 let d = self.ask(req.id, "other", &place, None, Some(&ip), pid);
                 if d.allows() {
                     if port != 0 {
                         self.bind_ports.lock().unwrap().insert(port);
                     }
-                    Action::Continue
+                    self.handin(pid, child_fd, &raw, "other", &place, true)
                 } else {
                     self.state.record_denied("other", &place);
                     Action::Error(libc::EACCES)
                 }
             }
-            SockAddr::Other => Action::Continue,
+            SockAddr::Other(family) => {
+                if family == 16 {
+                    return Action::Continue;
+                }
+                let kind = if family == 31 { "device" } else { "other" };
+                let place = format!("family:{family}");
+                if full {
+                    return self.handin(pid, child_fd, &raw, kind, &place, true);
+                }
+                let d = self.ask(req.id, kind, &place, None, None, pid);
+                if d.allows() {
+                    self.handin(pid, child_fd, &raw, kind, &place, true)
+                } else {
+                    self.state.record_denied(kind, &place);
+                    Action::Error(libc::EACCES)
+                }
+            }
         }
     }
 
     fn judge_udp(&self, req: &libc::seccomp_notif) -> Action {
         let pid = req.pid;
         let args = req.data.args;
-        let (addr_ptr, len) = if req.data.nr as i64 == libc::SYS_sendto {
+        let is_sendto = req.data.nr as i64 == libc::SYS_sendto;
+        let (addr_ptr, addr_len) = if is_sendto {
             (args[4], args[5] as u32)
         } else {
-            // sendmsg: msghdr at args[2]; msg_name @0, msg_namelen @8.
             let mut hdr = [0u8; 56];
             if !read_mem(pid, args[2], &mut hdr) {
-                return Action::Continue;
+                self.state.record_denied("other", "unreadable-address");
+                return Action::Error(libc::EACCES);
             }
             let name_ptr = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
             let name_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
             (name_ptr, name_len)
         };
-        if addr_ptr == 0 || len < 2 {
+        if addr_ptr == 0 || addr_len == 0 {
             return Action::Continue; // connected socket: judged at connect
         }
-        let Some(addr) = read_sockaddr(pid, addr_ptr, len) else {
-            return Action::Continue;
+        let Some(raw) = read_mem_vec(pid, addr_ptr, (addr_len as usize).min(256)) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
+        };
+        let Some(addr) = parse_sockaddr(&raw) else {
+            self.state.record_denied("other", "unreadable-address");
+            return Action::Error(libc::EACCES);
+        };
+        // Copy the payload once, at judge time: never let the kernel re-read it.
+        let payload: Option<Vec<u8>> = if is_sendto {
+            let len = args[2] as usize;
+            if len > 1_048_576 {
+                None
+            } else {
+                read_mem_vec(pid, args[1], len)
+            }
+        } else {
+            let mut hdr = [0u8; 56];
+            if !read_mem(pid, args[2], &mut hdr) {
+                None
+            } else {
+                let iov_ptr = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let iov_len = usize::from_le_bytes(hdr[24..32].try_into().unwrap()).min(1024);
+                let mut total: Vec<u8> = Vec::new();
+                let mut ok = true;
+                for i in 0..iov_len {
+                    let mut iov = [0u8; 16];
+                    if !read_mem(pid, iov_ptr + (i as u64) * 16, &mut iov) {
+                        ok = false;
+                        break;
+                    }
+                    let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+                    let len = usize::from_le_bytes(iov[8..16].try_into().unwrap());
+                    if total.len() + len > 1_048_576 {
+                        ok = false;
+                        break;
+                    }
+                    match read_mem_vec(pid, base, len) {
+                        Some(chunk) => total.extend_from_slice(&chunk),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok.then_some(total)
+            }
+        };
+        let Some(payload) = payload else {
+            self.state.record_denied("other", "unreadable-payload");
+            return Action::Error(libc::EACCES);
+        };
+        let flags = args[3] as i32;
+        let perform = |sup: &Supervisor| -> Action {
+            Action::UdpSend(UdpJob {
+                payload: payload.clone(),
+                addr: raw.clone(),
+                flags,
+            })
         };
         match addr {
             SockAddr::Inet { ip, port, loopback } => {
                 let resolver = port == 53 && (ip == "127.0.0.53" || ip == "127.0.0.1");
                 if loopback && (self.own_port(port) || resolver) {
-                    return Action::Continue;
+                    return perform(self);
                 }
                 if self.spec.profile == Profile::Full {
-                    return Action::Continue;
+                    return perform(self);
                 }
                 let place = format!("{ip}:{port}");
                 let kind = if loopback { "other" } else { "website" };
                 let d = self.ask(req.id, kind, &place, None, Some(&ip), pid);
                 if d.allows() {
-                    Action::Continue
+                    perform(self)
                 } else {
                     self.state.record_denied(kind, &place);
                     Action::Error(libc::EACCES)
                 }
             }
-            _ => Action::Continue,
+            SockAddr::Unix(path) => {
+                let path_s = String::from_utf8_lossy(&path).into_owned();
+                let p = Path::new(&path_s);
+                if self.spec.tmp_dir.as_deref().map(|t| p.starts_with(t)).unwrap_or(false) || self.spec.is_project(p) {
+                    return perform(self);
+                }
+                if self.spec.profile == Profile::Full {
+                    return perform(self);
+                }
+                let d = self.ask(req.id, "other", &path_s, Some(&path_s), None, pid);
+                if d.allows() {
+                    perform(self)
+                } else {
+                    self.state.record_denied("other", &path_s);
+                    Action::Error(libc::EACCES)
+                }
+            }
+            SockAddr::Other(family) => {
+                if family == 16 {
+                    return Action::Continue;
+                }
+                let kind = if family == 31 { "device" } else { "other" };
+                let place = format!("family:{family}");
+                if self.spec.profile == Profile::Full {
+                    return perform(self);
+                }
+                let d = self.ask(req.id, kind, &place, None, None, pid);
+                if d.allows() {
+                    perform(self)
+                } else {
+                    self.state.record_denied(kind, &place);
+                    Action::Error(libc::EACCES)
+                }
+            }
         }
     }
 
@@ -1799,7 +2068,7 @@ pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
                 };
                 let r = unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_ADDFD, &mut add as *mut libc::seccomp_notif_addfd) };
                 unsafe { libc::close(fd) };
-                if r != 0 && notif_valid(listener, req.id) {
+                if r < 0 && notif_valid(listener, req.id) {
                     respond(listener, req.id, 0, -libc::EACCES, 0);
                 }
             }
@@ -1808,7 +2077,7 @@ pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
                     respond(listener, req.id, 0, -errno, 0);
                 }
             }
-            Action::SetFd(fd, target) => {
+            Action::SetFd(fd, target, kind, place) => {
                 let mut add = libc::seccomp_notif_addfd {
                     id: req.id,
                     flags: libc::SECCOMP_ADDFD_FLAG_SETFD as u32,
@@ -1818,13 +2087,23 @@ pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
                 };
                 let r = unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_ADDFD, &mut add as *mut libc::seccomp_notif_addfd) };
                 unsafe { libc::close(fd) };
-                if r == 0 {
+                if r >= 0 {
                     if notif_valid(listener, req.id) {
                         respond(listener, req.id, 0, 0, 0);
                     }
-                } else if notif_valid(listener, req.id) {
-                    // Older kernel without SETFD: let the child connect itself.
-                    respond(listener, req.id, 0, 0, libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32);
+                } else {
+                    // No SETFD on this kernel: refuse. The kernel must never
+                    // re-read a judged address from the child's memory.
+                    sup.state.record_denied(&kind, &place);
+                    if notif_valid(listener, req.id) {
+                        respond(listener, req.id, 0, -libc::EACCES, 0);
+                    }
+                }
+            }
+            Action::UdpSend(job) => {
+                let (val, error) = sup.perform_udp_send(&job);
+                if notif_valid(listener, req.id) {
+                    respond(listener, req.id, val, error, 0);
                 }
             }
         }

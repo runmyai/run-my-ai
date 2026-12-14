@@ -908,6 +908,211 @@ fn box_project_rm_needs_no_card_and_no_backup() {
     assert!(manifest_lines(&fx).is_empty(), "project writes are not backed up here");
 }
 
+// ---- Review-fix tests: connect hand-in, bad addresses, other families (items 2-4, 7) ----
+
+fn compile_c(fx: &Fixture, name: &str, src: &str) -> PathBuf {
+    let src_path = fx.project.join(format!("{name}.c"));
+    let bin = fx.project.join(name);
+    std::fs::write(&src_path, src).unwrap();
+    let status = std::process::Command::new("cc")
+        .args(["-O2", "-pthread", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .status()
+        .expect("cc available");
+    assert!(status.success(), "cc failed for {name}");
+    bin
+}
+
+#[test]
+fn box_connect_swap_race_connects_judged_address() {
+    use std::io::Read as _;
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let port_b = listener_b.local_addr().unwrap().port();
+    listener_a.set_nonblocking(true).unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let prog = compile_c(
+        &fx,
+        "swapconnect",
+        r##"
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <stdint.h>
+struct ws { struct sockaddr_in sa; uint16_t newport; };
+static void *swapper(void *arg) { struct ws *w = arg; usleep(200000); w->sa.sin_port = w->newport; return NULL; }
+int main(int argc, char **argv) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    static struct ws w;
+    memset(&w, 0, sizeof w);
+    w.sa.sin_family = AF_INET;
+    w.sa.sin_addr.s_addr = htonl(0x7f000001);
+    w.sa.sin_port = htons((uint16_t)atoi(argv[1]));
+    w.newport = htons((uint16_t)atoi(argv[2]));
+    pthread_t th; pthread_create(&th, NULL, swapper, &w);
+    int r = connect(fd, (struct sockaddr *)&w.sa, sizeof w.sa);
+    pthread_join(th, NULL);
+    if (r < 0) { perror("connect"); return 2; }
+    struct sockaddr_in peer; socklen_t plen = sizeof peer;
+    getpeername(fd, (struct sockaddr *)&peer, &plen);
+    printf("PEERPORT=%u\n", ntohs(peer.sin_port));
+    return 0;
+}
+"##,
+    );
+    let mut slept = false;
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![
+            prog.to_str().unwrap().into(),
+            port_a.to_string(),
+            port_b.to_string(),
+        ],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        move |_| {
+            if !slept {
+                slept = true;
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            "allow_once".to_string()
+        },
+    );
+    assert!(
+        run.spool.contains(&format!("PEERPORT={port_a}")),
+        "must connect the judged port; spool: {}",
+        run.spool
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(listener_b.accept().is_err(), "swapped port must never be connected");
+    assert!(listener_a.accept().is_ok(), "judged port listener should have accepted");
+    let _ = std::io::stdout().flush();
+}
+
+#[test]
+fn box_connect_bad_address_refused() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("badaddr.py");
+    std::fs::write(
+        &script,
+        "import ctypes, socket\n\
+         libc = ctypes.CDLL(None, use_errno=True)\n\
+         libc.connect.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]\n\
+         libc.connect.restype = ctypes.c_int\n\
+         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+         buf = ctypes.create_string_buffer(16)\n\
+         r = libc.connect(s.fileno(), buf, 0); print('LEN0', r, ctypes.get_errno())\n\
+         buf[0] = 2\n\
+         r = libc.connect(s.fileno(), buf, 4); print('TRUNC', r, ctypes.get_errno())\n",
+    )
+    .unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(run.spool.contains("LEN0 -1 13"), "spool: {}", run.spool);
+    assert!(run.spool.contains("TRUNC -1 13"), "spool: {}", run.spool);
+}
+
+#[test]
+fn box_other_families_ask_and_netlink_free() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let vsock = fx.project.join("vsock.py");
+    std::fs::write(
+        &vsock,
+        "import socket\n\
+         try:\n    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)\n\
+         except OSError as e:\n    print('SKIP', e.errno); raise SystemExit(0)\n\
+         try:\n    s.settimeout(5); s.connect((2, 1234)); print('CONNECTED')\n\
+         except OSError as e:\n    print('ERR', e.errno)\n",
+    )
+    .unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), vsock.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    if run.spool.contains("SKIP") {
+        eprintln!("vsock unavailable in this environment; family-ask asserted only where supported");
+    } else {
+        assert!(run.spool.contains("ERR 13"), "spool: {}", run.spool);
+        assert!(
+            run.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("other")),
+            "asks: {:?}",
+            run.permissions
+        );
+    }
+
+    let netlink = fx.project.join("netlink.py");
+    std::fs::write(
+        &netlink,
+        "import socket\ns = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)\ns.bind((0, 0))\nprint('NETLINK-OK')\n",
+    )
+    .unwrap();
+    let run2 = run_boxed(
+        &mut h,
+        "b2",
+        "j2",
+        vec!["python3".into(), netlink.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "deny".to_string(),
+    );
+    assert!(run2.spool.contains("NETLINK-OK"), "spool: {}", run2.spool);
+    assert!(run2.permissions.is_empty(), "netlink must not ask: {:?}", run2.permissions);
+}
+
+#[test]
+fn box_proc_helper_environ_closed() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let hello = h.request(obj(vec![
+        ("id".into(), s("h1")),
+        ("type".into(), s("hello")),
+        ("protocol".into(), n(1)),
+    ]));
+    let helper_pid = hello.get("helperPid").and_then(Value::as_i64).expect("helperPid") as u32;
+    let fx = fixture(&h);
+    let script = fx.project.join("envread.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import sys\ntry:\n    data = open('/proc/{helper_pid}/environ','rb').read()\n    print('LEAKED', len(data))\nexcept OSError as e:\n    print('ERR', e.errno)\n"
+        ),
+    )
+    .unwrap();
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(!run.spool.contains("LEAKED"), "helper environ must stay closed; spool: {}", run.spool);
+    assert!(run.spool.contains("ERR"), "spool: {}", run.spool);
+}
+
 #[test]
 fn unknown_job_is_an_error_reply() {
     let mut h = Helper::start();
