@@ -1741,21 +1741,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "terminal_open": {
+				// The terminal belongs to the chat the app names (its session
+				// id + main folder), not to whichever session the harness is
+				// currently on — the app switches sessions for replies.
+				if (!command.sessionId) return error(id, "terminal_open", "terminal_open requires a sessionId");
 				const shell = getShellConfig();
-				const { jobId, created, spoolPath } = await jobRegistry.openTerminal(session.sessionId, {
+				const { jobId, created, spoolPath } = await jobRegistry.openTerminal(command.sessionId, {
 					argv: [shell.shell],
-					cwd: session.sessionManager.getCwd(),
+					cwd: command.cwd || session.sessionManager.getCwd(),
+					spoolPath: command.spoolPath,
 				});
 				return success(id, "terminal_open", { jobId, created, cols: 120, rows: 30, spoolPath });
 			}
 
 			case "terminal_write": {
-				await jobRegistry.terminalWrite(session.sessionId, command.dataB64);
+				if (!command.sessionId) return error(id, "terminal_write", "terminal_write requires a sessionId");
+				await jobRegistry.terminalWrite(command.sessionId, command.dataB64);
 				return success(id, "terminal_write", {});
 			}
 
 			case "terminal_resize": {
-				await jobRegistry.terminalResize(session.sessionId, command.cols, command.rows);
+				if (!command.sessionId) return error(id, "terminal_resize", "terminal_resize requires a sessionId");
+				await jobRegistry.terminalResize(command.sessionId, command.cols, command.rows);
 				return success(id, "terminal_resize", {});
 			}
 

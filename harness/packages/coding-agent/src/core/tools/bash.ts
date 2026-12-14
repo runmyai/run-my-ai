@@ -1,4 +1,4 @@
-import { constants, rmSync } from "node:fs";
+import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { spawn } from "child_process";
@@ -288,13 +288,6 @@ export function createHelperBashOperations(shellPath?: string): BashOperations {
 				env: spawnEnv,
 				cwd,
 			});
-			const cleanupSpool = () => {
-				try {
-					rmSync(record.spoolPath, { force: true });
-				} catch {
-					// Foreground spool is transient; a leftover is harmless.
-				}
-			};
 			const outcome = await registry.waitForJob(
 				record.jobId,
 				timeout !== undefined ? (resolveTimeoutMs(timeout) ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY,
@@ -302,10 +295,10 @@ export function createHelperBashOperations(shellPath?: string): BashOperations {
 			);
 			if (outcome.status === "background") {
 				await registry.stopJob(record.jobId, "user", 0).catch(() => {});
-				cleanupSpool();
 				throw new Error("aborted");
 			}
-			cleanupSpool();
+			// The spool stays: the job tool and the panel read a job's output
+			// after it finishes, including these foreground user jobs.
 			return {
 				exitCode:
 					outcome.exit.code ??

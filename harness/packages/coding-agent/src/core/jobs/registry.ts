@@ -432,6 +432,8 @@ export class JobRegistry {
 			sessionId: opts.sessionId,
 			kind: opts.kind,
 			command: opts.command,
+			spoolPath: record.spoolPath,
+			startedAt: record.startedAt,
 		});
 		return record;
 	}
@@ -528,14 +530,16 @@ export class JobRegistry {
 
 	async openTerminal(
 		sessionId: string,
-		spec: { argv: string[]; cwd: string },
+		spec: { argv: string[]; cwd: string; spoolPath?: string },
 	): Promise<{ jobId: string; created: boolean; spoolPath: string }> {
 		const existingId = this.terminals.get(sessionId);
 		const existing = existingId ? this.jobs.get(existingId) : undefined;
 		if (existing && !existing.exit) return { jobId: existing.jobId, created: false, spoolPath: existing.spoolPath };
 		const handle = this.handle(sessionId);
 		const chatDir = handle?.getSessionFile() ? dirname(handle.getSessionFile()!) : join(this.agentDir, "jobs");
-		const spoolPath = join(chatDir, "jobs", "terminal.out");
+		// The app names the spool when the chat is not the loaded session
+		// (its folder is the authority then); otherwise derive it as before.
+		const spoolPath = spec.spoolPath ?? join(chatDir, "jobs", "terminal.out");
 		const record = await this.spawnJob({
 			sessionId,
 			kind: "terminal",

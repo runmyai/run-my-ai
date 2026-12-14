@@ -121,9 +121,9 @@ export type RpcCommand =
 	| { id?: string; type: "deliver_notices"; sessionId?: string }
 	| { id?: string; type: "set_focused"; sessionId: string | null }
 	| { id?: string; type: "set_hosting"; active: boolean }
-	| { id?: string; type: "terminal_open" }
-	| { id?: string; type: "terminal_write"; dataB64: string }
-	| { id?: string; type: "terminal_resize"; cols: number; rows: number };
+	| { id?: string; type: "terminal_open"; sessionId: string; cwd: string; spoolPath?: string }
+	| { id?: string; type: "terminal_write"; sessionId: string; dataB64: string }
+	| { id?: string; type: "terminal_resize"; sessionId: string; cols: number; rows: number };
 
 /** One user-content part of a verbatim prompt (order preserved). */
 export type RpcPromptContentPart = { type: "text"; text: string } | ImageContent;
@@ -506,6 +506,8 @@ export interface RpcJobStartedEvent {
 	sessionId: string;
 	kind: string;
 	command: string;
+	spoolPath: string;
+	startedAt: number;
 }
 
 export interface RpcJobUpdatedEvent {
