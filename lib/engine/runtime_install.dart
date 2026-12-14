@@ -422,7 +422,18 @@ Future<RuntimeStatus> _finishRuntime(
   RuntimePaths paths,
   ProcessRunner runProcess,
   Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
-) async {
+) => retryPythonOnly(paths, runProcess: runProcess, installPythonFn: installPythonFn);
+
+/// Retries installing Python (missing or its archive changed) without
+/// touching the runtime build, and reports the refreshed status. Setup runs
+/// this in the background after the harness has started, so a Python install
+/// that failed at first setup is retried at the next start instead of
+/// waiting for the next runtime release — without blocking the start.
+Future<RuntimeStatus> retryPythonOnly(
+  RuntimePaths paths, {
+  ProcessRunner runProcess = _defaultRunner,
+  Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
+}) async {
   final pythonReady = await (installPythonFn ?? installPython)(paths, run: runProcess);
   return RuntimeStatus(
     nodeReady: paths.nodeReady,

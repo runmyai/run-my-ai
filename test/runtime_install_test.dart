@@ -582,6 +582,42 @@ void main() {
     });
   });
 
+  group('retryPythonOnly', () {
+    test('installs a missing Python on a later start and reports the refreshed status', () async {
+      final tmp = await Directory.systemTemp.createTemp('runmyai-python-retry-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final paths = RuntimePaths('${tmp.path}/runtime', 'linux');
+      for (final p in [paths.node, paths.uv, paths.ripgrep, paths.pythonArchive]) {
+        final f = File(p);
+        f.parent.createSync(recursive: true);
+        f.writeAsBytesSync([0]);
+      }
+      var installs = 0;
+      Future<bool> fakeInstall(RuntimePaths p, {ProcessRunner? run}) async {
+        installs++;
+        if (installs == 1) return false; // first retry still fails
+        final bin = Directory('${p.pythonDir}${Platform.pathSeparator}cpython-3.14.11-linux-x86_64-gnu${Platform.pathSeparator}bin')
+          ..createSync(recursive: true);
+        File('${bin.path}${Platform.pathSeparator}python3.14').writeAsBytesSync([0]);
+        return p.pythonReady;
+      }
+
+      Future<ProcessResult> fakeRun(String program, List<String> args, {Map<String, String>? environment}) async =>
+          ProcessResult(1, 0, 'git version 2.0', '');
+
+      final first = await retryPythonOnly(paths, runProcess: fakeRun, installPythonFn: fakeInstall);
+      expect(first.pythonReady, isFalse);
+      expect(first.pythonMissing, isTrue);
+      expect(first.nodeReady, isTrue);
+      expect(first.gitPresent, isTrue);
+      // A later start retries again (no runtime release change needed).
+      final second = await retryPythonOnly(paths, runProcess: fakeRun, installPythonFn: fakeInstall);
+      expect(installs, 2);
+      expect(second.pythonReady, isTrue);
+      expect(second.pythonMissing, isFalse);
+    });
+  });
+
   group('ensureRuntime', () {
     test('python failure records only pythonMissing', () async {
       final tmp = await Directory.systemTemp.createTemp('runmyai-runtime-ensure-');

@@ -75,6 +75,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
       // the background and only stages a changed build for the next start.
       await manager.start();
       unawaited(_backgroundRefresh(paths));
+      unawaited(_backgroundPythonRetry(storage, paths));
       return;
     }
     // First setup: no runnable runtime yet, so installing waits for the
@@ -107,6 +108,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     if (paths.runnable) {
       await manager.start();
       unawaited(_backgroundRefresh(paths));
+      unawaited(_backgroundPythonRetry(storage, paths));
     } else {
       manager.reportError(e.message);
     }
@@ -118,6 +120,19 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     manager.reportError('The harness could not be started: $e');
   } finally {
     client.close(force: true);
+  }
+}
+
+/// Retries a missing Python install in the background after the harness has
+/// started, then refreshes the recorded runtime state. Never blocks the
+/// start and never reports an error (Python only affects skills that need it).
+Future<void> _backgroundPythonRetry(Storage storage, RuntimePaths paths) async {
+  if (paths.pythonReady) return;
+  try {
+    final status = await retryPythonOnly(paths);
+    writeRuntimeState(storage.dir, status);
+  } catch (_) {
+    // The next start retries again.
   }
 }
 
