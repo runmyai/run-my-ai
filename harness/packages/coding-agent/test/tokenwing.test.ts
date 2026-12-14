@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
@@ -15,9 +15,12 @@ import {
 	getTokenWingEngine,
 	onTokenWingEngineEvent,
 	resetTokenWingEngineState,
+	restoreTokenWingEngine,
 	setTokenWingEngine,
 	type TokenWingEngineEvent,
 	tokenWingChatTemplateKwargs,
+	tokenWingEngineEntryType,
+	tokenWingEngineFromEntryData,
 } from "../src/extensions/tokenwing/engine-state.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
@@ -254,6 +257,54 @@ describe("tokenwing engine provider", () => {
 			enable_thinking: false,
 		});
 		expect(tokenWingChatTemplateKwargs({ baseUrl: "http://x.test", conversationId: "c" })).toBeUndefined();
+	});
+
+	it("restores the latest valid saved settings from session entries and rejects damaged data", () => {
+		const custom = (data: unknown) => ({ type: "custom", customType: tokenWingEngineEntryType, data });
+		const restored = restoreTokenWingEngine("sess-x", [
+			custom({ baseUrl: "http://old.test/", conversationId: "chat-old" }),
+			{
+				type: "custom",
+				customType: "something-else",
+				data: { baseUrl: "http://nope.test", conversationId: "nope" },
+			},
+			custom({
+				baseUrl: "http://new.test//",
+				conversationId: "chat-new",
+				thinking: { enabled: true, effort: "low" },
+				maxOutputTokens: 4096,
+			}),
+		]);
+		expect(restored).toBe(true);
+		expect(getTokenWingEngine("sess-x")).toEqual({
+			baseUrl: "http://new.test",
+			conversationId: "chat-new",
+			thinking: { enabled: true, effort: "low" },
+			maxOutputTokens: 4096,
+		});
+		// A damaged latest entry falls back to the earlier valid one.
+		resetTokenWingEngineState();
+		expect(
+			restoreTokenWingEngine("sess-y", [
+				custom({ baseUrl: "http://old.test", conversationId: "chat-old" }),
+				custom({ baseUrl: "http://new.test", conversationId: "chat-new", maxOutputTokens: -1 }),
+			]),
+		).toBe(true);
+		expect(getTokenWingEngine("sess-y")?.conversationId).toBe("chat-old");
+		// No entry, or only damaged ones: nothing restored.
+		resetTokenWingEngineState();
+		expect(restoreTokenWingEngine("sess-z", [])).toBe(false);
+		expect(restoreTokenWingEngine("sess-z", [custom(null), custom({ baseUrl: "http://x.test" })])).toBe(false);
+		expect(
+			tokenWingEngineFromEntryData({ baseUrl: "http://x.test", conversationId: "c", thinking: { enabled: "yes" } }),
+		).toBeUndefined();
+		expect(
+			tokenWingEngineFromEntryData({ baseUrl: "http://x.test", conversationId: "c", maxOutputTokens: "many" }),
+		).toBeUndefined();
+		// Unknown fields (nothing secret) are dropped.
+		expect(
+			tokenWingEngineFromEntryData({ baseUrl: "http://x.test", conversationId: "c", apiKey: "secret" }),
+		).not.toHaveProperty("apiKey");
 	});
 
 	it("sends conversation header, engine fields, and thinking kwargs only when set_engine carries thinking", async () => {
@@ -571,6 +622,195 @@ describe("tokenwing engine provider", () => {
 			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
 		} finally {
 			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores saved engine settings after a restart + switch_session, without a new set_engine", async () => {
+		const flintModel: Model<"openai-completions"> = {
+			id: "flint-40b",
+			name: "Flint",
+			api: "openai-completions",
+			provider: "tokenwing",
+			baseUrl: "http://engine.test",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 32768,
+		};
+		const unknownModel: Model<"openai-completions"> = {
+			...flintModel,
+			id: "unknown",
+			name: "unknown",
+			provider: "unknown",
+			baseUrl: "",
+			reasoning: false,
+			contextWindow: 0,
+			maxTokens: 0,
+		};
+		const tempDir = join(tmpdir(), `pi-tokenwing-restart-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const sessionsDir = join(tempDir, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const makeSession = (sm: SessionManager, runtime: ModelRuntime, model: Model<"openai-completions">) => {
+			const agent = new Agent({
+				initialState: { model, systemPrompt: "Test", tools: [] },
+				streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+				sessionId: sm.getSessionId(),
+			});
+			return new AgentSession({
+				agent,
+				sessionManager: sm,
+				settingsManager: SettingsManager.create(tempDir, tempDir),
+				cwd: tempDir,
+				modelRuntime: runtime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		const parsedLines = () =>
+			rpcIo.outputLines
+				.flatMap((l) => l.split("\n"))
+				.filter((l) => l.trim())
+				.map((l) => {
+					try {
+						return JSON.parse(l) as Record<string, unknown>;
+					} catch {
+						return null;
+					}
+				})
+				.filter((r): r is Record<string, unknown> => r !== null);
+		const waitForResponse = async (id: string) => {
+			await vi.waitFor(() => {
+				const response = parsedLines().find((r) => r.type === "response" && r.id === id);
+				expect(response, `${id} response missing`).toBeDefined();
+				expect(response?.success, `${id}: ${JSON.stringify(response)}`).toBe(true);
+			});
+		};
+		const assistantEnds = () =>
+			parsedLines().filter(
+				(r) => r.type === "message_end" && (r.message as Record<string, unknown> | undefined)?.role === "assistant",
+			);
+		const sessions: AgentSession[] = [];
+		try {
+			// Phase 1: bind the engine over RPC on a file-backed session and chat once
+			// (the first message flushes the session file, custom entry included).
+			const runtime1 = await createRuntime();
+			const smA = SessionManager.create(tempDir, sessionsDir);
+			const sessionA = makeSession(smA, runtime1, flintModel);
+			sessions.push(sessionA);
+			const host1 = {
+				session: sessionA,
+				newSession: vi.fn(async () => ({ cancelled: true })),
+				switchSession: vi.fn(async () => ({ cancelled: true })),
+				fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
+				dispose: vi.fn(async () => {}),
+				setRebindSession: vi.fn(),
+				takeUnreportedDiagnostics: vi.fn(() => []),
+			} as unknown as AgentSessionRuntime;
+			void runRpcMode(host1);
+			await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se1",
+					type: "set_engine",
+					baseUrl: "http://engine.test/",
+					conversationId: "chat-restored",
+					thinking: { enabled: true, effort: "low" },
+					maxOutputTokens: 4096,
+				}),
+			);
+			await waitForResponse("se1");
+			rpcIo.lineHandler!(
+				JSON.stringify({ id: "sm1", type: "set_model", provider: "tokenwing", modelId: "flint-40b" }),
+			);
+			await waitForResponse("sm1");
+			rpcIo.lineHandler!(JSON.stringify({ id: "p1", type: "prompt", message: "hello phase1" }));
+			await vi.waitFor(() => {
+				const end = assistantEnds().at(-1);
+				const message = end?.message as Record<string, unknown> | undefined;
+				expect(message?.stopReason).toBe("stop");
+			});
+			const files = readdirSync(sessionsDir);
+			expect(files).toHaveLength(1);
+			const fileA = join(sessionsDir, files[0]!);
+			expect(existsSync(fileA)).toBe(true);
+			const saved = smA.getEntries().find((e) => e.type === "custom" && e.customType === tokenWingEngineEntryType);
+			expect(saved?.type === "custom" ? saved.data : undefined).toEqual({
+				baseUrl: "http://engine.test",
+				conversationId: "chat-restored",
+				thinking: { enabled: true, effort: "low" },
+				maxOutputTokens: 4096,
+			});
+			sessionA.dispose();
+
+			// Phase 2: fresh process memory (state reset), boot on a different chat,
+			// then switch_session back to the saved chat.
+			resetTokenWingEngineState();
+			rpcIo.outputLines = [];
+			rpcIo.lineHandler = undefined;
+			captured.length = 0;
+			const runtime2 = await createRuntime();
+			const sessionB = makeSession(SessionManager.inMemory(), runtime2, flintModel);
+			const sessionA2 = makeSession(SessionManager.open(fileA, sessionsDir), runtime2, unknownModel);
+			sessions.push(sessionB, sessionA2);
+			let rebind2: (() => Promise<void>) | undefined;
+			const host2 = {
+				session: sessionB,
+				newSession: vi.fn(async () => ({ cancelled: true })),
+				switchSession: vi.fn(async () => {
+					(host2 as unknown as { session: AgentSession }).session = sessionA2;
+					await rebind2?.();
+					return { cancelled: false };
+				}),
+				fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
+				dispose: vi.fn(async () => {}),
+				setRebindSession: vi.fn((cb: () => Promise<void>) => {
+					rebind2 = cb;
+				}),
+				takeUnreportedDiagnostics: vi.fn(() => []),
+			} as unknown as AgentSessionRuntime;
+			void runRpcMode(host2);
+			await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+			expect(getTokenWingEngine(sessionA2.sessionId)).toBeUndefined();
+
+			// A chat with no saved settings still fails with the clear set_engine message.
+			// (Two unrelated settings exist so auth resolves and the single-engine
+			// fallback cannot mask the missing per-session binding.)
+			setTokenWingEngine("other-1", { baseUrl: "http://engine.test", conversationId: "chat-other-1" });
+			setTokenWingEngine("other-2", { baseUrl: "http://engine.test", conversationId: "chat-other-2" });
+			rpcIo.lineHandler!(JSON.stringify({ id: "pb", type: "prompt", message: "hello from B" }));
+			await vi.waitFor(() => {
+				const end = assistantEnds().at(-1);
+				const message = end?.message as Record<string, unknown> | undefined;
+				expect(message?.errorMessage).toContain("TokenWing engine is not set");
+			});
+			expect(captured.some((r) => r.method === "POST")).toBe(false);
+
+			// Switch back: settings (and the model) restore from the session file.
+			rpcIo.lineHandler!(JSON.stringify({ id: "sw1", type: "switch_session", sessionPath: fileA }));
+			await waitForResponse("sw1");
+			expect(getTokenWingEngine(sessionA2.sessionId)).toEqual({
+				baseUrl: "http://engine.test",
+				conversationId: "chat-restored",
+				thinking: { enabled: true, effort: "low" },
+				maxOutputTokens: 4096,
+			});
+			expect(sessionA2.model?.id).toBe("flint-40b");
+
+			// No new set_engine: the prompt reaches the engine with the saved binding.
+			captured.length = 0;
+			rpcIo.lineHandler!(JSON.stringify({ id: "p2", type: "prompt", message: "hello again" }));
+			await vi.waitFor(() => {
+				const end = assistantEnds().at(-1);
+				const message = end?.message as Record<string, unknown> | undefined;
+				expect(message?.stopReason).toBe("stop");
+			});
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.headers["x-conversation-id"]).toBe("chat-restored");
+			expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "low" });
+			expect(post.body?.max_completion_tokens).toBe(4096);
+		} finally {
+			for (const s of sessions) s.dispose();
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});

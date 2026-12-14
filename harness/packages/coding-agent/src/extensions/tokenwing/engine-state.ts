@@ -3,7 +3,10 @@
  *
  * The app sets its engine per chat over RPC (`set_engine`); the tokenwing
  * provider looks the settings up by Pi session id at stream time so two
- * chats never share a conversation id. Settings live only in memory.
+ * chats never share a conversation id. RPC mode also saves the settings in
+ * the chat's session file (custom entry) and restores them on switch/resume,
+ * so a harness restart does not lose the binding; the app's re-send of
+ * `set_engine` remains a safety net. Nothing secret is ever stored.
  */
 
 export interface TokenWingThinking {
@@ -46,6 +49,60 @@ export function setTokenWingEngine(sessionId: string, settings: TokenWingEngineS
 /** Remove a session's engine settings. */
 export function clearTokenWingEngine(sessionId: string): void {
 	settingsBySession.delete(sessionId);
+}
+
+/**
+ * The session-file custom entry type holding a chat's engine settings.
+ * Pi custom entries persist extension state across reloads and do not
+ * participate in LLM context (unlike custom_message entries).
+ */
+export const tokenWingEngineEntryType = "tokenwing-engine";
+
+/**
+ * Validates settings read back from a session file (stored wire data):
+ * only non-secret fields survive, and a damaged entry yields undefined.
+ */
+export function tokenWingEngineFromEntryData(data: unknown): TokenWingEngineSettings | undefined {
+	if (typeof data !== "object" || data === null) return undefined;
+	const { baseUrl, conversationId, thinking, maxOutputTokens } = data as Record<string, unknown>;
+	if (typeof baseUrl !== "string" || !baseUrl.trim()) return undefined;
+	if (typeof conversationId !== "string" || !conversationId.trim()) return undefined;
+	const settings: TokenWingEngineSettings = {
+		baseUrl: baseUrl.trim().replace(/\/+$/, ""),
+		conversationId: conversationId.trim(),
+	};
+	if (thinking !== undefined) {
+		if (typeof thinking !== "object" || thinking === null) return undefined;
+		const { enabled, effort } = thinking as Record<string, unknown>;
+		if (typeof enabled !== "boolean") return undefined;
+		if (effort !== undefined && typeof effort !== "string") return undefined;
+		settings.thinking = { enabled, ...(effort ? { effort } : {}) };
+	}
+	if (maxOutputTokens !== undefined) {
+		if (typeof maxOutputTokens !== "number" || !Number.isFinite(maxOutputTokens) || maxOutputTokens <= 0)
+			return undefined;
+		settings.maxOutputTokens = maxOutputTokens;
+	}
+	return settings;
+}
+
+/**
+ * Restores the latest saved engine settings for [sessionId] from [entries]
+ * (the session file's custom entries). True when settings were restored.
+ */
+export function restoreTokenWingEngine(
+	sessionId: string,
+	entries: readonly { type: string; customType?: string; data?: unknown }[],
+): boolean {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "custom" || entry.customType !== tokenWingEngineEntryType) continue;
+		const settings = tokenWingEngineFromEntryData(entry.data);
+		if (!settings) continue;
+		setTokenWingEngine(sessionId, settings);
+		return true;
+	}
+	return false;
 }
 
 /**

@@ -28,7 +28,13 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
-import { onTokenWingEngineEvent, setTokenWingEngine } from "../../extensions/tokenwing/engine-state.ts";
+import {
+	onTokenWingEngineEvent,
+	restoreTokenWingEngine,
+	setTokenWingEngine,
+	type TokenWingEngineSettings,
+	tokenWingEngineEntryType,
+} from "../../extensions/tokenwing/engine-state.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
@@ -637,6 +643,26 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 	});
 
+	// Restores the engine settings saved in this session's file (set_engine
+	// appends them as a custom entry), then refreshes tokenwing models and
+	// re-selects the chat's saved model, so a prompt works after a harness
+	// restart + switch_session without a new set_engine. The app's re-send
+	// stays a safety net; a chat with no saved settings is left untouched.
+	const restoreSavedEngineSettings = async (): Promise<void> => {
+		if (!restoreTokenWingEngine(session.sessionId, session.sessionManager.getEntries())) return;
+		try {
+			await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+			const saved = session.sessionManager.buildSessionContext().model;
+			if (!saved || saved.provider !== "tokenwing") return;
+			const model = session.modelRuntime
+				.getAvailableSnapshot()
+				.find((m) => m.provider === saved.provider && m.id === saved.modelId);
+			if (model) await session.setModel(model);
+		} catch {
+			// Engine unreachable or model gone: the app's set_engine re-send fixes it.
+		}
+	};
+
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
@@ -705,6 +731,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
 			},
 		});
+		await restoreSavedEngineSettings();
 	};
 
 	const registerSignalHandlers = (): void => {
@@ -1079,7 +1106,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				) {
 					return error(id, "set_engine", "set_engine maxOutputTokens must be a positive number");
 				}
-				setTokenWingEngine(session.sessionId, {
+				const settings: TokenWingEngineSettings = {
 					baseUrl: baseUrl.replace(/\/+$/, ""),
 					conversationId,
 					...(command.thinking
@@ -1091,7 +1118,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							}
 						: {}),
 					...(command.maxOutputTokens !== undefined ? { maxOutputTokens: command.maxOutputTokens } : {}),
-				});
+				};
+				setTokenWingEngine(session.sessionId, settings);
+				// Saved in the chat's session file so the binding survives a
+				// harness restart (restored on switch/resume). No secrets here.
+				session.sessionManager.appendCustomEntry(tokenWingEngineEntryType, { ...settings });
 				const refreshed = await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 				const contextError = refreshed.errors.get("tokenwing");
 				if (contextError instanceof TokenWingContextError) {
