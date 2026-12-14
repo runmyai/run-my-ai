@@ -291,6 +291,15 @@ describe("tokenwing engine provider", () => {
 			]),
 		).toBe(true);
 		expect(getTokenWingEngine("sess-y")?.conversationId).toBe("chat-old");
+		// An explicit clear entry (forks) wins over older saved entries.
+		resetTokenWingEngineState();
+		expect(
+			restoreTokenWingEngine("sess-clear", [
+				custom({ baseUrl: "http://old.test", conversationId: "chat-old" }),
+				custom(null),
+			]),
+		).toBe(false);
+		expect(getTokenWingEngine("sess-clear")).toBeUndefined();
 		// No entry, or only damaged ones: nothing restored.
 		resetTokenWingEngineState();
 		expect(restoreTokenWingEngine("sess-z", [])).toBe(false);
@@ -390,6 +399,9 @@ describe("tokenwing engine provider", () => {
 		const timings = events.filter((e) => e.type === "engine_timings");
 		expect(timings).toHaveLength(1);
 		expect(timings[0]).toMatchObject({ timings: TIMINGS });
+		// Engine events carry the session they belong to.
+		expect(progress[0]).toMatchObject({ sessionId: "sess-1" });
+		expect(timings[0]).toMatchObject({ sessionId: "sess-1" });
 	});
 
 	it("marks side requests with cache_disk_save: false", async () => {
@@ -690,6 +702,48 @@ describe("tokenwing engine provider", () => {
 				expect(response?.error).toContain("maxOutputTokens");
 			});
 			expect(getTokenWingEngine(session.sessionId)?.maxOutputTokens).toBe(4096);
+			// Re-sending identical settings does not append another saved entry;
+			// changed settings append one and become the restored binding.
+			const savedEntries = () =>
+				session.sessionManager
+					.getEntries()
+					.filter((e) => e.type === "custom" && e.customType === tokenWingEngineEntryType);
+			expect(savedEntries()).toHaveLength(1);
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-again",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat",
+					thinking: { enabled: true, effort: "low" },
+					maxOutputTokens: 4096,
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-again");
+				expect(response?.success).toBe(true);
+			});
+			expect(savedEntries()).toHaveLength(1);
+			rpcIo.lineHandler!(
+				JSON.stringify({
+					id: "se-changed",
+					type: "set_engine",
+					baseUrl: "http://engine.test",
+					conversationId: "rpc-chat-2",
+					thinking: { enabled: true, effort: "low" },
+					maxOutputTokens: 4096,
+				}),
+			);
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "se-changed");
+				expect(response?.success).toBe(true);
+			});
+			expect(savedEntries()).toHaveLength(2);
+			resetTokenWingEngineState();
+			expect(restoreTokenWingEngine(session.sessionId, session.sessionManager.getEntries())).toBe(true);
+			expect(getTokenWingEngine(session.sessionId)?.conversationId).toBe("rpc-chat-2");
 		} finally {
 			session.dispose();
 			rmSync(tempDir, { recursive: true, force: true });
@@ -941,6 +995,239 @@ describe("tokenwing engine provider", () => {
 			expect(post.body?.max_completion_tokens).toBe(4096);
 		} finally {
 			for (const s of sessions) s.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fork does not keep the parent chat's saved engine binding", async () => {
+		const flintModel: Model<"openai-completions"> = {
+			id: "flint-40b",
+			name: "Flint",
+			api: "openai-completions",
+			provider: "tokenwing",
+			baseUrl: "http://engine.test",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 32768,
+		};
+		const tempDir = join(tmpdir(), `pi-tokenwing-fork-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const sessionsDir = join(tempDir, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const runtime = await createRuntime();
+		setTokenWingEngine("bootstrap", { baseUrl: "http://engine.test", conversationId: "chat-bootstrap" });
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const makeSession = (sm: SessionManager) => {
+			const agent = new Agent({
+				initialState: { model: flintModel, systemPrompt: "Test", tools: [] },
+				streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+				sessionId: sm.getSessionId(),
+			});
+			return new AgentSession({
+				agent,
+				sessionManager: sm,
+				settingsManager: SettingsManager.create(tempDir, tempDir),
+				cwd: tempDir,
+				modelRuntime: runtime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		const sessions: AgentSession[] = [];
+		try {
+			// Parent chat file with a saved binding (as a fork would copy it).
+			const smParent = SessionManager.create(tempDir, sessionsDir);
+			const parentEntryId = smParent.appendMessage({ role: "user", content: "hello parent", timestamp: Date.now() });
+			smParent.appendModelChange("tokenwing", "flint-40b");
+			smParent.appendCustomEntry(tokenWingEngineEntryType, {
+				baseUrl: "http://engine.test",
+				conversationId: "chat-parent",
+				thinking: { enabled: true },
+				maxOutputTokens: 2048,
+			});
+			// The forked chat: new session file carrying copies of the parent entries.
+			const smFork = SessionManager.create(tempDir, sessionsDir);
+			smFork.appendMessage({ role: "user", content: "hello parent", timestamp: Date.now() });
+			smFork.appendModelChange("tokenwing", "flint-40b");
+			smFork.appendCustomEntry(tokenWingEngineEntryType, {
+				baseUrl: "http://engine.test",
+				conversationId: "chat-parent",
+				thinking: { enabled: true },
+				maxOutputTokens: 2048,
+			});
+			const boot = makeSession(SessionManager.inMemory());
+			const forked = makeSession(smFork);
+			sessions.push(boot, forked);
+			resetTokenWingEngineState();
+			setTokenWingEngine("bootstrap", { baseUrl: "http://engine.test", conversationId: "chat-bootstrap" });
+			let rebind: (() => Promise<void>) | undefined;
+			const host = {
+				session: boot,
+				newSession: vi.fn(async () => ({ cancelled: true })),
+				switchSession: vi.fn(async () => ({ cancelled: true })),
+				fork: vi.fn(async () => {
+					(host as unknown as { session: AgentSession }).session = forked;
+					await rebind?.();
+					return { cancelled: false, selectedText: "hello parent" };
+				}),
+				dispose: vi.fn(async () => {}),
+				setRebindSession: vi.fn((cb: () => Promise<void>) => {
+					rebind = cb;
+				}),
+				takeUnreportedDiagnostics: vi.fn(() => []),
+			} as unknown as AgentSessionRuntime;
+			void runRpcMode(host);
+			await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+			rpcIo.lineHandler!(JSON.stringify({ id: "f1", type: "fork", entryId: parentEntryId }));
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+				const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "f1");
+				expect(response?.success, JSON.stringify(response)).toBe(true);
+			});
+			expect(getTokenWingEngine(forked.sessionId)).toBeUndefined();
+			captured.length = 0;
+			rpcIo.lineHandler!(JSON.stringify({ id: "pf", type: "prompt", message: "hello fork" }));
+			await vi.waitFor(() => {
+				const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+				const ends = lines
+					.map((l) => JSON.parse(l))
+					.filter((r) => r.type === "message_end" && r.message?.role === "assistant");
+				expect(ends.at(-1)?.message?.errorMessage).toContain("TokenWing engine is not set");
+			});
+			expect(captured.some((r) => r.method === "POST")).toBe(false);
+		} finally {
+			for (const s of sessions) s.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("switch_session restore does not hang when the engine never answers models", async () => {
+		const flintModel: Model<"openai-completions"> = {
+			id: "flint-40b",
+			name: "Flint",
+			api: "openai-completions",
+			provider: "tokenwing",
+			baseUrl: "http://engine.test",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 32768,
+		};
+		// /v1/models hangs until the caller's signal aborts.
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url.includes("/v1/models")) {
+				return new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				});
+			}
+			return Promise.resolve(
+				new Response(sseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+			);
+		}) as typeof globalThis.fetch;
+		const tempDir = join(tmpdir(), `pi-tokenwing-timeout-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const sessionsDir = join(tempDir, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const smA = SessionManager.create(tempDir, sessionsDir);
+		smA.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		smA.appendModelChange("tokenwing", "flint-40b");
+		smA.appendCustomEntry(tokenWingEngineEntryType, {
+			baseUrl: "http://engine.test",
+			conversationId: "chat-a",
+		});
+		const fileA = smA.getSessionFile()!;
+		const runtime = await createRuntime();
+		const makeSession = (sm: SessionManager) => {
+			const agent = new Agent({
+				initialState: { model: flintModel, systemPrompt: "Test", tools: [] },
+				streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+				sessionId: sm.getSessionId(),
+			});
+			return new AgentSession({
+				agent,
+				sessionManager: sm,
+				settingsManager: SettingsManager.create(tempDir, tempDir),
+				cwd: tempDir,
+				modelRuntime: runtime,
+				resourceLoader: createTestResourceLoader(),
+			});
+		};
+		const boot = makeSession(SessionManager.inMemory());
+		const target = makeSession(SessionManager.open(fileA, sessionsDir));
+		let rebind: (() => Promise<void>) | undefined;
+		const host = {
+			session: boot,
+			newSession: vi.fn(async () => ({ cancelled: true })),
+			switchSession: vi.fn(async () => {
+				(host as unknown as { session: AgentSession }).session = target;
+				await rebind?.();
+				return { cancelled: false };
+			}),
+			fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
+			dispose: vi.fn(async () => {}),
+			setRebindSession: vi.fn((cb: () => Promise<void>) => {
+				rebind = cb;
+			}),
+			takeUnreportedDiagnostics: vi.fn(() => []),
+		} as unknown as AgentSessionRuntime;
+		try {
+			void runRpcMode(host);
+			await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+			const started = Date.now();
+			rpcIo.lineHandler!(JSON.stringify({ id: "sw1", type: "switch_session", sessionPath: fileA }));
+			await vi.waitFor(
+				() => {
+					const lines = rpcIo.outputLines.flatMap((l) => l.split("\n")).filter((l) => l.trim());
+					const response = lines.map((l) => JSON.parse(l)).find((r) => r.id === "sw1");
+					expect(response?.success, JSON.stringify(response)).toBe(true);
+				},
+				{ timeout: 9000, interval: 50 },
+			);
+			expect(Date.now() - started).toBeLessThan(9000);
+		} finally {
+			boot.dispose();
+			target.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("emits engine_timings before agent_settled", async () => {
+		const tempDir = join(tmpdir(), `pi-tokenwing-order-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		const runtime = await createRuntime();
+		const sm = SessionManager.inMemory();
+		setTokenWingEngine(sm.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+			sessionId: sm.getSessionId(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: sm,
+			settingsManager: SettingsManager.create(tempDir, tempDir),
+			cwd: tempDir,
+			modelRuntime: runtime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		const order: string[] = [];
+		const unsubscribe = onTokenWingEngineEvent((e) => order.push(`engine:${e.type}`));
+		const unsubscribeSession = session.subscribe((event) => order.push(event.type));
+		try {
+			await session.prompt("hi");
+			await session.agent.waitForIdle();
+			await vi.waitFor(() => expect(order).toContain("engine:engine_timings"), { timeout: 3000, interval: 20 });
+			const timingsAt = order.indexOf("engine:engine_timings");
+			const settledAt = order.indexOf("agent_settled");
+			expect(settledAt).toBeGreaterThanOrEqual(0);
+			expect(timingsAt).toBeLessThan(settledAt);
+		} finally {
+			unsubscribe();
+			unsubscribeSession();
+			session.dispose();
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});

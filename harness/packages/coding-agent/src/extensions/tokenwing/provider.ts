@@ -144,8 +144,10 @@ function createEngineFetch(
 	baseFetch: typeof globalThis.fetch,
 	settings: TokenWingEngineSettings,
 	model: Model<"openai-completions">,
+	sessionId: string,
 	sideRequest: boolean,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
+	onTapDone: () => void,
 ): typeof globalThis.fetch {
 	return async (input, init) => {
 		let body = init?.body;
@@ -178,7 +180,7 @@ function createEngineFetch(
 		const response = await baseFetch(input, { ...init, body, headers });
 		if (response.ok && response.body && typeof response.body.tee === "function") {
 			const [primary, tap] = response.body.tee();
-			void tapEngineStream(tap, model, onTimingsDone);
+			void tapEngineStream(tap, model, sessionId, onTimingsDone, onTapDone);
 			return new Response(primary, {
 				status: response.status,
 				statusText: response.statusText,
@@ -192,7 +194,9 @@ function createEngineFetch(
 function tapEngineStream(
 	tap: ReadableStream<Uint8Array>,
 	model: Model<"openai-completions">,
+	sessionId: string,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
+	onTapDone: () => void,
 ): void {
 	void (async () => {
 		const reader = tap.getReader();
@@ -214,6 +218,7 @@ function tapEngineStream(
 							type: "engine_progress",
 							provider: PROVIDER_ID,
 							model: model.id,
+							sessionId,
 							processed: info.progress.processed ?? 0,
 							total: info.progress.total ?? 0,
 							cache: info.progress.cache ?? 0,
@@ -228,6 +233,7 @@ function tapEngineStream(
 			// The tap is observational only; the primary stream carries the reply.
 		} finally {
 			if (lastTimings) onTimingsDone(lastTimings);
+			onTapDone();
 		}
 	})();
 }
@@ -267,7 +273,8 @@ export function createTokenWingProvider(): Provider {
 	const wrap = <TApi extends Api>(kind: "stream" | "streamSimple"): StreamFunction<TApi> => {
 		return ((model: Model<TApi>, context: Parameters<StreamFunction<TApi>>[1], options?: StreamOptions) => {
 			const tokenwingModel = model as Model<"openai-completions">;
-			const settings = getTokenWingEngine(options?.sessionId);
+			const sessionId = options?.sessionId;
+			const settings = getTokenWingEngine(sessionId);
 			if (!settings) {
 				return errorStream(
 					tokenwingModel,
@@ -283,15 +290,22 @@ export function createTokenWingProvider(): Provider {
 					type: "engine_timings",
 					provider: PROVIDER_ID,
 					model: tokenwingModel.id,
+					sessionId: sessionId ?? "",
 					timings,
 				});
 			};
+			let resolveTapDone!: () => void;
+			const tapDone = new Promise<void>((resolve) => {
+				resolveTapDone = resolve;
+			});
 			const engineFetch = createEngineFetch(
 				baseFetch,
 				settings,
 				tokenwingModel,
+				sessionId ?? "",
 				isTokenWingSideRequest(options),
 				emitTimings,
+				resolveTapDone,
 			);
 			const signal = options?.signal;
 			// Stop must land: with X-Conversation-Id the engine ignores a closed
@@ -340,6 +354,16 @@ export function createTokenWingProvider(): Provider {
 				kind === "stream"
 					? stream(model, context, requestOptions as Parameters<typeof stream>[2])
 					: streamSimple(model, context, requestOptions as SimpleStreamOptions);
+			// The final timings ride the tap branch, which races the primary
+			// stream: hold result() until the tap has emitted them (bounded
+			// grace for an aborted stream whose tap never ends), so
+			// engine_timings reaches listeners before the turn settles.
+			const originalResult = result.result.bind(result);
+			result.result = async () => {
+				const message = await originalResult();
+				await Promise.race([tapDone, new Promise<void>((resolve) => setTimeout(resolve, 250))]);
+				return message;
+			};
 			void result
 				.result()
 				.catch(() => undefined)

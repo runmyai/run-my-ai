@@ -29,11 +29,14 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import {
+	clearTokenWingEngine,
 	onTokenWingEngineEvent,
 	restoreTokenWingEngine,
 	setTokenWingEngine,
 	type TokenWingEngineSettings,
 	tokenWingEngineEntryType,
+	tokenWingEngineFromEntryData,
+	tokenWingEngineSettingsEqual,
 } from "../../extensions/tokenwing/engine-state.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -709,7 +712,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const restoreSavedEngineSettings = async (): Promise<void> => {
 		if (!restoreTokenWingEngine(session.sessionId, session.sessionManager.getEntries())) return;
 		try {
-			await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+			// Bounded: a switch must not hang on an engine that never answers.
+			await session.modelRuntime.refresh({
+				allowNetwork: true,
+				providers: ["tokenwing"],
+				signal: AbortSignal.timeout(3000),
+			});
 			const saved = session.sessionManager.buildSessionContext().model;
 			if (!saved || saved.provider !== "tokenwing") return;
 			const model = session.modelRuntime
@@ -719,6 +727,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		} catch {
 			// Engine unreachable or model gone: the app's set_engine re-send fixes it.
 		}
+	};
+
+	// A fork/clone is a new chat: the parent's saved binding copied into its
+	// session file must not carry over (same conversation id would merge two
+	// chats server-side). Clear in memory and append a null entry, which wins
+	// over older entries on any later restore; the app's set_engine binds it.
+	const clearForkedEngineBinding = (): void => {
+		clearTokenWingEngine(session.sessionId);
+		session.sessionManager.appendCustomEntry(tokenWingEngineEntryType, null);
 	};
 
 	runtimeHost.setRebindSession(async () => {
@@ -1052,6 +1069,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "fork": {
 				const result = await runtimeHost.fork(command.entryId);
+				if (!result.cancelled) clearForkedEngineBinding();
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
 			}
 
@@ -1061,6 +1079,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return error(id, "clone", "Cannot clone session: no current entry selected");
 				}
 				const result = await runtimeHost.fork(leafId, { position: "at" });
+				if (!result.cancelled) clearForkedEngineBinding();
 				return success(id, "clone", { cancelled: result.cancelled });
 			}
 
@@ -1180,7 +1199,22 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				setTokenWingEngine(session.sessionId, settings);
 				// Saved in the chat's session file so the binding survives a
 				// harness restart (restored on switch/resume). No secrets here.
-				session.sessionManager.appendCustomEntry(tokenWingEngineEntryType, { ...settings });
+				// Session files are append-only, so a changed binding supersedes by
+				// appending (newest wins on restore); an identical re-send — the
+				// app re-sends on every chat open — appends nothing.
+				const savedEntries = session.sessionManager.getEntries();
+				let alreadySaved = false;
+				for (let i = savedEntries.length - 1; i >= 0; i--) {
+					const entry = savedEntries[i];
+					if (entry.type !== "custom" || entry.customType !== tokenWingEngineEntryType) continue;
+					if (entry.data === null) break;
+					const saved = tokenWingEngineFromEntryData(entry.data);
+					alreadySaved = saved !== undefined && tokenWingEngineSettingsEqual(saved, settings);
+					break;
+				}
+				if (!alreadySaved) {
+					session.sessionManager.appendCustomEntry(tokenWingEngineEntryType, { ...settings });
+				}
 				const refreshed = await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 				const contextError = refreshed.errors.get("tokenwing");
 				if (contextError instanceof TokenWingContextError) {

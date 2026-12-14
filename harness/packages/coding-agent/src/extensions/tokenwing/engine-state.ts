@@ -27,12 +27,13 @@ export type TokenWingEngineEvent =
 			type: "engine_progress";
 			provider: string;
 			model: string;
+			sessionId: string;
 			processed: number;
 			total: number;
 			cache: number;
 			timeMs: number;
 	  }
-	| { type: "engine_timings"; provider: string; model: string; timings: Record<string, unknown> };
+	| { type: "engine_timings"; provider: string; model: string; sessionId: string; timings: Record<string, unknown> };
 
 type EngineEventHandler = (event: TokenWingEngineEvent) => void;
 
@@ -86,9 +87,23 @@ export function tokenWingEngineFromEntryData(data: unknown): TokenWingEngineSett
 	return settings;
 }
 
+/** Field-wise equality of two engine settings (for deduping saved entries). */
+export function tokenWingEngineSettingsEqual(a: TokenWingEngineSettings, b: TokenWingEngineSettings): boolean {
+	return (
+		a.baseUrl === b.baseUrl &&
+		a.conversationId === b.conversationId &&
+		a.maxOutputTokens === b.maxOutputTokens &&
+		a.thinking?.enabled === b.thinking?.enabled &&
+		a.thinking?.effort === b.thinking?.effort
+	);
+}
+
 /**
  * Restores the latest saved engine settings for [sessionId] from [entries]
  * (the session file's custom entries). True when settings were restored.
+ * A null-data entry is an explicit clear (appended on fork/clone): it wins
+ * over older entries and restores nothing. Damaged non-null entries are
+ * skipped in favour of older valid ones.
  */
 export function restoreTokenWingEngine(
 	sessionId: string,
@@ -97,6 +112,7 @@ export function restoreTokenWingEngine(
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.type !== "custom" || entry.customType !== tokenWingEngineEntryType) continue;
+		if (entry.data === null) return false;
 		const settings = tokenWingEngineFromEntryData(entry.data);
 		if (!settings) continue;
 		setTokenWingEngine(sessionId, settings);
