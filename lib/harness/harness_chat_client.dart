@@ -358,6 +358,24 @@ class HarnessChatClient {
     );
   }
 
+  /// The session's entries, for finding a message's entry id by its place in the file (message entries in file
+  /// order are the chat's messages in order, so an entry's index among them is its node number).
+  Future<List<({String id, String type, String? role})>> getEntries() async {
+    final data = _dataOf(await _command('get_entries', {}));
+    final entries = data['entries'] as List? ?? const [];
+    return [
+      for (final e in entries)
+        if (e is Map && e['id'] is String)
+          (
+            id: e['id'] as String,
+            type: e['type'] is String ? e['type'] as String : '',
+            role: e['message'] is Map && (e['message'] as Map)['role'] is String
+                ? (e['message'] as Map)['role'] as String
+                : null,
+          ),
+    ];
+  }
+
   /// Stops the reply in progress.
   Future<void> abort() => _command('abort', {});
 
