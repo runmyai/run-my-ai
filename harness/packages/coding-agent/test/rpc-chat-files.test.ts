@@ -1277,8 +1277,9 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(lineIn(posts.at(-1)!, "Changed outside this chat")).toBe(false);
 	});
 
-	it("set_undo_limit prunes the oldest chats' stores, never the open chat's; delete_chat_files removes a chat's stores", async () => {
+	it("set_safety's undoLimitBytes prunes the oldest chats' stores, never the open chat's; delete_chat_files removes a chat's stores", async () => {
 		await makeHost();
+		const switches = [...Array(5).fill("free"), ...Array(11).fill("asks")];
 		const undoOld = join(tempDir, "undo", "chat-old", "f-x");
 		mkdirSync(undoOld, { recursive: true });
 		writeFileSync(join(undoOld, "objects"), Buffer.alloc(5000, 1));
@@ -1287,11 +1288,27 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		mkdirSync(backupsOld, { recursive: true });
 		writeFileSync(join(backupsOld, "bk"), Buffer.alloc(5000, 2));
 
-		send({ id: "lim1", type: "set_undo_limit", undoLimitBytes: 100 });
+		// The limit rides set_safety's optional undoLimitBytes (one channel).
+		send({ id: "lim1", type: "set_safety", mode: "ask_when_needed", switches, undoLimitBytes: 100 });
 		const limRes = await waitResponse("lim1");
 		expect(limRes.success, JSON.stringify(limRes)).toBe(true);
 		expect(existsSync(join(tempDir, "undo", "chat-old"))).toBe(false);
 		expect(existsSync(backupsOld)).toBe(false);
+
+		// A set_safety without the field keeps the last limit.
+		const undoOlder = join(tempDir, "undo", "chat-older", "f-x");
+		mkdirSync(undoOlder, { recursive: true });
+		writeFileSync(join(undoOlder, "objects"), Buffer.alloc(5000, 3));
+		utimesSync(join(undoOlder, "objects"), new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+		send({ id: "lim2", type: "set_safety", mode: "ask_when_needed", switches });
+		expect((await waitResponse("lim2")).success).toBe(true);
+		expect(existsSync(join(tempDir, "undo", "chat-older"))).toBe(false);
+
+		// The separate set_undo_limit command is gone.
+		send({ id: "lim3", type: "set_undo_limit", undoLimitBytes: 100 });
+		const gone = await waitResponse("lim3");
+		expect(gone.success).toBe(false);
+		expect(gone.error).toContain("Unknown command");
 
 		const undoNew = join(tempDir, "undo", "chat-new", "f-x");
 		mkdirSync(undoNew, { recursive: true });

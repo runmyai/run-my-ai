@@ -994,8 +994,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	};
 
 	// ---- Undo restores, outside backups and pruning (H14-T2) ----
-	// `set_safety` has not landed yet, so the undo limit arrives on its own
-	// RPC (`set_undo_limit`); default 2 GB for all chats' undo stores.
+	// The undo limit rides set_safety's optional undoLimitBytes (one
+	// channel for the app's settings); default 2 GB for all chats' stores.
 	let undoLimitBytes = 2_000_000_000;
 
 	const chatBackupsDir = (): string | undefined => {
@@ -1798,23 +1798,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 			}
 
-			case "set_undo_limit": {
-				if (
-					command.undoLimitBytes !== undefined &&
-					command.undoLimitBytes !== null &&
-					(!Number.isFinite(command.undoLimitBytes) || command.undoLimitBytes < 0)
-				) {
-					return error(
-						id,
-						"set_undo_limit",
-						"set_undo_limit undoLimitBytes must be a non-negative number or null",
-					);
-				}
-				undoLimitBytes = command.undoLimitBytes ?? 2_000_000_000;
-				pruneUndoNow();
-				return success(id, "set_undo_limit");
-			}
-
 			case "delete_chat_files": {
 				if (
 					!command.chatId?.trim() ||
@@ -2273,6 +2256,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// No session named: this bind's chat (the app re-sends on every bind).
 				const sessionId = command.sessionId ?? session.sessionId;
 				jobRegistry.setSafety(validated.snapshot, sessionId);
+				// The undo limit rides this snapshot: a value resets it (null →
+				// the 2 GB default), absent keeps the last one. Pruning runs on
+				// every push, with whichever limit now stands.
+				if (command.undoLimitBytes !== undefined) {
+					undoLimitBytes = command.undoLimitBytes ?? 2_000_000_000;
+				}
+				pruneUndoNow();
 				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
 			}
 

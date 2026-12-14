@@ -20,6 +20,8 @@ export interface SafetySnapshot {
 	switches: SafetySwitchValue[];
 	offline: boolean;
 	alwaysAllow: SafetyAlwaysAllow[];
+	/** The undo store limit in bytes, when the app carries it on this push. */
+	undoLimitBytes?: number;
 }
 
 /** Switch defaults: 1–5 free, 6–16 ask. */
@@ -53,6 +55,7 @@ export function cloneSafetySnapshot(snapshot: SafetySnapshot): SafetySnapshot {
 		switches: [...snapshot.switches],
 		offline: snapshot.offline,
 		alwaysAllow: snapshot.alwaysAllow.map((a) => ({ ...a })),
+		...(snapshot.undoLimitBytes !== undefined ? { undoLimitBytes: snapshot.undoLimitBytes } : {}),
 	};
 }
 
@@ -334,6 +337,13 @@ export function validateSafetySnapshot(
 	if (raw.offline !== undefined && typeof raw.offline !== "boolean") {
 		return { ok: false, error: "set_safety offline must be a boolean" };
 	}
+	if (
+		raw.undoLimitBytes !== undefined &&
+		raw.undoLimitBytes !== null &&
+		(typeof raw.undoLimitBytes !== "number" || !Number.isFinite(raw.undoLimitBytes) || raw.undoLimitBytes < 0)
+	) {
+		return { ok: false, error: "set_safety undoLimitBytes must be a non-negative number" };
+	}
 	const alwaysAllow: SafetyAlwaysAllow[] = [];
 	if (raw.alwaysAllow !== undefined) {
 		if (!Array.isArray(raw.alwaysAllow)) return { ok: false, error: "set_safety alwaysAllow must be a list" };
@@ -359,6 +369,7 @@ export function validateSafetySnapshot(
 			switches: [...(raw.switches as SafetySwitchValue[])],
 			offline: raw.offline ?? false,
 			alwaysAllow,
+			...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
 		},
 	};
 }
