@@ -13,7 +13,9 @@
 
 import * as crypto from "node:crypto";
 import { basename, dirname } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
+import type { AgentSessionEvent } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -828,6 +830,84 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
+	// Half-reply writer: while a reply streams, append only what was added
+	// since the last partial as a runmyai-partial delta (so the file grows
+	// linearly), throttled to >= 4 KB added or >= 2 s elapsed, with one final
+	// delta when the reply ends aborted/error or the process shuts down. The
+	// context hook reads these back when the reply never landed.
+	interface PartialTurn {
+		text: string;
+		thinking: string;
+		writtenText: string;
+		writtenThinking: string;
+		seq: number;
+		lastWriteAt: number;
+	}
+
+	let partialTurn: PartialTurn | undefined;
+
+	const partialTextOf = (message: AssistantMessage): string =>
+		message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+
+	const partialThinkingOf = (message: AssistantMessage): string =>
+		message.content.map((block) => (block.type === "thinking" ? block.thinking : "")).join("");
+
+	const flushPartialTurn = (force: boolean): void => {
+		const turn = partialTurn;
+		if (!turn) return;
+		const textDelta = turn.text.slice(turn.writtenText.length);
+		const thinkingDelta = turn.thinking.slice(turn.writtenThinking.length);
+		if (!textDelta && !thinkingDelta) return;
+		if (!force) {
+			const added = Buffer.byteLength(textDelta, "utf8") + Buffer.byteLength(thinkingDelta, "utf8");
+			if (added < 4096 && Date.now() - turn.lastWriteAt < 2000) return;
+		}
+		try {
+			session.sessionManager.appendCustomEntry("runmyai-partial", { seq: turn.seq, textDelta, thinkingDelta });
+		} catch {
+			// Partials are crash insurance only; a failed append must not fail the reply.
+			return;
+		}
+		turn.seq++;
+		turn.writtenText = turn.text;
+		turn.writtenThinking = turn.thinking;
+		turn.lastWriteAt = Date.now();
+	};
+
+	const trackPartialEvent = (event: AgentSessionEvent): void => {
+		if (event.type === "agent_start") {
+			partialTurn = undefined;
+		} else if (event.type === "message_start" && event.message.role === "assistant" && partialTurn?.text) {
+			// A new assistant message in the same run (tool turn): its partials start a new reply.
+			partialTurn = undefined;
+		} else if (event.type === "message_update" && event.message.role === "assistant") {
+			partialTurn ??= {
+				text: "",
+				thinking: "",
+				writtenText: "",
+				writtenThinking: "",
+				seq: 0,
+				lastWriteAt: Date.now(),
+			};
+			const assistant = event.message as AssistantMessage;
+			partialTurn.text = partialTextOf(assistant);
+			partialTurn.thinking = partialThinkingOf(assistant);
+			flushPartialTurn(false);
+		} else if (event.type === "agent_end") {
+			const turn = partialTurn;
+			partialTurn = undefined;
+			if (!turn) return;
+			const lastAssistant = [...event.messages].reverse().find((m): m is AssistantMessage => m.role === "assistant");
+			if (lastAssistant && (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted")) {
+				partialTurn = turn;
+				turn.text = partialTextOf(lastAssistant);
+				turn.thinking = partialThinkingOf(lastAssistant);
+				flushPartialTurn(true);
+				partialTurn = undefined;
+			}
+		}
+	};
+
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
@@ -836,11 +916,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		partialTurn = undefined;
 		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			// --- T3 partial-reply writer boundary: message_update events pass through here ---
+			trackPartialEvent(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||
@@ -1209,7 +1290,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							.reverse()
 							.find((e) => e.type === "message" && e.message.role === "assistant");
 						if (fresh) {
-							session.sessionManager.appendCustomEntry("runmyai-shown", { parent: userEntryId, child: fresh.id });
+							session.sessionManager.appendCustomEntry("runmyai-shown", {
+								parent: userEntryId,
+								child: fresh.id,
+							});
 						}
 					})
 					.catch((e) => {
@@ -1567,6 +1651,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		flushPartialTurn(true);
 		cancelOpenCustomScreens();
 		unsubscribeEngineEvents();
 		unsubscribe?.();

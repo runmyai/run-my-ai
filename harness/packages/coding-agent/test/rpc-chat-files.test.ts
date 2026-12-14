@@ -12,6 +12,7 @@ import {
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions/tokenwing/engine-state.ts";
+import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
@@ -72,6 +73,32 @@ function sseText(text: string): string {
 const captured: CapturedRequest[] = [];
 let failMode = false;
 let hold: Promise<void> | null = null;
+let chunkPlan: string[] | null = null;
+let chunkGate: Promise<void> | null = null;
+let chunkDelayMs = 0;
+
+function sseDelta(text: string): string {
+	return `data: ${JSON.stringify({
+		id: "chatcmpl-1",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: "flint-40b",
+		choices: [{ index: 0, delta: { content: text } }],
+	})}\n\n`;
+}
+
+function sseFinish(): string {
+	return (
+		`data: ${JSON.stringify({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "flint-40b",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+		})}\n\n` + "data: [DONE]\n\n"
+	);
+}
 
 function fakeFetch(): typeof globalThis.fetch {
 	return (async (input: string | URL | Request, init?: RequestInit) => {
@@ -95,6 +122,27 @@ function fakeFetch(): typeof globalThis.fetch {
 		}
 		if (method === "DELETE") return new Response(null, { status: 200 });
 		if (failMode) return Response.json({ error: { message: "engine broke" } }, { status: 500 });
+		if (chunkPlan) {
+			const plan = chunkPlan;
+			const gate = chunkGate;
+			const delay = chunkDelayMs;
+			const stream = new ReadableStream<Uint8Array>({
+				async start(controller) {
+					try {
+						for (const chunk of plan) {
+							controller.enqueue(new TextEncoder().encode(sseDelta(chunk)));
+							if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+						}
+						if (gate) await gate;
+						controller.enqueue(new TextEncoder().encode(sseFinish()));
+					} catch {}
+					try {
+						controller.close();
+					} catch {}
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		}
 		if (hold) {
 			const gate = hold;
 			const stream = new ReadableStream<Uint8Array>({
@@ -124,7 +172,9 @@ let tempDir: string;
 let host: AgentSessionRuntime | undefined;
 let originalFetch: typeof globalThis.fetch;
 
-async function makeHost(): Promise<{ chatDir: string; filesDir: string; chatPath: string }> {
+async function makeHost(options?: {
+	withExtensions?: boolean;
+}): Promise<{ chatDir: string; filesDir: string; chatPath: string }> {
 	const runtime = await ModelRuntime.create({
 		credentials: inMemoryCredentialStore(),
 		modelsPath: null,
@@ -142,7 +192,13 @@ async function makeHost(): Promise<{ chatDir: string; filesDir: string; chatPath
 			cwd,
 			agentDir,
 			modelRuntime: runtime,
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				...(options?.withExtensions ? { extensionFactories: [tokenWingExtension] } : {}),
+			},
 		});
 		return {
 			...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: [] })),
@@ -218,6 +274,9 @@ beforeEach(() => {
 	captured.length = 0;
 	failMode = false;
 	hold = null;
+	chunkPlan = null;
+	chunkGate = null;
+	chunkDelayMs = 0;
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 	originalFetch = globalThis.fetch;
@@ -502,5 +561,113 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(parts[0].text).toBe("before");
 		expect(parts[2].text).toBe("after");
 		expect(parts[1].image_url.url).toMatch(/^data:image\/png;base64,/);
+	});
+
+	it("writes a throttled partial at 4 KB and a final delta when the reply is aborted", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-w" });
+		await waitResponse("se1");
+		chunkPlan = ["a".repeat(5000), "b".repeat(100)];
+		let releaseGate!: () => void;
+		chunkGate = new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+		const before = settledCount();
+		send({ id: "p1", type: "prompt", message: "long reply please" });
+		await waitResponse("p1");
+		// The 5 KB chunk crosses the size throttle while the reply is still held.
+		await vi.waitFor(
+			async () => {
+				const partials = (await entries()).filter((e) => e.customType === "runmyai-partial");
+				expect(partials.length).toBeGreaterThanOrEqual(1);
+				expect(partials[0].data.seq).toBe(0);
+				expect(partials[0].data.textDelta).toBe("a".repeat(5000));
+			},
+			{ timeout: 10000, interval: 50 },
+		);
+		send({ id: "ab1", type: "abort" });
+		await waitResponse("ab1");
+		await waitSettledSince(before);
+		releaseGate();
+		chunkPlan = null;
+		chunkGate = null;
+		const partials = (await entries()).filter((e) => e.customType === "runmyai-partial");
+		expect(partials.map((p) => p.data.seq)).toEqual([0, 1]);
+		expect(partials.map((p) => p.data.textDelta).join("")).toBe("a".repeat(5000) + "b".repeat(100));
+	});
+
+	it("writes a partial after two seconds of streaming small chunks, and none for a short reply", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-w2" });
+		await waitResponse("se1");
+		chunkPlan = Array.from({ length: 12 }, () => "x".repeat(10));
+		chunkDelayMs = 300;
+		let releaseGate!: () => void;
+		chunkGate = new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+		const before = settledCount();
+		send({ id: "p1", type: "prompt", message: "slow drip" });
+		await waitResponse("p1");
+		await vi.waitFor(
+			async () => {
+				const partials = (await entries()).filter((e) => e.customType === "runmyai-partial");
+				expect(partials.length).toBeGreaterThanOrEqual(1);
+			},
+			{ timeout: 15000, interval: 100 },
+		);
+		send({ id: "ab1", type: "abort" });
+		await waitResponse("ab1");
+		await waitSettledSince(before);
+		releaseGate();
+		chunkPlan = null;
+		chunkGate = null;
+		chunkDelayMs = 0;
+		const allEntries = await entries();
+		const partials = allEntries.filter((e) => e.customType === "runmyai-partial");
+		const joined = partials.map((p) => p.data.textDelta).join("");
+		const aborted = [...allEntries].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+		expect(aborted.message.stopReason).toBe("aborted");
+		expect(joined).toBe((aborted.message.content as ParsedLine[]).map((c) => c.text ?? "").join(""));
+		expect(joined.length).toBeGreaterThanOrEqual(70);
+
+		await promptAndSettle("p2", "short");
+		const afterShort = (await entries()).filter((e) => e.customType === "runmyai-partial");
+		expect(afterShort.map((p) => p.data.textDelta).join("")).toBe(joined);
+	});
+
+	it("restores an aborted reply into the next request's context", async () => {
+		await makeHost({ withExtensions: true });
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-w3" });
+		await waitResponse("se1");
+		chunkPlan = ["a".repeat(5000), "b".repeat(100)];
+		let releaseGate!: () => void;
+		chunkGate = new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+		const before = settledCount();
+		send({ id: "p1", type: "prompt", message: "long reply please" });
+		await waitResponse("p1");
+		await vi.waitFor(
+			async () => {
+				const partials = (await entries()).filter((e) => e.customType === "runmyai-partial");
+				expect(partials.length).toBeGreaterThanOrEqual(1);
+			},
+			{ timeout: 10000, interval: 50 },
+		);
+		send({ id: "ab1", type: "abort" });
+		await waitResponse("ab1");
+		await waitSettledSince(before);
+		releaseGate();
+		chunkPlan = null;
+		chunkGate = null;
+
+		await promptAndSettle("p2", "continue");
+		const post = [...captured].filter((r) => r.method === "POST").at(-1)!;
+		const messages = post.body!.messages as ParsedLine[];
+		const assistantTexts = messages
+			.filter((m) => m.role === "assistant")
+			.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+		expect(assistantTexts.join("\n")).toContain("a".repeat(5000) + "b".repeat(100));
 	});
 });
