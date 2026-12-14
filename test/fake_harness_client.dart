@@ -70,6 +70,9 @@ class FakeHarnessClient extends HarnessChatClient {
         })
       >[];
 
+  /// The folder-moved paths appended for the next call, in order.
+  final folderMovedPaths = <String>[];
+
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
   final followUps = <String>[];
@@ -188,6 +191,12 @@ class FakeHarnessClient extends HarnessChatClient {
 
   @override
   Future<HarnessChatMeta> getChatMeta() async => _meta(const {});
+
+  @override
+  Future<void> appendFolderMoved(String path) async {
+    commands.add('folder_moved');
+    folderMovedPaths.add(path);
+  }
 
   HarnessChatMeta _meta(Map<String, Object?> patch) => HarnessChatMeta(
     title: patch['title'] as String?,

@@ -17,7 +17,6 @@ import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
-import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/drafts.dart';
 import 'package:runmyai/state/library.dart';
@@ -308,21 +307,13 @@ void main() {
       expect(state().byId(id)!.mainFolder, expectedDir);
       expect(client.openedCwds.last, expectedDir);
 
-      // The next message goes out with the folder-moved line hidden in its prompt content;
-      // the saved user text stays what the user typed.
-      final before = client.contents.length;
+      // The next message goes out with the folder-moved entry appended just before its prompt
+      // (the harness folds it into that call); the prompt itself is only the user's text.
       expect(await chats().send('where am I now?', file), isTrue);
       await settle(100);
-      expect(client.contents.length, greaterThan(before));
-      final parts = client.contents.last!;
-      expect(parts, isNotNull);
-      final firstText = (parts.first as HarnessTextPart).text;
-      expect(
-        firstText,
-        'The project folder moved or was deleted, so this chat now works in a new folder: '
-        '$expectedDir. Files from the old folder may be missing.',
-      );
+      expect(client.folderMovedPaths, [expectedDir]);
       expect(client.promptTexts.last, 'where am I now?');
+      expect(client.contents.last, isNull, reason: 'a plain prompt: no note part rides in it');
       await finishTurn();
       final sent = state().open!.messages.firstWhere((m) => m.role == Role.user && m.text == 'where am I now?');
       expect(sent.text, 'where am I now?');
@@ -700,15 +691,10 @@ void main() {
       expect(find.text("Can't find the project folder"), findsNothing);
       expect(state().byId(id)!.mainFolder, newFolder);
       expect(Directory(newFolder).existsSync(), isTrue);
-      // The blocked send went through after the choice, carrying the folder-moved line hidden.
+      // The blocked send went through after the choice, with the folder-moved entry appended
+      // just before its prompt (folded into that call by the harness, never shown as user text).
       expect(client.promptTexts, contains('still here?'));
-      final parts = client.contents.last!;
-      expect(parts, isNotNull);
-      expect(
-        (parts.first as HarnessTextPart).text,
-        'The project folder moved or was deleted, so this chat now works in a new folder: '
-        '$newFolder. Files from the old folder may be missing.',
-      );
+      expect(client.folderMovedPaths, [newFolder]);
       await finishTurn(tester);
       await closeApp(tester);
     });
