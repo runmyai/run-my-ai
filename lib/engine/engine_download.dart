@@ -493,7 +493,14 @@ class EngineDownload {
     }
     final list = parseEngineFiles(utf8.decode(listBytes), engineBuildName(asset));
     if (list == null) throw DownloadFailure('The release lists no files for $asset.');
-    final staging = '$_parent$sep.engine-files-${release.tag}-$build';
+    // Staging is per build now; a download paused under the old shared name
+    // (`.engine-files-<tag>`, before the build suffix) continues there
+    // instead of starting over when the current folder does not exist yet.
+    final currentStaging = '$_parent$sep.engine-files-${release.tag}-$build';
+    final legacyStaging = '$_parent$sep.engine-files-${release.tag}';
+    final staging = !Directory(currentStaging).existsSync() && Directory(legacyStaging).existsSync()
+        ? legacyStaging
+        : currentStaging;
     Directory(staging).createSync(recursive: true);
     // what the engine here already has, by checksum
     final have = <String, String>{};

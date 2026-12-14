@@ -216,6 +216,45 @@ void main() {
       }
     });
 
+    test('a download paused under the old staging name resumes there instead of starting over', () async {
+      final nodeBytes = _bytes(61, 1 << 20);
+      final rgBytes = _bytes(62, 1000);
+      server.putRuntimeList({'node/bin/node': nodeBytes, 'ripgrep/rg': rgBytes});
+      final folder = '${tmp.path}/runtime';
+      final sep = Platform.pathSeparator;
+      EngineDownload download() => EngineDownload(
+        release: server.release(),
+        asset: runtimeAsset('linux', 'x64'),
+        build: runtimeBuildName('linux', 'x64'),
+        engineFolder: folder,
+        installTop: 'runtime',
+        installMarker: runtimeNodeRel('linux'),
+      );
+      final paused = download();
+      server.hold = Completer<void>();
+      final first = paused.run();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      paused.stop();
+      server.hold!.complete();
+      server.hold = null;
+      expect(await first, isFalse);
+      // Simulate the pause happening before the per-build staging name: the
+      // blobs sit under the legacy `.engine-files-<tag>` folder.
+      final current = Directory('${tmp.path}$sep.engine-files-v0.1.0-runtime-linux-x64');
+      final legacy = Directory('${tmp.path}$sep.engine-files-v0.1.0');
+      expect(current.existsSync(), isTrue);
+      current.renameSync(legacy.path);
+      server.storeRanges.clear();
+      expect(await download().run(), isTrue);
+      final installed = File('$folder${sep}node${sep}bin${sep}node');
+      expect(await sha256OfFile(installed.path), sha256.convert(nodeBytes).toString());
+      expect(
+        server.storeRanges.where((r) => r != null && !r.startsWith('bytes=0-')).isNotEmpty,
+        isTrue,
+        reason: 'the paused download continued by range from the legacy staging folder',
+      );
+    });
+
     test('a changed runtime file is replaced and unchanged ones are not downloaded again', () async {
       final nodeV1 = _bytes(11, 4000);
       final nodeV2 = _bytes(12, 5000);
