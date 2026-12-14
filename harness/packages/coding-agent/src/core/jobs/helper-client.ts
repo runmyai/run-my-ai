@@ -24,6 +24,8 @@ export interface HelperJobInfo {
 	durationMs?: number;
 	spoolSize: number;
 	listeningPorts: number[];
+	/** (kind, place) pairs a boxed job was denied, helper-side record. */
+	deniedAccesses?: Array<{ kind: string; place: string }>;
 }
 
 export interface HelperWelcome {
@@ -32,6 +34,21 @@ export interface HelperWelcome {
 	linuxMode?: string;
 	linuxControllers?: string[];
 	jobs: HelperJobInfo[];
+	/** Landlock ABI the helper sees (0 = the safe workspace cannot run here). */
+	landlockAbi?: number;
+	/** Permission asks still pending in the helper (reconnect resync). */
+	pendingPermissions?: HelperPermissionRequest[];
+}
+
+/** One permission question from the helper (`permission_request` event). */
+export interface HelperPermissionRequest {
+	id: string;
+	jobId: string;
+	kind: string;
+	place: string;
+	path?: string;
+	host?: string;
+	program?: string;
 }
 
 export type HelperEvent =
@@ -40,7 +57,21 @@ export type HelperEvent =
 	| { type: "waiting_input"; jobId: string; tailText: string }
 	| { type: "echo_off" | "echo_on"; jobId: string; tailText: string }
 	| { type: "listening"; jobId: string; port: number }
-	| { type: "quiet"; jobId: string; cpuPercent: number };
+	| { type: "quiet"; jobId: string; cpuPercent: number }
+	| ({ type: "permission_request" } & HelperPermissionRequest);
+
+/** The per-job safe-workspace spec carried by `spawn` (its `box` field). */
+export interface HelperBoxSpec {
+	version: number;
+	profile: string;
+	projectRoots: string[];
+	tmpDir?: string;
+	backupDir?: string;
+	denyPaths: string[];
+	preallowed: Array<{ kind: string; path: string }>;
+	offline: boolean;
+	admin: boolean;
+}
 
 export interface HelperSpawnSpec {
 	jobId: string;
@@ -51,6 +82,7 @@ export interface HelperSpawnSpec {
 	spoolPath: string;
 	cols: number;
 	rows: number;
+	box?: HelperBoxSpec;
 }
 
 interface Pending {
@@ -194,9 +226,29 @@ export class HelperClient {
 		return this.requestRaw(type, fields);
 	}
 
-	async spawn(spec: HelperSpawnSpec): Promise<{ pid: number; sessionId?: number }> {
+	async spawn(spec: HelperSpawnSpec): Promise<{
+		pid: number;
+		sessionId?: number;
+		boxed?: boolean;
+		boxUnavailable?: boolean;
+		landlockAbi?: number;
+		gatePort?: number;
+	}> {
 		const reply = await this.request("spawn", { ...spec });
-		return { pid: Number(reply.pid ?? 0), sessionId: reply.sessionId as number | undefined };
+		return {
+			pid: Number(reply.pid ?? 0),
+			sessionId: reply.sessionId as number | undefined,
+			boxed: reply.boxed as boolean | undefined,
+			boxUnavailable: reply.boxUnavailable as boolean | undefined,
+			landlockAbi: reply.landlockAbi as number | undefined,
+			gatePort: reply.gatePort as number | undefined,
+		};
+	}
+
+	/** Answer a pending permission ask; resolves whether the helper still held it. */
+	async permissionReply(permissionId: string, decision: "allow_once" | "always" | "deny"): Promise<boolean> {
+		const reply = await this.request("permission_reply", { permissionId, decision });
+		return reply.resolved === true;
 	}
 
 	async write(jobId: string, dataB64: string): Promise<number> {

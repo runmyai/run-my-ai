@@ -179,9 +179,7 @@ export function alwaysMatches(snapshot: SafetySnapshot, kind: string, ask: Permi
 	return false;
 }
 
-export type PermissionDecision =
-	| { action: "allow" }
-	| { action: "card"; kind: string; switch: number };
+export type PermissionDecision = { action: "allow" } | { action: "card"; kind: string; switch: number };
 
 /**
  * Decide one ask under a snapshot. Reading inside the project roots is
@@ -203,9 +201,7 @@ export function decidePermission(
 	if (snapshot.mode === "ask_every_time") {
 		return switchNo === 2 ? { action: "allow" } : { action: "card", kind, switch: switchNo };
 	}
-	return snapshot.switches[switchNo - 1] === "free"
-		 ? { action: "allow" }
-		: { action: "card", kind, switch: switchNo };
+	return snapshot.switches[switchNo - 1] === "free" ? { action: "allow" } : { action: "card", kind, switch: switchNo };
 }
 
 /** The card text for running without the safe workspace (settled wording). */
@@ -361,7 +357,8 @@ export function validateSafetySnapshot(
 	if (raw.alwaysAllow !== undefined) {
 		if (!Array.isArray(raw.alwaysAllow)) return { ok: false, error: "set_safety alwaysAllow must be a list" };
 		for (const item of raw.alwaysAllow) {
-			if (!item || typeof item !== "object") return { ok: false, error: "set_safety alwaysAllow entries need kind and value" };
+			if (!item || typeof item !== "object")
+				return { ok: false, error: "set_safety alwaysAllow entries need kind and value" };
 			const entry = item as Record<string, unknown>;
 			if (
 				typeof entry.kind !== "string" ||

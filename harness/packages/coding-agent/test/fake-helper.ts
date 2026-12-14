@@ -8,11 +8,20 @@ export interface FakeJob {
 	jobId: string;
 	chunks: Buffer[];
 	exited?: { code?: number; signal?: string };
+	deniedAccessesList?: Array<{ kind: string; place: string }>;
 }
 
 export class FakeHelper {
 	readonly jobs = new Map<string, FakeJob>();
 	readonly written: Array<{ jobId: string; data: Buffer }> = [];
+	/** The `box` spec each spawn carried, by job id. */
+	readonly boxSpecs = new Map<string, Record<string, unknown>>();
+	/** permission_reply answers received, in order. */
+	readonly permissionReplies: Array<{ permissionId: string; decision: string; resolved: boolean }> = [];
+	/** Pending permission asks by id (the fields the helper would resend). */
+	readonly pendingPermissions = new Map<string, Record<string, unknown>>();
+	/** When set, hello reports this Landlock ABI (0 = no safe workspace). */
+	landlockAbi: number | undefined;
 	helperPid = 777001;
 	private server: Server | undefined;
 	private sockets = new Set<Socket>();
@@ -56,6 +65,8 @@ export class FakeHelper {
 					ok: true,
 					protocol: 1,
 					helperPid: this.helperPid,
+					...(this.landlockAbi !== undefined ? { landlockAbi: this.landlockAbi } : {}),
+					pendingPermissions: [...this.pendingPermissions.values()],
 					jobs: [...this.jobs.values()]
 						.filter((j) => !j.exited)
 						.map((j) => ({
@@ -77,7 +88,22 @@ export class FakeHelper {
 					mkdirSync(join(msg.spoolPath, ".."), { recursive: true });
 					writeFileSync(msg.spoolPath, "");
 				}
-				this.send(socket, { id, ok: true, pid: ++this.seq, sessionId: this.seq });
+				const boxed = msg.box !== undefined && typeof msg.box === "object";
+				if (boxed) this.boxSpecs.set(jobId, msg.box as Record<string, unknown>);
+				this.send(socket, {
+					id,
+					ok: true,
+					pid: ++this.seq,
+					sessionId: this.seq,
+					...(boxed ? { boxed: true, landlockAbi: this.landlockAbi ?? 10 } : {}),
+				});
+				break;
+			}
+			case "permission_reply": {
+				const permissionId = String(msg.permissionId);
+				const resolved = this.pendingPermissions.delete(permissionId);
+				this.permissionReplies.push({ permissionId, decision: String(msg.decision), resolved });
+				this.send(socket, { id, ok: true, resolved });
 				break;
 			}
 			case "write": {
@@ -112,6 +138,7 @@ export class FakeHelper {
 						signal: job.exited?.signal,
 						spoolSize: data.length,
 						listeningPorts: [],
+						...(job.deniedAccessesList ? { deniedAccesses: job.deniedAccessesList } : {}),
 					},
 				});
 				break;
@@ -160,6 +187,24 @@ export class FakeHelper {
 
 	emitWaitingInput(jobId: string, tailText = "Name? "): void {
 		this.broadcast({ type: "waiting_input", jobId, tailText });
+	}
+
+	/** Raise a permission ask the way the supervisor does; returns its id. */
+	emitPermissionRequest(
+		jobId: string,
+		ask: { kind: string; place: string; path?: string; host?: string; program?: string },
+	): string {
+		const id = `${jobId}:${this.seq++}`;
+		const fields: Record<string, unknown> = { type: "permission_request", id, jobId, ...ask };
+		this.pendingPermissions.set(id, fields);
+		this.broadcast(fields);
+		return id;
+	}
+
+	/** Set the helper-side denied-access record a snapshot will report. */
+	setDeniedAccesses(jobId: string, denied: Array<{ kind: string; place: string }>): void {
+		const job = this.jobs.get(jobId);
+		if (job) job.deniedAccessesList = denied;
 	}
 
 	async close(): Promise<void> {

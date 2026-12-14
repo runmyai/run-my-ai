@@ -518,6 +518,7 @@ export function createShellToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				let helperJobId: string | undefined;
 				// Shell config is resolved only on the helper path: with custom
 				// operations or no helper configured, resolution stays inside
 				// the local ops exactly as before (tests mock it there).
@@ -548,14 +549,16 @@ export function createShellToolDefinition(
 						readyText: ready_text,
 						admin,
 					});
+					helperJobId = record.jobId;
 					if (waitMs === 0) {
 						registry.markBackgrounded(record.jobId);
 						await finishOutput();
+						const declines = registry.declineLinesFor(record.jobId);
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Started in the background as job ${record.jobId}. You will be told when it finishes, fails, or needs input.\nCommand: ${command}`,
+									text: `Started in the background as job ${record.jobId}. You will be told when it finishes, fails, or needs input.\nCommand: ${command}${declines.length ? `\n${declines.join("\n")}` : ""}`,
 								},
 							],
 							details: { background: true, backgroundJobId: record.jobId },
@@ -578,8 +581,14 @@ export function createShellToolDefinition(
 									: outcome.reason === "password"
 										? `Still running after ${secs} seconds and waiting for the user to type a password; it continues as background job ${record.jobId}.`
 										: `Still running after ${waitSecondsInput ?? 10} seconds; it continues as background job ${record.jobId} and you will be told when it finishes.`;
+						const declines = registry.declineLinesFor(record.jobId);
 						return {
-							content: [{ type: "text", text: `${header}\nCommand: ${command}\nOutput so far:\n${text}` }],
+							content: [
+								{
+									type: "text",
+									text: `${header}\nCommand: ${command}\nOutput so far:\n${text}${declines.length ? `\n\n${declines.join("\n")}` : ""}`,
+								},
+							],
 							details: { ...details, background: true, backgroundJobId: record.jobId },
 						};
 					}
@@ -618,11 +627,16 @@ export function createShellToolDefinition(
 				}
 
 				const snapshot = await finishOutput();
-				const { text: outputText, details } = formatOutput(
+				const formatted = formatOutput(
 					snapshot,
 					undefined,
 					useHelper ? "Full output is kept with this chat (the newest 5 MB)." : undefined,
 				);
+				// Refused accesses ride under the output, once per kind+place,
+				// so the model stops there instead of retrying blindly.
+				const declines = useHelper && helperJobId ? getJobRegistry().declineLinesFor(helperJobId) : [];
+				const outputText = declines.length ? `${formatted.text}\n\n${declines.join("\n")}` : formatted.text;
+				const { details } = formatted;
 				if (exitCode === null) {
 					throw new Error(appendStatus(outputText, "Command terminated without an exit code"));
 				}
