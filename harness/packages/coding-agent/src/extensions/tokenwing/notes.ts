@@ -16,7 +16,7 @@ const notesTruncationLine = (path: string, headings: readonly { text: string; li
 	const list = headings.length > 0 ? headings.map((h) => `${h.text} (line ${h.line})`).join(", ") : "none";
 	return (
 		`(The rest of ${path} is cut here: notes have a size limit. ` +
-		`Its sections: ${list}, ... Keep this file short - under about 200 lines - ` +
+		`Its sections: ${list}. Keep this file short - under about 200 lines - ` +
 		`by merging or removing old lines rather than adding new ones.)`
 	);
 };

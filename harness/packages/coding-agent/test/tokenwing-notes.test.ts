@@ -283,6 +283,7 @@ describe("project notes assembly", () => {
 		expect(text).toBeDefined();
 		expect(estimateTextTokens(text!)).toBeLessThanOrEqual(budget);
 		expect(text).toContain(`(The rest of ${file} is cut here: notes have a size limit. Its sections:`);
+		expect(text).not.toContain(", ...");
 		expect(text).toContain(
 			"Keep this file short - under about 200 lines - by merging or removing old lines rather than adding new ones.)",
 		);
