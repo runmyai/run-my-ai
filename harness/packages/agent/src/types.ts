@@ -293,6 +293,32 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
 
 	/**
+	 * Non-draining look at the steering queue, polled by the loop while a
+	 * reply streams so it can cut the stream mid-turn (see agent-loop
+	 * steering). Delivery still happens only through getSteeringMessages.
+	 * Contract: must not throw or reject. Return [] when nothing is queued.
+	 */
+	peekSteeringMessages?: () => Promise<AgentMessage[]>;
+
+	/**
+	 * Called when steering was cut into the thinking phase and the same
+	 * assistant message is being continued with the steering text inserted
+	 * into its thinking. Receives the drained steering messages and the
+	 * merged partial assistant message about to be continued.
+	 */
+	onThinkingSteer?: (info: {
+		steering: AgentMessage[];
+		assistantMessage: AssistantMessage;
+	}) => void | Promise<void>;
+
+	/**
+	 * Called after a visible-text steering cut's partial assistant message
+	 * has been emitted as message_end, before the steering messages are
+	 * delivered as user messages.
+	 */
+	onSteeringTextCut?: (message: AssistantMessage) => void | Promise<void>;
+
+	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages.

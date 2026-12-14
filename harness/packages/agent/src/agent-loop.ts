@@ -5,6 +5,7 @@
 
 import {
 	type AssistantMessage,
+	type AssistantMessageEvent,
 	type ClientIdentity,
 	EventStream,
 	getCurrentTools,
@@ -181,6 +182,9 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	const heldCalls: HeldToolCall[] = [];
+	let heldCounter = 0;
+	const executedNotes: string[] = [];
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -208,11 +212,10 @@ async function runLoop(
 					};
 				}
 				// Preparation can be long-running (for example, compaction). Pick up steering
-				// queued while it ran. Only poll again if the earlier poll returned nothing;
-				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				if (pendingMessages.length === 0) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
-				}
+				// queued while it ran, appending to anything already pending so a message
+				// sent during compaction is still delivered at this turn boundary.
+				const arrivedDuringPrepare = (await config.getSteeringMessages?.()) || [];
+				if (arrivedDuringPrepare.length > 0) pendingMessages = [...pendingMessages, ...arrivedDuringPrepare];
 				await emit({ type: "turn_start" });
 			}
 
@@ -248,8 +251,34 @@ async function runLoop(
 			}
 
 			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const outcome = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const message = outcome.message;
+			if (outcome.injectedSteering) newMessages.push(...outcome.injectedSteering);
 			newMessages.push(message);
+
+			if (outcome.textCutSteering) {
+				// Visible-text steering cut: the partial stands (aborted, interrupted
+				// mark appended by the session layer), steering follows as user
+				// messages in this same run instead of ending it.
+				lastCompletedTurn = {
+					message,
+					toolResults: [],
+					context: currentContext,
+					newMessages,
+				};
+				const cutDecision = await config.finishTurn?.(lastCompletedTurn, signal);
+				await emit({ type: "turn_end", message, toolResults: [] });
+				if (cutDecision?.action === "end") {
+					await emit({ type: "agent_end", messages: newMessages });
+					return;
+				}
+				pendingMessages = withSteeringNote(
+					outcome.textCutSteering,
+					executedNotes,
+					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
+				);
+				continue;
+			}
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				lastCompletedTurn = {
@@ -269,21 +298,93 @@ async function runLoop(
 
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
+			const heldThisTurn = new Set<string>();
+			const heldToolCallIds = new Set<string>();
+			let sawSteeringThisTurn = outcome.steeringSeen === true;
 			if (toolCalls.length > 0) {
 				// A "length" stop means the output was cut off by the token limit, so
 				// every tool call in the message may carry truncated arguments. Fail
 				// them all instead of executing potentially borked calls.
-				const executedToolBatch =
-					message.stopReason === "length"
-						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
-						: await executeToolCalls(currentContext, message, config, signal, emit);
+				let executedToolBatch: ExecutedToolCallBatch;
+				const steeringWaiting =
+					message.stopReason !== "length" &&
+					config.peekSteeringMessages !== undefined &&
+					(await config.peekSteeringMessages()).length > 0;
+				if (steeringWaiting) sawSteeringThisTurn = true;
+				if (steeringWaiting && toolCalls.some((tc) => !READ_LIKE_TOOLS.has(tc.name))) {
+					// Steering arrived while the calls were being written: run the
+					// read-like calls, hold the changing ones (answered with a held
+					// result naming their short id), and let steering go in first.
+					const readCalls = toolCalls.filter((tc) => READ_LIKE_TOOLS.has(tc.name));
+					const changingCalls = toolCalls.filter((tc) => !READ_LIKE_TOOLS.has(tc.name));
+					const heldIds = new Map<string, string>();
+					for (const tc of changingCalls) {
+						const id = `h${++heldCounter}`;
+						heldIds.set(tc.id, id);
+						heldCalls.push({ id, toolCall: tc });
+						heldThisTurn.add(id);
+						heldToolCallIds.add(tc.id);
+					}
+					const readBatch =
+						readCalls.length > 0
+							? await executeToolCalls(currentContext, message, config, signal, emit, {
+									onlyToolCalls: readCalls,
+									heldCalls,
+								})
+							: { messages: [], terminate: false };
+					const heldMessages: ToolResultMessage[] = [];
+					for (const tc of changingCalls) {
+						const finalized: FinalizedToolCallOutcome = {
+							toolCall: tc,
+							result: {
+								content: [{ type: "text", text: heldResultText(tc, heldIds.get(tc.id)!) }],
+								details: { held: heldIds.get(tc.id)! },
+							},
+							isError: false,
+						};
+						await emit({
+							type: "tool_execution_start",
+							toolCallId: tc.id,
+							toolName: tc.name,
+							args: tc.arguments,
+						});
+						await emitToolExecutionEnd(finalized, emit);
+						const heldMessage = createToolResultMessage(finalized);
+						await emitToolResultMessage(heldMessage, emit);
+						heldMessages.push(heldMessage);
+					}
+					const byId = new Map<string, ToolResultMessage>();
+					for (const m of [...readBatch.messages, ...heldMessages]) byId.set(m.toolCallId, m);
+					executedToolBatch = {
+						messages: toolCalls.map((tc) => byId.get(tc.id)!).filter(Boolean),
+						terminate: false,
+					};
+				} else {
+					executedToolBatch =
+						message.stopReason === "length"
+							? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+							: await executeToolCalls(currentContext, message, config, signal, emit, { heldCalls });
+				}
 				toolResults.push(...executedToolBatch.messages);
+				if (executedToolBatch.steeringSeen) sawSteeringThisTurn = true;
 				hasMoreToolCalls = !executedToolBatch.terminate;
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
 					newMessages.push(result);
 				}
+				const resultById = new Map(toolResults.map((r) => [r.toolCallId, r]));
+				for (const tc of toolCalls) {
+					if (heldToolCallIds.has(tc.id)) continue;
+					const result = resultById.get(tc.id);
+					if (result) {
+						executedNotes.push(`${describeToolCall(tc)}${result.isError ? " (failed)" : ""}`);
+					}
+				}
+			}
+			// Held calls from earlier turns that were not run or re-emitted this turn are dropped.
+			for (let i = heldCalls.length - 1; i >= 0; i--) {
+				if (!heldThisTurn.has(heldCalls[i].id)) heldCalls.splice(i, 1);
 			}
 
 			lastCompletedTurn = {
@@ -302,6 +403,13 @@ async function runLoop(
 
 			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (pendingMessages.length > 0 && sawSteeringThisTurn) {
+				pendingMessages = withSteeringNote(
+					pendingMessages,
+					executedNotes,
+					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
+				);
+			}
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
 				explicitContinuation = false;
 			}
@@ -383,6 +491,145 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+/** Tools whose calls may run even when steering is waiting (they change nothing). */
+const READ_LIKE_TOOLS = new Set(["read", "look_back"]);
+
+interface HeldToolCall {
+	id: string;
+	toolCall: AgentToolCall;
+}
+
+interface StreamOutcome {
+	message: AssistantMessage;
+	/** Steering messages already emitted (message_start/end) inside the stream restart (prompt case). */
+	injectedSteering?: AgentMessage[];
+	/** Visible-text cut: steering drained at the cut, to deliver as the next turn's pending messages. */
+	textCutSteering?: AgentMessage[];
+	/** Steering was peeked at some point while this reply streamed. */
+	steeringSeen?: boolean;
+}
+
+/** Index just past the first sentence boundary in `text`, or -1 when there is none yet. */
+function sentenceEndIndex(text: string): number {
+	const match = /[.!?…]+["'”’)\]]?\s|\n\s*\n/.exec(text);
+	return match ? match.index + match[0].length : -1;
+}
+
+function thinkingTextOf(message: AssistantMessage): string {
+	return message.content.map((b) => (b.type === "thinking" ? b.thinking : "")).join("");
+}
+
+function textOfMessage(message: AgentMessage): string {
+	if (typeof message.content === "string") return message.content;
+	if (!Array.isArray(message.content)) return "";
+	return message.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+}
+
+function describeToolCall(toolCall: AgentToolCall): string {
+	const args = toolCall.arguments as Record<string, unknown>;
+	const detail =
+		typeof args.path === "string"
+			? args.path
+			: typeof args.command === "string"
+				? args.command
+				: typeof args.value === "string"
+					? args.value
+					: "";
+	const trimmed = detail.replace(/\s+/g, " ").trim().slice(0, 60);
+	return trimmed ? `${toolCall.name} ${trimmed}` : toolCall.name;
+}
+
+function stableStringify(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1));
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "undefined";
+}
+
+function heldResultText(toolCall: AgentToolCall, heldId: string): string {
+	return `Held — not run yet. You sent a new message while this was being written, so this step was not run. To run it exactly as written, call ${toolCall.name} again with run_held: "${heldId}" (other arguments are ignored), or send the call again, change it, or drop it.`;
+}
+
+function unknownHeldText(heldId: string): string {
+	return `No held step "${heldId}" exists (it may already have run or been dropped). Send the call in full instead.`;
+}
+
+function steeringNote(firstText: string, done: string[], planned: string[]): string {
+	const doneText = done.length > 0 ? done.join("; ") : "nothing";
+	const plannedText = planned.length > 0 ? planned.join("; ") : "nothing";
+	return (
+		`The user sent a new message while you were working: '${firstText}'. ` +
+		"Read it and adjust your work to it. Do not drop anything you were doing or planned to do unless this message changes it. " +
+		`Already done before it arrived: ${doneText}. Planned but not run yet: ${plannedText}. ` +
+		"If the message is only a question, answer it briefly and don't change your work because of it."
+	);
+}
+
+/** Replace the first steering message's text with the steering note (which quotes it). */
+function withSteeringNote(messages: AgentMessage[], done: string[], planned: string[]): AgentMessage[] {
+	if (messages.length === 0) return messages;
+	const [first, ...rest] = messages;
+	const note = steeringNote(textOfMessage(first), done, planned);
+	if (typeof first.content === "string") {
+		return [{ ...first, content: note } as AgentMessage, ...rest];
+	}
+	let replaced = false;
+	const content = first.content.map((block) => {
+		if (!replaced && block.type === "text") {
+			replaced = true;
+			return { ...block, text: note };
+		}
+		return block;
+	});
+	const nextContent = replaced ? content : [{ type: "text" as const, text: note }, ...content];
+	return [{ ...first, content: nextContent } as unknown as AgentMessage, ...rest];
+}
+
+function thinkingInsertText(steering: AgentMessage[]): string {
+	return steering.map((m) => `The user just said: '${textOfMessage(m)}'`).join("\n");
+}
+
+function sumUsage(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): AssistantMessage["usage"] {
+	return {
+		input: a.input + b.input,
+		output: a.output + b.output,
+		cacheRead: a.cacheRead + b.cacheRead,
+		cacheWrite: a.cacheWrite + b.cacheWrite,
+		totalTokens: a.totalTokens + b.totalTokens,
+		cost: {
+			input: a.cost.input + b.cost.input,
+			output: a.cost.output + b.cost.output,
+			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+			total: a.cost.total + b.cost.total,
+		},
+	};
+}
+
+/** Merge a continuation attempt's partial/final message onto the thinking base it continues from. */
+function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): AssistantMessage {
+	const baseThinking = base.content.find((b) => b.type === "thinking");
+	const attemptThinking = attempt.content.find((b) => b.type === "thinking");
+	const thinking = `${baseThinking?.type === "thinking" ? baseThinking.thinking : ""}${attemptThinking?.type === "thinking" ? attemptThinking.thinking : ""}`;
+	const content: AssistantMessage["content"] = [];
+	if (thinking) {
+		content.push({
+			type: "thinking",
+			thinking,
+			thinkingSignature:
+				(baseThinking?.type === "thinking" ? baseThinking.thinkingSignature : undefined) ??
+				(attemptThinking?.type === "thinking" ? attemptThinking.thinkingSignature : undefined) ??
+				"reasoning_content",
+		});
+	}
+	for (const block of attempt.content) {
+		if (block.type !== "thinking") content.push(block);
+	}
+	return { ...attempt, content, usage: sumUsage(base.usage, attempt.usage) };
+}
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -393,89 +640,232 @@ async function streamAssistantResponse(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
-): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
+): Promise<StreamOutcome> {
+	const injectedSteering: AgentMessage[] = [];
+	let sawSteering = false;
+	// Set when a thinking steering cut merges a partial to continue from.
+	let continuationBase: AssistantMessage | null = null;
 
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
+	for (;;) {
+		// Apply context transform if configured (AgentMessage[] → AgentMessage[])
+		let messages = context.messages;
+		if (config.transformContext) {
+			messages = await config.transformContext(messages, signal);
+		}
 
-	const llmContext = normalizeContext({ messages: llmMessages });
+		// Convert to LLM-compatible messages (AgentMessage[] → Message[])
+		const llmMessages = await config.convertToLlm(messages);
+		const llmContext = normalizeContext({ messages: llmMessages });
 
-	// Resolve API key (important for expiring tokens)
-	const resolvedApiKey =
-		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
+		// Resolve API key (important for expiring tokens)
+		const resolvedApiKey =
+			(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	const response = await streamFunction(config.model, llmContext, {
-		...config,
-		apiKey: resolvedApiKey,
-		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
-		signal,
-	});
-	// Record the requested level, whichever stream function answered.
-	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
+		// Per-attempt abort: steering cuts abort only this stream attempt;
+		// the run-wide signal (Stop) still aborts everything via the link below.
+		const child = new AbortController();
+		const onRunAbort = () => child.abort();
+		if (signal) {
+			if (signal.aborted) child.abort();
+			else signal.addEventListener("abort", onRunAbort, { once: true });
+		}
 
-	let partialMessage: AssistantMessage | null = null;
-	let addedPartial = false;
+		const response = await streamFunction(config.model, llmContext, {
+			...config,
+			apiKey: resolvedApiKey,
+			identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+			signal: child.signal,
+			...(continuationBase ? { continueFinalMessage: "reasoning_content" as const } : {}),
+		});
+		// Record the requested level, whichever stream function answered.
+		const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
 
-	for await (const event of response) {
-		switch (event.type) {
-			case "start":
-				partialMessage = event.partial;
-				context.messages.push(partialMessage);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
+		let partialMessage: AssistantMessage | null = continuationBase;
+		let addedPartial = continuationBase !== null;
+		let continuationStarted = continuationBase === null;
+		type Phase = "prompt" | "thinking" | "text" | "toolcall";
+		let phase: Phase = continuationBase ? "thinking" : "prompt";
+		let steerSeen: { phase: Phase; length: number; at: number } | undefined;
+		let cutDecision: Phase | undefined;
+		let finalRaw: AssistantMessage | undefined;
+
+		const phaseText = (m: AssistantMessage): string =>
+			phase === "thinking"
+				? thinkingTextOf(m)
+				: m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+		const peekSteering = async (): Promise<AgentMessage[]> =>
+			config.peekSteeringMessages ? await config.peekSteeringMessages() : [];
+
+		const iterator = response[Symbol.asyncIterator]();
+		// One retained pending next() across prompt-phase timeouts, so an event
+		// arriving after several timeouts is delivered to this consumer, not lost.
+		let pendingNext: Promise<IteratorResult<AssistantMessageEvent>> | undefined;
+		while (true) {
+			let step: IteratorResult<AssistantMessageEvent>;
+			if (phase === "prompt" && config.peekSteeringMessages && !cutDecision) {
+				pendingNext ??= iterator.next();
+				const raced = await Promise.race([
+					pendingNext.then((s): { kind: "next"; step: typeof s } => ({ kind: "next", step: s })),
+					new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 25)),
+				]);
+				if (raced.kind === "timeout") {
+					if ((await peekSteering()).length > 0 && !cutDecision) {
+						sawSteering = true;
+						cutDecision = "prompt";
+						child.abort();
+					}
+					continue;
+				}
+				pendingNext = undefined;
+				step = raced.step;
+			} else {
+				step = await (pendingNext ?? iterator.next());
+				pendingNext = undefined;
+			}
+			if (step.done) break;
+			const event = step.value;
+
+			if (event.type === "done" || event.type === "error") {
+				finalRaw = await result();
 				break;
-
-			case "text_start":
-			case "text_delta":
-			case "text_end":
-			case "thinking_start":
-			case "thinking_delta":
-			case "thinking_end":
-			case "toolcall_start":
-			case "toolcall_delta":
-			case "toolcall_end":
-				if (partialMessage) {
-					partialMessage = event.partial;
+			}
+			if (event.type === "start") {
+				if (continuationBase && !continuationStarted) {
+					// Continuation attempt: the merged partial already occupies the last slot.
+					continuationStarted = true;
+				} else if (continuationBase) {
+					partialMessage = mergeContinuation(continuationBase, event.partial);
 					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({
-						type: "message_update",
-						assistantMessageEvent: event,
-						message: { ...partialMessage },
-					});
-				}
-				break;
-
-			case "done":
-			case "error": {
-				const finalMessage = await result();
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = finalMessage;
+					await emit({ type: "message_update", assistantMessageEvent: event, message: { ...partialMessage } });
 				} else {
-					context.messages.push(finalMessage);
+					partialMessage = event.partial;
+					context.messages.push(partialMessage);
+					addedPartial = true;
+					await emit({ type: "message_start", message: { ...partialMessage } });
 				}
-				if (!addedPartial) {
-					await emit({ type: "message_start", message: { ...finalMessage } });
+				continue;
+			}
+
+			// Content events: track phase, then (below) steering.
+			if (event.type.startsWith("thinking_")) phase = "thinking";
+			else if (event.type.startsWith("text_")) phase = "text";
+			else if (event.type.startsWith("toolcall_")) phase = "toolcall";
+
+			if (partialMessage) {
+				partialMessage = continuationBase ? mergeContinuation(continuationBase, event.partial) : event.partial;
+				context.messages[context.messages.length - 1] = partialMessage;
+				await emit({
+					type: "message_update",
+					assistantMessageEvent: event,
+					message: { ...partialMessage },
+				});
+			}
+
+			if (!cutDecision && config.peekSteeringMessages && (phase === "thinking" || phase === "text" || phase === "toolcall")) {
+				const steering = await peekSteering();
+				if (steering.length > 0) {
+					sawSteering = true;
+					if (phase === "toolcall") {
+						// Never cut a tool call being written; the execution boundary handles it.
+					} else if (!steerSeen) {
+						steerSeen = { phase, length: phaseText(partialMessage!).length, at: Date.now() };
+					} else if (steerSeen.phase === phase) {
+						const suffix = phaseText(partialMessage!).slice(steerSeen.length);
+						if (sentenceEndIndex(suffix) >= 0 || suffix.length > 1500 || Date.now() - steerSeen.at > 3000) {
+							cutDecision = phase;
+							child.abort();
+						}
+					}
 				}
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
 			}
 		}
-	}
+		signal?.removeEventListener("abort", onRunAbort);
+		if (!finalRaw) finalRaw = await result();
 
-	const finalMessage = await result();
-	if (addedPartial) {
-		context.messages[context.messages.length - 1] = finalMessage;
-	} else {
-		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
+		if (cutDecision === "prompt") {
+			// Discard the aborted attempt (it wrote nothing); inject steering and restart the turn.
+			if (addedPartial && !continuationBase) context.messages.pop();
+			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
+			for (const message of steering) {
+				context.messages.push(message);
+				injectedSteering.push(message);
+				await emit({ type: "message_start", message });
+				await emit({ type: "message_end", message });
+			}
+			continuationBase = null;
+			continue;
+		}
+
+		if (cutDecision === "thinking") {
+			const attemptThinking = thinkingTextOf(finalRaw);
+			const mergedThinking = `${continuationBase ? thinkingTextOf(continuationBase) : ""}${attemptThinking}`;
+			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
+			const insert = thinkingInsertText(steering);
+			const separator = mergedThinking && !mergedThinking.endsWith("\n\n") ? "\n\n" : mergedThinking.endsWith("\n") && !mergedThinking.endsWith("\n\n") ? "\n" : "";
+			const merged: AssistantMessage = {
+				...finalRaw,
+				content: [
+					{
+						type: "thinking",
+						thinking: `${mergedThinking}${separator}${insert}\n`,
+						thinkingSignature:
+							finalRaw.content.find((b) => b.type === "thinking")?.type === "thinking"
+								? (finalRaw.content.find((b) => b.type === "thinking") as { thinkingSignature?: string }).thinkingSignature
+								: ((continuationBase?.content.find((b) => b.type === "thinking") as { thinkingSignature?: string } | undefined)?.thinkingSignature ?? "reasoning_content"),
+					},
+				],
+				// The slot is transient (the continuation's final message replaces it
+				// at message_end) and must not read "aborted": pi-ai's message
+				// transform drops aborted assistants before conversion.
+				stopReason: "stop",
+			};
+			if (addedPartial) {
+				context.messages[context.messages.length - 1] = merged;
+			} else {
+				context.messages.push(merged);
+				addedPartial = true;
+				await emit({ type: "message_start", message: { ...merged } });
+			}
+			await emit({
+				type: "message_update",
+				assistantMessageEvent: {
+					type: "thinking_delta",
+					contentIndex: 0,
+					delta: `${separator}${insert}\n`,
+					partial: merged,
+				},
+				message: { ...merged },
+			});
+			await config.onThinkingSteer?.({ steering, assistantMessage: merged });
+			continuationBase = merged;
+			continue;
+		}
+
+		const finalMessage = continuationBase ? mergeContinuation(continuationBase, finalRaw) : finalRaw;
+		if (addedPartial) {
+			context.messages[context.messages.length - 1] = finalMessage;
+		} else {
+			context.messages.push(finalMessage);
+			await emit({ type: "message_start", message: { ...finalMessage } });
+		}
+		await emit({ type: "message_end", message: finalMessage });
+
+		if (cutDecision === "text") {
+			const steering = config.getSteeringMessages ? await config.getSteeringMessages() : [];
+			await config.onSteeringTextCut?.(finalMessage);
+			return {
+				message: finalMessage,
+				...(injectedSteering.length > 0 ? { injectedSteering } : {}),
+				textCutSteering: steering,
+				steeringSeen: sawSteering,
+			};
+		}
+		return {
+			message: finalMessage,
+			...(injectedSteering.length > 0 ? { injectedSteering } : {}),
+			steeringSeen: sawSteering,
+		};
 	}
-	await emit({ type: "message_end", message: finalMessage });
-	return finalMessage;
 }
 
 /**
@@ -521,20 +911,60 @@ async function executeToolCalls(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
+	options?: { onlyToolCalls?: AgentToolCall[]; heldCalls?: HeldToolCall[] },
 ): Promise<ExecutedToolCallBatch> {
-	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
+	const toolCalls = options?.onlyToolCalls ?? assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
 		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
 	);
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
-		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
+		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit, options?.heldCalls);
 	}
-	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
+	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit, options?.heldCalls);
+}
+
+/**
+ * For a `bash` call, a child signal that also aborts when steering is waiting,
+ * so steering ends the tool's wait without aborting the run. Other tools keep
+ * the run signal. Caller must run `cleanup` when execution settles.
+ */
+function steeringChildSignal(
+	toolCall: AgentToolCall,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): { signal: AbortSignal | undefined; cleanup: () => void; sawSteering: () => boolean } {
+	if (toolCall.name !== "bash" || !config.peekSteeringMessages) return { signal, cleanup: () => {}, sawSteering: () => false };
+	const child = new AbortController();
+	let sawSteering = false;
+	const onAbort = () => child.abort();
+	if (signal?.aborted) child.abort();
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setInterval(() => {
+		void config
+			.peekSteeringMessages?.()
+			.then((messages) => {
+				if (messages.length > 0) {
+					sawSteering = true;
+					child.abort();
+				}
+			})
+			.catch(() => {});
+	}, 50);
+	(timer as { unref?: () => void }).unref?.();
+	return {
+		signal: child.signal,
+		sawSteering: () => sawSteering,
+		cleanup: () => {
+			clearInterval(timer);
+			signal?.removeEventListener("abort", onAbort);
+		},
+	};
 }
 
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	steeringSeen?: boolean;
 };
 
 async function executeToolCallsSequential(
@@ -544,9 +974,11 @@ async function executeToolCallsSequential(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
+	heldCalls?: HeldToolCall[],
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
+	let sawSteeringAny = false;
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -556,7 +988,7 @@ async function executeToolCallsSequential(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal, undefined, heldCalls);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
 			finalized = {
@@ -565,15 +997,21 @@ async function executeToolCallsSequential(
 				isError: preparation.isError,
 			};
 		} else {
-			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			finalized = await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
-				signal,
-			);
+			const child = steeringChildSignal(preparation.toolCall, config, signal);
+			try {
+				const executed = await executePreparedToolCall(preparation, child.signal, emitToolExecutionUpdate(toolCall, emit));
+				finalized = await finalizeExecutedToolCall(
+					currentContext,
+					assistantMessage,
+					preparation,
+					executed,
+					config,
+					signal,
+				);
+			} finally {
+				if (child.sawSteering()) sawSteeringAny = true;
+				child.cleanup();
+			}
 		}
 
 		await emitToolExecutionEnd(finalized, emit);
@@ -586,6 +1024,7 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		...(sawSteeringAny ? { steeringSeen: true } : {}),
 	};
 }
 
@@ -596,8 +1035,10 @@ async function executeToolCallsParallel(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
+	heldCalls?: HeldToolCall[],
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
+	const sawSteeringFlags: boolean[] = [];
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -607,7 +1048,7 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal, undefined, heldCalls);
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
@@ -629,17 +1070,23 @@ async function executeToolCallsParallel(
 				await emitToolExecutionEnd(finalized, emit);
 				return finalized;
 			}
-			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			const finalized = await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
-				signal,
-			);
-			await emitToolExecutionEnd(finalized, emit);
-			return finalized;
+			const child = steeringChildSignal(preparation.toolCall, config, signal);
+			try {
+				const executed = await executePreparedToolCall(preparation, child.signal, emitToolExecutionUpdate(toolCall, emit));
+				const finalized = await finalizeExecutedToolCall(
+					currentContext,
+					assistantMessage,
+					preparation,
+					executed,
+					config,
+					signal,
+				);
+				await emitToolExecutionEnd(finalized, emit);
+				if (child.sawSteering()) sawSteeringFlags.push(true);
+				return finalized;
+			} finally {
+				child.cleanup();
+			}
 		});
 	}
 
@@ -656,6 +1103,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		...(sawSteeringFlags.length > 0 ? { steeringSeen: true } : {}),
 	};
 }
 
@@ -712,6 +1160,7 @@ async function prepareToolCall(
 	config: ToolCallHooks,
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
+	heldCalls?: HeldToolCall[],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
 	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
 	// is left without one (#9986).
@@ -721,6 +1170,31 @@ async function prepareToolCall(
 			result: createErrorToolResult("Operation aborted"),
 			isError: true,
 		};
+	}
+	// Held-step go: run_held substitutes the held call as written (other arguments
+	// ignored); an identical re-emission drops its held twin. Both run before
+	// tool lookup and validation, so the substituted call is what gets checked.
+	if (heldCalls) {
+		const rawArgs = toolCall.arguments as { run_held?: unknown };
+		if (typeof rawArgs?.run_held === "string") {
+			const heldIndex = heldCalls.findIndex((h) => h.id === rawArgs.run_held);
+			if (heldIndex < 0) {
+				return {
+					kind: "immediate",
+					result: createErrorToolResult(unknownHeldText(rawArgs.run_held)),
+					isError: true,
+				};
+			}
+			const held = heldCalls.splice(heldIndex, 1)[0];
+			toolCall = { ...held.toolCall, id: toolCall.id };
+		} else {
+			const twinIndex = heldCalls.findIndex(
+				(h) =>
+					h.toolCall.name === toolCall.name &&
+					stableStringify(h.toolCall.arguments) === stableStringify(toolCall.arguments),
+			);
+			if (twinIndex >= 0) heldCalls.splice(twinIndex, 1);
+		}
 	}
 	const tool = tools.find((t) => t.name === toolCall.name);
 	if (!tool) {
