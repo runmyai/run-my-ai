@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +21,7 @@ import {
 } from "../src/core/agent-session-runtime.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { snapshotRepoName, undoGitAvailable } from "../src/core/undo/snapshots.ts";
 import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions/tokenwing/engine-state.ts";
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
@@ -74,6 +85,36 @@ const captured: CapturedRequest[] = [];
 let failMode = false;
 let hold: Promise<void> | null = null;
 let chunkPlan: string[] | null = null;
+let toolCallPlan: { name: string; args: string } | null = null;
+
+function sseToolCall(name: string, args: string): string {
+	const chunk = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+	const base = { id: "chatcmpl-1", object: "chat.completion.chunk", created: 0, model: "flint-40b" };
+	return (
+		chunk({
+			...base,
+			choices: [
+				{
+					index: 0,
+					delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: "" } }] },
+					finish_reason: null,
+				},
+			],
+		}) +
+		chunk({
+			...base,
+			choices: [
+				{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args } }] }, finish_reason: null },
+			],
+		}) +
+		chunk({
+			...base,
+			choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+			usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+		}) +
+		"data: [DONE]\n\n"
+	);
+}
 let chunkGate: Promise<void> | null = null;
 let chunkDelayMs = 0;
 
@@ -120,6 +161,14 @@ function fakeFetch(): typeof globalThis.fetch {
 		}
 		if (method === "DELETE") return new Response(null, { status: 200 });
 		if (failMode) return Response.json({ error: { message: "engine broke" } }, { status: 500 });
+		if (toolCallPlan) {
+			const plan = toolCallPlan;
+			toolCallPlan = null;
+			return new Response(sseToolCall(plan.name, plan.args), {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		}
 		if (chunkPlan) {
 			const plan = chunkPlan;
 			const gate = chunkGate;
@@ -172,6 +221,7 @@ let originalFetch: typeof globalThis.fetch;
 
 async function makeHost(options?: {
 	withExtensions?: boolean;
+	withTools?: boolean;
 }): Promise<{ chatDir: string; filesDir: string; chatPath: string }> {
 	const runtime = await ModelRuntime.create({
 		credentials: inMemoryCredentialStore(),
@@ -182,7 +232,7 @@ async function makeHost(options?: {
 	setTokenWingEngine("bootstrap", { baseUrl: "http://engine.test", conversationId: "boot" });
 	await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
 	const model = runtime.getModel("tokenwing", "flint-40b")!;
-	const agentDir = join(tempDir, "agent");
+	const agentDir = join(tempDir, "harness", "agent");
 	const projectDir = join(tempDir, "project");
 	mkdirSync(projectDir, { recursive: true });
 	const factory: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
@@ -199,7 +249,13 @@ async function makeHost(options?: {
 			},
 		});
 		return {
-			...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: [] })),
+			...(await createAgentSessionFromServices({
+				services,
+				sessionManager,
+				sessionStartEvent,
+				model,
+				tools: options?.withTools ? undefined : [],
+			})),
 			services,
 			diagnostics: services.diagnostics,
 		};
@@ -260,6 +316,12 @@ async function entries(): Promise<ParsedLine[]> {
 	return res.data.entries as ParsedLine[];
 }
 
+function gitRevParse(repoDir: string, ref: string): string {
+	const out = spawnSync("git", ["--git-dir", repoDir, "rev-parse", ref], { encoding: "utf8" });
+	if (out.status !== 0) throw new Error(`git rev-parse ${ref} failed: ${out.stderr ?? ""}`);
+	return (out.stdout ?? "").trim();
+}
+
 async function promptAndSettle(id: string, message: string): Promise<void> {
 	const before = settledCount();
 	send({ id, type: "prompt", message });
@@ -273,6 +335,7 @@ beforeEach(() => {
 	failMode = false;
 	hold = null;
 	chunkPlan = null;
+	toolCallPlan = null;
 	chunkGate = null;
 	chunkDelayMs = 0;
 	rpcIo.outputLines = [];
@@ -386,7 +449,14 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 				send({
 					id: "mc1",
 					type: "set_chat_meta",
-					patch: { pin: 3, contextLength: 65536, modelFileId: "m1", sort: 1.5 },
+					patch: {
+						pin: 3,
+						contextLength: 65536,
+						modelFileId: "m1",
+						sort: 1.5,
+						mainFolder: "/work/proj",
+						extraFolders: ["/work/other"],
+					},
 				});
 				return "mc1";
 			})(),
@@ -400,8 +470,28 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		send({ id: "mc3", type: "get_chat_meta" });
 		const got = await waitResponse("mc3");
 		expect(got.data.chat.modelFileId).toBe("m1");
+		expect(got.data.chat.mainFolder).toBe("/work/proj");
+		expect(got.data.chat.extraFolders).toEqual(["/work/other"]);
 		expect(got.data.chat.sort).toBe(1.5);
 		expect(got.data.chat.createdAt).toBeTypeOf("string");
+	});
+
+	it("set_chat_meta refuses relative folder paths", async () => {
+		await makeHost();
+		send({ id: "mc-rel1", type: "set_chat_meta", patch: { mainFolder: "relative/proj" } });
+		const relMain = await waitResponse("mc-rel1");
+		expect(relMain.success).toBe(false);
+		expect(relMain.error).toContain("mainFolder");
+
+		send({ id: "mc-rel2", type: "set_chat_meta", patch: { extraFolders: ["/abs/ok", "rel/no"] } });
+		const relExtras = await waitResponse("mc-rel2");
+		expect(relExtras.success).toBe(false);
+		expect(relExtras.error).toContain("extraFolders");
+
+		send({ id: "mc-rel3", type: "get_chat_meta" });
+		const got = await waitResponse("mc-rel3");
+		expect(got.data.chat.mainFolder).toBeNull();
+		expect(got.data.chat.extraFolders).toEqual([]);
 	});
 
 	it("register_branch is idempotent and select_version moves the shown path", async () => {
@@ -667,5 +757,110 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			.filter((m) => m.role === "assistant")
 			.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
 		expect(assistantTexts.join("\n")).toContain("a".repeat(5000) + "b".repeat(100));
+	});
+
+	it("snapshots the folder before and after a tool step, in a hidden repo", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "before\n");
+		const projectLink = join(tempDir, "project-link");
+		symlinkSync(projectDir, projectLink, "dir");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		// The same folder named three ways (cwd, trailing slash, symlink) is one tracked folder.
+		send({
+			id: "mc-d",
+			type: "set_chat_meta",
+			patch: { extraFolders: [`${projectDir}/`, projectLink] },
+		});
+		expect((await waitResponse("mc-d")).success).toBe(true);
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "printf changed > a.txt" }) };
+		await promptAndSettle("p1", "change it");
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("changed");
+		expect(existsSync(join(projectDir, ".git"))).toBe(false);
+		const repoDir = join(tempDir, "undo", "chat-1", snapshotRepoName(projectDir));
+		expect(existsSync(join(repoDir, "HEAD"))).toBe(true);
+		const snaps = (await entries()).filter((e) => e.customType === "runmyai-snapshot");
+		expect(snaps.map((s) => s.data.kind)).toEqual(["before", "after"]);
+		expect(snaps[0].data.folders.map((f: { path: string }) => f.path)).toEqual([realpathSync(projectDir)]);
+		expect(snaps[0].data.folders[0].commit).not.toBe(snaps[1].data.folders[0].commit);
+		expect(snaps[0].data.step).toBe(0);
+		expect(existsSync(chatPath)).toBe(true);
+	});
+
+	it("keeps each folder's snapshot history in its own repo after an extra folder is removed", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		const extraA = join(tempDir, "extra-a");
+		const extraB = join(tempDir, "extra-b");
+		mkdirSync(extraA, { recursive: true });
+		mkdirSync(extraB, { recursive: true });
+		writeFileSync(join(projectDir, "a.txt"), "one\n");
+		writeFileSync(join(extraA, "a.txt"), "a1\n");
+		writeFileSync(join(extraB, "b.txt"), "b1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		send({ id: "mc1", type: "set_chat_meta", patch: { extraFolders: [extraA, extraB] } });
+		expect((await waitResponse("mc1")).success).toBe(true);
+
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "printf two > a.txt" }) };
+		await promptAndSettle("p1", "first");
+		const canonA = realpathSync(extraA);
+		const canonB = realpathSync(extraB);
+		const commitOf = async (path: string): Promise<string | undefined> =>
+			[...(await entries())]
+				.reverse()
+				.flatMap((e) =>
+					e.customType === "runmyai-snapshot" ? (e.data.folders as Array<{ path: string; commit: string }>) : [],
+				)
+				.find((f) => f.path === path)?.commit;
+		const aCommit1 = await commitOf(canonA);
+		const bCommit1 = await commitOf(canonB);
+		expect(aCommit1).toBeTypeOf("string");
+		expect(bCommit1).toBeTypeOf("string");
+		const repoA = join(tempDir, "undo", "chat-1", snapshotRepoName(extraA));
+		const repoB = join(tempDir, "undo", "chat-1", snapshotRepoName(extraB));
+		expect(gitRevParse(repoA, "HEAD")).toBe(aCommit1);
+		expect(gitRevParse(repoB, "HEAD")).toBe(bCommit1);
+
+		// Remove A; change both A and B on disk. Only B is tracked now.
+		send({ id: "mc2", type: "set_chat_meta", patch: { extraFolders: [extraB] } });
+		expect((await waitResponse("mc2")).success).toBe(true);
+		writeFileSync(join(extraA, "a.txt"), "a2\n");
+		writeFileSync(join(extraB, "b.txt"), "b2\n");
+		const entriesBefore = (await entries()).length;
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "true" }) };
+		await promptAndSettle("p2", "second");
+
+		const later = (await entries()).slice(entriesBefore).filter((e) => e.customType === "runmyai-snapshot");
+		const bFolder = later
+			.flatMap((e) => e.data.folders as Array<{ path: string; commit: string }>)
+			.find((f) => f.path === canonB);
+		expect(bFolder).toBeDefined();
+		expect(bFolder!.commit).not.toBe(bCommit1);
+		// B's new history continues B's, and A's repo was not touched.
+		expect(gitRevParse(repoB, `${bFolder!.commit}^`)).toBe(bCommit1);
+		expect(gitRevParse(repoA, "HEAD")).toBe(aCommit1);
+		expect(later.some((e) => (e.data.folders as Array<{ path: string }>).some((f) => f.path === canonA))).toBe(false);
 	});
 });

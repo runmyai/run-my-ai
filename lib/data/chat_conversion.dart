@@ -255,6 +255,8 @@ List<Map<String, Object?>> _entriesOf(
       'sort': old.sort,
       'modelFileId': old.model,
       'contextLength': old.context,
+      'mainFolder': old.mainFolder,
+      'extraFolders': old.extraFolders,
     },
   });
   add({
@@ -471,6 +473,8 @@ List<String> _compare(
   check(info.sort == old.sort, 'sort');
   check(info.modelId == old.model, 'model');
   check(info.contextLength == old.context, 'context');
+  check(info.mainFolder == old.mainFolder, 'mainFolder');
+  check(_deepEq(info.extraFolders, old.extraFolders), 'extraFolders');
 
   final indexByNode = {
     for (var i = 0; i < old.messages.length; i++) old.messages[i].node: i,
@@ -632,6 +636,8 @@ class _OldChat {
       sort = (json['sort'] as num?)?.toDouble(),
       model = json['model'] as String?,
       context = json['context'] as int?,
+      mainFolder = json['mainFolder'] as String?,
+      extraFolders = [for (final f in json['extraFolders'] as List? ?? const []) f as String],
       shown = _node(json['shown']),
       messages = ([
         for (final m in json['messages'] as List)
@@ -659,6 +665,8 @@ class _OldChat {
   final double? sort;
   final String? model;
   final int? context;
+  final String? mainFolder;
+  final List<String> extraFolders;
   final int? shown;
   final List<_OldMessage> messages;
 

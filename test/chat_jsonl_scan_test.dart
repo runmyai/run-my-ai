@@ -61,6 +61,34 @@ void main() {
       db.close();
     });
 
+    test('folders ride the index: from the snapshot, and from a legacy file that carries them', () {
+      final dir = _chatsWithJsonl({'Projects/Default/chat-plain/chat.jsonl': 'plain.jsonl'});
+      // Give the scanned copy a snapshot with folders (Chat-kind extras ride along too).
+      final file = File('${dir.path}/chats/Projects/Default/chat-plain/chat.jsonl');
+      final lines = file.readAsStringSync().split('\n');
+      lines[2] = lines[2].replaceFirst('"contextLength":32000}', '"contextLength":32000,"mainFolder":"/work/proj",'
+          '"extraFolders":["/work/other","/work/third"]}');
+      file.writeAsStringSync(lines.join('\n'));
+
+      final db = ChatDb.open(dir, Directory('${dir.path}/chats'));
+      final chat = db.chats().single;
+      expect(chat.mainFolder, '/work/proj');
+      expect(chat.extraFolders, ['/work/other', '/work/third']);
+      db.close();
+      // (A legacy file without the fields imports with none, as before.)
+      final dir2 = Directory.systemTemp.createTempSync('runmyai-jsonl-legacy-');
+      addTearDown(() => dir2.deleteSync(recursive: true));
+      final legacyDir = Directory('${dir2.path}/chats/Chat')..createSync(recursive: true);
+      File('${legacyDir.path}/Old.json').writeAsStringSync(
+          '{"format":1,"id":"old1","title":"Old","kind":"chat","created":"2026-01-01T10:00:00.000Z",'
+          '"updated":"2026-01-01T10:00:00.000Z","mainFolder":null,"extraFolders":["/work/x"],"messages":[]}');
+      final db2 = ChatDb.open(dir2, Directory('${dir2.path}/chats'));
+      final old = db2.chats().single;
+      expect(old.mainFolder, isNull);
+      expect(old.extraFolders, ['/work/x']);
+      db2.close();
+    });
+
     test('the index never writes a chat.jsonl chat back as a legacy file', () {
       final dir = _chatsWithJsonl({
         'Chat/chat-plain/chat.jsonl': 'plain.jsonl',

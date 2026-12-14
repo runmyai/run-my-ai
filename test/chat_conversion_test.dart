@@ -45,6 +45,8 @@ void main() {
       expect(chat.pcId, 'pc-test');
       expect(chat.formatVersion, 1);
       expect(chat.info.title, 'Branched chat');
+      expect(chat.info.mainFolder, isNull, reason: 'the converter writes the folder defaults');
+      expect(chat.info.extraFolders, isEmpty);
       expect(chat.info.kind, ChatKind.chat);
       expect(
         chat.info.createdAt.millisecondsSinceEpoch,

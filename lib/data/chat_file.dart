@@ -247,6 +247,11 @@ class ChatFile {
       archivedAt: atTime(snapshot?['archivedAt']),
       modelId: stringOf(snapshot?['modelFileId']),
       contextLength: numberOf(snapshot?['contextLength'])?.toInt(),
+      mainFolder: stringOf(snapshot?['mainFolder']),
+      extraFolders: [
+        for (final f in snapshot?['extraFolders'] as List? ?? const [])
+          if (f is String) f,
+      ],
     );
     final pin = numberOf(snapshot?['pin'])?.toInt();
     if (infoOnly) {

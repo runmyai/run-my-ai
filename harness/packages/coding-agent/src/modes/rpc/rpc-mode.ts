@@ -12,7 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
-import { basename, dirname } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
@@ -33,6 +33,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
+import { canonicalFolderPath, ShadowSnapshots, snapshotRepoName, undoGitAvailable } from "../../core/undo/snapshots.ts";
 import {
 	clearTokenWingEngine,
 	onTokenWingEngineEvent,
@@ -773,6 +774,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		sort: number | null;
 		modelFileId: string | null;
 		contextLength: number | null;
+		mainFolder: string | null;
+		extraFolders: string[];
 	}
 
 	const readChatMetaData = (): ChatMetaData => {
@@ -783,6 +786,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			sort: null,
 			modelFileId: null,
 			contextLength: null,
+			mainFolder: null,
+			extraFolders: [],
 		};
 		const entries = session.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
@@ -796,6 +801,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (typeof raw.sort === "number") data.sort = raw.sort;
 			if (typeof raw.modelFileId === "string") data.modelFileId = raw.modelFileId;
 			if (typeof raw.contextLength === "number") data.contextLength = raw.contextLength;
+			if (typeof raw.mainFolder === "string") data.mainFolder = raw.mainFolder;
+			if (Array.isArray(raw.extraFolders)) {
+				data.extraFolders = raw.extraFolders.filter((f): f is string => typeof f === "string");
+			}
 			return data;
 		}
 		return data;
@@ -909,6 +918,94 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
+	// Undo snapshots: before/after each tool execution (and at turn end) the tracked folders are snapshotted
+	// into per-chat shadow repositories; each new commit is recorded as a runmyai-snapshot entry keyed by the
+	// turn's user message and the step index. Nothing is taken while git is unavailable.
+	const snapshotRepos = new Map<string, ShadowSnapshots>();
+	let snapshotStep = 0;
+
+	const latestUserEntryId = (): string | undefined => {
+		const entries = session.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type === "message" && entry.message.role === "user") return entry.id;
+		}
+		return undefined;
+	};
+
+	// Tracked folders, canonicalised (trailing slashes and symlinks
+	// resolved) and deduped by identity: the same folder named three
+	// ways is one folder with one repo, whatever order the list changes in.
+	const snapshotFolders = (): string[] => {
+		const folders: string[] = [];
+		const seen = new Set<string>();
+		const add = (folder: string | null): void => {
+			if (!folder) return;
+			const canonical = canonicalFolderPath(folder);
+			if (seen.has(canonical)) return;
+			seen.add(canonical);
+			folders.push(canonical);
+		};
+		add(session.sessionManager.getCwd());
+		const meta = readChatMetaData();
+		add(meta.mainFolder);
+		for (const folder of meta.extraFolders) add(folder);
+		return folders;
+	};
+
+	const takeSnapshots = (kind: "before" | "after" | "turn-end", step: number, toolCallId?: string): void => {
+		try {
+			if (!undoGitAvailable()) return;
+			const at = latestUserEntryId();
+			if (!at) return;
+			const undoRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "undo", session.sessionId);
+			const folders: Array<{ path: string; commit: string }> = [];
+			const tracked = snapshotFolders();
+			for (const folder of tracked) {
+				let repo = snapshotRepos.get(folder);
+				if (!repo) {
+					// Named by the folder's identity, not its position: removing an
+					// earlier folder must never hand its history to the next one.
+					repo = new ShadowSnapshots(join(undoRoot, snapshotRepoName(folder)), folder);
+					snapshotRepos.set(folder, repo);
+				}
+				try {
+					const result = repo.snapshot(kind);
+					if (!result.deduped) folders.push({ path: folder, commit: result.commit });
+				} catch (error) {
+					console.error(
+						`[undo] snapshot failed for ${folder}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+			if (folders.length > 0) {
+				session.sessionManager.appendCustomEntry("runmyai-snapshot", {
+					at,
+					step,
+					kind,
+					toolCallId: toolCallId ?? null,
+					folders,
+				});
+			}
+		} catch (error) {
+			console.error(`[undo] snapshot failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	};
+
+	const trackSnapshotEvent = (event: AgentSessionEvent): void => {
+		if (event.type === "agent_start") {
+			snapshotStep = 0;
+		} else if (event.type === "tool_execution_start") {
+			takeSnapshots("before", snapshotStep, event.toolCallId);
+		} else if (event.type === "tool_execution_end") {
+			takeSnapshots("after", snapshotStep, event.toolCallId);
+			snapshotStep++;
+		} else if (event.type === "agent_end") {
+			takeSnapshots("turn-end", snapshotStep);
+			snapshotStep = 0;
+		}
+	};
+
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
@@ -919,6 +1016,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		const previousJobSessionId = session.sessionId;
 		session = runtimeHost.session;
 		partialTurn = undefined;
+		snapshotRepos.clear();
+		snapshotStep = 0;
 		// Background jobs: point the registry at the live session (notices,
 		// job entries, spool paths). The previous session's handle is dropped.
 		if (previousJobSessionId && previousJobSessionId !== session.sessionId) {
@@ -943,6 +1042,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
 			trackPartialEvent(event);
+			trackSnapshotEvent(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||
@@ -1181,6 +1281,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.title !== undefined && typeof patch.title !== "string") {
 					return error(id, "set_chat_meta", "set_chat_meta title must be a string");
 				}
+				if (patch.mainFolder !== undefined && patch.mainFolder !== null && typeof patch.mainFolder !== "string") {
+					return error(id, "set_chat_meta", "set_chat_meta mainFolder must be a string or null");
+				}
+				if (typeof patch.mainFolder === "string" && !isAbsolute(patch.mainFolder)) {
+					return error(id, "set_chat_meta", "set_chat_meta mainFolder must be an absolute path or null");
+				}
+				if (
+					patch.extraFolders !== undefined &&
+					(!Array.isArray(patch.extraFolders) || patch.extraFolders.some((f) => typeof f !== "string"))
+				) {
+					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be a list of strings");
+				}
+				if (Array.isArray(patch.extraFolders) && patch.extraFolders.some((f) => !isAbsolute(f))) {
+					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be absolute paths");
+				}
 				if (patch.bookmark) {
 					if (!session.sessionManager.getEntry(patch.bookmark.entryId)) {
 						return error(id, "set_chat_meta", `Entry not found: ${patch.bookmark.entryId}`);
@@ -1198,13 +1313,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.kind !== undefined) next.kind = patch.kind;
 				if (patch.modelFileId !== undefined) next.modelFileId = patch.modelFileId;
 				if (patch.contextLength !== undefined) next.contextLength = patch.contextLength;
+				if (patch.mainFolder !== undefined) next.mainFolder = patch.mainFolder;
+				if (patch.extraFolders !== undefined) next.extraFolders = [...patch.extraFolders];
 				const changed =
 					next.kind !== current.kind ||
 					next.pin !== current.pin ||
 					next.archivedAt !== current.archivedAt ||
 					next.sort !== current.sort ||
 					next.modelFileId !== current.modelFileId ||
-					next.contextLength !== current.contextLength;
+					next.contextLength !== current.contextLength ||
+					next.mainFolder !== current.mainFolder ||
+					next.extraFolders.length !== current.extraFolders.length ||
+					next.extraFolders.some((f, i) => f !== current.extraFolders[i]);
 				if (changed) session.sessionManager.appendCustomEntry("runmyai-chat", { ...next });
 				if (patch.title !== undefined) session.setSessionName(patch.title);
 				return success(id, "set_chat_meta", { chat: chatMetaSnapshot() });
