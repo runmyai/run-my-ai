@@ -24,6 +24,8 @@ import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/pages/store_page.dart';
 import 'package:runmyai/system/watch.dart';
 
+import 'fake_harness_client.dart';
+
 /// A backend whose tunes end when the test says, with an engine that only remembers what it was told.
 class _Backend implements Backend, EngineControl, TuneControl {
   @override
@@ -82,10 +84,8 @@ class _Backend implements Backend, EngineControl, TuneControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -148,11 +148,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-tune-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    final client = FakeHarnessClient()..onPrompt = (_) => backend.calls.add('reply');
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         chimeProvider.overrideWith(_Chime.new),
       ],
     );
@@ -198,7 +201,7 @@ void main() {
     expect(tuning().waiting, ['m/f']);
     chats.stop();
     await settle();
-    expect(backend.calls, ['reply', 'tune m/f']);
+    expect(backend.calls, ['reply', 'stop', 'tune m/f']);
     expect(tuning().waiting, isEmpty);
   });
 
@@ -341,6 +344,8 @@ void main() {
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         catalogProvider.overrideWith((ref) => [_model]),
       ],
     );

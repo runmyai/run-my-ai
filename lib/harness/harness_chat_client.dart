@@ -139,6 +139,12 @@ class HarnessChatClient {
   /// The open session's id, once an [openSession] or [getState] has named it.
   String? get sessionId => _sessionId;
 
+  /// The harness's last log lines (its stderr and lifecycle lines), for a failure message.
+  List<String> get logTail {
+    final log = _manager.log;
+    return log.length <= 12 ? log : log.sublist(log.length - 12);
+  }
+
   /// Stops listening and fails anything still waiting for an answer.
   Future<void> dispose() async {
     _disposed = true;

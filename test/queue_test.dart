@@ -11,17 +11,16 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_process.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/queue.dart';
 
-/// Replies stay open until the test ends them.
-class _Backend implements Backend {
-  final asked = <String>[];
-  final sent = <ChatMessage>[];
-  final replies = <StreamController<ReplyEvent>>[];
+import 'fake_harness_client.dart';
 
+/// The engine side; replies go through the fake harness client instead.
+class _Backend implements Backend {
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -31,13 +30,8 @@ class _Backend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    asked.add(messages.last.text);
-    sent.add(messages.last);
-    final reply = StreamController<ReplyEvent>();
-    replies.add(reply);
-    return reply.stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -71,6 +65,7 @@ void main() {
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
+  late FakeHarnessClient client;
   late ProviderContainer container;
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 20));
 
@@ -82,7 +77,8 @@ void main() {
 
   /// Ends the reply being written; the text arrives first.
   Future<void> finish([String text = 'reply']) async {
-    final reply = backend.replies.last;
+    await settle();
+    final reply = client.replies.last;
     reply.add(ReplyText(text));
     await reply.close();
     await settle();
@@ -92,11 +88,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-queue-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    client = FakeHarnessClient();
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
       ],
     );
@@ -123,10 +122,10 @@ void main() {
     expect(texts(), ['a', 'c']);
 
     await finish();
-    expect(backend.asked, ['first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
     expect(state().replyingId, id, reason: 'no gap: other chats stay blocked');
     await finish();
-    expect(backend.asked, ['first', 'a', 'c']);
+    expect(client.promptTexts, ['first', 'a', 'c']);
     await finish();
     expect(state().replyingId, isNull);
     expect(state().open!.messages.map((m) => m.text), ['first', 'reply', 'a', 'reply', 'c', 'reply']);
@@ -142,26 +141,28 @@ void main() {
     await settle();
     chats().stop();
     await settle();
-    expect(backend.asked, ['first'], reason: 'nothing starts by itself');
+    expect(client.promptTexts, ['first'], reason: 'nothing starts by itself');
     expect(waiting()!.hold, QueueHold.stopped);
 
     chats().sendQueued(file);
-    expect(backend.asked, ['first', 'a']);
+    await settle();
+    expect(client.promptTexts, ['first', 'a']);
     expect(waiting()!.hold, isNull);
     await finish();
-    expect(backend.asked, ['first', 'a', 'b']);
+    expect(client.promptTexts, ['first', 'a', 'b']);
   });
 
   test('a new message sent while on hold goes first, and the queue stays on hold', () async {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
+    await settle();
     chats().stop();
     await settle();
 
     chats().send('new', file);
     await finish();
-    expect(backend.asked, ['first', 'new']);
+    expect(client.promptTexts, ['first', 'new']);
     expect(waiting()!.hold, QueueHold.stopped);
     expect(texts(), ['a']);
   });
@@ -170,33 +171,37 @@ void main() {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
-    backend.replies.last.addError(const EngineFailure('stopped'));
+    await settle();
+    client.replies.last.addError(const EngineFailure('stopped'));
     await settle();
     expect(state().failure, isNotNull);
     expect(waiting()!.hold, QueueHold.failed);
-    expect(backend.asked, ['first']);
+    expect(client.promptTexts, ['first']);
 
     chats().retry();
     await settle();
-    expect(backend.asked, ['first', 'first']);
+    expect(client.retryEntryIds, ['e1']);
     await finish();
-    expect(backend.asked, ['first', 'first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
   });
 
   test('Try again does not undo a Stop', () async {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
+    await settle();
     chats().stop();
     await settle();
     chats().send('new', file);
-    backend.replies.last.addError(const EngineFailure('stopped'));
+    await settle();
+    client.replies.last.addError(const EngineFailure('stopped'));
     await settle();
 
     chats().retry();
     await settle();
     await finish();
-    expect(backend.asked, ['first', 'new', 'new'], reason: 'still on hold');
+    expect(client.promptTexts, ['first', 'new'], reason: 'still on hold');
+    expect(client.retryEntryIds, ['e3']);
     expect(waiting()!.hold, QueueHold.stopped);
   });
 
@@ -206,7 +211,7 @@ void main() {
     queue().add(id, 'a');
     chats().newChat();
     await finish();
-    expect(backend.asked, ['first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
     expect(state().openId, isNull, reason: 'the screen stays where the user went');
     expect(state().replyingId, id);
   });
@@ -281,8 +286,9 @@ void main() {
     expect(restored.attachments.last.imageParts.single.storagePath, 'c/att_2_0.png');
 
     await finish();
-    expect(backend.sent.last.text, 'look');
-    expect([for (final a in backend.sent.last.attachments) a.id], ['att_1', 'att_2']);
+    expect(client.promptTexts.last, 'look');
+    expect([for (final p in client.contents.last ?? const <HarnessPromptPart>[]) if (p is HarnessTextPart) p.text].join(),
+        contains('hello'));
     await finish();
     await finish();
   });

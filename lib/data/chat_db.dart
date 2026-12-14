@@ -911,9 +911,23 @@ class ChatDb {
     }
   }
 
+  /// Whether a chat.jsonl for [chatId] is already on the disk (in any of the places the scan reads one): such
+  /// a chat is written only by the harness, even before the scan has recorded its path.
+  bool _hasJsonl(String chatId) {
+    bool exists(String indexPath) => File(_onDisk(indexPath)).existsSync();
+    if (exists('Chat/$chatId/chat.jsonl') || exists('Projects/Default/$chatId/chat.jsonl')) return true;
+    final projects = Directory(_onDisk('Projects'));
+    if (!projects.existsSync()) return false;
+    return projects
+        .listSync()
+        .whereType<Directory>()
+        .any((proj) => exists('Projects/${proj.path.substring(projects.path.length + 1)}/$chatId/chat.jsonl'));
+  }
+
   void _writeFile(String chatId) {
     final c = _db.select('SELECT * FROM chats WHERE id = ?', [chatId]).firstOrNull;
     if (c == null) return;
+    if (_hasJsonl(chatId)) return;
     final num = c['num'] as int;
     String? time(Object? ms) =>
         ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms as int, isUtc: true).toIso8601String();

@@ -20,11 +20,10 @@ import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/watch.dart';
 
-/// What the engine was asked, and replies that stay open until the test ends them.
+import 'fake_harness_client.dart';
+
+/// The engine side (forks, read-aheads, erases, pins); replies go through the fake harness client instead.
 class _Backend implements Backend, EngineControl, BranchControl {
-  /// Each reply asked for: its conversation id and the texts sent.
-  final asked = <({String conversation, List<String> texts})>[];
-  final replies = <StreamController<ReplyEvent>>[];
   final forks = <(String, String)>[];
   final readAheads = <({String from, String to, List<String> texts})>[];
   final cancelled = <String>[];
@@ -43,12 +42,8 @@ class _Backend implements Backend, EngineControl, BranchControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    asked.add((conversation: chatId, texts: [for (final m in messages) m.text]));
-    final reply = StreamController<ReplyEvent>();
-    replies.add(reply);
-    return reply.stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   void forkBeforeFirstUse(String from, String to) => forks.add((from, to));
@@ -126,6 +121,7 @@ void main() {
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
+  late FakeHarnessClient client;
   late ProviderContainer container;
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 25));
 
@@ -136,7 +132,8 @@ void main() {
 
   /// Ends the reply being written, after [text].
   Future<void> finish([String text = 'reply']) async {
-    final reply = backend.replies.last;
+    await settle();
+    final reply = client.replies.last;
     reply.add(ReplyText(text));
     await reply.close();
     await settle();
@@ -160,11 +157,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-branches-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    client = FakeHarnessClient();
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
         benchmarkProvider.overrideWith(_Benchmark.new),
       ],
@@ -182,16 +182,18 @@ void main() {
     test('makes a new version in a branch of its own, and sends only the path to it', () async {
       final id = await threeExchanges();
       expect(shown(), ['one', 'A1', 'two', 'A2', 'three', 'A3']);
-      expect(backend.asked.every((a) => a.conversation == id), isTrue, reason: 'one conversation, the chat\'s own');
+      expect(client.setEngineCalls.every((c) => c.conversationId == id), isTrue, reason: 'one conversation, the chat\'s own');
 
       chats().beginEdit(2, file);
       expect(state().editing?.node, 2);
       expect(chats().editText, 'two');
       chats().sendEdit('two, edited', file);
+      await settle();
       expect(state().editing, isNull);
-      final branch = backend.asked.last.conversation;
+      final branch = client.setEngineCalls.last.conversationId;
       expect(branch, isNot(id));
-      expect(backend.asked.last.texts, ['one', 'A1', 'two, edited'], reason: 'the path only, not what followed the old one');
+      expect(client.promptTexts.last, 'two, edited');
+      expect(client.atEntryIds.last, 'e2', reason: 'sent as a new version under the edited message');
       expect(backend.forks, [(id, branch)], reason: 'the new conversation starts as a copy of the old');
 
       await finish('B2');
@@ -201,8 +203,8 @@ void main() {
 
       // Going on in this branch stays in its conversation, with no new copy.
       await exchange('four', 'B4');
-      expect(backend.asked.last.conversation, branch);
-      expect(backend.asked.last.texts, ['one', 'A1', 'two, edited', 'B2', 'four']);
+      expect(client.setEngineCalls.last.conversationId, branch);
+      expect(client.promptTexts.last, 'four');
       expect(backend.forks, hasLength(1));
     });
 
@@ -224,8 +226,8 @@ void main() {
       await chats().flip(2, -1);
       final id = state().openId!;
       await exchange('four', 'A4');
-      expect(backend.asked.last.conversation, id);
-      expect(backend.asked.last.texts.last, 'four');
+      expect(client.setEngineCalls.last.conversationId, id);
+      expect(client.promptTexts.last, 'four');
       expect(backend.forks, hasLength(1));
     });
 
@@ -252,7 +254,7 @@ void main() {
       chats().sendEdit('zero', file);
       await finish('Z');
       expect(shown(), ['zero', 'Z']);
-      expect(backend.asked.last.conversation, isNot(id));
+      expect(client.setEngineCalls.last.conversationId, isNot(id));
       expect(backend.forks, isEmpty);
       await chats().flip(0, -1);
       expect(shown(), ['one', 'A1', 'two', 'A2', 'three', 'A3']);
@@ -270,7 +272,7 @@ void main() {
       chats().beginEdit(0, file);
       chats().regenerate(3, file);
       expect(state().editing, isNull);
-      expect(backend.asked, hasLength(2));
+      expect(client.replies, hasLength(2));
       benchmark.run(false);
       chats().beginEdit(0, file);
       expect(state().editing, isNotNull);
@@ -285,7 +287,7 @@ void main() {
     }
 
     Future<void> write(ReplyEvent event) async {
-      backend.replies.last.add(event);
+      client.replies.last.add(event);
       await settle();
     }
 
@@ -338,7 +340,7 @@ void main() {
       await writingAgain();
       await chats().flip(1, -1);
       await write(const ReplyText('A1b so far'));
-      final reply = backend.replies.last;
+      final reply = client.replies.last;
       chats().stop();
       await settle();
       expect(reply.hasListener, isFalse);
@@ -351,11 +353,11 @@ void main() {
     test('Edit, Regenerate and Send stay blocked while it runs, whichever version is shown', () async {
       await writingAgain();
       await chats().flip(1, -1);
-      expect(backend.asked, hasLength(2));
+      expect(client.replies, hasLength(2));
       chats().regenerate(1, file);
       chats().beginEdit(0, file);
       chats().send('two', file);
-      expect(backend.asked, hasLength(2));
+      expect(client.replies, hasLength(2));
       expect(state().editing, isNull);
       expect(shown(), ['one', 'A1']);
     });
@@ -404,7 +406,7 @@ void main() {
       await writingAgain();
       await chats().flip(1, -1);
       await write(const ReplyText('A1b'));
-      backend.replies.last.addError(const EngineFailure('boom'));
+      client.replies.last.addError(const EngineFailure('boom'));
       await settle();
       expect(state().failure, isNotNull);
       expect(shown(), ['one', 'A1b']);
@@ -437,9 +439,10 @@ void main() {
       await exchange('two', 'A2');
       final id = state().openId!;
       chats().regenerate(3, file);
-      final branch = backend.asked.last.conversation;
+      await settle();
+      final branch = client.setEngineCalls.last.conversationId;
       expect(branch, isNot(id));
-      expect(backend.asked.last.texts, ['one', 'A1', 'two']);
+      expect(client.regenEntryIds.last, 'e3');
       expect(backend.forks, [(id, branch)]);
       await finish('A2b');
       expect(shown(), ['one', 'A1', 'two', 'A2b']);
@@ -452,7 +455,8 @@ void main() {
       await exchange('one', 'A1');
       await exchange('two', 'A2');
       chats().regenerate(1, file);
-      expect(backend.asked.last.texts, ['one']);
+      await settle();
+      expect(client.regenEntryIds.last, 'e1');
       await finish('A1b');
       expect(shown(), ['one', 'A1b'], reason: 'the messages after the old reply belong to it');
       expect(versions()[1], (1, 2));
@@ -462,24 +466,26 @@ void main() {
       await chats().flip(1, 1);
       final branch = state().open!.conversationId;
       await exchange('next', 'N');
-      expect(backend.asked.last.conversation, branch);
-      expect(backend.asked.last.texts, ['one', 'A1b', 'next']);
+      expect(client.setEngineCalls.last.conversationId, branch);
+      expect(client.promptTexts.last, 'next');
     });
 
     test('only a reply to a sent message, and not while a reply runs', () async {
       await exchange('one', 'A1');
       chats().regenerate(0, file);
-      expect(backend.asked, hasLength(1));
+      expect(client.replies, hasLength(1));
       chats().send('two', file);
+      await settle();
       chats().regenerate(1, file);
-      expect(backend.asked, hasLength(2));
+      expect(client.replies, hasLength(2));
     });
 
     test('stopped before its first word, the reply shown before comes back and its branch is erased', () async {
       await exchange('one', 'A1');
       await exchange('two', 'A2');
       chats().regenerate(3, file);
-      final branch = backend.asked.last.conversation;
+      await settle();
+      final branch = client.setEngineCalls.last.conversationId;
       chats().stop();
       await settle();
       expect(shown(), ['one', 'A1', 'two', 'A2']);
@@ -499,7 +505,8 @@ void main() {
       expect(backend.readAheads.single.to, edit.branch);
       expect(backend.readAheads.single.texts, ['one', 'A1']);
       chats().sendEdit('two, edited', file);
-      expect(backend.asked.last.conversation, edit.branch, reason: 'the branch made when the editing started');
+      await settle();
+      expect(client.setEngineCalls.last.conversationId, edit.branch, reason: 'the branch made when the editing started');
       expect(backend.cancelled, isEmpty);
     });
 
@@ -529,7 +536,7 @@ void main() {
       expect(chats().editText, isNull);
       expect(backend.cancelled, [branch]);
       expect(state().open!.messages, hasLength(6));
-      expect(backend.asked, hasLength(3));
+      expect(client.replies, hasLength(3));
     });
 
     test('opening another chat or flipping a version cancels the editing', () async {
@@ -555,7 +562,8 @@ void main() {
       await settle();
       expect(backend.pinned, [id]);
       chats().regenerate(5, file);
-      final branch = backend.asked.last.conversation;
+      await settle();
+      final branch = client.setEngineCalls.last.conversationId;
       await settle();
       expect(backend.pinned, [id, branch]);
       await finish('A3b');
@@ -567,11 +575,13 @@ void main() {
     test('archiving and deleting erase every branch of the chat', () async {
       final id = await threeExchanges();
       chats().regenerate(5, file);
-      final first = backend.asked.last.conversation;
+      await settle();
+      final first = client.setEngineCalls.last.conversationId;
       await finish('A3b');
       chats().beginEdit(2, file);
       chats().sendEdit('edited', file);
-      final second = backend.asked.last.conversation;
+      await settle();
+      final second = client.setEngineCalls.last.conversationId;
       await finish('B');
       chats().archive(id);
       expect(backend.erased, unorderedEquals([id, first, second]));

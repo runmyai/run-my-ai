@@ -19,18 +19,18 @@ import 'package:runmyai/engine/engine_process.dart';
 import 'package:runmyai/engine/live_speed.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/profiles.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/providers.dart';
+
+import 'fake_harness_client.dart';
 
 /// A stand-in engine that runs until it is stopped. Windows has no /bin/sh, so there it is PowerShell sleeping.
 const _sleeper = ['/bin/sh', '-c', 'exec sleep 300'];
 const _sleeperWindows = ['powershell', '-NoProfile', '-Command', 'Start-Sleep -Seconds 300'];
 List<String> get _longRunning => Platform.isWindows ? _sleeperWindows : _sleeper;
 
-/// First a reply that fails partway, then one that works.
-class _FlakyBackend implements Backend {
-  var calls = 0;
-  List<ChatMessage>? lastAsked;
-
+/// Catalog/profile answers for the failed-reply test (its replies go through _FlakyClient).
+class _Backend implements Backend {
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -40,17 +40,8 @@ class _FlakyBackend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) async* {
-    lastAsked = messages;
-    if (calls++ == 0) {
-      yield const ReplyThinking('hmm');
-      yield const ReplyText('part of it');
-      throw const EngineFailure('The engine stopped unexpectedly.', log: ['last line']);
-    }
-    yield const ReplyText('all of it');
-    yield const ReplySpeed(live: 40, average: 30);
-    yield const ReplySpeed(average: 31.5);
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -62,6 +53,44 @@ class _FlakyBackend implements Backend {
   Stream<double> download(ModelFile file) => const Stream.empty();
   @override
   Future<void> deleteDownload(ModelFile file) async {}
+}
+
+/// First a reply that fails partway, then one that works.
+class _FlakyClient extends FakeHarnessClient {
+  var calls = 0;
+
+  @override
+  Stream<ReplyEvent> retry(String entryId) {
+    retryEntryIds.add(entryId);
+    entryCount += 1;
+    final reply = StreamController<ReplyEvent>();
+    replies.add(reply);
+    reply
+      ..add(const ReplyText('all of it'))
+      ..add(const ReplySpeed(live: 40, average: 30))
+      ..add(const ReplySpeed(average: 31.5));
+    unawaited(reply.close());
+    return reply.stream;
+  }
+
+  @override
+  Stream<ReplyEvent> sendPrompt({required String message, List<HarnessPromptPart>? content, String? atEntryId}) {
+    promptTexts.add(message);
+    entryCount += 2;
+    final reply = StreamController<ReplyEvent>();
+    replies.add(reply);
+    if (calls++ == 0) {
+      reply
+        ..add(const ReplyThinking('hmm'))
+        ..add(const ReplyText('part of it'));
+      scheduleMicrotask(
+          () => reply.addError(const EngineFailure('The engine stopped unexpectedly.', log: ['last line'])));
+    } else {
+      reply.add(const ReplyText('all of it'));
+      unawaited(reply.close());
+    }
+    return reply.stream;
+  }
 }
 
 void main() {
@@ -465,12 +494,14 @@ void main() {
   test('a failed reply keeps what it wrote, and Try again replaces it', () async {
     final dir = Directory.systemTemp.createTempSync('runmyai-engine-');
     final store = await ChatStore.open(dir);
-    final backend = _FlakyBackend();
+    final client = _FlakyClient();
     final container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
-        backendProvider.overrideWithValue(backend),
+        backendProvider.overrideWithValue(_Backend()),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
       ],
     );
     addTearDown(() async {
@@ -497,7 +528,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     state = container.read(chatsProvider);
     expect(state.failure, isNull);
-    expect(backend.lastAsked!.map((m) => m.text), ['hi'], reason: 'the part written before is not sent');
+    expect(client.retryEntryIds, ['e1'], reason: 'the part written before is not asked again: the harness retries its entry');
     expect(state.open!.messages.map((m) => m.text), ['hi', 'all of it']);
     expect((await store.messages(id)).map((m) => m.text), ['hi', 'all of it']);
     expect((state.speed?.tokensPerSecond, state.speed?.done, state.speed?.chatId), (31.5, true, id), reason: 'the average');

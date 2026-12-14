@@ -20,6 +20,8 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/reply_card.dart';
 
+import 'fake_harness_client.dart';
+
 const _timings = {
   'prompt_n': 100,
   'cache_n': 20,
@@ -33,9 +35,6 @@ const _timings = {
 };
 
 class _Backend implements Backend {
-  Map<String, Object?> timings = _timings;
-  final replies = <StreamController<ReplyEvent>>[];
-
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -45,11 +44,8 @@ class _Backend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    final reply = StreamController<ReplyEvent>();
-    replies.add(reply);
-    return reply.stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -140,6 +136,7 @@ void main() {
     late Directory dir;
     late ChatStore store;
     late _Backend backend;
+    late FakeHarnessClient client;
     late ProviderContainer container;
     const file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
     Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 30));
@@ -148,11 +145,14 @@ void main() {
       dir = Directory.systemTemp.createTempSync('runmyai-card-');
       store = await ChatStore.open(dir);
       backend = _Backend();
+      client = FakeHarnessClient();
       container = ProviderContainer(
         overrides: [
           storageProvider.overrideWithValue(Storage(dir)),
           chatStoreProvider.overrideWithValue(store),
           backendProvider.overrideWithValue(backend),
+          harnessChatClientProvider.overrideWithValue(client),
+          foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         ],
       );
       await settle();
@@ -166,8 +166,9 @@ void main() {
 
     test('a reply that ends by itself keeps its stats, in the chat and in the database', () async {
       container.read(chatsProvider.notifier).send('hi', file);
+      await settle();
       final id = container.read(chatsProvider).openId!;
-      final reply = backend.replies.single;
+      final reply = client.replies.single;
       reply
         ..add(const ReplyText('hello'))
         ..add(const ReplyDone(_timings, wordMillis: [25, 10]));
@@ -186,8 +187,9 @@ void main() {
 
     test('a reply that was stopped has none', () async {
       container.read(chatsProvider.notifier).send('hi', file);
+      await settle();
       final id = container.read(chatsProvider).openId!;
-      backend.replies.single.add(const ReplyText('hel'));
+      client.replies.single.add(const ReplyText('hel'));
       await settle();
       container.read(chatsProvider.notifier).stop();
       await settle();

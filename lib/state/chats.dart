@@ -1,14 +1,19 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
+import '../backend/engine_backend.dart';
 import '../data/attachments.dart';
 import '../data/chat_store.dart';
 import '../data/models.dart';
 import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
+import '../harness/harness_chat_client.dart';
+import '../system/install_id.dart';
 import '../system/chime.dart';
 import 'benchmark.dart';
 import 'chat_lines.dart';
@@ -227,12 +232,48 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// A version flip is on its way from the database.
   var _flipping = false;
 
+  /// The harness client replies go through, made from the harness manager on first use (tests give their own).
+  HarnessChatClient? _client;
+
+  HarnessChatClient? get _harness => _client ??= ref.read(harnessChatClientProvider);
+
+  /// The chat the harness session is open on (its chat.jsonl), once one has been opened there.
+  String? _harnessChatId;
+
+  /// Each chat's message entry ids by node number, as the harness file holds them (refreshed on demand).
+  final _entryIds = <String, List<String>>{};
+
+  /// A flip made while another chat (or a reply) held the harness: the node to show there, applied when the
+  /// harness is next opened on that chat (or the reply ends).
+  final _pendingFlip = <String, int>{};
+
+  /// A branch whose conversation id the harness has not been told yet, with the node of its first message.
+  ({String chatId, String branch, String forkFrom, int node})? _pendingRegistration;
+  final _registeredBranches = <String>{};
+
+  /// The reply that just failed (its node/version/conversation), kept for Try again even when _finish dropped
+  /// the empty reply from the screen: the harness file still holds it as an older version.
+  ({String chatId, int node, int versions, String? conv})? _failedReply;
+
   @override
   ChatsState build() {
     ref.onDispose(() {
       _reply?.cancel();
       _saveTimer?.cancel();
+      _client?.dispose();
     });
+    // An engine (re)start re-binds the harness to it (a new address, the same conversation).
+    final backend = ref.read(backendProvider);
+    if (backend is EngineControl) {
+      void onEngineState() {
+        if ((backend as EngineControl).engineState.value.phase == EnginePhase.ready && _harnessChatId != null) {
+          unawaited(_bindEngineForChat(_harnessChatId!));
+        }
+      }
+
+      (backend as EngineControl).engineState.addListener(onEngineState);
+      ref.onDispose(() => (backend as EngineControl).engineState.removeListener(onEngineState));
+    }
     ref.listen(sectionProvider, (_, section) {
       if (section.kind case final kind?) _show(kind);
     });
@@ -306,6 +347,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!ref.mounted || state.openId != id || info == null || path == null || _replying?.id == id) return null;
     final chat = Chat.of(info, path.messages, nextNode: path.nextNode);
     state = state.copyWith(open: () => chat);
+    _pendingFlip[id] = node;
+    unawaited(_applyPendingFlip(id));
     return indexIn(chat);
   }
 
@@ -326,7 +369,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
     } finally {
       _flipping = false;
     }
-    if (ref.mounted && path != null) _showPath(chat.id, path);
+    if (ref.mounted && path != null) {
+      _showPath(chat.id, path);
+      // The choice is the file's too: told to the harness now, or when it is next opened on this chat (or the
+      // reply being written ends, whose version the flip does not touch).
+      final shownNode = index >= 0 && index < path.messages.length ? path.messages[index].node : null;
+      if (shownNode != null) {
+        _pendingFlip[chat.id] = shownNode;
+        await _applyPendingFlip(chat.id);
+      }
+    }
   }
 
   /// Puts [path] on screen as the open chat's messages, if that chat is still open.
@@ -364,28 +416,52 @@ class ChatsNotifier extends Notifier<ChatsState> {
   bool get _benchmarking => ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
 
   /// Sends [text] (and optional [attachments]) in the open chat (a new chat if none is open). Switching chats does not
-  /// stop the reply. Attached images are saved to the disk first; true once the message is taken (false: it was not,
-  /// and nothing changed).
+  /// stop the reply. While a reply is being written in the open chat this refuses (the page's Ctrl+Enter queues
+  /// there); while one is being written in *another* chat the message waits in this chat's queue and goes by
+  /// itself when that reply ends or is stopped. A legacy chat (its conversion failed) takes no sends. Attached
+  /// images are saved to the disk first; true once the message is taken (false: it was not, and nothing changed).
   Future<bool> send(String text, ModelFile model, {List<ChatAttachment> attachments = const []}) async {
     text = text.trim();
-    bool canSend() =>
-        (text.isNotEmpty || attachments.isNotEmpty) &&
-        state.replyingId == null &&
-        !_benchmarking &&
-        // (An opened chat whose messages have not arrived yet (a moment) cannot take a message.)
-        (state.openId == null || state.open != null);
-    if (!canSend()) return false;
-    final now = DateTime.now();
+    if (text.isEmpty && attachments.isEmpty) return false;
+    if (_benchmarking) return false;
     final openId = state.openId;
+    // (An opened chat whose messages have not arrived yet (a moment) cannot take a message.)
+    if (openId != null && state.open == null) return false;
+    if (openId != null && _isLegacy(openId)) return false;
+    final replyingHere = state.replyingId != null && state.replyingId == openId;
+    if (replyingHere) return false;
+    final now = DateTime.now();
+    final newId = openId ?? '${now.microsecondsSinceEpoch}';
     if (attachments.any((a) => a.imageParts.any((p) => p.data != null))) {
       final dir = attachmentsDirIn(ref.read(foldersProvider).chats);
-      attachments = await saveAttachmentImages(attachments, dir, openId ?? '${now.microsecondsSinceEpoch}');
-      // (Another chat opened, or a reply started, while the images were saved: the message stays where it was.)
-      if (!ref.mounted || state.openId != openId || !canSend()) return false;
+      attachments = await saveAttachmentImages(attachments, dir, newId);
+      // (Another chat opened, or this chat's reply started, while the images were saved: the message stays.)
+      if (!ref.mounted || state.openId != openId) return false;
+      if (state.replyingId != null && state.replyingId == newId) return false;
+    }
+    if (state.replyingId != null) {
+      // Another chat is replying (the harness stays there): this message waits in its own chat's queue.
+      if (openId == null) {
+        final info = ChatInfo(
+          id: newId,
+          title: _titleFrom(text.isNotEmpty ? text : attachments.first.name),
+          createdAt: now,
+          updatedAt: now,
+          kind: state.kind,
+        );
+        ref.read(chatStoreProvider).createChat(info);
+        state = state.copyWith(
+          chats: sortChats([...state.chats, info]),
+          openId: () => newId,
+          open: () => Chat.of(info, const [], nextNode: 0),
+        );
+      }
+      ref.read(queueProvider.notifier).add(newId, text, attachments: attachments);
+      return true;
     }
     final base = state.open ??
         Chat(
-          id: '${now.microsecondsSinceEpoch}',
+          id: newId,
           title: _titleFrom(text.isNotEmpty ? text : attachments.first.name),
           createdAt: now,
           updatedAt: now,
@@ -394,6 +470,19 @@ class ChatsNotifier extends Notifier<ChatsState> {
         );
     _post(base, text, model, attachments: attachments, isNew: state.open == null, now: now);
     return true;
+  }
+
+  /// Whether chat [id] is still in its old file because its conversion failed (shown read-only).
+  bool _isLegacy(String id) => ref.read(chatStoreProvider).legacyChats.contains(id);
+
+  /// The chat's chat.jsonl path on the disk: its section's folder for its id (Code chats under the shared
+  /// Projects/Default, where converted ones landed).
+  String _chatPathOf(ChatInfo info) {
+    final chats = ref.read(foldersProvider).chats;
+    String join(String a, String b) => '$a${Platform.pathSeparator}$b';
+    return info.kind == ChatKind.chat
+        ? join(join(join(chats, 'Chat'), info.id), 'chat.jsonl')
+        : join(join(join(join(chats, 'Projects'), 'Default'), info.id), 'chat.jsonl');
   }
 
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
@@ -405,7 +494,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       DateTime? now,
       String? branch,
       String? forkFrom,
-      int versions = 0}) {
+      int versions = 0,
+      Future<String?>? atEntryId}) {
     now ??= DateTime.now();
     final conv = branch ?? base.conversationId;
     final stored = conv == base.id ? null : conv;
@@ -414,14 +504,24 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final reply = ChatMessage(Role.assistant, '', node: base.nextNode + 1, conv: stored);
     final chat = base.copyWith(updatedAt: now, messages: [...base.messages, user, reply], nextNode: base.nextNode + 2);
     // (A new version of the chat's first message shares nothing with the old one: no state to copy.)
-    _begin(chat, model, isNew: isNew, now: now, sent: user, forkFrom: forkFrom, copyState: base.messages.isNotEmpty);
+    _begin(chat, model,
+        isNew: isNew, now: now, sent: user, forkFrom: forkFrom, copyState: base.messages.isNotEmpty, atEntryId: atEntryId);
   }
 
   /// Has the reply written, which is the last message of [chat] (empty), to the message before it. [sent]: that
   /// message is new and is saved first. [forkFrom]: the reply's conversation is a new branch, a copy of [forkFrom]'s
-  /// ([copyState] false: the branch shares nothing with it, so nothing is copied).
+  /// ([copyState] false: the branch shares nothing with it, so nothing is copied). [atEntryId]: [sent] is a new
+  /// version under that user message's place. [regenerateEntryId]/[retryEntryId]: the turn writes a reply the
+  /// harness writes again (no new user message).
   void _begin(Chat chat, ModelFile model,
-      {required bool isNew, required DateTime now, ChatMessage? sent, String? forkFrom, bool copyState = true}) {
+      {required bool isNew,
+      required DateTime now,
+      ChatMessage? sent,
+      String? forkFrom,
+      bool copyState = true,
+      Future<String?>? atEntryId,
+      Future<String?>? regenerateEntryId,
+      Future<String?>? retryEntryId}) {
     final store = ref.read(chatStoreProvider);
     final history = chat.messages.sublist(0, chat.messages.length - 1);
     final thinking = _thinkingOf(model);
@@ -434,8 +534,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
     store.setChoices(chat.id, model.id, run.contextLength);
     if (sent != null) store.addMessage(chat.id, sent.node!, sent, parent: _parentOf(history, history.length - 1));
-    if (forkFrom != null) _startBranch(chat, forkFrom, copyState: copyState);
+    if (forkFrom != null) {
+      _startBranch(chat, forkFrom, copyState: copyState);
+      _pendingRegistration = (
+        chatId: chat.id,
+        branch: chat.conversationId,
+        forkFrom: forkFrom,
+        node: sent?.node ?? chat.messages.last.node ?? -1,
+      );
+    }
     _replying = chat;
+    _failedReply = null;
     final onScreen = isNew || state.openId == chat.id;
     state = state.copyWith(
       // (An archived chat stays archived.)
@@ -447,7 +556,53 @@ class ChatsNotifier extends Notifier<ChatsState> {
       failure: () => null,
       speed: () => null,
     );
-    _writeReply(chat, _forModel(history), model, thinking.on, thinking.effort, run);
+    final promptContent = _promptParts(sent);
+    unawaited(_startTurn(chat, model, thinking.on, thinking.effort, run, (client) async {
+      if (regenerateEntryId != null) {
+        final entryId = await regenerateEntryId;
+        if (entryId == null) throw const EngineFailure('The reply to write again could not be found in the harness.');
+        return client.regenerate(entryId);
+      }
+      if (retryEntryId != null) {
+        final entryId = await retryEntryId;
+        if (entryId == null) throw const EngineFailure('The failed reply could not be found in the harness.');
+        return client.retry(entryId);
+      }
+      final atId = atEntryId == null ? null : await atEntryId;
+      if (atEntryId != null && atId == null) {
+        throw const EngineFailure('The message being edited could not be found in the harness.');
+      }
+      return client.sendPrompt(message: sent?.text ?? '', content: promptContent, atEntryId: atId);
+    }));
+  }
+
+  /// The prompt parts for [sent] (its attachments first, its text last, as the direct engine was sent), or null
+  /// for a plain text message (sent as the message itself). The bytes are read from their stored files.
+  List<HarnessPromptPart>? _promptParts(ChatMessage? sent) {
+    if (sent == null || sent.attachments.isEmpty) return null;
+    final built = buildOpenAiMessageContent(sent.text, sent.attachments,
+        dataDir: Directory(attachmentsDirIn(ref.read(foldersProvider).chats).path));
+    if (built is! List) return null;
+    return [
+      for (final part in built)
+        if (part is Map<String, Object?> && part['type'] == 'text' && part['text'] is String)
+          HarnessTextPart(part['text'] as String)
+        else if (part is Map<String, Object?> && part['type'] == 'image_url' && part['image_url'] is Map)
+          _imagePartOf((part['image_url'] as Map).cast<String, Object?>()),
+    ];
+  }
+
+  HarnessImagePart _imagePartOf(Map<String, Object?> imageUrl) {
+    final url = imageUrl['url'] as String? ?? '';
+    final comma = url.indexOf(',');
+    final header = comma < 0 ? url : url.substring(0, comma);
+    final mime = header.startsWith('data:') && header.endsWith(';base64') ? header.substring(5, header.length - 7) : 'image/png';
+    return HarnessImagePart(
+      comma < 0 ? url : url.substring(comma + 1),
+      mime,
+      detail: imageUrl['detail'] as String?,
+      maxTokens: (imageUrl['max_tokens'] as num?)?.toInt(),
+    );
   }
 
   /// What [model]'s next reply asks of its thinking, as picked for that model.
@@ -494,6 +649,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   void beginEdit(int index, ModelFile? model) {
     final chat = state.open;
     if (chat == null || state.replyingId != null || _benchmarking || index < 0 || index >= chat.messages.length) return;
+    if (_isLegacy(chat.id)) return;
     final message = chat.messages[index];
     final node = message.node;
     if (message.role != Role.user || node == null) return;
@@ -532,16 +688,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Sends [text] as the new version of the message being edited, with a reply to it in the branch made for it. What
   /// came after the old version stays with it.
-  void sendEdit(String text, ModelFile model) {
+  Future<void> sendEdit(String text, ModelFile model) async {
     text = text.trim();
     final edit = state.editing;
     final chat = state.open;
     if (edit == null || chat == null || chat.id != edit.chatId) return;
-    if (state.replyingId != null || _benchmarking) return;
+    if (state.replyingId != null || _benchmarking || _isLegacy(chat.id)) return;
     final index = chat.messages.indexWhere((m) => m.node == edit.node);
     if (index < 0) return cancelEdit();
     final keptAttachments = chat.messages[index].attachments;
     if (text.isEmpty && keptAttachments.isEmpty) return;
+    // The entry id lookup runs while the new version is already on screen (the turn awaits it in _startTurn).
+    final atEntryId = _entryIdOf(chat.id, edit.node);
     editText = null;
     state = state.copyWith(editing: () => null);
     _post(chat.copyWith(messages: chat.messages.sublist(0, index)), text, model,
@@ -549,16 +707,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
         isNew: false,
         branch: edit.branch,
         forkFrom: chat.conversationId,
-        versions: chat.messages[index].versions);
+        versions: chat.messages[index].versions,
+        atEntryId: atEntryId);
   }
 
   /// Writes the reply at [index] of the open chat again, from the same messages before it, as a new version of it
   /// in a branch of its own (on an older reply too: the messages after the old version stay with it).
-  void regenerate(int index, ModelFile model) {
+  Future<void> regenerate(int index, ModelFile model) async {
     final chat = state.open;
     if (chat == null || state.replyingId != null || _benchmarking || index < 1 || index >= chat.messages.length) return;
+    if (_isLegacy(chat.id)) return;
     final old = chat.messages[index];
-    if (old.role != Role.assistant || chat.messages[index - 1].role != Role.user) return;
+    if (old.role != Role.assistant || chat.messages[index - 1].role != Role.user || old.node == null) return;
+    // The entry id lookup runs while the new version is already on screen (the turn awaits it in _startTurn).
+    final entryId = _entryIdOf(chat.id, old.node!);
+    if (!ref.mounted || state.open?.id != chat.id || state.replyingId != null) return;
     cancelEdit();
     final now = DateTime.now();
     final branch = _newBranch(chat.id);
@@ -566,65 +729,345 @@ class ChatsNotifier extends Notifier<ChatsState> {
         node: chat.nextNode, version: old.versions, versions: old.versions + 1, conv: branch);
     final next = chat.copyWith(
         updatedAt: now, messages: [...chat.messages.sublist(0, index), reply], nextNode: chat.nextNode + 1);
-    _begin(next, model, isNew: false, now: now, forkFrom: chat.conversationId);
+    _begin(next, model, isNew: false, now: now, forkFrom: chat.conversationId, regenerateEntryId: entryId);
   }
 
-  void _writeReply(Chat chat, List<ChatMessage> history, ModelFile model, bool thinking, String? effort, EngineRun run) {
+  /// Writes [chat]'s last reply through the harness: the engine is loaded and bound to it, the harness is
+  /// opened on the chat (creating its file for a new chat) and its metadata synced, then the turn runs. There is
+  /// no direct-engine path any more: without a harness (or without the chat opening there) the turn fails.
+  Future<void> _startTurn(Chat chat, ModelFile model, bool thinking, String? effort, EngineRun run,
+      Future<Stream<ReplyEvent>> Function(HarnessChatClient client) openTurn) async {
     _basis = ReplyStats(
       modelName: ref.read(catalogFilesProvider)[model.id]?.model.name,
       profileName: ref.read(profilesProvider.notifier).active(model).name,
       contextLength: run.contextLength,
     );
-    _reply = ref
-        .read(backendProvider)
-        .reply(
-          chatId: chat.conversationId,
-          model: model,
-          messages: history,
-          thinking: thinking,
-          effort: effort,
-          run: run,
-        )
-        .listen(
-          _onReply,
-          onError: (Object error) {
-            final failure = error is EngineFailure ? error : EngineFailure('$error');
-            _finish(failed: true);
-            state = state.copyWith(
-              failure: () => ReplyFailure(
-                chatId: chat.id,
-                message: failure.message,
-                log: failure.log,
-                model: model,
-                thinking: thinking,
-                effort: effort,
-                run: run,
-              ),
-            );
-            ref.read(queueProvider.notifier).hold(chat.id, QueueHold.failed);
-          },
-          onDone: () => _finish(finished: true),
-        );
+    final client = _harness;
+    if (client == null) {
+      _onTurnError(const EngineFailure('The harness is not available.'), chat, model, thinking, effort, run);
+      return;
+    }
+    try {
+      await _ensureEngine(model, run);
+      if (!ref.mounted || _replying?.id != chat.id) return;
+      final info = state.byId(chat.id) ?? chat.info;
+      if (!await _ensureHarnessOnChat(info)) {
+        _onTurnError(EngineFailure('The chat could not be opened in the harness.'), chat, model, thinking, effort, run);
+        return;
+      }
+      if (!ref.mounted || _replying?.id != chat.id) return;
+      await _bindEngine(chat, model, run, chat.conversationId, thinking, effort);
+      if (!ref.mounted || _replying?.id != chat.id) return;
+    } catch (e) {
+      _onTurnError(e is EngineFailure ? e : EngineFailure('$e'), chat, model, thinking, effort, run);
+      return;
+    }
+    final Stream<ReplyEvent> stream;
+    try {
+      stream = await openTurn(client);
+    } catch (e) {
+      _onTurnError(EngineFailure('$e'), chat, model, thinking, effort, run);
+      return;
+    }
+    _reply = stream.listen(
+      (event) {
+        unawaited(_maybeRegisterBranch());
+        _onReply(event);
+      },
+      onError: (Object error) => _onTurnError(
+        error is EngineFailure ? error : EngineFailure('$error', log: _harnessLogTail()),
+        chat,
+        model,
+        thinking,
+        effort,
+        run,
+      ),
+      onDone: () => _finish(finished: true),
+    );
   }
 
-  /// Writes the failed reply of [ReplyFailure] again; what it wrote before failing is replaced.
-  void retry() {
+  /// A turn that could not start or ended in an error: its failure card, and the chat's queue on hold.
+  void _onTurnError(EngineFailure failure, Chat chat, ModelFile model, bool thinking, String? effort, EngineRun run) {
+    if (!ref.mounted) return;
+    final failed = chat.messages.isNotEmpty && chat.messages.last.role == Role.assistant ? chat.messages.last : null;
+    _failedReply = failed?.node == null
+        ? null
+        : (chatId: chat.id, node: failed!.node!, versions: failed.versions, conv: failed.conv);
+    ref.read(queueProvider.notifier).hold(chat.id, QueueHold.failed);
+    _finish(failed: true);
+    state = state.copyWith(
+      failure: () => ReplyFailure(
+        chatId: chat.id,
+        message: failure.message,
+        log: failure.log,
+        model: model,
+        thinking: thinking,
+        effort: effort,
+        run: run,
+      ),
+    );
+  }
+
+  List<String> _harnessLogTail() => _harness?.logTail ?? const [];
+
+  /// Loads [model] the way [run] says (already loaded: no loading shown), as the direct reply did inside it.
+  Future<void> _ensureEngine(ModelFile model, EngineRun run) async {
+    final backend = ref.read(backendProvider);
+    if (backend is! EngineControl) return;
+    final control = backend as EngineControl;
+    final es = control.engineState.value;
+    final loaded = es.phase == EnginePhase.ready && es.modelId == model.id;
+    if (!loaded) {
+      state = state.copyWith(loadingModel: () => ref.read(catalogFilesProvider)[model.id]?.model.name ?? model.id);
+    }
+    try {
+      await control.startEngine(model, run);
+    } finally {
+      if (!loaded) state = state.copyWith(loadingModel: () => null);
+    }
+  }
+
+  /// Binds the harness session to the engine for [chat]'s conversation (re-sent for every send, so an engine
+  /// restart or swap since the last send is picked up).
+  Future<void> _bindEngine(Chat chat, ModelFile model, EngineRun run, String conversationId, bool thinking, String? effort) async {
+    final client = _harness;
+    if (client == null) return;
+    final backend = ref.read(backendProvider);
+    final String? baseUrl;
+    if (backend is EngineBackend) {
+      baseUrl = backend.engineBaseUrl;
+    } else if (backend is EngineControl) {
+      baseUrl = 'http://127.0.0.1';
+    } else {
+      return;
+    }
+    if (baseUrl == null) return;
+    bool? vision;
+    if (backend is VisionControl) {
+      try {
+        vision = (await (backend as VisionControl).imageSupport(model)) == ImageSupport.ready;
+      } catch (_) {
+        vision = null;
+      }
+    }
+    await client.setEngine(
+      baseUrl: baseUrl,
+      conversationId: conversationId,
+      thinking: thinking,
+      effort: effort,
+      vision: vision,
+    );
+  }
+
+  /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
+  Future<void> _bindEngineForChat(String chatId) async {
+    final info = state.byId(chatId);
+    if (info == null) return;
+    final model = ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
+    if (model == null) return;
+    final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
+    final thinking = _thinkingOf(model);
+    final Chat chat;
+    if (state.open?.id == chatId) {
+      chat = state.open!;
+    } else if (_replying?.id == chatId) {
+      chat = _replying!;
+    } else {
+      final path = await ref.read(chatStoreProvider).path(chatId);
+      if (!ref.mounted) return;
+      chat = _pathChat(info, path);
+    }
+    try {
+      await _bindEngine(chat, model, run, chat.conversationId, thinking.on, thinking.effort);
+    } catch (e) {
+      debugPrint('Run My AI: the harness was not bound to the engine again: $e');
+    }
+  }
+
+  /// Opens the harness on [info]'s chat (creating its file when it has none yet), syncs its metadata snapshot
+  /// and applies a flip waiting for this chat. False when the harness could not be opened there.
+  Future<bool> _ensureHarnessOnChat(ChatInfo info) async {
+    final client = _harness;
+    if (client == null) return false;
+    if (_harnessChatId == info.id) {
+      await _syncMeta(info);
+      return true;
+    }
+    try {
+      final path = _chatPathOf(info);
+      if (File(path).existsSync()) {
+        final opened = await client.openSession(path);
+        if (opened.cancelled) return false;
+      } else {
+        await client.newSession(
+          id: info.id,
+          sessionPath: path,
+          pcId: installIdIn(ref.read(storageProvider).dir),
+        );
+      }
+      _harnessChatId = info.id;
+      await _syncMeta(info);
+      await _applyPendingFlip(info.id);
+      return true;
+    } catch (e) {
+      debugPrint('Run My AI: the chat ${info.id} could not be opened in the harness: $e');
+      return false;
+    }
+  }
+
+  /// Writes [info]'s snapshot to the harness (the chat it is open on only).
+  Future<void> _syncMeta(ChatInfo info) async {
+    final client = _harness;
+    if (client == null || _harnessChatId != info.id) return;
+    final pinnedIndex = state.pinned.indexOf(info.id);
+    try {
+      await client.setChatMeta({
+        'title': info.title,
+        'kind': info.kind.name,
+        'pin': pinnedIndex < 0 ? null : pinnedIndex,
+        'archived': info.archived,
+        'sort': info.sort,
+        'modelFileId': info.modelId,
+        'contextLength': info.contextLength,
+      });
+    } catch (e) {
+      debugPrint('Run My AI: the metadata of chat ${info.id} was not saved to the harness: $e');
+    }
+  }
+
+  /// Syncs the harness-open chat's snapshot after a change (rename, pin, model, archive…).
+  void _syncHarnessMeta() {
+    final id = _harnessChatId;
+    final info = id == null ? null : state.byId(id);
+    if (info != null) unawaited(_syncMeta(info));
+  }
+
+  /// One metadata patch to the harness-open chat (or to [chatId]'s when it is the open one), best effort
+  /// (logged, never blocking the change here).
+  Future<void> _patchMeta(Map<String, Object?> patch, {String? chatId}) async {
+    final client = _harness;
+    if (client == null || _harnessChatId == null) return;
+    if (chatId != null && _harnessChatId != chatId) return;
+    try {
+      await client.setChatMeta(patch);
+    } catch (e) {
+      debugPrint('Run My AI: the chat metadata was not saved to the harness: $e');
+    }
+  }
+
+  /// The entry ids of [chatId]'s messages by node number (message entries in file order), looked up when needed.
+  Future<String?> _entryIdOf(String chatId, int node) async {
+    final ids = _entryIds[chatId] ?? await _fetchEntryIds(chatId);
+    return ids != null && node >= 0 && node < ids.length ? ids[node] : null;
+  }
+
+  Future<List<String>?> _fetchEntryIds(String chatId) async {
+    final client = _harness;
+    if (client == null || _harnessChatId != chatId) return _entryIds[chatId];
+    try {
+      final entries = await client.getEntries();
+      final ids = [for (final e in entries) if (e.type == 'message') e.id];
+      return _entryIds[chatId] = ids;
+    } catch (e) {
+      debugPrint('Run My AI: the entries of chat $chatId could not be read: $e');
+      return _entryIds[chatId];
+    }
+  }
+
+  /// Applies a flip waiting for [chatId] in the harness (its shown choice), when the harness is on that chat
+  /// and no reply is running there (the harness refuses a version choice mid-reply; it is applied at the end).
+  Future<void> _applyPendingFlip(String chatId) async {
+    final node = _pendingFlip[chatId];
+    final client = _harness;
+    if (node == null || client == null || _harnessChatId != chatId || state.replyingId != null) return;
+    final entryId = await _entryIdOf(chatId, node);
+    if (entryId == null) return;
+    try {
+      await client.selectVersion(entryId);
+      _pendingFlip.remove(chatId);
+    } catch (e) {
+      debugPrint('Run My AI: the version choice of chat $chatId was not saved to the harness: $e');
+    }
+  }
+
+  /// Tells the harness a pending branch's conversation id, once its first message's entry can be named.
+  Future<void> _maybeRegisterBranch() async {
+    final pending = _pendingRegistration;
+    final client = _harness;
+    if (pending == null || client == null || _harnessChatId != pending.chatId) return;
+    final key = '${pending.chatId}|${pending.branch}';
+    if (_registeredBranches.contains(key)) {
+      _pendingRegistration = null;
+      return;
+    }
+    final entryId = await _entryIdOf(pending.chatId, pending.node);
+    if (entryId == null) return;
+    try {
+      await client.registerBranch(entryId, pending.branch, forkedFrom: pending.forkFrom);
+      _registeredBranches.add(key);
+      _pendingRegistration = null;
+    } catch (e) {
+      debugPrint('Run My AI: the branch of chat ${pending.chatId} was not registered: $e');
+    }
+  }
+
+  /// After a reply ended (or was stopped) with nothing of its own to send: the first other chat with a waiting
+  /// message goes out by itself (the harness switches there, its queued flips apply, then it sends).
+  void _drainOtherQueues() {
+    if (state.replyingId != null || _benchmarking) return;
+    for (final MapEntry(key: chatId, value: queue) in ref.read(queueProvider).entries) {
+      if (queue.hold == null && queue.messages.isNotEmpty) {
+        unawaited(_sendQueuedIn(chatId));
+        return;
+      }
+    }
+  }
+
+  Future<void> _sendQueuedIn(String chatId) async {
+    final info = state.byId(chatId);
+    if (info == null || _isLegacy(chatId)) return;
+    final model =
+        ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
+    final queue = ref.read(queueProvider.notifier);
+    if (model == null) {
+      queue.hold(chatId, QueueHold.stopped);
+      return;
+    }
+    final path = await ref.read(chatStoreProvider).path(chatId);
+    if (!ref.mounted || state.replyingId != null) return;
+    final next = queue.take(chatId);
+    if (next == null) return;
+    _post(_pathChat(info, path), next.text, model, attachments: next.attachments, isNew: false);
+  }
+
+  /// Writes the failed reply of [ReplyFailure] again, in its conversation (the harness keeps the failed entry as
+  /// an older version; what it wrote before failing is replaced on screen); the new reply becomes the shown one.
+  Future<void> retry() async {
     final failure = state.failure;
     final open = state.open;
     if (failure == null || state.replyingId != null || _benchmarking || open == null || open.id != failure.chatId) return;
-    final failed = open.messages.isNotEmpty && open.messages.last.role == Role.assistant ? open.messages.last : null;
-    final kept = failed == null ? open.messages : open.messages.sublist(0, open.messages.length - 1);
-    if (failed?.node case final node?) {
-      ref.read(chatStoreProvider).removeMessage(open.id, node);
-      ref.read(thinkingProvider.notifier).forget((chatId: open.id, index: node));
-    }
+    if (_isLegacy(open.id)) return;
+    final failedInOpen =
+        open.messages.isNotEmpty && open.messages.last.role == Role.assistant ? open.messages.last : null;
+    final stored = _failedReply?.chatId == open.id ? _failedReply : null;
+    final failedNode = failedInOpen?.node ?? stored?.node;
+    if (failedNode == null) return;
+    final entryId = await _entryIdOf(open.id, failedNode);
+    if (!ref.mounted || entryId == null) return;
+    final failedVersions = failedInOpen?.versions ?? stored?.versions ?? 1;
+    final kept = failedInOpen == null ? open.messages : open.messages.sublist(0, open.messages.length - 1);
+    ref.read(chatStoreProvider).removeMessage(open.id, failedNode);
+    ref.read(thinkingProvider.notifier).forget((chatId: open.id, index: failedNode));
+    _failedReply = null;
+    // The failed entry stays in the file as an older version: the new reply is the next version at its place.
     final reply = ChatMessage(Role.assistant, '',
         node: open.nextNode,
-        version: failed?.version ?? 0,
-        versions: failed?.versions ?? 1,
-        conv: failed != null ? failed.conv : kept.lastOrNull?.conv);
+        version: failedVersions,
+        versions: failedVersions + 1,
+        conv: failedInOpen?.conv ?? stored?.conv ?? kept.lastOrNull?.conv);
     final chat = open.copyWith(messages: [...kept, reply], nextNode: open.nextNode + 1);
     _replying = chat;
+    _pendingRegistration = null;
     state = state.copyWith(
         open: () => chat,
         replyingId: () => chat.id,
@@ -632,15 +1075,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
         failure: () => null,
         speed: () => null);
     ref.read(queueProvider.notifier).release(chat.id, only: QueueHold.failed);
-    _writeReply(chat, _forModel(kept), failure.model, failure.thinking, failure.effort, failure.run);
+    unawaited(_startTurn(chat, failure.model, failure.thinking, failure.effort, failure.run,
+        (client) async => client.retry(entryId)));
   }
 
-  /// Stops the reply being written; the words so far are kept.
+  /// Stops the reply being written; the words so far are kept. This chat's waiting messages stay held (only
+  /// Send next lets them out); another chat's waiting ones go out as this reply ends.
   void stop() {
     final id = state.replyingId;
+    if (id != null) ref.read(queueProvider.notifier).hold(id, QueueHold.stopped);
     _reply?.cancel();
     _finish();
-    if (id != null) ref.read(queueProvider.notifier).hold(id, QueueHold.stopped);
   }
 
   /// Tells the engine which chats' saved states to keep longest: every branch of a pinned chat.
@@ -684,6 +1129,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   void _setChoices(ChatInfo info) {
     ref.read(chatStoreProvider).setChoices(info.id, info.modelId, info.contextLength);
     state = state.copyWith(chats: [for (final c in state.chats) c.id == info.id ? info : c]);
+    _syncHarnessMeta();
   }
 
   /// Starts the open chat's waiting messages again: the first goes out now, the rest after it.
@@ -720,6 +1166,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       ],
       open: open?.id == id ? () => open!.copyWith(title: title) : null,
     );
+    _syncHarnessMeta();
   }
 
   /// Marks the open chat's sent message at [index] as a bookmark, or (when it is one) not any more.
@@ -732,6 +1179,14 @@ class ChatsNotifier extends Notifier<ChatsState> {
     List<ChatMessage> marked(List<ChatMessage> messages) =>
         [for (var i = 0; i < messages.length; i++) messages[i].node == node ? messages[i].withBookmark(bookmark) : messages[i]];
     ref.read(chatStoreProvider).setBookmark(chat.id, node, bookmark);
+    unawaited(() async {
+      final entryId = await _entryIdOf(chat.id, node);
+      if (entryId != null) {
+        await _patchMeta({
+          'bookmark': {'entryId': entryId, 'value': bookmark},
+        }, chatId: chat.id);
+      }
+    }());
     if (bookmark) ref.read(chatLinesProvider.notifier).used('bookmark');
     // The chat being replied to keeps its own copy of the messages: marked there too.
     if (_replying?.id == chat.id) _replying = _replying!.copyWith(messages: marked(_replying!.messages));
@@ -750,6 +1205,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       chats: [for (final c in state.chats) c.id == id ? c.withArchived(now, now: now) : c],
       pinned: [for (final p in state.pinned) if (p != id) p],
     );
+    _syncHarnessMeta();
   }
 
   /// Brings the chat back to the list, at the top of Today.
@@ -760,6 +1216,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     ref.read(chatStoreProvider).setArchived(id, null, now);
     state = state.copyWith(
         chats: sortChats([for (final c in state.chats) c.id == id ? c.withArchived(null, now: now) : c]));
+    _syncHarnessMeta();
   }
 
   /// Pins the chat at the bottom of the pinned ones.
@@ -794,6 +1251,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     state = state.copyWith(
         chats: sortChats([for (final c in state.chats) sorts.containsKey(c.id) ? c.withSort(sorts[c.id]!) : c]));
     ref.read(chatStoreProvider).setSorts(sorts);
+    _syncHarnessMeta();
   }
 
   /// Deletes the chat and its messages. A reply being written in it is stopped first; if it was open, a new chat
@@ -804,6 +1262,15 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (state.replyingId == id) {
       _reply?.cancel();
       _forgetReply();
+    }
+    if (_harnessChatId == id) {
+      // The harness moves off the deleted chat's file before it goes.
+      _harnessChatId = null;
+      _entryIds.remove(id);
+      _pendingFlip.remove(id);
+      if (_pendingRegistration?.chatId == id) _pendingRegistration = null;
+      final client = _harness;
+      if (client != null) unawaited(client.newSession().catchError((_) => true));
     }
     ref.read(chatStoreProvider).delete(id);
     ref.read(thinkingProvider.notifier).forgetFrom(id);
@@ -827,6 +1294,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   void _setPins(List<String> pins) {
     state = state.copyWith(pinned: pins);
     ref.read(chatStoreProvider).setPins(pins);
+    _syncHarnessMeta();
   }
 
   void _onReply(ReplyEvent event) {
@@ -975,7 +1443,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!keep) _forgetDropped(chat);
     // Archived while its reply was written: the reply's state goes too.
     if (state.byId(chat.id)?.archived ?? false) _eraseState(chat.id);
+    unawaited(_maybeRegisterBranch());
+    unawaited(_fetchEntryIds(chat.id));
+    unawaited(_applyPendingFlip(chat.id));
     if (finished) _sendNextQueued(done);
+    _drainOtherQueues();
   }
 
   /// The reply that was the last message of [chat] was dropped, empty. If it was a new version of a reply, the
@@ -1000,6 +1472,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
 }
 
 final chatsProvider = NotifierProvider<ChatsNotifier, ChatsState>(ChatsNotifier.new);
+
+/// The harness chat client replies go through: made from the harness manager main() started (null without one).
+/// Tests that drive replies override it with their fake.
+final harnessChatClientProvider = Provider<HarnessChatClient?>((ref) {
+  final manager = ref.read(harnessManagerProvider);
+  return manager == null ? null : HarnessChatClient(manager);
+});
 
 /// Sorts [chats] the way the list shows them: by the day each was last used, the newest day first; within a day
 /// by [ChatInfo.order] (where the user dragged it, else when it was last used), the highest first.
