@@ -626,6 +626,66 @@ describe("tokenwing engine provider", () => {
 		}
 	});
 
+	it("never falls back to another session's engine when only one is bound", async () => {
+		setTokenWingEngine("sess-a", { baseUrl: "http://engine.test", conversationId: "chat-a" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		for (const sessionId of ["sess-b", undefined]) {
+			captured.length = 0;
+			const result = await runtime.streamSimple(model, context, { sessionId }).result();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("TokenWing engine is not set");
+			expect(captured.some((r) => r.method === "POST")).toBe(false);
+		}
+		// The bound session itself still streams with its own conversation id.
+		const ok = await runtime.streamSimple(model, context, { sessionId: "sess-a" }).result();
+		expect(ok.stopReason).toBe("stop");
+		expect(captured.find((r) => r.method === "POST")?.headers["x-conversation-id"]).toBe("chat-a");
+	});
+
+	it("compaction uses the chat's own engine binding when two chats are bound", async () => {
+		const tempDir = join(tmpdir(), `pi-tokenwing-compact-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		const runtime = await createRuntime();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const sm = SessionManager.inMemory();
+		// Bind before refresh: the provider only counts as configured once an
+		// engine is active (auth resolve reads the last-set settings).
+		setTokenWingEngine(sm.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-a" });
+		setTokenWingEngine("sess-other", { baseUrl: "http://engine.test", conversationId: "chat-other" });
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+			sessionId: sm.getSessionId(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: sm,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: runtime,
+			resourceLoader: createTestResourceLoader(),
+		});
+		try {
+			await session.prompt("first question");
+			await session.agent.waitForIdle();
+			await session.prompt("second question");
+			await session.agent.waitForIdle();
+			captured.length = 0;
+			const result = await session.compact();
+			expect(result.summary).toContain("hello");
+			const post = captured.find((r) => r.method === "POST")!;
+			expect(post.headers["x-conversation-id"]).toBe("chat-a");
+		} finally {
+			session.dispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("restores saved engine settings after a restart + switch_session, without a new set_engine", async () => {
 		const flintModel: Model<"openai-completions"> = {
 			id: "flint-40b",

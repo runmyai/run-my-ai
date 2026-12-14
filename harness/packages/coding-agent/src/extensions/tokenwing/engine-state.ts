@@ -106,17 +106,14 @@ export function restoreTokenWingEngine(
 }
 
 /**
- * Settings for a stream's session id. Falls back to the only configured
- * engine when the caller carries no session id (or an unknown one, e.g. a
- * summarization routing id) and exactly one engine is configured.
+ * Settings for a stream's session id: exact binding only. A chat must never
+ * silently use another chat's engine (conversation id, thinking, cap), so a
+ * missing or unknown id yields undefined and the caller reports not-set.
+ * Summarization/side requests pass the real session id (see AgentSession).
  */
 export function getTokenWingEngine(sessionId: string | undefined): TokenWingEngineSettings | undefined {
-	if (sessionId) {
-		const exact = settingsBySession.get(sessionId);
-		if (exact) return exact;
-	}
-	if (settingsBySession.size === 1) return [...settingsBySession.values()][0];
-	return undefined;
+	if (!sessionId) return undefined;
+	return settingsBySession.get(sessionId);
 }
 
 /** The most recently set engine settings, regardless of session (auth/refresh have no session context). */

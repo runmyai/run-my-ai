@@ -94,6 +94,8 @@ export interface GenerateBranchSummaryOptions {
 	retry?: RetryPolicy;
 	/** Optional callbacks for retry reporting (e.g. TUI retry indicators). */
 	callbacks?: RetryCallbacks;
+	/** The owning session's id, forwarded to the provider's stream options. */
+	sessionId?: string;
 }
 
 // ============================================================================
@@ -322,6 +324,7 @@ export async function generateBranchSummary(
 		streamFn,
 		retry,
 		callbacks,
+		sessionId,
 	} = options;
 
 	// Token budget = context window minus reserved space for prompt + response
@@ -363,7 +366,7 @@ export async function generateBranchSummary(
 	// without running through agent state/events. Retried via completeSummarization
 	// so transient stream drops reuse the configured retry policy.
 	const context = normalizeContext({ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages });
-	const requestOptions: SimpleStreamOptions = { apiKey, headers, env, signal };
+	const requestOptions: SimpleStreamOptions = { apiKey, headers, env, signal, sessionId };
 	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
 		requestOptions.reasoning = thinkingLevel;
 	}
