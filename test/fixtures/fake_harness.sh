@@ -23,6 +23,10 @@ while IFS= read -r line; do
       resp select_version ',"data":{"leafId":"m5","pathEntryIds":["m1","m5"]}' ;;
     *'"type":"set_engine"'*)
       resp set_engine ',"data":{"conversationId":"conv-1","models":["standin-model"]}' ;;
+    *'"type":"steer"'*)
+      resp steer ',"data":{"disposition":"queued"}' ;;
+    *'"type":"follow_up"'*)
+      resp follow_up ',"data":{"disposition":"queued"}' ;;
     *'"type":"abort"'*)
       resp abort '' ;;
     *'"type":"clear_queue"'*)

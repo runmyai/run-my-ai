@@ -271,6 +271,9 @@ class ChatFile {
     final convAt = <String, String>{};
     final partialOf = <String, (String, String)>{};
     final partialSeqOf = <String, int>{};
+    final interruptedOf = <String>{};
+    // Thinking-case steering display entries, by the assistant entry they follow.
+    final steerAfter = <String, List<String>>{};
     for (final e in entries) {
       final data = dataOf(e);
       if (e['type'] == 'custom' && data != null) {
@@ -311,6 +314,9 @@ class ChatFile {
             final at = data['at'];
             final conv = data['convId'];
             if (at is String && conv is String) convAt[at] = conv;
+          case 'runmyai-interrupted':
+            final target = data['entryId'];
+            if (target is String) interruptedOf.add(target);
           case 'runmyai-partial':
             final place = idOf(e) == null
                 ? null
@@ -333,6 +339,21 @@ class ChatFile {
                 thinking + (stringOf(data['thinkingDelta']) ?? ''),
               );
             }
+        }
+      } else if (e['type'] == 'custom_message' && e['customType'] == 'runmyai-steer') {
+        final id = idOf(e);
+        final after = id == null ? null : nearestMessageAncestor(id);
+        final content = e['content'];
+        final text = switch (content) {
+          String s => s,
+          List list => [
+            for (final p in list)
+              if (p is Map && p['type'] == 'text' && p['text'] is String) p['text'] as String,
+          ].join(),
+          _ => '',
+        };
+        if (after != null && text.isNotEmpty) {
+          (steerAfter[after] ??= []).add(text);
         }
       } else if (e['type'] == 'label') {
         final target = e['targetId'];
@@ -482,6 +503,7 @@ class ChatFile {
         thinking: thinking,
         thinkingMillis: thinkingMillis,
         stopped: stopped,
+        interrupted: interruptedOf.contains(id),
         node: nodeOf[id],
         version: versionOf(id),
         versions: followers[place]!.length,
@@ -505,6 +527,13 @@ class ChatFile {
       final pick = versions.contains(chosen) ? chosen! : versions.last;
       final message = converted[pick]!;
       shown.add(message);
+      // Thinking-case steering displays as the user's message right after the
+      // reply it interrupted (display-only entries, no node of their own).
+      if (message.role == Role.assistant) {
+        for (final text in steerAfter[pick] ?? const <String>[]) {
+          shown.add(ChatMessage(Role.user, text, conv: message.conv));
+        }
+      }
       final hasFollower = followers[pick]?.isNotEmpty ?? false;
       final partial = !hasFollower && message.role == Role.user
           ? partialOf[pick]

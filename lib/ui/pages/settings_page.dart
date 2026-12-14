@@ -184,11 +184,48 @@ class _SettingsList extends ConsumerWidget {
         ),
         const SizedBox(height: 28),
         const _Sound(),
-        const SizedBox(height: 28),
         const _VramHeadroom(),
         Fold(title: 'Folders', titleStyle: settingsFoldTitle(c), tooltip: foldersAbout, child: const FoldersSection()),
         const SizedBox(height: 28),
         const _Context(),
+        const SizedBox(height: 28),
+        const SizedBox(height: 28),
+        const SettingName(
+          'Keep the PC awake while the model works',
+          description:
+              'The screen may still turn off; closing the laptop lid still sleeps on most systems.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(id: 'keep-awake-off', label: 'Off', chosen: !prefs.keepAwake, onTap: () => notifier.setKeepAwake(false)),
+            _Choice(id: 'keep-awake-on', label: 'On', chosen: prefs.keepAwake, onTap: () => notifier.setKeepAwake(true)),
+          ],
+        ),
+        const SizedBox(height: 28),
+        const SettingName(
+          'Show notifications when Run My AI is in the background',
+          description: 'Pop-ups and a dot on the chat when a reply finishes or needs you, while the app is not in front.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(
+              id: 'background-notifications-off',
+              label: 'Off',
+              chosen: !prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(false),
+            ),
+            _Choice(
+              id: 'background-notifications-on',
+              label: 'On',
+              chosen: prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(true),
+            ),
+          ],
+        ),
         const SizedBox(height: 28),
         const SettingName('Credits'),
         const SizedBox(height: 12),

@@ -1,0 +1,357 @@
+// H09 T4/T5 app side: Enter steers and Ctrl+Enter follows up while a reply is
+// written (lib/state/chats.dart, lib/ui/pages/chat_page.dart wiring), unread
+// steering above the box, Stop re-holding unread steering, the model-working
+// keep-awake acquire, the runmyai-steer display entry and the interrupted
+// mark in the reader, and the background notifications (pop-up + dot).
+// Run: flutter test test/h09_steer_test.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
+import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/chat_file.dart';
+import 'package:runmyai/data/chat_store.dart';
+import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/library.dart';
+import 'package:runmyai/state/notifications.dart';
+import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/state/queue.dart';
+import 'package:runmyai/system/folders.dart';
+import 'package:runmyai/system/keep_awake.dart';
+import 'package:runmyai/system/watch.dart';
+
+import 'fake_harness_client.dart';
+
+class _Folders extends FoldersNotifier {
+  _Folders(this.root);
+  final String root;
+  @override
+  FolderSet build() => FolderSet(
+        main: root,
+        models: '$root/models',
+        chats: '$root/chats',
+        cache: '$root/cache',
+      );
+}
+
+class _Backend implements Backend, EngineControl {
+  final _state = Watch(const EngineState(EnginePhase.stopped));
+  final _logChanged = Signal();
+
+  @override
+  Watchable<EngineState> get engineState => _state;
+  @override
+  List<String> get logLines => const [];
+  @override
+  Changes get logChanged => _logChanged;
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async =>
+      _state.value = EngineState(EnginePhase.ready, modelId: file.id, run: run);
+  @override
+  Future<void> stopEngine() async => _state.value = const EngineState(EnginePhase.stopped);
+  @override
+  Future<void> eraseChatState(String chatId) async {}
+  @override
+  Future<void> setPinnedChats(List<String> chatIds) async {}
+  @override
+  Future<String?> reportedVersion() async => null;
+  @override
+  Stream<ReplyEvent> reply({
+    required String chatId,
+    required ModelFile model,
+    required List<ChatMessage> messages,
+    required EngineRun run,
+    bool thinking = false,
+    String? effort,
+    int? maxTokens,
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
+  @override
+  Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
+  @override
+  int maxContext(ModelFile file) => defaultContextLength;
+  @override
+  Future<List<CatalogModel>> loadCatalog() async => const [];
+  @override
+  Stream<double> download(ModelFile file) => const Stream.empty();
+  @override
+  Future<void> deleteDownload(ModelFile file) async {}
+}
+
+void main() {
+  const file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
+  const model = CatalogModel(
+    id: 'm',
+    name: 'M',
+    lab: 'L',
+    madeBy: '',
+    country: '',
+    released: '',
+    type: '',
+    input: '',
+    output: '',
+    maxContext: '',
+    parameters: '1B',
+    activeParameters: '1B',
+    files: [file],
+  );
+
+  late Directory dir;
+  late ChatStore store;
+  late FakeHarnessClient client;
+  late StreamController<ReplyEvent> held;
+  late ProviderContainer container;
+
+  Future<void> settle([int ms = 60]) => Future<void>.delayed(Duration(milliseconds: ms));
+  ChatsNotifier chats() => container.read(chatsProvider.notifier);
+  ChatsState state() => container.read(chatsProvider);
+
+  setUp(() async {
+    dir = Directory.systemTemp.createTempSync('runmyai-h09-steer-');
+    store = await ChatStore.open(dir);
+    client = FakeHarnessClient();
+    held = StreamController<ReplyEvent>();
+    client.heldOf = () => held;
+    container = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        chatStoreProvider.overrideWithValue(store),
+        backendProvider.overrideWithValue(_Backend()),
+        pickedModelProvider.overrideWithValue((model: model, file: file)),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => _Folders(dir.path)),
+      ],
+    );
+    await settle();
+  });
+
+  tearDown(() async {
+    container.dispose();
+    await client.dispose();
+    await store.close();
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  });
+
+  Future<String> sendHeld() async {
+    expect(await chats().send('hello', file), isTrue);
+    await settle(100);
+    return state().openId!;
+  }
+
+  test('Enter while replying steers: recorded, shown pending, delivered as a user message after the reply', () async {
+    final id = await sendHeld();
+    expect(state().replyingId, id);
+
+    expect(await chats().steer('change course'), isTrue);
+    expect(client.steers, ['change course']);
+    expect(state().pendingSteering, ['change course']);
+
+    // The harness still holds it queued, then delivers it (queue_update empties).
+    client.emitEvent({'type': 'queue_update', 'steering': ['change course'], 'followUp': <String>[]});
+    await settle();
+    expect(state().pendingSteering, ['change course']);
+    client.emitEvent({'type': 'queue_update', 'steering': <String>[], 'followUp': <String>[]});
+    await settle();
+    expect(state().pendingSteering, isEmpty);
+
+    held
+      ..add(const ReplyText('the answer'))
+      ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(100);
+    expect(state().open!.messages.map((m) => m.text), ['hello', 'the answer', 'change course']);
+    expect(state().open!.messages.map((m) => m.role), [Role.user, Role.assistant, Role.user]);
+  });
+
+  test('Ctrl+Enter while replying follows up, not the app queue', () async {
+    await sendHeld();
+    expect(await chats().followUp('and then this'), isTrue);
+    expect(client.followUps, ['and then this']);
+    expect(state().pendingFollowUps, ['and then this']);
+    expect(container.read(queueProvider)[state().openId], isNull);
+    held
+      ..add(const ReplyText('ok'))
+      ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(100);
+    expect(state().replyingId, isNull);
+  });
+
+  test('steer and followUp refuse when this chat is not the replying one', () async {
+    expect(await chats().steer('nowhere'), isFalse);
+    await sendHeld();
+    // Open a new chat view while the first replies: steering that chat refuses.
+    chats().newChat();
+    expect(await chats().steer('wrong chat'), isFalse);
+    expect(client.steers, isEmpty);
+  });
+
+  test('Stop takes unread steering back into the on-hold queue, not sent by itself', () async {
+    final id = await sendHeld();
+    expect(await chats().steer('unsent steer'), isTrue);
+    client.clearSteering = ['unsent steer'];
+    chats().stop();
+    await settle(120);
+    final queue = container.read(queueProvider)[id];
+    expect(queue?.hold, QueueHold.stopped);
+    expect(queue?.messages.map((m) => m.text), ['unsent steer']);
+    expect(state().pendingSteering, isEmpty);
+    expect(state().replyingId, isNull);
+  });
+
+  test('the model-working keep-awake acquire is held during the reply and released after', () async {
+    final gate = KeepAwakeGate.instance;
+    final baseline = gate.holds;
+    await sendHeld();
+    expect(gate.holds, greaterThan(baseline), reason: 'a reply is being written');
+    held
+      ..add(const ReplyText('ok'))
+      ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(120);
+    expect(gate.holds, baseline);
+  });
+
+  test('dismissing a pending steering removes it from the above-the-box list', () async {
+    await sendHeld();
+    await chats().steer('change course');
+    chats().dismissPending('change course');
+    expect(state().pendingSteering, isEmpty);
+  });
+
+  group('reader: steer display entries and the interrupted mark', () {
+    String entry(Map<String, Object?> e) => jsonEncode(e);
+    String line(String id, String? parent, Map<String, Object?> body) {
+      final m = {'id': id, 'timestamp': '2026-01-01T10:00:00.000Z', ...body};
+      if (parent != null) m['parentId'] = parent;
+      return entry(m);
+    }
+
+    test('the shown path carries the synthetic user message and the interrupted flag', () {
+      final usage = {
+        'input': 0,
+        'output': 0,
+        'cacheRead': 0,
+        'cacheWrite': 0,
+        'totalTokens': 0,
+        'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'total': 0},
+      };
+      final source = [
+        entry({'type': 'session', 'version': 3, 'id': 'chat-1', 'timestamp': '2026-01-01T10:00:00.000Z', 'cwd': '/tmp/chat-1/files'}),
+        line('m1', null, {
+          'type': 'message',
+          'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'do it'}], 'timestamp': 0},
+        }),
+        line('m2', 'm1', {
+          'type': 'message',
+          'message': {
+            'role': 'assistant',
+            'content': [
+              {'type': 'thinking', 'thinking': "thought\n\nThe user just said: 'change course'", 'thinkingSignature': 'reasoning_content'},
+              {'type': 'text', 'text': 'cut off'},
+            ],
+            'api': 'openai-completions',
+            'provider': 'tokenwing',
+            'model': 'qwen3.8-flash-next',
+            'usage': usage,
+            'stopReason': 'aborted',
+            'timestamp': 1,
+          },
+        }),
+        line('x1', 'm2', {'type': 'custom', 'customType': 'runmyai-interrupted', 'data': {'entryId': 'm2'}}),
+        line('s1', 'x1', {
+          'type': 'custom_message',
+          'customType': 'runmyai-steer',
+          'content': 'change course',
+          'display': true,
+        }),
+        line('m3', 's1', {
+          'type': 'message',
+          'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'next question'}], 'timestamp': 2},
+        }),
+      ].join('\n');
+
+      final chat = ChatFile.parse(source);
+      final shownRoles = chat.path.messages.map((m) => m.role).toList();
+      final shownTexts = chat.path.messages.map((m) => m.text).toList();
+      expect(shownTexts, containsAllInOrder(['do it', 'cut off', 'change course', 'next question']));
+      expect(shownRoles, [Role.user, Role.assistant, Role.user, Role.user]);
+      final cut = chat.messages.firstWhere((m) => m.node == 1);
+      expect(cut.interrupted, isTrue);
+      final steerShown = chat.path.messages.firstWhere((m) => m.text == 'change course');
+      expect(steerShown.node, isNull, reason: 'a display-only entry has no node of its own');
+    });
+  });
+
+  group('notifications', () {
+    late _FakePlatform platform;
+
+    ProviderContainer notificationContainer() {
+      platform = _FakePlatform();
+      return ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir)),
+          chatStoreProvider.overrideWithValue(store),
+          backendProvider.overrideWithValue(_Backend()),
+          notificationsPlatformProvider.overrideWithValue(platform),
+        ],
+      );
+    }
+
+    test('focused: no pop-up (the dot still marks the unopened chat)', () async {
+      final c = notificationContainer();
+      addTearDown(c.dispose);
+      platform.focused = true;
+      await c.read(notificationsProvider.notifier).done('chat-1', 'My Chat');
+      expect(platform.popups, isEmpty);
+      expect(platform.flashes, 0);
+      expect(c.read(notificationsProvider)['chat-1'], NeedsYouKind.done);
+    });
+
+    test('not focused: pop-up, dot, and the dot clears when the chat opens', () async {
+      final c = notificationContainer();
+      addTearDown(c.dispose);
+      platform.focused = false;
+      await c.read(notificationsProvider.notifier).needsYou('chat-1', NeedsYouKind.stuck, preview: 'Stopped: the reply repeated');
+      expect(platform.popups, hasLength(1));
+      expect(platform.popups.single.summary, contains('Stopped'));
+      expect(c.read(notificationsProvider)['chat-1'], NeedsYouKind.stuck);
+      c.read(notificationsProvider.notifier).clearFor('chat-1');
+      expect(c.read(notificationsProvider), isEmpty);
+    });
+
+    test('the background-notifications switch off silences pop-up and dot', () async {
+      final c = notificationContainer();
+      addTearDown(c.dispose);
+      Storage(dir).writePrefs(PrefsData(backgroundNotifications: false));
+      final c2 = notificationContainer();
+      addTearDown(c2.dispose);
+      platform.focused = false;
+      await c2.read(notificationsProvider.notifier).done('chat-1', 'My Chat');
+      expect(platform.popups, isEmpty);
+      expect(c2.read(notificationsProvider), isEmpty);
+      c.dispose();
+    });
+  });
+}
+
+class _FakePlatform implements NotificationsPlatform {
+  bool focused = false;
+  final popups = <({String summary, String body})>[];
+  var flashes = 0;
+
+  @override
+  bool isFocused() => focused;
+
+  @override
+  Future<void> showPopup(String summary, String body, {required String chatId, required void Function() onOpen}) async {
+    popups.add((summary: summary, body: body));
+  }
+
+  @override
+  Future<void> flash() async => flashes++;
+}

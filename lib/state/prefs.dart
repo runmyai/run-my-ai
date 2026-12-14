@@ -30,6 +30,8 @@ class Prefs {
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.keepAwake = true,
+    this.backgroundNotifications = true,
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -108,6 +110,12 @@ class Prefs {
   final int starReplies;
   final bool starCardClosed;
 
+  /// Keep the PC awake while the model works or any background job runs.
+  final bool keepAwake;
+
+  /// Show system pop-ups and sidebar dots for finished/needs-you moments while the app is in the background.
+  final bool backgroundNotifications;
+
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
       VramHeadroom(byCard: vramHeadroom, others: vramHeadroomGiB ?? defaultVramHeadroomGiB);
@@ -133,6 +141,8 @@ class Prefs {
     Map<String, String>? thinkingChoices,
     int? starReplies,
     bool? starCardClosed,
+    bool? keepAwake,
+    bool? backgroundNotifications,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -153,6 +163,8 @@ class Prefs {
     thinkingChoices: thinkingChoices ?? this.thinkingChoices,
     starReplies: starReplies ?? this.starReplies,
     starCardClosed: starCardClosed ?? this.starCardClosed,
+    keepAwake: keepAwake ?? this.keepAwake,
+    backgroundNotifications: backgroundNotifications ?? this.backgroundNotifications,
   );
 }
 
@@ -193,6 +205,8 @@ class PrefsNotifier extends Notifier<Prefs> {
       thinkingChoices: saved.thinkingChoices,
       starReplies: saved.starReplies,
       starCardClosed: saved.starCardClosed,
+      keepAwake: saved.keepAwake,
+      backgroundNotifications: saved.backgroundNotifications,
     );
   }
 
@@ -211,6 +225,10 @@ class PrefsNotifier extends Notifier<Prefs> {
   void toggleBell() => _save(state.copyWith(bell: !state.bell));
 
   void setBell(bool on) => _save(state.copyWith(bell: on));
+
+  void setKeepAwake(bool on) => _save(state.copyWith(keepAwake: on));
+
+  void setBackgroundNotifications(bool on) => _save(state.copyWith(backgroundNotifications: on));
 
   void setStateLimit(double gib) => _save(state.copyWith(stateLimitGiB: gib));
 
@@ -281,6 +299,8 @@ class PrefsNotifier extends Notifier<Prefs> {
             thinkingChoices: prefs.thinkingChoices,
             starReplies: prefs.starReplies,
             starCardClosed: prefs.starCardClosed,
+            keepAwake: prefs.keepAwake,
+            backgroundNotifications: prefs.backgroundNotifications,
           ),
         );
   }

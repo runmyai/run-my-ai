@@ -65,6 +65,23 @@ class FakeHarnessClient extends HarnessChatClient {
         })
       >[];
 
+  /// Steering/follow-up texts in the order they were sent.
+  final steers = <String>[];
+  final followUps = <String>[];
+
+  /// What clearQueue answers with (tests set these for the Stop requeue path).
+  List<String> clearSteering = const [];
+  List<String> clearFollowUp = const [];
+
+  final _fakeEvents = StreamController<Map<String, Object?>>.broadcast();
+
+  @override
+  Stream<Map<String, Object?>> get events => _fakeEvents.stream;
+
+  /// Feeds one harness event line to the client's event stream (queue_update,
+  /// runmyai_stuck), as the real client would from a stdout line.
+  void emitEvent(Map<String, Object?> event) => _fakeEvents.add(event);
+
   /// How many message entries the fake harness file holds (entry `e<i>` is message number i).
   var entryCount = 0;
 
@@ -230,8 +247,24 @@ class FakeHarnessClient extends HarnessChatClient {
   }
 
   @override
-  Future<({List<String> steering, List<String> followUp})> clearQueue() async =>
-      (steering: const <String>[], followUp: const <String>[]);
+  Future<String> steer(String message, {List<HarnessPromptPart>? content}) async {
+    commands.add('steer');
+    steers.add(message);
+    return 'queued';
+  }
+
+  @override
+  Future<String> followUp(String message, {List<HarnessPromptPart>? content}) async {
+    commands.add('follow_up');
+    followUps.add(message);
+    return 'queued';
+  }
+
+  @override
+  Future<({List<String> steering, List<String> followUp})> clearQueue() async {
+    commands.add('clear_queue');
+    return (steering: clearSteering, followUp: clearFollowUp);
+  }
 
   @override
   Future<List<({String id, String type, String? role})>> getEntries() async {
@@ -244,6 +277,7 @@ class FakeHarnessClient extends HarnessChatClient {
 
   @override
   Future<void> dispose() async {
+    await _fakeEvents.close();
     await super.dispose();
   }
 }

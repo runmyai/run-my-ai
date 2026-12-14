@@ -385,6 +385,22 @@ class HarnessChatClient {
   /// Stops the reply in progress.
   Future<void> abort() => _command('abort', {});
 
+  /// Queues [message] to be read mid-reply (Enter while it works); answers its disposition.
+  Future<String> steer(String message, {List<HarnessPromptPart>? content}) async {
+    final data = _dataOf(
+      await _command('steer', {'message': message, if (content != null) 'content': [for (final p in content) p.toJson()]}),
+    );
+    return data['disposition'] is String ? data['disposition'] as String : 'queued';
+  }
+
+  /// Queues [message] to run after the reply in progress ends (Ctrl+Enter); answers its disposition.
+  Future<String> followUp(String message, {List<HarnessPromptPart>? content}) async {
+    final data = _dataOf(
+      await _command('follow_up', {'message': message, if (content != null) 'content': [for (final p in content) p.toJson()]}),
+    );
+    return data['disposition'] is String ? data['disposition'] as String : 'queued';
+  }
+
   /// Drops the queued steering/follow-up messages; answers what was dropped.
   Future<({List<String> steering, List<String> followUp})> clearQueue() async {
     final data = _dataOf(await _command('clear_queue', {}));

@@ -209,6 +209,16 @@ void main() {
       );
     });
 
+    test('steer and follow_up send their commands and answer queued', () async {
+      final f = await _fake();
+      expect(await f.client.steer('change course'), 'queued');
+      expect(await f.client.followUp('after this', content: [HarnessTextPart('after this')]), 'queued');
+      final sent = f.log.readAsStringSync();
+      expect(sent, contains('"type":"steer"'));
+      expect(sent, contains('change course'));
+      expect(sent, contains('"type":"follow_up"'));
+    });
+
     test('cancelling the reply subscription sends abort', () async {
       final f = await _fake();
       final seen = <ReplyEvent>[];

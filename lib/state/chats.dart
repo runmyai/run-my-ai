@@ -15,11 +15,13 @@ import '../engine/engine_process.dart';
 import '../harness/harness_chat_client.dart';
 import '../system/install_id.dart';
 import '../system/chime.dart';
+import '../system/keep_awake.dart';
 import 'benchmark.dart';
 import 'chat_lines.dart';
 import 'prefs.dart';
 import 'profiles.dart';
 import 'library.dart';
+import 'notifications.dart';
 import 'providers.dart';
 import 'queue.dart';
 import 'section.dart';
@@ -105,6 +107,8 @@ class ChatsState {
     this.failure,
     this.speed,
     this.editing,
+    this.pendingSteering = const [],
+    this.pendingFollowUps = const [],
   });
 
   /// Whose chats the sidebar shows: Chat's or Code's (the last of the two the user was in).
@@ -143,6 +147,13 @@ class ChatsState {
   /// The message being edited in the message box.
   final Editing? editing;
 
+  /// Steering texts sent during the reply being written and not yet read by
+  /// the model (shown above the message box until delivered).
+  final List<String> pendingSteering;
+
+  /// Follow-up texts queued during the reply being written and not yet read.
+  final List<String> pendingFollowUps;
+
   ChatInfo? byId(String? id) => id == null ? null : chats.where((c) => c.id == id).firstOrNull;
 
   /// The chats of the section shown ([kind]), but the archived ones.
@@ -168,6 +179,8 @@ class ChatsState {
     ReplyFailure? Function()? failure,
     ShownSpeed? Function()? speed,
     Editing? Function()? editing,
+    List<String>? pendingSteering,
+    List<String>? pendingFollowUps,
   }) =>
       ChatsState(
         kind: kind ?? this.kind,
@@ -181,6 +194,8 @@ class ChatsState {
         failure: failure != null ? failure() : this.failure,
         speed: speed != null ? speed() : this.speed,
         editing: editing != null ? editing() : this.editing,
+        pendingSteering: pendingSteering ?? this.pendingSteering,
+        pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
       );
 }
 
@@ -255,6 +270,31 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// the empty reply from the screen: the harness file still holds it as an older version.
   ({String chatId, int node, int versions, String? conv})? _failedReply;
 
+  /// The harness events subscription of the reply being written (queue updates and stuck stops).
+  StreamSubscription<Map<String, Object?>>? _clientEventsSub;
+
+  /// Steering/follow-up texts the harness still holds, as last reported by queue_update.
+  List<String> _rawSteering = const [];
+  List<String> _rawFollowUps = const [];
+
+  /// Texts dismissed from the above-the-box list with their ✕ (local only).
+  final _dismissedPending = <String>{};
+
+  /// Steering/follow-up texts delivered during this reply, in delivery order (shown after it on screen).
+  final _deliveredSteerTexts = <String>[];
+
+  /// The stuck stop line reported for the reply being written, if any.
+  String? _pendingStuckText;
+
+  /// The model-working keep-awake acquire of the reply being written.
+  Future<Future<void> Function()>? _keepAwakeAcquire;
+
+  /// What the reply being written was asked of (for a stuck stop's failure card).
+  ModelFile? _turnModel;
+  bool _turnThinking = false;
+  String? _turnEffort;
+  EngineRun? _turnRun;
+
   @override
   ChatsState build() {
     ref.onDispose(() {
@@ -279,6 +319,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
     });
     listenSelf((previous, next) {
       if (!identical(previous?.pinned, next.pinned)) _tellPinned(next.pinned);
+    });
+    // The keep-awake gate follows its Settings switch (initially and on change).
+    unawaited(KeepAwakeGate.instance.setEnabled(ref.read(prefsProvider).keepAwake));
+    ref.listen(prefsProvider.select((p) => p.keepAwake), (_, on) {
+      unawaited(KeepAwakeGate.instance.setEnabled(on));
     });
     final store = ref.read(chatStoreProvider);
     _branches
@@ -307,6 +352,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Opens the chat; its messages come from the database (at once for the chat being replied to).
   Future<void> open(String id) async {
     if (state.openId == id && state.open != null) return;
+    ref.read(notificationsProvider.notifier).clearFor(id);
     cancelEdit();
     final replying = _replying;
     // (The version the user flipped to meanwhile comes from the database, as for any chat.)
@@ -475,6 +521,43 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Whether chat [id] is still in its old file because its conversion failed (shown read-only).
   bool _isLegacy(String id) => ref.read(chatStoreProvider).legacyChats.contains(id);
 
+  /// Sends [text] (and its already-saved [attachments]) into the reply being written in the open chat,
+  /// to be read mid-reply. False when this chat is not the one replying (then the page queues instead).
+  Future<bool> steer(String text, {List<ChatAttachment> attachments = const []}) =>
+      _quiet(text, attachments, followUp: false);
+
+  /// Sends [text] to run after the reply being written in the open chat ends (Ctrl+Enter).
+  Future<bool> followUp(String text, {List<ChatAttachment> attachments = const []}) =>
+      _quiet(text, attachments, followUp: true);
+
+  Future<bool> _quiet(String text, List<ChatAttachment> attachments, {required bool followUp}) async {
+    text = text.trim();
+    if (text.isEmpty && attachments.isEmpty) return false;
+    if (state.replyingId == null || state.replyingId != state.openId) return false;
+    final client = _harness;
+    if (client == null) return false;
+    final parts = attachments.isEmpty
+        ? null
+        : _promptParts(ChatMessage(Role.user, text, attachments: attachments));
+    try {
+      if (followUp) {
+        await client.followUp(text, content: parts);
+      } else {
+        await client.steer(text, content: parts);
+      }
+    } catch (_) {
+      return false;
+    }
+    if (!ref.mounted) return false;
+    if (followUp) {
+      _rawFollowUps = [..._rawFollowUps, text];
+    } else {
+      _rawSteering = [..._rawSteering, text];
+    }
+    _publishPending();
+    return true;
+  }
+
   /// The chat's chat.jsonl path on the disk: its section's folder for its id (Code chats under the shared
   /// Projects/Default, where converted ones landed).
   String _chatPathOf(ChatInfo info) {
@@ -545,6 +628,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
     _replying = chat;
     _failedReply = null;
+    _turnModel = model;
+    _turnThinking = thinking.on;
+    _turnEffort = thinking.effort;
+    _turnRun = run;
+    _keepAwakeAcquire = KeepAwakeGate.instance.acquire();
     final onScreen = isNew || state.openId == chat.id;
     state = state.copyWith(
       // (An archived chat stays archived.)
@@ -784,6 +872,74 @@ class ChatsNotifier extends Notifier<ChatsState> {
       ),
       onDone: () => _finish(finished: true),
     );
+    _clientEventsSub?.cancel();
+    _clientEventsSub = client.events.listen((msg) {
+      if (msg['type'] == 'queue_update') _onQueueUpdate(msg);
+      if (msg['type'] == 'runmyai_stuck') _onStuckStop(msg);
+      if (msg['type'] == 'job_password_wait') {
+        final chatId = state.replyingId;
+        if (chatId != null) {
+          ref.read(chimeProvider).needsYou();
+          unawaited(
+            ref.read(notificationsProvider.notifier).needsYou(
+                  chatId,
+                  NeedsYouKind.password,
+                  preview: msg['promptTail'] is String ? msg['promptTail'] as String : 'A command is waiting for a password.',
+                ),
+          );
+        }
+      }
+    });
+  }
+
+  /// A harness queue_update: steering/follow-up texts still held there. Texts that left are delivered
+  /// (kept for the on-screen user messages at [_finish]); the rest stay above the box.
+  void _onQueueUpdate(Map<String, Object?> msg) {
+    List<String> textsOf(Object? v) => [for (final e in v as List? ?? const []) if (e is String) e];
+    final steering = textsOf(msg['steering']);
+    final followUps = textsOf(msg['followUp']);
+    _deliveredSteerTexts.addAll(_leftOut(_rawSteering, steering));
+    _deliveredSteerTexts.addAll(_leftOut(_rawFollowUps, followUps));
+    _rawSteering = steering;
+    _rawFollowUps = followUps;
+    _publishPending();
+  }
+
+  /// Texts in [before] that [after] no longer holds (multiset difference, in order).
+  static List<String> _leftOut(List<String> before, List<String> after) {
+    final remaining = [...after];
+    final gone = <String>[];
+    for (final text in before) {
+      if (!remaining.remove(text)) gone.add(text);
+    }
+    return gone;
+  }
+
+  void _publishPending() {
+    List<String> visible(List<String> raw) => [for (final t in raw) if (!_dismissedPending.contains(t)) t];
+    state = state.copyWith(
+      pendingSteering: visible(_rawSteering),
+      pendingFollowUps: visible(_rawFollowUps),
+    );
+  }
+
+  /// Hides one pending steering/follow-up text from the above-the-box list (it still delivers).
+  void dismissPending(String text) {
+    _dismissedPending.add(text);
+    _publishPending();
+  }
+
+  /// The harness stopped this reply for repeating itself (broken-reply stop):
+  /// remember its line for the failure card at [_finish] and tell the user now.
+  void _onStuckStop(Map<String, Object?> msg) {
+    final text = msg['text'] is String ? msg['text'] as String : null;
+    if (text == null) return;
+    _pendingStuckText = text;
+    final chatId = state.replyingId;
+    if (chatId != null) {
+      ref.read(chimeProvider).needsYou();
+      unawaited(ref.read(notificationsProvider.notifier).needsYou(chatId, NeedsYouKind.stuck, preview: text));
+    }
   }
 
   /// A turn that could not start or ended in an error: its failure card, and the chat's queue on hold.
@@ -1086,6 +1242,28 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (id != null) ref.read(queueProvider.notifier).hold(id, QueueHold.stopped);
     _reply?.cancel();
     _finish();
+    unawaited(_requeueUnreadSteering(id));
+  }
+
+  /// After Stop: steering/follow-up texts the harness never read go back into
+  /// this chat's on-hold queue (not sent by itself; Send next lets them out).
+  Future<void> _requeueUnreadSteering(String? id) async {
+    if (id == null) return;
+    final client = _harness;
+    if (client == null) return;
+    try {
+      final queued = await client.clearQueue();
+      final queue = ref.read(queueProvider.notifier);
+      for (final text in [...queued.steering, ...queued.followUp]) {
+        queue.add(id, text);
+      }
+      // (The hold from stop() only sticks once the queue has messages.)
+      if (queued.steering.isNotEmpty || queued.followUp.isNotEmpty) {
+        queue.hold(id, QueueHold.stopped);
+      }
+    } catch (_) {
+      // The harness is gone: nothing unread to take back.
+    }
   }
 
   /// Tells the engine which chats' saved states to keep longest: every branch of a pinned chat.
@@ -1374,6 +1552,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Lets go of the reply being written: its stream, its thinking time, its speed and its pending save.
   void _forgetReply() {
     _reply = null;
+    _clientEventsSub?.cancel();
+    _clientEventsSub = null;
     _replying = null;
     _thinking = null;
     _averageSpeed = null;
@@ -1403,6 +1583,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final thoughtFor = _thinkingMillis();
     final away = _away && !failed;
     final saved = _replySaved;
+    final stuckText = _pendingStuckText;
+    _pendingStuckText = null;
+    final deliveredSteer = List<String>.of(_deliveredSteerTexts);
+    _deliveredSteerTexts.clear();
+    _rawSteering = const [];
+    _rawFollowUps = const [];
+    _dismissedPending.clear();
+    final keepAwakeAcquire = _keepAwakeAcquire;
+    _keepAwakeAcquire = null;
+    if (keepAwakeAcquire != null) {
+      unawaited((() async {
+        final release = await keepAwakeAcquire;
+        await release();
+      })());
+    }
     _forgetReply();
     if (chat != null) {
       state = state.copyWith(
@@ -1412,7 +1607,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
       );
     }
     if (chat == null) {
-      state = state.copyWith(replyingId: () => null, replyingPath: const [], loadingModel: () => null);
+      state = state.copyWith(
+        replyingId: () => null,
+        replyingPath: const [],
+        loadingModel: () => null,
+        pendingSteering: const [],
+        pendingFollowUps: const [],
+      );
       return;
     }
     final last = chat.messages.last;
@@ -1420,26 +1621,50 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final thought = last.text.isEmpty && last.thinking.isNotEmpty;
     final keep = last.text.isNotEmpty || thought;
     final message = (thought ? last.asStopped(thinkingMillis: thoughtFor) : last).copyWith(stats: stats);
-    final done = chat.copyWith(messages: [...chat.messages.sublist(0, chat.messages.length - 1), if (keep) message]);
+    final done = chat.copyWith(messages: [
+      ...chat.messages.sublist(0, chat.messages.length - 1),
+      if (keep) message,
+      // Steering delivered mid-reply, shown as the user's messages after the reply (live view; the
+      // file's own entries take over on the next read).
+      for (final text in deliveredSteer) ChatMessage(Role.user, text, conv: message.conv),
+    ]);
     if (keep) {
       _saveReply(chat, message);
     } else if (saved && last.node != null) {
       // Saved empty when the user flipped while it was written: it goes again.
       ref.read(chatStoreProvider).removeMessage(chat.id, last.node!);
     }
-    if (finished) {
+    if (finished && stuckText == null) {
       ref.read(chimeProvider).replyDone();
       ref.read(prefsProvider.notifier).countReply();
       if ((stats?.modelName, stats?.contextLength) case (final model?, final length?)) {
         ref.read(chatLinesProvider.notifier).replied(model, length, stats!);
       }
+      unawaited(ref.read(notificationsProvider.notifier).done(chat.id, chat.title));
     }
     state = state.copyWith(
       replyingId: () => null,
       replyingPath: const [],
       loadingModel: () => null,
+      pendingSteering: const [],
+      pendingFollowUps: const [],
       open: state.openId == chat.id && !away ? () => done : null,
     );
+    if (stuckText != null && _turnModel != null && _turnRun != null) {
+      // The broken-reply stop: its line under the kept partial reply, queue held like a failure.
+      ref.read(queueProvider.notifier).hold(chat.id, QueueHold.failed);
+      state = state.copyWith(
+        failure: () => ReplyFailure(
+          chatId: chat.id,
+          message: stuckText,
+          log: const [],
+          model: _turnModel!,
+          thinking: _turnThinking,
+          effort: _turnEffort,
+          run: _turnRun!,
+        ),
+      );
+    }
     if (!keep) _forgetDropped(chat);
     // Archived while its reply was written: the reply's state goes too.
     if (state.byId(chat.id)?.archived ?? false) _eraseState(chat.id);
