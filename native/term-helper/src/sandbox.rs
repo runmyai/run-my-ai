@@ -659,7 +659,8 @@ pub fn grab_fd(pid: u32, target_fd: i32) -> io::Result<RawFd> {
     // table, so grab through the thread-group leader's pidfd instead.
     let tgid = read_tgid(pid);
     let mut last_err: Option<io::Error> = None;
-    for (target, flags) in [(tgid.map(|t| t as u32).unwrap_or(pid), 0u32), (pid, 1u32)] {
+    // PIDFD_THREAD is spelled O_EXCL in <linux/pidfd.h> (0o200), not 1.
+    for (target, flags) in [(tgid.map(|t| t as u32).unwrap_or(pid), 0u32), (pid, libc::O_EXCL as u32)] {
         let r = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_open as libc::c_long,
@@ -2264,54 +2265,44 @@ fn respond(listener: RawFd, id: u64, val: i64, error: i32, flags: u32) {
     }
 }
 
-pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
-    // Judged connects/binds/sends perform on a small worker pool: a blocking
-    // connect can wait minutes for a handshake, and it must not freeze the
-    // loop (every other notification of every boxed process queues behind
-    // it). Workers answer by notification id and re-check validity, so a
-    // child that dies mid-connect just makes the answer a no-op. Card asks
-    // (ask()) still run on this loop thread and block it while the user
-    // decides — unchanged this round, by instruction.
-    enum WorkerJob {
-        Dial { id: u64, pid: u32, job: DialJob },
-        Udp { id: u64, pid: u32, job: UdpJob },
-    }
-    let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
-    let job_rx = Arc::new(Mutex::new(job_rx));
-    for _ in 0..4 {
-        let sup_w = Arc::clone(&sup);
-        let rx = Arc::clone(&job_rx);
-        let wfd = unsafe { libc::dup(listener) };
-        if wfd < 0 {
-            continue;
+enum PerformItem {
+    Dial(DialJob),
+    Udp(UdpJob),
+}
+
+/// Runs one judged connect/bind/send on its own short-lived thread. The
+/// number of calls in flight can never exceed the child's blocked threads,
+/// so this is naturally bounded — and one hanging connect (unanswered
+/// host, minutes of SYN retries) can never starve another judged call.
+fn spawn_perform(sup: Arc<Supervisor>, listener: RawFd, id: u64, pid: u32, item: PerformItem) {
+    let wfd = unsafe { libc::dup(listener) };
+    if wfd < 0 {
+        if notif_valid(listener, id) {
+            respond(listener, id, 0, -libc::EACCES, 0);
         }
-        let spawned = std::thread::Builder::new()
-            .name("box-worker".to_string())
-            .spawn(move || {
-                loop {
-                    let job = {
-                        let lock = rx.lock().unwrap();
-                        lock.recv()
-                    };
-                    let job = match job {
-                        Ok(j) => j,
-                        Err(_) => break,
-                    };
-                    let (id, pid, result) = match job {
-                        WorkerJob::Dial { id, pid, job } => (id, pid, sup_w.perform_dial_dup(&job, pid)),
-                        WorkerJob::Udp { id, pid, job } => (id, pid, sup_w.perform_udp_dup(&job, pid)),
-                    };
-                    let _ = pid;
-                    if notif_valid(wfd, id) {
-                        respond(wfd, id, result.0, result.1, 0);
-                    }
-                }
-                unsafe { libc::close(wfd) };
-            });
-        if spawned.is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("box-perform".to_string())
+        .spawn(move || {
+            let (val, error) = match item {
+                PerformItem::Dial(job) => sup.perform_dial_dup(&job, pid),
+                PerformItem::Udp(job) => sup.perform_udp_dup(&job, pid),
+            };
+            if notif_valid(wfd, id) {
+                respond(wfd, id, val, error, 0);
+            }
             unsafe { libc::close(wfd) };
+        });
+    if spawned.is_err() {
+        unsafe { libc::close(wfd) };
+        if notif_valid(listener, id) {
+            respond(listener, id, 0, -libc::EACCES, 0);
         }
     }
+}
+
+pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
     loop {
         let mut pfd = libc::pollfd {
             fd: listener,
@@ -2374,33 +2365,12 @@ pub fn supervise_loop(listener: RawFd, sup: Arc<Supervisor>) {
                 }
             }
             Action::DialDup(job) => {
-                if job_tx
-                    .send(WorkerJob::Dial {
-                        id: req.id,
-                        pid: req.pid,
-                        job,
-                    })
-                    .is_err()
-                    && notif_valid(listener, req.id)
-                {
-                    respond(listener, req.id, 0, -libc::EACCES, 0);
-                }
+                spawn_perform(Arc::clone(&sup), listener, req.id, req.pid, PerformItem::Dial(job));
             }
             Action::UdpDup(job) => {
-                if job_tx
-                    .send(WorkerJob::Udp {
-                        id: req.id,
-                        pid: req.pid,
-                        job,
-                    })
-                    .is_err()
-                    && notif_valid(listener, req.id)
-                {
-                    respond(listener, req.id, 0, -libc::EACCES, 0);
-                }
+                spawn_perform(Arc::clone(&sup), listener, req.id, req.pid, PerformItem::Udp(job));
             }
         }
     }
-    drop(job_tx);
     unsafe { libc::close(listener) };
 }

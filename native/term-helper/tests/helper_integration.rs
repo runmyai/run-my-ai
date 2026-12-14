@@ -1564,6 +1564,130 @@ except OSError as e: print('CONNECT-ERR', e.errno, flush=True)
     );
 }
 
+
+// ---- Review 4 tests: PIDFD_THREAD fallback, per-call perform threads ----
+
+#[test]
+fn box_thread_after_leader_exit_connects() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let prog = compile_c(
+        &fx,
+        "leaderexit",
+        r##"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+static int port;
+static void *worker(void *arg) {
+    // Wait until the leader pid is gone from /proc (reaped), so only the
+    // PIDFD_THREAD fallback in grab_fd can reach this thread's sockets.
+    char buf[256];
+    int tgid = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        while (fgets(buf, sizeof buf, f)) {
+            if (sscanf(buf, "Tgid: %d", &tgid) == 1) break;
+        }
+        fclose(f);
+    }
+    char procpath[64];
+    snprintf(procpath, sizeof procpath, "/proc/%d", tgid);
+    for (int i = 0; i < 200 && access(procpath, F_OK) == 0; i++) usleep(10000);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(0x7f000001);
+    sa.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+        printf("WORKER-CONNECT-OK\n");
+    } else {
+        printf("WORKER-CONNECT-ERR %d\n", errno);
+    }
+    fflush(stdout);
+    return NULL;
+}
+int main(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(0x7f000001);
+    sa.sin_port = 0;
+    bind(srv, (struct sockaddr *)&sa, sizeof sa);
+    listen(srv, 8);
+    socklen_t len = sizeof sa;
+    getsockname(srv, (struct sockaddr *)&sa, &len);
+    port = ntohs(sa.sin_port);
+    pthread_t th;
+    pthread_create(&th, NULL, worker, NULL);
+    pthread_exit(NULL);
+    return 0;
+}
+"##,
+    );
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec![prog.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    assert!(out.spool.contains("WORKER-CONNECT-OK"), "spool: {}", out.spool);
+}
+
+#[test]
+fn box_many_hanging_connects_do_not_starve_next() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let script = fx.project.join("manyconn.py");
+    let py = r#"
+import socket, threading, time, os
+t0 = time.time()
+full = socket.socket(); full.bind(('127.0.0.1', 0)); full.listen(0); fport = full.getsockname()[1]
+norm = socket.socket(); norm.bind(('127.0.0.1', 0)); norm.listen(8); nport = norm.getsockname()[1]
+def hang():
+    try:
+        s = socket.socket(); s.connect(('127.0.0.1', fport))
+    except OSError:
+        pass
+threads = [threading.Thread(target=hang, daemon=True) for _ in range(6)]
+for t in threads: t.start()
+time.sleep(1.0)
+s = socket.socket(); s.settimeout(5)
+try:
+    s.connect(('127.0.0.1', nport))
+    print('SEVENTH-OK at', round(time.time()-t0, 2), flush=True)
+except OSError as e:
+    print('SEVENTH-ERR', e.errno, 'at', round(time.time()-t0, 2), flush=True)
+os._exit(0)
+"#;
+    std::fs::write(&script, py).unwrap();
+    let out = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["python3".into(), script.to_str().unwrap().into()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        |_| "allow_once".to_string(),
+    );
+    let secs: f64 = out
+        .spool
+        .lines()
+        .find_map(|l| l.strip_prefix("SEVENTH-OK at "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect(&format!("seventh connect did not succeed; spool: {}", out.spool));
+    assert!(secs < 2.5, "seventh connect took {secs}s; spool: {}", out.spool);
+}
+
 #[test]
 fn unknown_job_is_an_error_reply() {
     let mut h = Helper::start();
