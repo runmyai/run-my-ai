@@ -525,9 +525,19 @@ function thinkingTextOf(message: AssistantMessage): string {
 }
 
 function textOfMessage(message: AgentMessage): string {
-	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
-	return message.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+	if (!("content" in message)) return "";
+	const content: unknown = message.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((block: unknown) => {
+			if (typeof block !== "object" || block === null) return "";
+			const b = block as { type?: unknown; text?: unknown; thinking?: unknown };
+			if (b.type === "text" && typeof b.text === "string") return b.text;
+			if (b.type === "thinking" && typeof b.thinking === "string") return b.thinking;
+			return "";
+		})
+		.join("\n");
 }
 
 function describeToolCall(toolCall: AgentToolCall): string {
@@ -576,9 +586,10 @@ function steeringNote(firstText: string, done: string[], planned: string[]): str
 function withSteeringNote(messages: AgentMessage[], done: string[], planned: string[]): AgentMessage[] {
 	if (messages.length === 0) return messages;
 	const [first, ...rest] = messages;
+	if (first.role !== "user") return messages;
 	const note = steeringNote(textOfMessage(first), done, planned);
 	if (typeof first.content === "string") {
-		return [{ ...first, content: note } as AgentMessage, ...rest];
+		return [{ ...first, content: note }, ...rest];
 	}
 	let replaced = false;
 	const content = first.content.map((block) => {
@@ -589,7 +600,7 @@ function withSteeringNote(messages: AgentMessage[], done: string[], planned: str
 		return block;
 	});
 	const nextContent = replaced ? content : [{ type: "text" as const, text: note }, ...content];
-	return [{ ...first, content: nextContent } as unknown as AgentMessage, ...rest];
+	return [{ ...first, content: nextContent }, ...rest];
 }
 
 function thinkingInsertText(steering: AgentMessage[]): string {

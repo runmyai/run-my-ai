@@ -2,23 +2,22 @@
 // sentence end and applies the per-phase case — prompt restart, thinking
 // continuation, visible-text cut, held tool calls, bash wait abort.
 import {
+	type Api,
 	type AssistantMessage,
+	type AssistantMessageEvent,
 	createAssistantMessageEventStream,
+	type JsonObject,
+	type Message,
 	type Model,
+	type SimpleStreamOptions,
+	type TranscriptContext,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
 import { Agent } from "../src/agent.ts";
 import { agentLoop } from "../src/agent-loop.ts";
-import type {
-	AgentContext,
-	AgentEvent,
-	AgentLoopConfig,
-	AgentMessage,
-	AgentTool,
-	AssistantMessageEvent,
-} from "../src/types.ts";
+import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "../src/types.ts";
 
 function createUsage() {
 	return {
@@ -27,7 +26,7 @@ function createUsage() {
 		cacheRead: 0,
 		cacheWrite: 0,
 		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 }
 
@@ -71,7 +70,7 @@ const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 1));
 interface AttemptScript {
 	thinking?: string[];
 	text?: string[];
-	toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+	toolCalls?: Array<{ id: string; name: string; arguments: JsonObject }>;
 	finalText?: string;
 	hang?: boolean;
 	onStart?: () => void;
@@ -80,7 +79,7 @@ interface AttemptScript {
 
 interface RecordedCall {
 	messages: AgentMessage[];
-	continueFinalMessage?: unknown;
+	continueFinalMessage?: "content" | "reasoning_content";
 }
 
 function clonePartial(message: AssistantMessage): AssistantMessage {
@@ -88,12 +87,8 @@ function clonePartial(message: AssistantMessage): AssistantMessage {
 }
 
 /** A stream function whose attempts emit scripted chunks and honor abort. */
-function scriptedStreamFn(attempts: AttemptScript[], calls: RecordedCall[]) {
-	return (
-		_model: Model<any>,
-		context: { messages: AgentMessage[] },
-		options?: { signal?: AbortSignal; continueFinalMessage?: unknown },
-	) => {
+function scriptedStreamFn(attempts: AttemptScript[], calls: RecordedCall[]): StreamFn {
+	return (_model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => {
 		const index = calls.length;
 		calls.push({
 			messages: context.messages.map((m) => JSON.parse(JSON.stringify(m)) as AgentMessage),
@@ -225,12 +220,16 @@ async function runLoop(
 ): Promise<{ events: AgentEvent[]; messages: AgentMessage[]; calls: RecordedCall[] }> {
 	const calls: RecordedCall[] = [];
 	const context: AgentContext = { messages: [], tools };
+	const identityConverter = (messages: AgentMessage[]): Message[] =>
+		messages.filter(
+			(m) => m.role === "system" || m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+		) as Message[];
 	const stream = agentLoop(
 		[userMsg("do the task")],
 		context,
-		{ model: createModel(), convertToLlm: (ms) => ms as never, ...extra },
+		{ model: createModel(), convertToLlm: identityConverter, ...extra },
 		undefined,
-		scriptedStreamFn(attempts, calls) as never,
+		scriptedStreamFn(attempts, calls),
 	);
 	const events: AgentEvent[] = [];
 	for await (const event of stream) events.push(event);
@@ -273,7 +272,7 @@ describe("steering during thinking", () => {
 				onThinkingSteer: ({ steering }) => {
 					thinkingSteers.push({ texts: steering.map((m) => textOf(m)) });
 				},
-			} as Partial<AgentLoopConfig>,
+			},
 		);
 
 		expect(calls).toHaveLength(2);
@@ -310,7 +309,12 @@ describe("steering during visible text", () => {
 				},
 				{ text: ["Adjusted answer."] },
 			],
-			{ ...harness.config, onSteeringTextCut: (m: AssistantMessage) => cuts.push(m) } as Partial<AgentLoopConfig>,
+			{
+				...harness.config,
+				onSteeringTextCut: (m) => {
+					cuts.push(m);
+				},
+			},
 		);
 
 		expect(calls).toHaveLength(2);
@@ -495,7 +499,7 @@ describe("steering arriving during preparation", () => {
 					}
 					return undefined;
 				},
-			} as Partial<AgentLoopConfig>,
+			},
 		);
 		expect(calls).toHaveLength(2);
 		const secondRequestTexts = calls[1].messages.map((m) => textOf(m));
@@ -519,7 +523,7 @@ describe("Agent queue wiring", () => {
 					{ text: ["Final answer."] },
 				],
 				calls,
-			) as never,
+			),
 			sessionId: "steer-test",
 		});
 		agent.steeringMode = "all";
