@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
@@ -165,7 +166,8 @@ class HarnessManager {
   /// Every stdout line (RPC JSON lines), for the screens that will consume them.
   Stream<String> get stdoutLines => _stdoutLines.stream;
 
-  /// The process's last output lines (stderr merged in), for an error message.
+  /// The process's last stderr/lifecycle lines, for an error message. RPC
+  /// stdout lines (chat content) are never logged here or to [logFile].
   List<String> get log => List.unmodifiable(_log);
 
   bool get running => _process != null && _state.phase == HarnessPhase.running;
@@ -175,17 +177,49 @@ class HarnessManager {
     if (!_states.isClosed) _states.add(next);
   }
 
+  // Log file writes are batched and done in an isolate (never synchronously
+  // on the line path), one rotation: past 256 KiB only the last 200 lines stay.
+  final _pendingLogLines = <String>[];
+  Timer? _logFlushTimer;
+  Future<void> _logWriteChain = Future<void>.value();
+
   void _addLog(String line) {
     _log.add(line);
     if (_log.length > 400) _log.removeAt(0);
-    final file = logFile;
-    if (file != null) {
+    if (logFile == null) return;
+    _pendingLogLines.add(line);
+    _logFlushTimer ??= Timer(const Duration(milliseconds: 250), () {
+      unawaited(_flushLogLines());
+    });
+  }
+
+  Future<void> _flushLogLines() async {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    if (_pendingLogLines.isEmpty) return;
+    final batch = List<String>.unmodifiable(_pendingLogLines);
+    _pendingLogLines.clear();
+    final path = logFile?.path;
+    if (path == null) return;
+    _logWriteChain = _logWriteChain.then((_) async {
       try {
-        file.writeAsStringSync('$line\n', mode: FileMode.append);
-      } on FileSystemException {
+        await Isolate.run(() {
+          final file = File(path);
+          file.parent.createSync(recursive: true);
+          file.writeAsStringSync(batch.map((line) => '$line\n').join(), mode: FileMode.append);
+          if (file.lengthSync() > 256 * 1024) {
+            final lines = file.readAsLinesSync();
+            final kept = lines.length > 200 ? lines.sublist(lines.length - 200) : lines;
+            final tmp = File('$path.tmp');
+            tmp.writeAsStringSync('${kept.join('\n')}\n');
+            tmp.renameSync(path);
+          }
+        });
+      } catch (_) {
         // The log is a courtesy; never let it break the harness.
       }
-    }
+    });
+    await _logWriteChain;
   }
 
   /// Reports an error state without a process (first setup uses this when the
@@ -231,7 +265,7 @@ class HarnessManager {
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen((line) {
-          _addLog(line);
+          // RPC lines carry chat content: never logged (stderr/lifecycle only).
           if (!_stdoutLines.isClosed) _stdoutLines.add(line);
           final bridge = bridgeDir;
           if (bridge != null) {
@@ -397,6 +431,7 @@ class HarnessManager {
 
   /// Releases stream controllers (tests and app shutdown after [stop]).
   Future<void> dispose() async {
+    await _flushLogLines();
     await _bridgeSub?.cancel();
     try {
       await _bridgeSink?.close();

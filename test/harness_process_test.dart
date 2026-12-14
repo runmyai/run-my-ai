@@ -71,6 +71,47 @@ void main() {
     expect(manager.state.phase, HarnessPhase.stopped);
   });
 
+  test('harness.log keeps only stderr/lifecycle lines, never RPC content, and rotates', () async {
+    final tmp = await Directory.systemTemp.createTemp('runmyai-harness-log-');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final logFile = File('${tmp.path}/harness.log')
+      ..writeAsStringSync([for (var i = 0; i < 3000; i++) 'old-line-$i ${'x' * 90}'].join('\n'));
+    final manager = HarnessManager(
+      bundleCli: 'unused-cli.js',
+      nodePath: 'node',
+      agentDir: '${tmp.path}/agent',
+      homeDir: '${tmp.path}/home',
+      logFile: logFile,
+      starter: (exe, args, {environment, workingDirectory}) => _sh(
+        'echo stderr-marker-line >&2; '
+        'printf "%s\\n" \'{"id":"harness-boot","type":"response","command":"get_state","success":true,"data":{"note":"SECRETCHAT"}} \'; '
+        'sleep 30',
+        environment: environment,
+      ),
+    );
+    addTearDown(() async {
+      await manager.stop();
+      await manager.dispose();
+    });
+    await manager.start();
+    expect(manager.state.phase, HarnessPhase.running);
+    // The stderr line lands in the log (flushed off the line path), the RPC
+    // line with the chat content never does, in memory or on disk.
+    var text = '';
+    for (var i = 0; i < 50; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (logFile.existsSync()) text = logFile.readAsStringSync();
+      if (text.contains('stderr-marker-line')) break;
+    }
+    expect(text, contains('stderr-marker-line'));
+    expect(text, isNot(contains('SECRETCHAT')));
+    expect(manager.log.join('\n'), isNot(contains('SECRETCHAT')));
+    // Rotation kept the file small: the pre-filled bulk is gone.
+    expect(logFile.lengthSync(), lessThan(300000));
+    expect(text, isNot(contains('old-line-0 ')));
+    await manager.stop();
+  });
+
   test('stopping the manager ends a long command it started (process group)', () async {
     if (!Platform.isLinux) return;
     final tmp = await Directory.systemTemp.createTemp('runmyai-harness-group-');
