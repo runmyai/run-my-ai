@@ -1,0 +1,8 @@
+{"type":"session","version":3,"id":"chat-plain","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/chats/chat-plain/files"}
+{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","customType":"runmyai-header","data":{"formatVersion":1,"pcId":"pc-1"}}
+{"type":"custom","id":"s1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z","customType":"runmyai-chat","data":{"kind":"chat","pin":2,"archivedAt":null,"sort":1.5,"modelFileId":"model-x","contextLength":32000}}
+{"type":"session_info","id":"n1","parentId":"s1","timestamp":"2026-01-01T10:00:03.000Z","name":"Plain chat"}
+{"type":"message","id":"u1","parentId":"n1","timestamp":"2026-01-01T10:00:04.000Z","message":{"role":"user","content":"hello there","timestamp":1767266404000}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:00:05.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"let me think"},{"type":"text","text":"hi yourself"}],"stopReason":"stop","timestamp":1767266405000}}
+{"type":"session_info","id":"n2","parentId":"a1","timestamp":"2026-01-01T10:00:06.000Z","name":"Renamed plain"}
+{"type":"custom","id":"st1","parentId":"n2","timestamp":"2026-01-01T10:00:07.000Z","customType":"runmyai-reply-stats","data":{"entryId":"a1","stats":{"wordsPerSecond":12.5,"promptTokens":100,"replyTokens":20,"totalMillis":2000,"modelName":"Model X"},"thinkingMillis":250}}

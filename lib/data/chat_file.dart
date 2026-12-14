@@ -1,0 +1,522 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'attachments.dart';
+import 'models.dart';
+import 'reply_stats.dart';
+
+/// A chat file made by a newer version of the app (its `runmyai-header` format version is higher than this reader
+/// supports): the chat is reported as made by a newer version and is not parsed further.
+class ChatFileTooNewException extends FormatException {
+  ChatFileTooNewException(this.formatVersion)
+    : super(
+        'chat file format $formatVersion is newer than the supported ${ChatFile.supportedFormatVersion}',
+      );
+
+  final int formatVersion;
+}
+
+/// A damaged-message note in a chat file (a `runmyai-damaged` custom message the harness left where a message was
+/// lost): shown after the message it follows ([afterNode], its number in the chat; null before the first message).
+class ChatFileNote {
+  const ChatFileNote(this.text, {this.afterNode});
+
+  final String text;
+  final int? afterNode;
+}
+
+/// A chat as its `chat.jsonl` holds it, read into the shapes the chat list and chat screen use (see [ChatDb]'s
+/// index): the file is Pi's header line plus entries, plus hidden `runmyai-*` custom entries for everything the
+/// app keeps that Pi does not (the chat snapshot, reply stats, attachments, shown versions, branch conversation
+/// ids, half replies, damaged notes).
+///
+/// Read-only: nothing here writes. Lines that are not JSON objects are skipped (the harness repairs damaged
+/// files; the reader only ever reads). A value of the wrong type in a `runmyai-*` payload is treated as absent,
+/// so a hand-edited file degrades instead of failing.
+///
+/// Places are computed over message entries only: hidden entries are links in Pi's parent chain, so a message's
+/// place is its nearest `message` ancestor (walking `parentId` past every other entry), and the versions at a
+/// place are the messages whose place it is, in file order. A message's node number is its index among the
+/// file's message entries, in file order.
+class ChatFile {
+  const ChatFile._({
+    required this.info,
+    required this.pin,
+    required this.formatVersion,
+    required this.pcId,
+    required this.messages,
+    required this.path,
+    required this.notes,
+  });
+
+  /// The `runmyai-header` format version this reader supports.
+  static const supportedFormatVersion = 1;
+
+  /// The chat as the list shows it: title from the latest `session_info`, created from the header, updated the
+  /// newest entry time in the file, and kind / archived / sort / model / context from the latest `runmyai-chat`
+  /// snapshot (all of its fields absent in a file with no snapshot).
+  final ChatInfo info;
+
+  /// The chat's place among the pinned (from the `runmyai-chat` snapshot); null when it is not pinned.
+  final int? pin;
+
+  /// The file's own format version (the `runmyai-header` entry's; 1 when it has none).
+  final int formatVersion;
+
+  /// The id of the PC that made the file (from the `runmyai-header` entry); null when it has none.
+  final String? pcId;
+
+  /// Every message of every version, in file order, with its node number, its version among the ones at its
+  /// place, its effective conversation id (null: the chat's own id), bookmark, thinking, stopped flag, stats,
+  /// thinking time and attachments filled in.
+  final List<ChatMessage> messages;
+
+  /// The messages shown: the path through the versions (the last choice at each place, else the newest), with a
+  /// half reply joined from `runmyai-partial` deltas as a stopped reply where a reply never reached the file.
+  final ChatPath path;
+
+  /// The damaged-message notes, in file order.
+  final List<ChatFileNote> notes;
+
+  /// Parses [source] (a whole `chat.jsonl`).
+  ///
+  /// Throws a [ChatFileTooNewException] when a `runmyai-header` entry says the file was made by a newer version,
+  /// and a [FormatException] when the file has no session header at all.
+  factory ChatFile.parse(String source) {
+    final entries = <Map<String, Object?>>[];
+    var formatVersion = supportedFormatVersion;
+    String? pcId;
+    var headerEntrySeen = false;
+    for (final line in source.split('\n')) {
+      if (line.trim().isEmpty) continue;
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(line);
+      } on FormatException {
+        continue; // A malformed line (a torn write): the harness repairs files, the reader skips what it cannot read.
+      }
+      if (decoded is! Map) continue;
+      final entry = decoded.cast<String, Object?>();
+      entries.add(entry);
+      if (entry['type'] == 'custom' &&
+          entry['customType'] == 'runmyai-header') {
+        final data = entry['data'];
+        final version = data is Map ? data['formatVersion'] : null;
+        if (version is num && version > supportedFormatVersion) {
+          throw ChatFileTooNewException(version.toInt());
+        }
+        if (!headerEntrySeen && data is Map) {
+          headerEntrySeen = true;
+          if (version is num) formatVersion = version.toInt();
+          if (data['pcId'] case final String id) pcId = id;
+        }
+      }
+    }
+
+    String? idOf(Map<String, Object?> e) =>
+        e['id'] is String ? e['id'] as String : null;
+    String? parentOf(Map<String, Object?> e) =>
+        e['parentId'] is String ? e['parentId'] as String : null;
+    Map<String, Object?>? dataOf(Map<String, Object?> e) =>
+        e['data'] is Map ? (e['data'] as Map).cast<String, Object?>() : null;
+    bool isCustom(Map<String, Object?> e, String type) =>
+        e['type'] == 'custom' && e['customType'] == type;
+
+    // The session header: the first session entry.
+    Map<String, Object?>? header;
+    for (final e in entries) {
+      if (e['type'] == 'session' && idOf(e) != null) {
+        header = e;
+        break;
+      }
+    }
+    if (header == null) {
+      throw const FormatException('no session header in chat file');
+    }
+    final chatId = idOf(header)!;
+
+    int? timeOf(Map<String, Object?> e) => e['timestamp'] is String
+        ? DateTime.tryParse(e['timestamp'] as String)?.millisecondsSinceEpoch
+        : null;
+    var created = timeOf(header);
+    var updated = created ?? 0;
+    for (final e in entries) {
+      final t = timeOf(e);
+      if (t == null) continue;
+      created ??= t;
+      if (t > updated) updated = t;
+    }
+    created ??= 0;
+    if (updated < created) updated = created;
+
+    // Every entry by id (the first of an id wins), for walking parent chains.
+    final byId = <String, Map<String, Object?>>{};
+    for (final e in entries) {
+      final id = idOf(e);
+      if (id != null) byId.putIfAbsent(id, () => e);
+    }
+
+    bool isMessage(Map<String, Object?> e) {
+      final m = e['message'];
+      return e['type'] == 'message' &&
+          m is Map &&
+          (m['role'] == 'user' || m['role'] == 'assistant');
+    }
+
+    /// The nearest message ancestor of the entry [from] (the walk starts at its parent, or at [from] itself
+    /// when [self] is set): null at the chat start, or where the chain is broken.
+    String? nearestMessageAncestor(String from, {bool self = false}) {
+      final seen = <String>{};
+      var at = self ? from : parentOf(byId[from] ?? const <String, Object?>{});
+      var steps = 0;
+      while (at != null && steps++ <= entries.length + 1) {
+        final e = byId[at];
+        if (e == null || !seen.add(at)) return null;
+        if (isMessage(e)) return at;
+        at = parentOf(e);
+      }
+      return null;
+    }
+
+    // Chat-level latest-wins entries, resolved over the whole file in file order: the title (the last name a
+    // session_info carries) and the chat snapshot (the last one, whole, its wrong-typed fields absent).
+    var title = '';
+    Map<String, Object?>? snapshot;
+    for (final e in entries) {
+      if (e['type'] == 'session_info' && e['name'] is String) {
+        title = e['name'] as String;
+      }
+      if (isCustom(e, 'runmyai-chat')) snapshot = dataOf(e);
+    }
+    DateTime? atTime(Object? v) => v is String ? DateTime.tryParse(v) : null;
+    String? stringOf(Object? v) => v is String ? v : null;
+    num? numberOf(Object? v) => v is num ? v : null;
+    final info = ChatInfo(
+      id: chatId,
+      title: title,
+      createdAt: DateTime.fromMillisecondsSinceEpoch(created),
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(updated),
+      kind: snapshot?['kind'] == 'code' ? ChatKind.code : ChatKind.chat,
+      sort: numberOf(snapshot?['sort'])?.toDouble(),
+      archivedAt: atTime(snapshot?['archivedAt']),
+      modelId: stringOf(snapshot?['modelFileId']),
+      contextLength: numberOf(snapshot?['contextLength'])?.toInt(),
+    );
+    final pin = numberOf(snapshot?['pin'])?.toInt();
+
+    // Per-message satellites and chat-level choices, all keyed as their writers write them, latest per key wins.
+    final statsOf = <String, (ReplyStats?, int?)>{};
+    final attachmentsOf = <String, List<Map<String, Object?>>>{};
+    final bookmarkOf = <String, bool>{};
+    final shownOf = <String?, String>{};
+    final convAt = <String, String>{};
+    final partialOf = <String, (String, String)>{};
+    for (final e in entries) {
+      final data = dataOf(e);
+      if (e['type'] == 'custom' && data != null) {
+        switch (e['customType']) {
+          case 'runmyai-reply-stats':
+            final target = data['entryId'];
+            if (target is String) {
+              ReplyStats? stats;
+              final raw = data['stats'];
+              if (raw is Map) {
+                try {
+                  stats = ReplyStats.fromJson(raw.cast<String, Object?>());
+                } on TypeError {
+                  stats = null;
+                }
+              }
+              statsOf[target] = (
+                stats,
+                numberOf(data['thinkingMillis'])?.toInt(),
+              );
+            }
+          case 'runmyai-attachments':
+            final target = data['entryId'];
+            final raw = data['attachments'];
+            if (target is String && raw is List) {
+              attachmentsOf[target] = [
+                for (final a in raw)
+                  if (a is Map) a.cast<String, Object?>(),
+              ];
+            }
+          case 'runmyai-shown':
+            final child = data['child'];
+            final parent = data['parent'];
+            if (child is String && (parent == null || parent is String)) {
+              shownOf[parent as String?] = child;
+            }
+          case 'runmyai-branch':
+            final at = data['at'];
+            final conv = data['convId'];
+            if (at is String && conv is String) convAt[at] = conv;
+          case 'runmyai-partial':
+            final place = idOf(e) == null
+                ? null
+                : nearestMessageAncestor(idOf(e)!);
+            if (place != null) {
+              final (text, thinking) = partialOf[place] ?? ('', '');
+              partialOf[place] = (
+                text + (stringOf(data['textDelta']) ?? ''),
+                thinking + (stringOf(data['thinkingDelta']) ?? ''),
+              );
+            }
+        }
+      } else if (e['type'] == 'label') {
+        final target = e['targetId'];
+        if (target is String) {
+          if (e['label'] == 'bookmark') {
+            bookmarkOf[target] = true;
+          } else if (e['label'] == null) {
+            bookmarkOf[target] = false;
+          }
+        }
+      }
+    }
+
+    // The messages, in file order, grouped by place.
+    final messageEntries = <Map<String, Object?>>[
+      for (final e in entries)
+        if (isMessage(e)) e,
+    ];
+    final placeOfMessage = <String, String?>{};
+    final nodeOf = <String, int>{};
+    final followers = <String?, List<String>>{};
+    for (var i = 0; i < messageEntries.length; i++) {
+      final e = messageEntries[i];
+      final id = idOf(e)!;
+      nodeOf[id] = i;
+      final place = nearestMessageAncestor(id);
+      placeOfMessage[id] = place;
+      (followers[place] ??= []).add(id);
+    }
+    int versionOf(String id) => followers[placeOfMessage[id]]!.indexOf(id);
+
+    String? effectiveConvOf(String id) {
+      var at = id;
+      final seen = <String>{};
+      for (var steps = 0; steps <= messageEntries.length + 1; steps++) {
+        if (!seen.add(at)) return null;
+        final conv = convAt[at];
+        if (conv != null) return conv == chatId ? null : conv;
+        final place = placeOfMessage[at];
+        if (place == null) return null;
+        at = place;
+      }
+      return null;
+    }
+
+    List<ChatAttachment> attachmentsFor(
+      String entryId,
+      List<Map<String, Object?>> imageParts,
+    ) {
+      final saved = attachmentsOf[entryId];
+      if (saved == null) return const [];
+      var taken = 0;
+      return [
+        for (final raw in saved)
+          if (_attachmentOrNull(raw) case final a?)
+            a.copyWith(
+              imageParts: [
+                for (final part in a.imageParts)
+                  _mergedPart(
+                    part,
+                    taken < imageParts.length ? imageParts[taken++] : null,
+                  ),
+              ],
+            ),
+      ];
+    }
+
+    final converted = <String, ChatMessage>{};
+    final messages = <ChatMessage>[];
+    for (final e in messageEntries) {
+      final id = idOf(e)!;
+      final m = (e['message'] as Map).cast<String, Object?>();
+      final role = m['role'] == 'user' ? Role.user : Role.assistant;
+      final content = m['content'];
+      var text = '';
+      var thinking = '';
+      var stopped = false;
+      var attachments = const <ChatAttachment>[];
+      if (content is String) {
+        text = content;
+      } else if (content is List) {
+        final parts = [
+          for (final p in content)
+            if (p is Map) p.cast<String, Object?>(),
+        ];
+        if (role == Role.user) {
+          final imageParts = [
+            for (final p in parts)
+              if (p['type'] == 'image') p,
+          ];
+          attachments = attachmentsFor(id, imageParts);
+          // The text an attachment contributed (its file block, its tall/PDF marker) is not the message's text:
+          // what the user wrote is what is left, in the order it was sent (attachments first, the text last).
+          final contributed = <String>{
+            for (final a in attachments) ...[
+              if (a.sendsImages &&
+                  a.kind == AttachmentKind.pdf &&
+                  a.imageParts.isNotEmpty)
+                '[Attached PDF "${a.name}" rendered as ${a.imageParts.length} page image(s)]',
+              if (a.sendsImages &&
+                  a.kind != AttachmentKind.pdf &&
+                  a.imageParts.length > 1)
+                '[Attached tall image "${a.name}" split into ${a.imageParts.length} overlapping slices top-to-bottom]',
+              ?a.formattedTextBlock(),
+            ],
+          };
+          text = [
+            for (final p in parts)
+              if (p['type'] == 'text' &&
+                  p['text'] is String &&
+                  !contributed.contains(p['text']))
+                p['text'] as String,
+          ].join();
+        } else {
+          text = [
+            for (final p in parts)
+              if (p['type'] == 'text' && p['text'] is String)
+                p['text'] as String,
+          ].join();
+          thinking = [
+            for (final p in parts)
+              if (p['type'] == 'thinking' && p['thinking'] is String)
+                p['thinking'] as String,
+          ].join();
+        }
+      }
+      if (role == Role.assistant) stopped = m['stopReason'] == 'aborted';
+      final (stats, thinkingMillis) = statsOf[id] ?? (null, null);
+      final place = placeOfMessage[id];
+      final message = ChatMessage(
+        role,
+        text,
+        bookmark: bookmarkOf[id] ?? false,
+        thinking: thinking,
+        thinkingMillis: thinkingMillis,
+        stopped: stopped,
+        node: nodeOf[id],
+        version: versionOf(id),
+        versions: followers[place]!.length,
+        conv: effectiveConvOf(id),
+        stats: stats,
+        attachments: attachments,
+      );
+      converted[id] = message;
+      messages.add(message);
+    }
+
+    // The shown path: at each place the last choice there, else the newest version. A half reply (partial
+    // deltas at a shown user message no reply entry follows) is joined after it as a stopped reply.
+    final shown = <ChatMessage>[];
+    var halfReplyShown = false;
+    String? place;
+    for (var steps = 0; steps <= messages.length; steps++) {
+      final versions = followers[place];
+      if (versions == null || versions.isEmpty) break;
+      final chosen = shownOf[place];
+      final pick = versions.contains(chosen) ? chosen! : versions.last;
+      final message = converted[pick]!;
+      shown.add(message);
+      final hasFollower = followers[pick]?.isNotEmpty ?? false;
+      final partial = !hasFollower && message.role == Role.user
+          ? partialOf[pick]
+          : null;
+      if (partial != null) {
+        halfReplyShown = true;
+        shown.add(
+          ChatMessage(
+            Role.assistant,
+            partial.$1,
+            thinking: partial.$2,
+            stopped: true,
+            node: messages.length,
+            conv: message.conv,
+          ),
+        );
+      }
+      place = pick;
+    }
+
+    final notes = <ChatFileNote>[];
+    for (final e in entries) {
+      if (e['type'] != 'custom_message' ||
+          e['customType'] != 'runmyai-damaged') {
+        continue;
+      }
+      final content = e['content'];
+      final text = switch (content) {
+        String s => s,
+        List list => [
+          for (final p in list)
+            if (p is Map && p['type'] == 'text' && p['text'] is String)
+              p['text'] as String,
+        ].join(),
+        _ => '',
+      };
+      final id = idOf(e);
+      final after = id == null ? null : nearestMessageAncestor(id);
+      notes.add(
+        ChatFileNote(text, afterNode: after == null ? null : nodeOf[after]),
+      );
+    }
+
+    return ChatFile._(
+      info: info,
+      pin: pin,
+      formatVersion: formatVersion,
+      pcId: pcId,
+      messages: messages,
+      path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0)),
+      notes: notes,
+    );
+  }
+}
+
+/// The attachment [raw] as saved, or null for one that cannot be read (a wrong-typed field): it is left out,
+/// as a payload of the wrong type is treated as absent.
+ChatAttachment? _attachmentOrNull(Map<String, Object?> raw) {
+  try {
+    return ChatAttachment.fromJson(raw);
+  } on TypeError {
+    return null;
+  }
+}
+
+/// One saved image part with its bytes (and detail / token cap when the message part carries them) from the
+/// message's own `image` part [from], sitting at the same place in the order.
+AttachmentImagePart _mergedPart(
+  AttachmentImagePart part,
+  Map<String, Object?>? from,
+) {
+  if (from == null) return part;
+  Uint8List? bytes;
+  final data = from['data'];
+  if (data is String) {
+    try {
+      bytes = Uint8List.fromList(base64Decode(data));
+    } on FormatException {
+      bytes = null;
+    }
+  }
+  final tokens = from['maxTokens'] is num
+      ? from['maxTokens'] as num
+      : from['max_tokens'] is num
+      ? from['max_tokens'] as num
+      : null;
+  return AttachmentImagePart(
+    mimeType: from['mimeType'] is String
+        ? from['mimeType'] as String
+        : part.mimeType,
+    width: part.width,
+    height: part.height,
+    estimatedTokens: part.estimatedTokens,
+    storagePath: part.storagePath,
+    data: bytes,
+    detail: from['detail'] is String ? from['detail'] as String : part.detail,
+    maxTokens: tokens?.toInt() ?? part.maxTokens,
+  );
+}
