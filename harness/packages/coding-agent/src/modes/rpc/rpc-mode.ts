@@ -29,6 +29,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { onTokenWingEngineEvent, setTokenWingEngine } from "../../extensions/tokenwing/engine-state.ts";
+import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -1091,7 +1092,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						: {}),
 					...(command.maxOutputTokens !== undefined ? { maxOutputTokens: command.maxOutputTokens } : {}),
 				});
-				await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+				const refreshed = await session.modelRuntime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+				const contextError = refreshed.errors.get("tokenwing");
+				if (contextError instanceof TokenWingContextError) {
+					return error(id, "set_engine", contextError.message);
+				}
 				const models = session.modelRuntime
 					.getAvailableSnapshot()
 					.filter((m) => m.provider === "tokenwing")

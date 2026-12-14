@@ -19,14 +19,48 @@ import {
 
 const PROVIDER_ID = "tokenwing";
 
+/**
+ * The engine's `/v1/models` shape (llama.cpp `get_res_model_info` in
+ * server-context.cpp): each entry's running context size is `meta.n_ctx`
+ * (per-slot context); `meta.n_ctx_train` is only the trained length.
+ */
 interface EngineModelsResponse {
 	data?: Array<{
 		id?: string;
 		name?: string;
-		max_model_len?: number;
-		context_length?: number;
+		meta?: { n_ctx?: number; n_ctx_train?: number };
 		capabilities?: string[];
 	}>;
+}
+
+/** The engine reported no usable context size: a clear caller-visible error, never a guessed window. */
+export class TokenWingContextError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "TokenWingContextError";
+	}
+}
+
+function usableContextSize(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** The running context from `/props` (`default_generation_settings.n_ctx`), or undefined. */
+async function fetchPropsContextSize(
+	settings: TokenWingEngineSettings,
+	signal: AbortSignal,
+): Promise<number | undefined> {
+	try {
+		const response = await globalThis.fetch(engineUrl(settings.baseUrl, "/props"), {
+			signal,
+			headers: { "X-Conversation-Id": settings.conversationId },
+		});
+		if (!response.ok) return undefined;
+		const payload = (await response.json()) as { default_generation_settings?: { n_ctx?: unknown } };
+		return usableContextSize(payload.default_generation_settings?.n_ctx);
+	} catch {
+		return undefined;
+	}
 }
 
 function engineUrl(baseUrl: string, path: string): string {
@@ -36,9 +70,19 @@ function engineUrl(baseUrl: string, path: string): string {
 function toTokenWingModel(
 	entry: NonNullable<EngineModelsResponse["data"]>[number],
 	settings: TokenWingEngineSettings,
+	propsContextWindow?: number,
 ): Model<"openai-completions"> {
 	const id = entry.id ?? "model";
-	const contextWindow = entry.max_model_len ?? entry.context_length ?? 32768;
+	// The running context the engine reports in meta.n_ctx; /props is the
+	// fallback. Guessing (the old silent 32768) sizes compaction wrong.
+	const contextWindow = usableContextSize(entry.meta?.n_ctx) ?? propsContextWindow;
+	if (contextWindow === undefined) {
+		throw new TokenWingContextError(
+			`TokenWing engine did not report a context size for model "${id}" ` +
+				`(/v1/models had no meta.n_ctx and /props had no n_ctx), so no context window was guessed. ` +
+				`Start the engine and call set_engine again.`,
+		);
+	}
 	return {
 		id,
 		name: entry.name ?? id,
@@ -316,14 +360,20 @@ export function createTokenWingProvider(): Provider {
 				if (!response.ok) return;
 				const payload = (await response.json()) as EngineModelsResponse;
 				const listed = (payload.data ?? []).filter((entry) => typeof entry.id === "string" && entry.id.length > 0);
-				const fresh = listed.map((entry) => toTokenWingModel(entry, settings));
+				// /props is asked only when an entry carries no usable meta.n_ctx.
+				const propsContextWindow = listed.every((entry) => usableContextSize(entry.meta?.n_ctx) !== undefined)
+					? undefined
+					: await fetchPropsContextSize(settings, context.signal);
+				const fresh = listed.map((entry) => toTokenWingModel(entry, settings, propsContextWindow));
 				await context.publish({
 					persist: { models: fresh, checkedAt: Date.now() },
 					update: () => {
 						models = fresh;
 					},
 				});
-			} catch {
+			} catch (error) {
+				// A missing context size is a clear error for the caller, not a silent guess.
+				if (error instanceof TokenWingContextError) throw error;
 				// Keep the last-known list; availability re-checks will retry.
 			}
 		},

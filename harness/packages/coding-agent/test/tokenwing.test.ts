@@ -152,14 +152,39 @@ function makeFakeEngine(captured: CapturedRequest[], replyBody: string = sseBody
 			}
 		})();
 		if (pathname.endsWith("/v1/models") || pathname === "/models") {
+			// The exact shape our engine returns (llama.cpp get_res_model_info):
+			// running context in meta.n_ctx, trained length in meta.n_ctx_train.
+			const modelInfo = (id: string, nCtx: number, nCtxTrain: number) => ({
+				id,
+				aliases: [id],
+				tags: [],
+				object: "model",
+				architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+				created: 0,
+				owned_by: "llamacpp",
+				meta: {
+					vocab_type: 2,
+					n_vocab: 151936,
+					n_ctx: nCtx,
+					n_ctx_train: nCtxTrain,
+					n_embd: 4096,
+					n_params: 4040000000,
+					size: 2400000000,
+					ftype: "Q4_K_M",
+				},
+			});
 			return Response.json({
+				models: [],
 				object: "list",
 				data: [
-					{ id: "flint-40b", max_model_len: 32768 },
-					{ id: "qwen3.8-flash-next", max_model_len: 131072 },
-					{ id: "ling-3.0-flash" },
+					modelInfo("flint-40b", 32768, 131072),
+					modelInfo("qwen3.8-flash-next", 131072, 262144),
+					modelInfo("ling-3.0-flash", 65536, 65536),
 				],
 			});
+		}
+		if (pathname === "/props") {
+			return Response.json({ default_generation_settings: { params: {}, n_ctx: 32768 }, total_slots: 1 });
 		}
 		if (pathname.endsWith("/apply-template")) {
 			return Response.json({ prompt: "<templated>" });
@@ -326,6 +351,61 @@ describe("tokenwing engine provider", () => {
 		expect(post.body?.cache_disk_save).toBe(false);
 	});
 
+	it("reads the running context from meta.n_ctx, not the trained length", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		// flint: meta.n_ctx 32768 vs meta.n_ctx_train 131072 in the fake above.
+		expect(runtime.getModel("tokenwing", "flint-40b")?.contextWindow).toBe(32768);
+		expect(runtime.getModel("tokenwing", "flint-40b")?.maxTokens).toBe(32768);
+		expect(runtime.getModel("tokenwing", "qwen3.8-flash-next")?.contextWindow).toBe(131072);
+		expect(captured.some((r) => r.url.includes("/props"))).toBe(false);
+	});
+
+	it("falls back to /props n_ctx when /v1/models has no meta.n_ctx", async () => {
+		const seen: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			seen.push(url);
+			if (url.includes("/v1/models")) {
+				return Response.json({
+					object: "list",
+					data: [{ id: "flint-40b", meta: { n_ctx_train: 131072 } }],
+				});
+			}
+			if (url.includes("/props")) {
+				return Response.json({ default_generation_settings: { params: {}, n_ctx: 49152 }, total_slots: 1 });
+			}
+			return new Response(sseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		}) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		expect(seen.some((u) => u.includes("/props"))).toBe(true);
+		expect(runtime.getModel("tokenwing", "flint-40b")?.contextWindow).toBe(49152);
+	});
+
+	it("errors clearly instead of guessing 32768 when neither meta.n_ctx nor /props reports a context", async () => {
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url.includes("/v1/models")) {
+				return Response.json({ object: "list", data: [{ id: "flint-40b" }] });
+			}
+			if (url.includes("/props")) {
+				return Response.json({ total_slots: 1 });
+			}
+			return new Response(sseBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		}) as typeof globalThis.fetch;
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
+		const runtime = await createRuntime();
+		const result = await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const error = result.errors.get("tokenwing");
+		expect(error?.message).toContain("did not report a context size");
+		expect(error?.message).toContain("meta.n_ctx");
+		expect(error?.message).toContain("/props");
+		expect(runtime.getModel("tokenwing", "flint-40b")).toBeUndefined();
+	});
+
 	it("fails with a clear message when no engine is set for the session", async () => {
 		setTokenWingEngine("sess-a", { baseUrl: "http://a.test", conversationId: "chat-a" });
 		setTokenWingEngine("sess-b", { baseUrl: "http://b.test", conversationId: "chat-b" });
@@ -359,7 +439,8 @@ describe("tokenwing engine provider", () => {
 			const method = (init?.method ?? "GET").toUpperCase();
 			captured.push({ method, url, headers: {}, body: undefined });
 			if (method === "DELETE") return new Response(null, { status: 200 });
-			if (url.includes("/v1/models")) return Response.json({ data: [{ id: "flint-40b" }] });
+			if (url.includes("/v1/models"))
+				return Response.json({ data: [{ id: "flint-40b", meta: { n_ctx: 32768, n_ctx_train: 131072 } }] });
 			const stream = new ReadableStream<Uint8Array>({
 				start(controller) {
 					controller.enqueue(
