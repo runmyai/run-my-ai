@@ -12,7 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
@@ -33,7 +33,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
-import { ShadowSnapshots, undoGitAvailable } from "../../core/undo/snapshots.ts";
+import { canonicalFolderPath, ShadowSnapshots, snapshotRepoName, undoGitAvailable } from "../../core/undo/snapshots.ts";
 import {
 	clearTokenWingEngine,
 	onTokenWingEngineEvent,
@@ -933,13 +933,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		return undefined;
 	};
 
+	// Tracked folders, canonicalised (trailing slashes and symlinks
+	// resolved) and deduped by identity: the same folder named three
+	// ways is one folder with one repo, whatever order the list changes in.
 	const snapshotFolders = (): string[] => {
-		const folders = [session.sessionManager.getCwd()];
+		const folders: string[] = [];
+		const seen = new Set<string>();
+		const add = (folder: string | null): void => {
+			if (!folder) return;
+			const canonical = canonicalFolderPath(folder);
+			if (seen.has(canonical)) return;
+			seen.add(canonical);
+			folders.push(canonical);
+		};
+		add(session.sessionManager.getCwd());
 		const meta = readChatMetaData();
-		if (meta.mainFolder && !folders.includes(meta.mainFolder)) folders.push(meta.mainFolder);
-		for (const folder of meta.extraFolders) {
-			if (!folders.includes(folder)) folders.push(folder);
-		}
+		add(meta.mainFolder);
+		for (const folder of meta.extraFolders) add(folder);
 		return folders;
 	};
 
@@ -951,13 +961,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			const undoRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "undo", session.sessionId);
 			const folders: Array<{ path: string; commit: string }> = [];
 			const tracked = snapshotFolders();
-			for (let i = 0; i < tracked.length; i++) {
-				const folder = tracked[i];
-				const key = resolve(folder);
-				let repo = snapshotRepos.get(key);
+			for (const folder of tracked) {
+				let repo = snapshotRepos.get(folder);
 				if (!repo) {
-					repo = new ShadowSnapshots(join(undoRoot, `f${i}`), folder);
-					snapshotRepos.set(key, repo);
+					// Named by the folder's identity, not its position: removing an
+					// earlier folder must never hand its history to the next one.
+					repo = new ShadowSnapshots(join(undoRoot, snapshotRepoName(folder)), folder);
+					snapshotRepos.set(folder, repo);
 				}
 				try {
 					const result = repo.snapshot(kind);
@@ -1274,11 +1284,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.mainFolder !== undefined && patch.mainFolder !== null && typeof patch.mainFolder !== "string") {
 					return error(id, "set_chat_meta", "set_chat_meta mainFolder must be a string or null");
 				}
+				if (typeof patch.mainFolder === "string" && !isAbsolute(patch.mainFolder)) {
+					return error(id, "set_chat_meta", "set_chat_meta mainFolder must be an absolute path or null");
+				}
 				if (
 					patch.extraFolders !== undefined &&
 					(!Array.isArray(patch.extraFolders) || patch.extraFolders.some((f) => typeof f !== "string"))
 				) {
 					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be a list of strings");
+				}
+				if (Array.isArray(patch.extraFolders) && patch.extraFolders.some((f) => !isAbsolute(f))) {
+					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be absolute paths");
 				}
 				if (patch.bookmark) {
 					if (!session.sessionManager.getEntry(patch.bookmark.entryId)) {

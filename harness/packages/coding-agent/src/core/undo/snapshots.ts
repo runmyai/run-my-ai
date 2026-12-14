@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 /** Files over this size are never copied into a snapshot (undo is for edits). */
@@ -47,6 +48,32 @@ const PRUNED_DIR_NAMES = new Set([
 	".hg",
 ]);
 
+/**
+ * A folder's identity path: absolute, with symlinks resolved when it
+ * exists. `/x/proj`, `/x/proj/` and a symlink to the same folder are one
+ * folder. Falls back to the resolved absolute path when it cannot be
+ * read (a folder that does not exist yet still gets a stable name).
+ */
+export function canonicalFolderPath(folder: string): string {
+	const resolved = resolve(folder);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+/**
+ * The shadow repo directory name for one folder: derived from the
+ * folder's canonical path, never from its position in a list, so the
+ * same folder always maps to the same repo (across restarts and list
+ * changes) and two folders never share one history.
+ */
+export function snapshotRepoName(folder: string): string {
+	const hash = createHash("sha256").update(canonicalFolderPath(folder)).digest("hex").slice(0, 16);
+	return `f-${hash}`;
+}
+
 let gitAvailableCache: boolean | undefined;
 
 /** Whether a `git` is on PATH (the harness runs with the user's PATH). Cached: it does not change mid-session. */
@@ -79,7 +106,7 @@ export class ShadowSnapshots {
 
 	constructor(repoDir: string, workTree: string) {
 		this.repoDir = repoDir;
-		this.workTree = resolve(workTree);
+		this.workTree = canonicalFolderPath(workTree);
 	}
 
 	private get indexFile(): string {
@@ -89,6 +116,7 @@ export class ShadowSnapshots {
 	private git(args: string[]): string {
 		const r = spawnSync("git", ["--git-dir", this.repoDir, "--work-tree", this.workTree, ...args], {
 			encoding: "utf8",
+			maxBuffer: 128 * 1024 * 1024,
 			env: {
 				...process.env,
 				GIT_INDEX_FILE: this.indexFile,
@@ -107,6 +135,7 @@ export class ShadowSnapshots {
 	private gitRaw(args: string[]): string {
 		const r = spawnSync("git", ["--git-dir", this.repoDir, "--work-tree", this.workTree, ...args], {
 			encoding: "utf8",
+			maxBuffer: 128 * 1024 * 1024,
 			env: { ...process.env, GIT_INDEX_FILE: this.indexFile },
 		});
 		if (r.status !== 0) {
@@ -131,7 +160,8 @@ export class ShadowSnapshots {
 	 * Rebuilds `info/exclude`: the shipped skip patterns plus every file
 	 * currently over the size limit and every Python-environment folder
 	 * (found by its `pyvenv.cfg`), as anchored paths. Runs at init; the
-	 * per-snapshot index filter below covers files that grow later.
+	 * per-snapshot candidate exclusion below covers files that appear or
+	 * grow later, before anything is hashed into the object store.
 	 */
 	regenerateExclude(): void {
 		const patterns = [...SKIP_PATTERNS];
@@ -194,8 +224,18 @@ export class ShadowSnapshots {
 	snapshot(label: string): SnapshotResult {
 		this.init();
 		if (!this.excludeReady) this.regenerateExclude();
-		this.git(["add", "-A", "--", "."]);
-		this.filterIndex();
+		// Decide what stays out BEFORE git hashes anything: a plain
+		// `add -A` followed by dropping paths from the index would already
+		// have copied an oversized file's blob into the object store (a
+		// 5 GB download would land in <data>/undo/). Oversized and
+		// Python-environment paths are removed from the index if tracked,
+		// then pathspec-excluded from the add itself.
+		const excluded = this.excludedCandidates();
+		if (excluded.length > 0) {
+			this.git(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", ...excluded]);
+		}
+		const pathspecs = excluded.map((p) => `:(exclude,literal)${p}`);
+		this.git(["add", "-A", "--", ".", ...pathspecs]);
 		const tree = this.git(["write-tree"]);
 		const prev = this.lastCommit();
 		if (prev && this.treeOf(prev) === tree) {
@@ -209,42 +249,47 @@ export class ShadowSnapshots {
 	}
 
 	/**
-	 * Drops oversized and Python-environment paths from the index after
-	 * `add -A` (covers files that grew or appeared since the exclude
-	 * file was generated). Only paths git reports as changed are
-	 * stat-checked and marker-checked.
+	 * Paths (relative to the work tree) that must not enter the next
+	 * tree: every currently-oversized file and every Python-environment
+	 * folder among the paths git reports as changed or untracked (with
+	 * the shadow repo's exclude file in effect, so the shipped skip
+	 * patterns and the folder's `.gitignore` are already applied).
+	 * Environment folders collapse to their root directory; deleted
+	 * paths stat-fail and are kept — staging their deletion is the
+	 * change to record.
 	 */
-	private filterIndex(): void {
-		const hasHead = this.lastCommit() !== undefined;
-		const out = hasHead
-			? this.gitRaw(["diff", "--cached", "--name-only", "-z", "HEAD"])
-			: this.gitRaw(["ls-files", "-z"]);
-		const changed = out.split("\0").filter((p) => p.length > 0);
-		const drop: string[] = [];
+	private excludedCandidates(): string[] {
+		const out = this.gitRaw(["ls-files", "-z", "-m", "-o", "--exclude-standard"]);
+		const changed = [...new Set(out.split("\0").filter((p) => p.length > 0))];
+		const drop = new Set<string>();
 		for (const rel of changed) {
 			const full = join(this.workTree, rel);
 			let st: ReturnType<typeof statSync>;
 			try {
 				st = statSync(full);
 			} catch {
-				continue; // Deleted: the deletion itself is the change to keep.
+				continue;
 			}
 			if (!st.isFile()) continue;
-			if (st.size > SNAPSHOT_MAX_FILE_BYTES || this.insidePyvenv(dirname(full))) drop.push(rel);
+			const venvRoot = this.pyvenvRoot(dirname(full));
+			if (venvRoot) {
+				drop.add(relative(this.workTree, venvRoot).split(sep).join("/"));
+			} else if (st.size > SNAPSHOT_MAX_FILE_BYTES) {
+				drop.add(rel);
+			}
 		}
-		if (drop.length > 0) {
-			this.git(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", ...drop]);
-		}
+		return [...drop];
 	}
 
-	private insidePyvenv(fromDir: string): boolean {
+	/** The nearest enclosing Python-environment folder below the work-tree root, if any. */
+	private pyvenvRoot(fromDir: string): string | undefined {
 		let dir = fromDir;
-		for (;;) {
-			if (existsSync(join(dir, "pyvenv.cfg"))) return true;
-			if (resolve(dir) === this.workTree) return false;
+		while (resolve(dir) !== this.workTree) {
+			if (existsSync(join(dir, "pyvenv.cfg"))) return dir;
 			const parent = dirname(dir);
-			if (parent === dir) return false;
+			if (parent === dir) return undefined;
 			dir = parent;
 		}
+		return undefined;
 	}
 }
