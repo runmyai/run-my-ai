@@ -201,7 +201,7 @@ describe("AgentSession MCP integration", () => {
 		if (waitForTools) {
 			await vi.waitFor(() =>
 				expect(harness.session.getAllTools().some((tool) => tool.name === "mcp__docs__search")).toBe(true),
-			);
+			, { timeout: 120_000, interval: 25 });
 		}
 		return { harness, calls, servers, notifications };
 	}

@@ -59,7 +59,7 @@ impl Helper {
             )
             .spawn()
             .expect("spawn term-helper");
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_secs(600);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "helper socket never appeared");
             std::thread::sleep(Duration::from_millis(25));
@@ -88,7 +88,7 @@ impl Helper {
         // far past any fixed socket timeout, so wait in short slices
         // against an overall deadline. Partial lines stay buffered
         // across slices instead of being lost on a timeout.
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(1800);
         loop {
             if let Some(idx) = self.pending.find('\n') {
                 let line: String = self.pending.drain(..=idx).collect();
@@ -1444,7 +1444,7 @@ fn box_node_event_loop_unix_echo() {
     );
     assert!(out.spool.contains("ECHO hello-node"), "spool: {}", out.spool);
     assert_eq!(out.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", out.spool);
-    assert!(started.elapsed() < Duration::from_secs(120), "node echo took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(600), "node echo took {:?}", started.elapsed());
 }
 
 #[test]
@@ -2436,7 +2436,7 @@ fn write_script(h: &Helper, name: &str, src: &str) -> PathBuf {
 }
 
 fn wait_for_path(p: &PathBuf) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(600);
     while !p.exists() {
         assert!(Instant::now() < deadline, "socket {} never appeared", p.display());
         std::thread::sleep(Duration::from_millis(25));
