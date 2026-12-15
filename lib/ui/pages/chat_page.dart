@@ -2342,7 +2342,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final mode = chats.openId == null ? SafetyMode.askWhenNeeded : safety.prefs.modeFor(chats.openId!);
     final cardModelName = chats.openId == null
         ? 'The model'
-        : shortModelName(ref.watch(catalogFilesProvider)[chats.byId(chats.openId!)?.modelId]?.model.name);
+        : shortModelName(ref.watch(catalogFilesProvider)[chats.byId(chats.openId!)?.modelId]?.model);
     final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
     final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 

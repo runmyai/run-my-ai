@@ -21,6 +21,7 @@ import 'package:runmyai/state/safety.dart';
 import 'package:runmyai/state/today.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/safety_card.dart';
+import 'package:runmyai/ui/settings/safety_section.dart';
 import 'package:runmyai/ui/shell.dart';
 import 'package:runmyai/ui/welcome.dart';
 
@@ -166,6 +167,88 @@ void main() {
       expect(find.byKey(const Key('permission-dont-run')), findsOneWidget);
       expect(find.byKey(const Key('permission-always')), findsNothing);
       expect(find.byKey(const Key('permission-footer')), findsNothing);
+    });
+  });
+
+  group('settings sections', () {
+    late Directory dir;
+    late FakeHarnessClient client;
+    late ProviderContainer container;
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('runmyai-safety-settings-');
+      client = FakeHarnessClient();
+      container = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir)),
+          harnessChatClientProvider.overrideWithValue(client),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(() => client.dispose());
+    });
+
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    Future<void> pumpSections(WidgetTester tester) async {
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildTheme(Brightness.light),
+            home: const Scaffold(
+              body: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [SafetySection(), AlwaysAllowedSection()],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    testWidgets('offline switch carries its settled line and pushes offline', (tester) async {
+      await pumpSections(tester);
+      expect(find.text('Offline mode'), findsOneWidget);
+      expect(find.text('Nothing in Run My AI reaches the internet. Things on this computer still work.'), findsOneWidget);
+      expect(find.text('Used in Ask when needed.'), findsOneWidget);
+      final notifier = container.read(safetyProvider.notifier);
+      notifier.noteSession('cA', 'sess-1');
+      await tester.tap(find.byKey(const Key('safety-offline')));
+      await tester.pump();
+      expect(container.read(safetyProvider).prefs.offline, isTrue);
+      expect(client.safetyCalls.last['offline'], isTrue);
+    });
+
+    testWidgets('Remove all asks with its confirm dialog; Cancel keeps, Remove all clears', (tester) async {
+      await pumpSections(tester);
+      final notifier = container.read(safetyProvider.notifier);
+      notifier.noteSession('cA', 'sess-1');
+      notifier.addAlways((kind: 'website', value: 'example.com'));
+      await tester.pump();
+      expect(find.text('website: example.com'), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('always-remove-all')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('always-remove-all')));
+      await tester.pump();
+      expect(find.text('Remove everything from Always allowed?'), findsOneWidget);
+      expect(find.text('The model will ask again for each of these.'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('always-remove-all-cancel')));
+      await tester.pump();
+      expect(container.read(safetyProvider).prefs.alwaysAllow, isNotEmpty);
+
+      await tester.ensureVisible(find.byKey(const Key('always-remove-all')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('always-remove-all')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('always-remove-all-confirm')));
+      await tester.pump();
+      expect(container.read(safetyProvider).prefs.alwaysAllow, isEmpty);
+      expect(find.text('Nothing is always allowed yet.'), findsOneWidget);
     });
   });
 
