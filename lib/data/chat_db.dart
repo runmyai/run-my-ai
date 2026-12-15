@@ -267,6 +267,14 @@ class ChatDb {
       }
       _db.userVersion = 16;
     }
+    // Version 17: each chat's `@` read allowances (canonical paths, as a JSON list), from its snapshot.
+    // (Guarded the same way.)
+    if (_db.userVersion < 17) {
+      if (_db.select("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'allowed_reads'").isEmpty) {
+        _db.execute('ALTER TABLE chats ADD COLUMN allowed_reads TEXT');
+      }
+      _db.userVersion = 17;
+    }
     _db.execute(
         'CREATE TABLE IF NOT EXISTS files (chat TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER, dirty INTEGER)');
     // The benchmark runs are kept apart from the index, which can be made again from the chat files while they
@@ -292,8 +300,8 @@ class ChatDb {
   /// All chats (of both sections), the most recently used first.
   List<ChatInfo> chats() => [
         for (final r in _db.select(
-            'SELECT id, title, created, updated, kind, sort, archived, model, context, main_folder, extra_folders '
-            'FROM chats ORDER BY updated DESC, id DESC'))
+            'SELECT id, title, created, updated, kind, sort, archived, model, context, main_folder, extra_folders, '
+            'allowed_reads FROM chats ORDER BY updated DESC, id DESC'))
           ChatInfo(
             id: r['id'] as String,
             title: r['title'] as String,
@@ -306,6 +314,7 @@ class ChatDb {
             contextLength: r['context'] as int?,
             mainFolder: r['main_folder'] as String?,
             extraFolders: _readFolders(r['extra_folders'] as String?),
+            allowedReads: _readFolders(r['allowed_reads'] as String?),
           ),
       ];
 
@@ -449,6 +458,7 @@ class ChatDb {
     if (chat.mainFolder != null || chat.extraFolders.isNotEmpty) {
       setFolders(chat.id, chat.mainFolder, chat.extraFolders);
     }
+    if (chat.allowedReads.isNotEmpty) setAllowedReads(chat.id, chat.allowedReads);
     _changed(chat.id);
   }
 
@@ -575,6 +585,12 @@ class ChatDb {
       jsonEncode(extraFolders),
       chatId,
     ]);
+    _changed(chatId);
+  }
+
+  /// The chat's `@` read allowances (canonical paths, deduped).
+  void setAllowedReads(String chatId, List<String> allowedReads) {
+    _db.execute('UPDATE chats SET allowed_reads = ? WHERE id = ?', [jsonEncode(allowedReads), chatId]);
     _changed(chatId);
   }
 
@@ -996,6 +1012,8 @@ class ChatDb {
       if (c['main_folder'] != null) 'mainFolder': c['main_folder'],
       if (_readFolders(c['extra_folders'] as String?).isNotEmpty)
         'extraFolders': _readFolders(c['extra_folders'] as String?),
+      if (_readFolders(c['allowed_reads'] as String?).isNotEmpty)
+        'allowedReads': _readFolders(c['allowed_reads'] as String?),
       if (c['sel'] != null) 'shown': (c['sel'] as int) & _placeMask,
       'messages': [
         for (final m in _db.select('SELECT * FROM messages WHERE id BETWEEN ? AND ? ORDER BY id', [_first(num), _last(num)]))
@@ -1206,10 +1224,10 @@ class ChatDb {
       final first = _first(num);
       _db.execute(
           'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
-          'context = ?, sel = ?, main_folder = ?, extra_folders = ? WHERE id = ?',
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ?, allowed_reads = ? WHERE id = ?',
           [title, chat.created, chat.updated, kind.index, chat.pin, chat.sort, chat.archived, chat.model,
               chat.context, chat.shown == null ? null : first | chat.shown!, chat.mainFolder,
-              jsonEncode(chat.extraFolders), id]);
+              jsonEncode(chat.extraFolders), jsonEncode(chat.allowedReads), id]);
       final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
           'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
@@ -1251,7 +1269,7 @@ class ChatDb {
       final first = _first(num);
       _db.execute(
           'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
-          'context = ?, sel = ?, main_folder = ?, extra_folders = ? WHERE id = ?',
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ?, allowed_reads = ? WHERE id = ?',
           [
             info.title,
             info.createdAt.millisecondsSinceEpoch,
@@ -1265,6 +1283,7 @@ class ChatDb {
             chat.path.messages.isEmpty ? null : first | chat.path.messages.first.node!,
             info.mainFolder,
             jsonEncode(info.extraFolders),
+            jsonEncode(info.allowedReads),
             id
           ]);
       final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
@@ -1402,6 +1421,7 @@ class _ChatFile {
         context = json['context'] as int?,
         mainFolder = json['mainFolder'] as String?,
         extraFolders = [for (final f in json['extraFolders'] as List? ?? const []) f as String],
+        allowedReads = [for (final f in json['allowedReads'] as List? ?? const []) f as String],
         shown = _node(json['shown']),
         messages = [for (final m in json['messages'] as List) _FileMessage((m as Map).cast<String, Object?>())];
 
@@ -1419,6 +1439,7 @@ class _ChatFile {
   final int? context;
   final String? mainFolder;
   final List<String> extraFolders;
+  final List<String> allowedReads;
   final int? shown;
   final List<_FileMessage> messages;
 

@@ -208,6 +208,7 @@ class ChatInfo {
     this.contextLength,
     this.mainFolder,
     this.extraFolders = const [],
+    this.allowedReads = const [],
   });
 
   final String id;
@@ -236,11 +237,15 @@ class ChatInfo {
   /// Chat chats too (extras only there — the main folder is always its `files/`).
   final List<String> extraFolders;
 
+  /// Canonical paths the user picked with `@` in this chat (read-only allowances for the model);
+  /// appended at send, deduped. Empty until a message picks a file.
+  final List<String> allowedReads;
+
   bool get archived => archivedAt != null;
 
   ChatInfo withChoices({required String? modelId, required int? contextLength}) => ChatInfo(
       id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, sort: sort, archivedAt: archivedAt,
-      modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders);
+      modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 
   /// When it was last active: its last message, or its archiving if later (the order of the archived chats).
   DateTime get lastActive => archivedAt != null && archivedAt!.isAfter(updatedAt) ? archivedAt! : updatedAt;
@@ -249,23 +254,27 @@ class ChatInfo {
   double get order => sort ?? updatedAt.millisecondsSinceEpoch.toDouble();
 
   ChatInfo withTitle(String title) => ChatInfo(
-      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders);
+      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 
   /// The chat's folders (Projects only): its main folder and its extras.
   ChatInfo withFolders(String? mainFolder, List<String> extraFolders) => ChatInfo(
-      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, sort: sort, archivedAt: archivedAt, modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders);
+      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, sort: sort, archivedAt: archivedAt, modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
+
+  /// The chat's `@` read allowances (canonical paths, appended at send).
+  ChatInfo withAllowedReads(List<String> allowedReads) => ChatInfo(
+      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, sort: sort, archivedAt: archivedAt, modelId: modelId, contextLength: contextLength, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 
   ChatInfo withSort(double sort) => ChatInfo(
-      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders);
+      id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 
   /// A new message at [time]: it leaves any place it was dragged to; archived or not, it stays so.
   ChatInfo withUpdated(DateTime time) =>
-      ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: time, kind: kind, modelId: modelId, contextLength: contextLength, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders);
+      ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: time, kind: kind, modelId: modelId, contextLength: contextLength, archivedAt: archivedAt, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 
   /// Archived at [time], or (null) unarchived at [now]: it comes back as last used now, at the top of Today.
   ChatInfo withArchived(DateTime? time, {required DateTime now}) => time != null
-      ? ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: time, mainFolder: mainFolder, extraFolders: extraFolders)
-      : ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: now, kind: kind, mainFolder: mainFolder, extraFolders: extraFolders);
+      ? ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind, modelId: modelId, contextLength: contextLength, sort: sort, archivedAt: time, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads)
+      : ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: now, kind: kind, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 }
 
 class Chat {

@@ -257,6 +257,7 @@ List<Map<String, Object?>> _entriesOf(
       'contextLength': old.context,
       'mainFolder': old.mainFolder,
       'extraFolders': old.extraFolders,
+      'allowedReads': old.allowedReads,
     },
   });
   add({
@@ -475,6 +476,7 @@ List<String> _compare(
   check(info.contextLength == old.context, 'context');
   check(info.mainFolder == old.mainFolder, 'mainFolder');
   check(_deepEq(info.extraFolders, old.extraFolders), 'extraFolders');
+  check(_deepEq(info.allowedReads, old.allowedReads), 'allowedReads');
 
   final indexByNode = {
     for (var i = 0; i < old.messages.length; i++) old.messages[i].node: i,
@@ -638,6 +640,7 @@ class _OldChat {
       context = json['context'] as int?,
       mainFolder = json['mainFolder'] as String?,
       extraFolders = [for (final f in json['extraFolders'] as List? ?? const []) f as String],
+      allowedReads = [for (final f in json['allowedReads'] as List? ?? const []) f as String],
       shown = _node(json['shown']),
       messages = ([
         for (final m in json['messages'] as List)
@@ -667,6 +670,7 @@ class _OldChat {
   final int? context;
   final String? mainFolder;
   final List<String> extraFolders;
+  final List<String> allowedReads;
   final int? shown;
   final List<_OldMessage> messages;
 

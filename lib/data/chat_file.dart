@@ -237,6 +237,10 @@ class ChatFile {
     DateTime? atTime(Object? v) => v is String ? DateTime.tryParse(v) : null;
     String? stringOf(Object? v) => v is String ? v : null;
     num? numberOf(Object? v) => v is num ? v : null;
+    final allowedReads = <String>{
+      for (final f in snapshot?['allowedReads'] as List? ?? const [])
+        if (f is String) f,
+    }.toList();
     final info = ChatInfo(
       id: chatId,
       title: title,
@@ -252,6 +256,7 @@ class ChatFile {
         for (final f in snapshot?['extraFolders'] as List? ?? const [])
           if (f is String) f,
       ],
+      allowedReads: allowedReads,
     );
     final pin = numberOf(snapshot?['pin'])?.toInt();
     if (infoOnly) {

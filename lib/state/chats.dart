@@ -612,6 +612,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
         : join(join(join(join(chats, 'Projects'), 'Default'), info.id), 'chat.jsonl');
   }
 
+  /// The chat's own `files/` folder as the converter lays it out: its own in Chat, the shared
+  /// Projects/Default/files for Code.
+  String _filesDirOf(ChatInfo info) {
+    final chats = ref.read(foldersProvider).chats;
+    String join(String a, String b) => '$a${Platform.pathSeparator}$b';
+    return info.kind == ChatKind.chat
+        ? join(join(join(chats, 'Chat'), info.id), 'files')
+        : join(join(join(chats, 'Projects'), 'Default'), 'files');
+  }
+
+  /// Where the chat's session works (and its relative `@` paths resolve): its main folder when
+  /// it has one (Projects only), else its `files/`.
+  String _cwdOf(ChatInfo info) =>
+      info.kind == ChatKind.code && info.mainFolder != null ? info.mainFolder! : _filesDirOf(info);
+
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
   /// come while another chat is open). [branch]: the message is a new version of one in [base]'s place, written in
   /// that conversation, which starts as a copy of [forkFrom]'s (null: it goes on in [base]'s own conversation).
@@ -652,10 +667,27 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final store = ref.read(chatStoreProvider);
     final history = chat.messages.sublist(0, chat.messages.length - 1);
     final thinking = _thinkingOf(model);
-    final info = state.byId(chat.id) ?? chat.info;
+    var info = state.byId(chat.id) ?? chat.info;
+    // `@` picks in this message become read allowances for the chat (canonical paths, deduped),
+    // carried in its snapshot from here on.
+    if (sent != null) {
+      final picked = atTokenPaths(sent.text);
+      if (picked.isNotEmpty) {
+        final cwd = _cwdOf(info);
+        final merged = [...info.allowedReads];
+        for (final raw in picked) {
+          final path = canonicalReadPath(raw, cwd);
+          if (!merged.contains(path)) merged.add(path);
+        }
+        if (merged.length != info.allowedReads.length) {
+          info = info.withAllowedReads(merged);
+          store.setAllowedReads(info.id, merged);
+        }
+      }
+    }
     final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
     if (isNew) {
-      store.createChat(chat.info);
+      store.createChat(info);
     } else {
       store.setUpdated(chat.id, now);
     }
@@ -1108,10 +1140,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         final opened = await client.openSession(path, cwd: main);
         if (opened.cancelled) return false;
       } else {
-        final folder = File(path).parent;
-        final files = Directory(
-          '${info.kind == ChatKind.chat ? folder.path : folder.parent.path}${Platform.pathSeparator}files',
-        )..createSync(recursive: true);
+        final files = Directory(_filesDirOf(info))..createSync(recursive: true);
         await client.newSession(
           id: info.id,
           cwd: main ?? files.path,
@@ -1143,6 +1172,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         'sort': info.sort,
         'modelFileId': info.modelId,
         'contextLength': info.contextLength,
+        'allowedReads': info.allowedReads,
         // Projects chats carry their folders in the snapshot (Chat chats never have any).
         if (info.kind == ChatKind.code) ...{'mainFolder': info.mainFolder, 'extraFolders': info.extraFolders},
       });
@@ -2026,6 +2056,61 @@ String folderNameOf(String path) {
   }
   final at = max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
   return at < 0 ? p : p.substring(at + 1);
+}
+
+/// The `@` tokens in [text] (an `@` at the start or after whitespace, to the next whitespace),
+/// as typed paths, in order.
+List<String> atTokenPaths(String text) => [
+      for (final m in RegExp(r'(?:^|\s)@(\S+)').allMatches(text)) m.group(1)!,
+    ];
+
+/// [raw] (an `@` token as typed) as a canonical absolute path: trailing sentence punctuation
+/// dropped, `~/` expanded, relative paths resolved against [cwd], `.`/`..` folded, and symbolic
+/// links resolved when the path is there.
+String canonicalReadPath(String raw, String cwd) {
+  var p = raw.trim();
+  while (p.isNotEmpty && '.,;:!?'.contains(p[p.length - 1])) {
+    p = p.substring(0, p.length - 1);
+  }
+  if (p.endsWith(')') && !p.contains('(')) p = p.substring(0, p.length - 1);
+  if (p == '~' || p.startsWith('~/') || p.startsWith('~\\')) {
+    final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '';
+    if (home.isNotEmpty) p = '$home${p.substring(1)}';
+  }
+  if (!_isAbsolutePath(p)) p = '$cwd${Platform.pathSeparator}$p';
+  p = _normalizeAbsolutePath(p);
+  try {
+    if (FileSystemEntity.typeSync(p) != FileSystemEntityType.notFound) {
+      return File(p).resolveSymbolicLinksSync();
+    }
+  } catch (_) {
+    // Fall through to the lexical form.
+  }
+  return p;
+}
+
+/// Folds `.` and `..` segments of an absolute path (either separator kept as written).
+String _normalizeAbsolutePath(String path) {
+  final sep = path.contains('\\') && !path.contains('/') ? '\\' : '/';
+  var rest = path.replaceAll('\\', '/');
+  var drive = '';
+  if (rest.length > 2 && rest[1] == ':') {
+    drive = rest.substring(0, 2);
+    rest = rest.substring(2);
+  }
+  final rooted = drive.isNotEmpty || rest.startsWith('/');
+  final parts = <String>[];
+  for (final seg in rest.split('/')) {
+    if (seg.isEmpty || seg == '.') continue;
+    if (seg == '..') {
+      if (parts.isNotEmpty) parts.removeLast();
+    } else {
+      parts.add(seg);
+    }
+  }
+  final joined = parts.join(sep);
+  if (drive.isNotEmpty) return '$drive$sep$joined';
+  return rooted ? '$sep$joined' : joined;
 }
 
 /// Whether [path] is absolute (POSIX or Windows form); the harness refuses relative folders.

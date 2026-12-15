@@ -469,6 +469,28 @@ void main() {
       expect(container.read(queueProvider)[b]?.messages ?? const [], isEmpty);
       await finishTurn();
     });
+
+    test('@ tokens at send become canonical allowedReads, synced and persisted', () async {
+      final id = await codeChat();
+      final proj = picked('readproj');
+      await chats().setMainFolder(id, proj.path);
+      await settle();
+      File('${proj.path}/notes.txt').writeAsStringSync('n');
+      final absFile = '${picked('absreads').path}/f.txt';
+      File(absFile).writeAsStringSync('f');
+
+      expect(await chats().send('read @notes.txt and @$absFile again @notes.txt see @../outside.txt', file), isTrue);
+      await settle(150);
+      final expected = ['${proj.path}/notes.txt', absFile, '${dir.path}/picked/outside.txt'];
+      expect(state().byId(id)!.allowedReads, expected);
+      expect(client.metas.last['allowedReads'], expected);
+      await finishTurn();
+
+      await store.flush();
+      await store.close();
+      store = await ChatStore.open(dir);
+      expect(store.chats.firstWhere((c) => c.id == id).allowedReads, expected);
+    });
   });
 
   group('folder button, drops and the missing-folder dialog (widgets)', () {
