@@ -120,6 +120,10 @@ class ChatStore {
   void setFolders(String chatId, String? mainFolder, List<String> extraFolders) =>
       _requests.send(_SetFolders(_id, chatId, mainFolder, extraFolders));
 
+  /// The chat's `@` read allowances (canonical paths, deduped).
+  void setAllowedReads(String chatId, List<String> allowedReads) =>
+      _requests.send(_SetAllowedReads(_id, chatId, allowedReads));
+
   /// Removes message [node] of the chat and any message after it.
   void removeMessage(String chatId, int node) => _requests.send(_RemoveMessage(_id, chatId, node));
   void setUpdated(String chatId, DateTime updatedAt) => _requests.send(_SetUpdated(_id, chatId, updatedAt));
@@ -248,6 +252,8 @@ Future<void> _worker((SendPort, String, String) start) async {
           db.setChoices(chatId, modelId, contextLength);
         case _SetFolders(:final chatId, :final mainFolder, :final extraFolders):
           db.setFolders(chatId, mainFolder, extraFolders);
+        case _SetAllowedReads(:final chatId, :final allowedReads):
+          db.setAllowedReads(chatId, allowedReads);
         case _RemoveMessage(:final chatId, :final node):
           db.removeMessage(chatId, node);
         case _SetUpdated(:final chatId, :final updatedAt):
@@ -371,6 +377,12 @@ class _SetFolders extends _Request {
   final String chatId;
   final String? mainFolder;
   final List<String> extraFolders;
+}
+
+class _SetAllowedReads extends _Request {
+  const _SetAllowedReads(super.id, this.chatId, this.allowedReads);
+  final String chatId;
+  final List<String> allowedReads;
 }
 
 class _RemoveMessage extends _Request {

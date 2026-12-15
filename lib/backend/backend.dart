@@ -66,6 +66,53 @@ class ReplyProgress extends ReplyEvent {
   final int millis;
 }
 
+/// A tool call started while the reply is written (the step block's rows come from these).
+class ReplyToolStart extends ReplyEvent {
+  const ReplyToolStart({required this.callId, required this.name, required this.label, this.argsText = '', this.args});
+
+  final String callId;
+  final String name;
+  final String label;
+
+  /// The call's main input as one line (path, command, query…), for detail lines.
+  final String argsText;
+  final Map<String, Object?>? args;
+}
+
+/// A running tool call produced more output (its partial result so far).
+class ReplyToolUpdate extends ReplyEvent {
+  const ReplyToolUpdate({required this.callId, this.resultText, this.details});
+
+  final String callId;
+
+  /// The partial output text, when the tool reports any; null when it reports none yet.
+  final String? resultText;
+  final Map<String, Object?>? details;
+}
+
+/// A tool call ended: its result text, whether it failed, and its tool-specific details.
+class ReplyToolEnd extends ReplyEvent {
+  const ReplyToolEnd({
+    required this.callId,
+    required this.name,
+    required this.label,
+    this.resultText = '',
+    this.isError = false,
+    this.details,
+    this.durationMs,
+  });
+
+  final String callId;
+  final String name;
+  final String label;
+  final String resultText;
+  final bool isError;
+  final Map<String, Object?>? details;
+
+  /// How long the tool itself took, when the harness measured it.
+  final int? durationMs;
+}
+
 /// The model is being loaded before it can answer.
 class ReplyLoading extends ReplyEvent {
   const ReplyLoading(this.modelName);

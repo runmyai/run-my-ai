@@ -8,6 +8,7 @@ import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
 import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { createOpenToolDefinition } from "./open-tool.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import { computeUndoNotice } from "./undo-notice.ts";
 
@@ -32,6 +33,7 @@ function alignedEntryIds(
 
 export default function tokenWingExtension(pi: ExtensionAPI): void {
 	pi.registerProvider(createTokenWingProvider());
+	pi.registerTool(createOpenToolDefinition());
 
 	// Before each LLM call: put the latest unfinished reply back from its
 	// partial deltas, then drop the oldest messages until the rest fits the
@@ -98,9 +100,9 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
-		const meta = chatMetaFromEntries(entries);
 		let messages = event.messages;
 		let changed = false;
+		const meta = chatMetaFromEntries(entries);
 		if (meta.mainFolder) {
 			const text = assembleProjectNotesText({
 				mainFolder: meta.mainFolder,
@@ -113,6 +115,13 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 				messages = insertProjectNotes(messages, text);
 				changed = true;
 			}
+		}
+		// A folder-moved line the app left for the next call (its custom entry stands just
+		// before that prompt): told once, here, never as part of the user's own message.
+		const moved = folderMovedNoticeText(entries);
+		if (moved) {
+			messages = insertProjectNotes(messages, moved);
+			changed = true;
 		}
 		const notice = computeUndoNotice({
 			allEntries: entries,
@@ -132,13 +141,6 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 				timestamp: Date.now(),
 			};
 			messages = [...messages, message];
-			changed = true;
-		}
-		// A folder-moved line the app left for the next call (its custom entry stands just
-		// before that prompt): told once, here, never as part of the user's own message.
-		const moved = folderMovedNoticeText(entries);
-		if (moved) {
-			messages = insertProjectNotes(messages, moved);
 			changed = true;
 		}
 		return changed ? { messages } : undefined;

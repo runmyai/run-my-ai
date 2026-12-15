@@ -15,6 +15,7 @@ export interface ChatMetaData {
 	contextLength: number | null;
 	mainFolder: string | null;
 	extraFolders: string[];
+	/** Canonical paths the user picked with `@` in this chat (read-only allowances), deduped. */
 	allowedReads: string[];
 }
 
@@ -47,7 +48,7 @@ export function chatMetaFromEntries(entries: readonly SessionEntry[]): ChatMetaD
 			data.extraFolders = raw.extraFolders.filter((f): f is string => typeof f === "string");
 		}
 		if (Array.isArray(raw.allowedReads)) {
-			data.allowedReads = raw.allowedReads.filter((f): f is string => typeof f === "string");
+			data.allowedReads = [...new Set(raw.allowedReads.filter((f): f is string => typeof f === "string"))];
 		}
 		return data;
 	}

@@ -277,6 +277,30 @@ void main() {
       expect(events.whereType<ReplyDone>(), hasLength(1));
     });
 
+    test('tool execution events map to ReplyToolStart/Update/End', () async {
+      final f = await _fake();
+      final events = await f.client.sendPrompt(message: 'toolturn').toList();
+
+      final starts = events.whereType<ReplyToolStart>().toList();
+      expect(starts.map((e) => e.callId), ['c1', 'c2']);
+      expect(starts.map((e) => e.name), ['read', 'bash']);
+      expect(starts.map((e) => e.label), ['Read', 'Run']);
+      expect(starts.map((e) => e.argsText), ['notes.txt', 'echo hi']);
+
+      final updates = events.whereType<ReplyToolUpdate>().toList();
+      expect(updates.map((e) => e.callId), ['c2', 'c2']);
+      expect(updates.map((e) => e.resultText), ['h', 'hi\n']);
+
+      final ends = events.whereType<ReplyToolEnd>().toList();
+      expect(ends.map((e) => e.callId), ['c1', 'c2']);
+      expect(ends[0].resultText, 'file body');
+      expect(ends[0].isError, isFalse);
+      expect(ends[0].durationMs, 120);
+      expect(ends[1].isError, isTrue);
+      expect(ends[1].details?['exitCode'], 1);
+      expect([for (final e in events.whereType<ReplyText>()) e.text].join(), 'done');
+    });
+
     test('the parsed event stream carries the turns lines', () async {
       final f = await _fake();
       final seen = <String>[];

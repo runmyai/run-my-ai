@@ -111,6 +111,8 @@ class ChatsState {
     this.editing,
     this.pendingSteering = const [],
     this.pendingFollowUps = const [],
+    this.runningBash,
+    this.turnSteps = const [],
   });
 
   /// Whose chats the sidebar shows: Chat's or Code's (the last of the two the user was in).
@@ -155,6 +157,13 @@ class ChatsState {
 
   /// Follow-up texts queued during the reply being written and not yet read.
   final List<String> pendingFollowUps;
+
+  /// The user's own `!` command running right now (its chat and text); null when none is.
+  final ({String chatId, String command})? runningBash;
+
+  /// The reply being written's accumulated steps (thinking segments and tool calls, in order);
+  /// empty when no reply is being written (finished turns read theirs from the chat file).
+  final List<StepData> turnSteps;
 
   ChatInfo? byId(String? id) => id == null ? null : chats.where((c) => c.id == id).firstOrNull;
 
@@ -202,6 +211,8 @@ class ChatsState {
     Editing? Function()? editing,
     List<String>? pendingSteering,
     List<String>? pendingFollowUps,
+    ({String chatId, String command})? Function()? runningBash,
+    List<StepData>? turnSteps,
   }) =>
       ChatsState(
         kind: kind ?? this.kind,
@@ -217,6 +228,8 @@ class ChatsState {
         editing: editing != null ? editing() : this.editing,
         pendingSteering: pendingSteering ?? this.pendingSteering,
         pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
+        runningBash: runningBash != null ? runningBash() : this.runningBash,
+        turnSteps: turnSteps ?? this.turnSteps,
       );
 }
 
@@ -314,6 +327,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// A flip made while another chat (or a reply) held the harness: the node to show there, applied when the
   /// harness is next opened on that chat (or the reply ends).
   final _pendingFlip = <String, int>{};
+
+  /// The reply being written's steps so far (thinking segments and tool calls, in order);
+  /// published into [ChatsState.turnSteps] as they change, cleared at the reply's end.
+  var _turnSteps = <StepData>[];
 
   /// A main-folder change made while a reply held the harness: the new cwd, applied (the session
   /// reopened there) when the reply ends, like a pending flip.
@@ -469,7 +486,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final path = await ref.read(chatStoreProvider).pathTo(id, node);
     final info = state.byId(id);
     if (!ref.mounted || state.openId != id || info == null || path == null || _replying?.id == id) return null;
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns, turnSteps: path.turnSteps);
     state = state.copyWith(open: () => chat);
     _pendingFlip[id] = node;
     unawaited(_applyPendingFlip(id));
@@ -515,7 +532,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// The chat with the messages of [path]. If the reply being written is among them it is the copy kept here (the
   /// database is a moment behind); if it is not, the user is looking at another version ([_away]).
   Chat _pathChat(ChatInfo info, ChatPath path) {
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns, turnSteps: path.turnSteps);
     final writing = _replying;
     if (writing == null || writing.id != info.id) return chat;
     final reply = writing.messages.last;
@@ -608,6 +625,39 @@ class ChatsNotifier extends Notifier<ChatsState> {
   Future<bool> followUp(String text, {List<ChatAttachment> attachments = const []}) =>
       _quiet(text, attachments, followUp: true);
 
+  /// Runs [command] as the open chat's `!` command: the user's own command in the chat's folder,
+  /// waited to its end (Stop via [stopUserCommand]); the next message is not blocked by it, and
+  /// its output reaches the model with that message through the harness's context. Refused —
+  /// like a send — in a legacy chat, while any reply is being written, and without a harness.
+  /// True once the command was handed to the harness (its run is then in the chat file).
+  Future<bool> runUserCommand(String command) async {
+    final openId = state.openId;
+    if (openId == null || command.trim().isEmpty || _benchmarking) return false;
+    if (_isLegacy(openId) || state.replyingId != null || state.runningBash != null) return false;
+    final client = _harness;
+    if (client == null) return false;
+    state = state.copyWith(runningBash: () => (chatId: openId, command: command));
+    try {
+      await client.bash(command);
+    } catch (e) {
+      debugPrint('Run My AI: the command could not run in the harness: $e');
+    } finally {
+      if (state.runningBash?.command == command) state = state.copyWith(runningBash: () => null);
+    }
+    // The run is in the chat file now: refresh the open chat's plain rows from it.
+    final path = await ref.read(chatStoreProvider).path(openId);
+    if (ref.mounted && state.openId == openId && state.open != null) {
+      state = state.copyWith(open: () => state.open!.copyWith(bashRuns: path.bashRuns));
+    }
+    return true;
+  }
+
+  /// Stops the `!` command running in the open chat, if any.
+  void stopUserCommand() {
+    if (state.runningBash == null || state.runningBash!.chatId != state.openId) return;
+    unawaited(_harness?.abortBash().catchError((Object _) {}));
+  }
+
   Future<bool> _quiet(String text, List<ChatAttachment> attachments, {required bool followUp}) async {
     text = text.trim();
     if (text.isEmpty && attachments.isEmpty) return false;
@@ -645,6 +695,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
         ? join(join(join(chats, 'Chat'), info.id), 'chat.jsonl')
         : join(join(join(join(chats, 'Projects'), 'Default'), info.id), 'chat.jsonl');
   }
+
+  /// The chat's own `files/` folder as the converter lays it out: its own in Chat, the shared
+  /// Projects/Default/files for Code.
+  String _filesDirOf(ChatInfo info) {
+    final chats = ref.read(foldersProvider).chats;
+    String join(String a, String b) => '$a${Platform.pathSeparator}$b';
+    return info.kind == ChatKind.chat
+        ? join(join(join(chats, 'Chat'), info.id), 'files')
+        : join(join(join(chats, 'Projects'), 'Default'), 'files');
+  }
+
+  /// Where the chat's session works (and its relative `@` paths resolve): its main folder when
+  /// it has one (Projects only), else its `files/`.
+  String _cwdOf(ChatInfo info) =>
+      info.kind == ChatKind.code && info.mainFolder != null ? info.mainFolder! : _filesDirOf(info);
 
   /// Adds [text] to [base] and has it answered. The chat need not be the one on screen (a waiting message's turn can
   /// come while another chat is open). [branch]: the message is a new version of one in [base]'s place, written in
@@ -686,10 +751,27 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final store = ref.read(chatStoreProvider);
     final history = chat.messages.sublist(0, chat.messages.length - 1);
     final thinking = _thinkingOf(model);
-    final info = state.byId(chat.id) ?? chat.info;
+    var info = state.byId(chat.id) ?? chat.info;
+    // `@` picks in this message become read allowances for the chat (canonical paths, deduped),
+    // carried in its snapshot from here on.
+    if (sent != null) {
+      final picked = atTokenPaths(sent.text);
+      if (picked.isNotEmpty) {
+        final cwd = _cwdOf(info);
+        final merged = [...info.allowedReads];
+        for (final raw in picked) {
+          final path = canonicalReadPath(raw, cwd);
+          if (!merged.contains(path)) merged.add(path);
+        }
+        if (merged.length != info.allowedReads.length) {
+          info = info.withAllowedReads(merged);
+          store.setAllowedReads(info.id, merged);
+        }
+      }
+    }
     final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
     if (isNew) {
-      store.createChat(chat.info);
+      store.createChat(info);
     } else {
       store.setUpdated(chat.id, now);
     }
@@ -705,6 +787,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       );
     }
     _replying = chat;
+    _turnSteps = [];
     _failedReply = null;
     _turnModel = model;
     _turnThinking = thinking.on;
@@ -721,6 +804,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       replyingPath: _placesOf(chat.messages),
       failure: () => null,
       speed: () => null,
+      turnSteps: const [],
     );
     final promptContent = _promptParts(sent);
     unawaited(_startTurn(chat, model, thinking.on, thinking.effort, run, (client) async {
@@ -1271,10 +1355,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         final opened = await client.openSession(path, cwd: main);
         if (opened.cancelled) return false;
       } else {
-        final folder = File(path).parent;
-        final files = Directory(
-          '${info.kind == ChatKind.chat ? folder.path : folder.parent.path}${Platform.pathSeparator}files',
-        )..createSync(recursive: true);
+        final files = Directory(_filesDirOf(info))..createSync(recursive: true);
         await client.newSession(
           id: info.id,
           cwd: main ?? files.path,
@@ -1306,6 +1387,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         'sort': info.sort,
         'modelFileId': info.modelId,
         'contextLength': info.contextLength,
+        'allowedReads': info.allowedReads,
         // Projects chats carry their folders in the snapshot (Chat chats never have any).
         if (info.kind == ChatKind.code) ...{'mainFolder': info.mainFolder, 'extraFolders': info.extraFolders},
       });
@@ -1918,9 +2000,88 @@ class ChatsNotifier extends Notifier<ChatsState> {
       case ReplyThinking(:final text):
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
+        _growThinkingStep(text);
       case ReplyText(:final text):
+        _closeThinkingStep();
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
+      case ReplyToolStart(:final callId, :final name, :final label, :final argsText, :final args):
+        _closeThinkingStep();
+        _turnSteps = [
+          ..._turnSteps,
+          StepData(callId: callId, name: name, label: label, argsText: argsText, args: args, startedAt: DateTime.now()),
+        ];
+        _publishTurnSteps();
+      case ReplyToolUpdate(:final callId, :final resultText, :final details):
+        _updateStep(callId, resultText: resultText, details: details);
+      case ReplyToolEnd(:final callId, :final name, :final label, :final resultText, :final isError, :final details, :final durationMs):
+        _closeThinkingStep();
+        _endStep(
+          callId,
+          StepData(
+            callId: callId,
+            name: name,
+            label: label,
+            resultText: resultText,
+            isError: isError,
+            details: details,
+            endedAt: DateTime.now(),
+            durationMs: durationMs,
+          ),
+        );
     }
+  }
+
+  void _publishTurnSteps() {
+    if (!ref.mounted) return;
+    state = state.copyWith(turnSteps: List.of(_turnSteps));
+  }
+
+  /// The index of the still-open thinking segment, or -1.
+  int get _openThinking => _turnSteps.isNotEmpty && _turnSteps.last.isThinking && _turnSteps.last.endedAt == null
+      ? _turnSteps.length - 1
+      : -1;
+
+  void _growThinkingStep(String text) {
+    final at = _openThinking;
+    if (at >= 0) {
+      _turnSteps[at] = _turnSteps[at].copyWith(resultText: _turnSteps[at].resultText + text);
+    } else {
+      _turnSteps = [
+        ..._turnSteps,
+        StepData(callId: '', name: 'thinking', label: 'Thinking', resultText: text, startedAt: DateTime.now()),
+      ];
+    }
+    _publishTurnSteps();
+  }
+
+  void _closeThinkingStep() {
+    final at = _openThinking;
+    if (at < 0) return;
+    _turnSteps[at] = _turnSteps[at].copyWith(endedAt: DateTime.now());
+  }
+
+  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at < 0) return;
+    _turnSteps[at] = _turnSteps[at].copyWith(resultText: resultText, details: details);
+    _publishTurnSteps();
+  }
+
+  void _endStep(String callId, StepData ended) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at < 0) {
+      _turnSteps = [..._turnSteps, ended];
+    } else {
+      final current = _turnSteps[at];
+      _turnSteps[at] = current.copyWith(
+        resultText: ended.resultText.isEmpty ? current.resultText : ended.resultText,
+        isError: ended.isError,
+        details: ended.details,
+        endedAt: ended.endedAt,
+        durationMs: ended.durationMs,
+      );
+    }
+    _publishTurnSteps();
   }
 
   /// Publishes [grown] as the reply being written (and on screen, unless the user looks elsewhere).
@@ -2034,6 +2195,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Lets go of the reply being written: its stream, its thinking time, its speed and its pending save.
   void _forgetReply() {
+    _turnSteps = [];
     _reply = null;
     _clientEventsSub?.cancel();
     _clientEventsSub = null;
@@ -2090,6 +2252,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         speed: () => average == null
             ? null
             : ShownSpeed(chatId: chat.id, tokensPerSecond: average, done: true, node: chat.messages.last.node),
+        turnSteps: const [],
       );
     }
     if (chat == null) {
@@ -2099,6 +2262,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         loadingModel: () => null,
         pendingSteering: const [],
         pendingFollowUps: const [],
+        turnSteps: const [],
       );
       return;
     }
@@ -2141,6 +2305,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       loadingModel: () => null,
       pendingSteering: const [],
       pendingFollowUps: const [],
+      turnSteps: const [],
       open: state.openId == chat.id && !away ? () => done : null,
     );
     if (multi && !away && state.openId == chat.id) {
@@ -2218,6 +2383,61 @@ String folderNameOf(String path) {
   }
   final at = max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
   return at < 0 ? p : p.substring(at + 1);
+}
+
+/// The `@` tokens in [text] (an `@` at the start or after whitespace, to the next whitespace),
+/// as typed paths, in order.
+List<String> atTokenPaths(String text) => [
+      for (final m in RegExp(r'(?:^|\s)@(\S+)').allMatches(text)) m.group(1)!,
+    ];
+
+/// [raw] (an `@` token as typed) as a canonical absolute path: trailing sentence punctuation
+/// dropped, `~/` expanded, relative paths resolved against [cwd], `.`/`..` folded, and symbolic
+/// links resolved when the path is there.
+String canonicalReadPath(String raw, String cwd) {
+  var p = raw.trim();
+  while (p.isNotEmpty && '.,;:!?'.contains(p[p.length - 1])) {
+    p = p.substring(0, p.length - 1);
+  }
+  if (p.endsWith(')') && !p.contains('(')) p = p.substring(0, p.length - 1);
+  if (p == '~' || p.startsWith('~/') || p.startsWith('~\\')) {
+    final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '';
+    if (home.isNotEmpty) p = '$home${p.substring(1)}';
+  }
+  if (!_isAbsolutePath(p)) p = '$cwd${Platform.pathSeparator}$p';
+  p = _normalizeAbsolutePath(p);
+  try {
+    if (FileSystemEntity.typeSync(p) != FileSystemEntityType.notFound) {
+      return File(p).resolveSymbolicLinksSync();
+    }
+  } catch (_) {
+    // Fall through to the lexical form.
+  }
+  return p;
+}
+
+/// Folds `.` and `..` segments of an absolute path (either separator kept as written).
+String _normalizeAbsolutePath(String path) {
+  final sep = path.contains('\\') && !path.contains('/') ? '\\' : '/';
+  var rest = path.replaceAll('\\', '/');
+  var drive = '';
+  if (rest.length > 2 && rest[1] == ':') {
+    drive = rest.substring(0, 2);
+    rest = rest.substring(2);
+  }
+  final rooted = drive.isNotEmpty || rest.startsWith('/');
+  final parts = <String>[];
+  for (final seg in rest.split('/')) {
+    if (seg.isEmpty || seg == '.') continue;
+    if (seg == '..') {
+      if (parts.isNotEmpty) parts.removeLast();
+    } else {
+      parts.add(seg);
+    }
+  }
+  final joined = parts.join(sep);
+  if (drive.isNotEmpty) return '$drive$sep$joined';
+  return rooted ? '$sep$joined' : joined;
 }
 
 /// Whether [path] is absolute (POSIX or Windows form); the harness refuses relative folders.

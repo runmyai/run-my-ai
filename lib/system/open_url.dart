@@ -8,10 +8,11 @@ Future<bool> openUrl(String url) async {
   return _open(url);
 }
 
-/// Opens the file at [path] with the computer's default program for it. Returns whether the opener accepted it; it
-/// never throws. A file that is not there is not opened.
+/// Opens the file or folder at [path] with the computer's default program for it (a folder in
+/// the file manager). Returns whether the opener accepted it; it never throws. A path that is
+/// not there is not opened.
 Future<bool> openPath(String path) async {
-  if (!File(path).existsSync()) return false;
+  if (FileSystemEntity.typeSync(path) == FileSystemEntityType.notFound) return false;
   return _open(path);
 }
 

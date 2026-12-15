@@ -1464,6 +1464,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (Array.isArray(patch.extraFolders) && patch.extraFolders.some((f) => !isAbsolute(f))) {
 					return error(id, "set_chat_meta", "set_chat_meta extraFolders must be absolute paths");
 				}
+				if (
+					patch.allowedReads !== undefined &&
+					(!Array.isArray(patch.allowedReads) || patch.allowedReads.some((f) => typeof f !== "string"))
+				) {
+					return error(id, "set_chat_meta", "set_chat_meta allowedReads must be a list of strings");
+				}
+				if (Array.isArray(patch.allowedReads) && patch.allowedReads.some((f) => !isAbsolute(f))) {
+					return error(id, "set_chat_meta", "set_chat_meta allowedReads must be absolute paths");
+				}
 				if (patch.bookmark) {
 					if (!session.sessionManager.getEntry(patch.bookmark.entryId)) {
 						return error(id, "set_chat_meta", `Entry not found: ${patch.bookmark.entryId}`);
@@ -1483,6 +1492,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (patch.contextLength !== undefined) next.contextLength = patch.contextLength;
 				if (patch.mainFolder !== undefined) next.mainFolder = patch.mainFolder;
 				if (patch.extraFolders !== undefined) next.extraFolders = [...patch.extraFolders];
+				if (patch.allowedReads !== undefined) next.allowedReads = [...new Set(patch.allowedReads)];
 				const changed =
 					next.kind !== current.kind ||
 					next.pin !== current.pin ||
@@ -1492,7 +1502,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					next.contextLength !== current.contextLength ||
 					next.mainFolder !== current.mainFolder ||
 					next.extraFolders.length !== current.extraFolders.length ||
-					next.extraFolders.some((f, i) => f !== current.extraFolders[i]);
+					next.extraFolders.some((f, i) => f !== current.extraFolders[i]) ||
+					next.allowedReads.length !== current.allowedReads.length ||
+					next.allowedReads.some((f, i) => f !== current.allowedReads[i]);
 				if (changed) session.sessionManager.appendCustomEntry("runmyai-chat", { ...next });
 				if (patch.title !== undefined) session.setSessionName(patch.title);
 				return success(id, "set_chat_meta", { chat: chatMetaSnapshot() });

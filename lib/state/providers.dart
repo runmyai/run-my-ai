@@ -2,9 +2,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../data/chat_store.dart';
+import '../engine/engine_download.dart';
+import '../engine/runtime_install.dart';
 import '../harness/harness_process.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
+import '../system/at_files.dart';
 import '../system/firebase.dart';
 import '../system/folders.dart';
 
@@ -15,6 +18,13 @@ final chatStoreProvider = Provider<ChatStore>((ref) => throw UnimplementedError(
 
 /// The harness process owner, set in main(); null in tests that do not start one.
 final harnessManagerProvider = Provider<HarnessManager?>((ref) => null);
+
+/// The `@` completion's file listing: ripgrep from the runtime folder, streamed (tests
+/// override it with a fake stream).
+final atFileListerProvider = Provider<AtFileLister>((ref) {
+  final rg = RuntimePaths(runtimeFolderOf(ref.watch(storageProvider).dir), thisOs).ripgrep;
+  return (folders) => streamRgFiles(rg, folders);
+});
 
 final catalogProvider = FutureProvider<List<CatalogModel>>((ref) => ref.read(backendProvider).loadCatalog());
 

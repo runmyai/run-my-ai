@@ -5,6 +5,7 @@
 // chooser, a Chat chat never gains a folder.
 // Run: flutter test test/folders_app_test.dart
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -17,6 +18,7 @@ import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/drafts.dart';
 import 'package:runmyai/state/library.dart';
@@ -468,6 +470,120 @@ void main() {
       expect(client.promptTexts, containsAllInOrder(['for a', 'for b']));
       expect(container.read(queueProvider)[b]?.messages ?? const [], isEmpty);
       await finishTurn();
+    });
+
+    test('@ tokens at send become canonical allowedReads, synced and persisted', () async {
+      final id = await codeChat();
+      final proj = picked('readproj');
+      await chats().setMainFolder(id, proj.path);
+      await settle();
+      File('${proj.path}/notes.txt').writeAsStringSync('n');
+      final absFile = '${picked('absreads').path}/f.txt';
+      File(absFile).writeAsStringSync('f');
+
+      expect(await chats().send('read @notes.txt and @$absFile again @notes.txt see @../outside.txt', file), isTrue);
+      await settle(150);
+      final expected = ['${proj.path}/notes.txt', absFile, '${dir.path}/picked/outside.txt'];
+      expect(state().byId(id)!.allowedReads, expected);
+      expect(client.metas.last['allowedReads'], expected);
+      await finishTurn();
+
+      await store.flush();
+      await store.close();
+      store = await ChatStore.open(dir);
+      expect(store.chats.firstWhere((c) => c.id == id).allowedReads, expected);
+    });
+
+    test('a ! command runs through the client, shows running, Stop aborts it, sends still work', () async {
+      final id = await codeChat();
+      final gate = Completer<BashResult>();
+      client.bashGate = gate;
+      final running = chats().runUserCommand('sleep 30');
+      await settle(80);
+      expect(client.bashCommands, ['sleep 30']);
+      expect(state().runningBash?.chatId, id);
+      expect(state().runningBash?.command, 'sleep 30');
+
+      chats().stopUserCommand();
+      expect(client.bashAborts, 1);
+      expect(await running, isTrue);
+      await settle(80);
+      expect(state().runningBash, isNull);
+      client.bashGate = null;
+
+      expect(await chats().send('after', file), isTrue);
+      await settle(80);
+      await finishTurn();
+    });
+
+    test('a ! command is refused while a reply runs', () async {
+      await codeChat();
+      expect(await chats().send('again', file), isTrue);
+      await settle(80);
+      expect(await chats().runUserCommand('echo no'), isFalse);
+      expect(client.bashCommands, isEmpty);
+      await finishTurn();
+    });
+
+    test('a ! command in a legacy chat is refused like a send', () async {
+      final dir2 = Directory.systemTemp.createTempSync('runmyai-bang-legacy-');
+      addTearDown(() => dir2.deleteSync(recursive: true));
+      final chatsDir = Directory('${dir2.path}/chats/Chat')..createSync(recursive: true);
+      File('${chatsDir.path}/Legacy.json').writeAsStringSync(
+        jsonEncode({
+          'format': 1,
+          'id': '3002',
+          'title': 'Legacy',
+          'kind': 'chat',
+          'created': '2026-01-01T10:00:00.000Z',
+          'updated': '2026-01-01T10:00:00.000Z',
+          'messages': [
+            {
+              'node': 0,
+              'role': 'user',
+              'text': 'see',
+              'attachments': [
+                {
+                  'id': 'a',
+                  'name': 'gone.png',
+                  'kind': 'image',
+                  'mimeType': 'image/png',
+                  'sizeBytes': 3,
+                  'imageParts': [
+                    {
+                      'mimeType': 'image/png',
+                      'width': 1,
+                      'height': 1,
+                      'estimatedTokens': 1,
+                      'storagePath': '3002/gone.png',
+                    },
+                  ],
+                },
+              ],
+            },
+            {'node': 1, 'parent': 0, 'role': 'assistant', 'text': 'sad'},
+          ],
+        }),
+      );
+      final store2 = await ChatStore.open(dir2);
+      addTearDown(store2.close);
+      expect(store2.legacyChats, ['3002']);
+      final container2 = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir2)),
+          chatStoreProvider.overrideWithValue(store2),
+          backendProvider.overrideWithValue(_Backend()),
+          pickedModelProvider.overrideWithValue((model: model, file: file)),
+          harnessChatClientProvider.overrideWithValue(client),
+          foldersProvider.overrideWith(() => FakeFolders(dir2.path)),
+        ],
+      );
+      addTearDown(container2.dispose);
+      final chats2 = container2.read(chatsProvider.notifier);
+      await chats2.open('3002');
+      await settle(80);
+      expect(await chats2.runUserCommand('echo no'), isFalse);
+      expect(client.bashCommands, isEmpty);
     });
   });
 

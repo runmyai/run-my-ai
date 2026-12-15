@@ -65,6 +65,8 @@ class ChatFile {
     required this.notes,
     required this.parents,
     required this.shownByPlace,
+    required this.bashRuns,
+    required this.turnSteps,
   });
 
   /// The `runmyai-header` format version this reader supports.
@@ -95,6 +97,13 @@ class ChatFile {
 
   /// The damaged-message notes, in file order.
   final List<ChatFileNote> notes;
+
+  /// The `!` commands run in this chat, in file order (their entries are not messages).
+  final List<BashRun> bashRuns;
+
+  /// Each finished turn's steps by its final assistant message's node (thinking segments and
+  /// tool calls, in order — the same shapes the live accumulator builds).
+  final Map<int, List<StepData>> turnSteps;
 
   /// Each message's place, parallel to [messages]: the node of the message it follows (null: it starts the
   /// chat). The tree the shown path walks, as numbers.
@@ -237,6 +246,10 @@ class ChatFile {
     DateTime? atTime(Object? v) => v is String ? DateTime.tryParse(v) : null;
     String? stringOf(Object? v) => v is String ? v : null;
     num? numberOf(Object? v) => v is num ? v : null;
+    final allowedReads = <String>{
+      for (final f in snapshot?['allowedReads'] as List? ?? const [])
+        if (f is String) f,
+    }.toList();
     final info = ChatInfo(
       id: chatId,
       title: title,
@@ -252,6 +265,7 @@ class ChatFile {
         for (final f in snapshot?['extraFolders'] as List? ?? const [])
           if (f is String) f,
       ],
+      allowedReads: allowedReads,
     );
     final pin = numberOf(snapshot?['pin'])?.toInt();
     if (infoOnly) {
@@ -265,6 +279,8 @@ class ChatFile {
         notes: const [],
         parents: const [],
         shownByPlace: const {},
+        bashRuns: const [],
+        turnSteps: const {},
       );
     }
 
@@ -533,6 +549,7 @@ class ChatFile {
     // The shown path: at each place the last choice there, else the newest version. A half reply (partial
     // deltas at a shown user message no reply entry follows) is joined after it as a stopped reply.
     final shown = <ChatMessage>[];
+    final shownIds = <String?>[];
     var halfReplyShown = false;
     String? place;
     for (var steps = 0; steps <= messages.length; steps++) {
@@ -542,11 +559,13 @@ class ChatFile {
       final pick = versions.contains(chosen) ? chosen! : versions.last;
       final message = converted[pick]!;
       shown.add(message);
+      shownIds.add(pick);
       // Thinking-case steering displays as the user's message right after the
       // reply it interrupted (display-only entries, no node of their own).
       if (message.role == Role.assistant) {
         for (final text in steerAfter[pick] ?? const <String>[]) {
           shown.add(ChatMessage(Role.user, text, conv: message.conv));
+          shownIds.add(null);
         }
       }
       final hasFollower = followers[pick]?.isNotEmpty ?? false;
@@ -565,6 +584,7 @@ class ChatFile {
             conv: message.conv,
           ),
         );
+        shownIds.add(null);
       }
       place = pick;
     }
@@ -592,16 +612,154 @@ class ChatFile {
       );
     }
 
+    // The user's own `!` commands, in file order (their entries are not messages, so they never
+    // took a node or a place above; the run's place is the message it follows).
+    final bashRuns = <BashRun>[
+      for (final e in entries)
+        if (e['type'] == 'message' &&
+            e['message'] is Map &&
+            (e['message'] as Map)['role'] == 'bashExecution')
+          BashRun(
+            command: ((e['message'] as Map)['command'] as String?) ?? '',
+            output: ((e['message'] as Map)['output'] as String?) ?? '',
+            exitCode: ((e['message'] as Map)['exitCode'] as num?)?.toInt(),
+            cancelled: (e['message'] as Map)['cancelled'] == true,
+            placeNode: idOf(e) == null ? null : nodeOf[nearestMessageAncestor(idOf(e)!)],
+          ),
+    ];
+
+    // Each finished turn's steps, keyed by its final shown assistant message's node: walk that
+    // entry's parent chain back to the turn's first user message (a steering segment's user
+    // message does not end the walk while an assistant entry stands deeper), collecting
+    // thinking parts and tool calls/results in chain order.
+    final turnSteps = <int, List<StepData>>{};
+    {
+      bool isRole(Map<String, Object?> e, String role) {
+        final m = e['message'];
+        return e['type'] == 'message' && m is Map && m['role'] == role;
+      }
+
+      DateTime? tsOf(Map<String, Object?> e) {
+        final t = e['timestamp'];
+        return t is String ? DateTime.tryParse(t) : null;
+      }
+
+      for (var i = 0; i < shown.length; i++) {
+        if (shown[i].role != Role.assistant || shownIds[i] == null) continue;
+        final turnEnds = i + 1 == shown.length || (shown[i + 1].role == Role.user && shown[i + 1].node != null);
+        if (!turnEnds) continue;
+        final back = <Map<String, Object?>>[];
+        final seenIds = <String>{};
+        var at = shownIds[i];
+        int? boundary;
+        while (at != null && seenIds.add(at)) {
+          final e = byId[at];
+          if (e == null) break;
+          back.add(e);
+          if (isRole(e, 'user')) {
+            var deeperAssistant = false;
+            var probe = parentOf(e);
+            final probeSeen = <String>{};
+            while (probe != null && probeSeen.add(probe)) {
+              final pe = byId[probe];
+              if (pe == null) break;
+              if (isRole(pe, 'assistant')) {
+                deeperAssistant = true;
+                break;
+              }
+              if (isRole(pe, 'user')) break;
+              probe = parentOf(pe);
+            }
+            if (!deeperAssistant) {
+              boundary = back.length - 1;
+              break;
+            }
+          }
+          at = parentOf(e);
+        }
+        if (boundary == null || boundary == 0) continue;
+        final chain = back.sublist(0, boundary).reversed.toList();
+        final steps = <StepData>[];
+        final byCall = <String, int>{};
+        void closeThinking(DateTime? atTs) {
+          if (steps.isNotEmpty && steps.last.isThinking && steps.last.endedAt == null) {
+            steps[steps.length - 1] = steps.last.copyWith(endedAt: atTs);
+          }
+        }
+
+        for (final e in chain) {
+          final m = e['message'];
+          if (e['type'] != 'message' || m is! Map) continue;
+          final mm = m.cast<String, Object?>();
+          if (mm['role'] == 'assistant') {
+            final content = mm['content'];
+            if (content is List) {
+              for (final p in content) {
+                if (p is! Map) continue;
+                final part = p.cast<String, Object?>();
+                if (part['type'] == 'thinking' && part['thinking'] is String) {
+                  final text = part['thinking'] as String;
+                  if (steps.isNotEmpty && steps.last.isThinking && steps.last.endedAt == null) {
+                    steps[steps.length - 1] = steps.last.copyWith(resultText: steps.last.resultText + text);
+                  } else {
+                    steps.add(
+                      StepData(callId: '', name: 'thinking', label: 'Thinking', resultText: text, startedAt: tsOf(e)),
+                    );
+                  }
+                } else if (part['type'] == 'toolCall') {
+                  closeThinking(tsOf(e));
+                  final args = part['arguments'] is Map ? (part['arguments'] as Map).cast<String, Object?>() : null;
+                  final callId = part['id'] as String? ?? '';
+                  final name = part['name'] as String? ?? '';
+                  byCall[callId] = steps.length;
+                  steps.add(
+                    StepData(
+                      callId: callId,
+                      name: name,
+                      label: name,
+                      argsText: stepArgsText(name, args),
+                      args: args,
+                      startedAt: tsOf(e),
+                    ),
+                  );
+                }
+              }
+            }
+          } else if (mm['role'] == 'toolResult') {
+            final atIndex = byCall[mm['toolCallId'] as String? ?? ''];
+            if (atIndex == null) continue;
+            final content = mm['content'];
+            final text = content is List
+                ? [
+                    for (final p in content)
+                      if (p is Map && p['type'] == 'text' && p['text'] is String) p['text'] as String,
+                  ].join()
+                : (content is String ? content : '');
+            steps[atIndex] = steps[atIndex].copyWith(
+              resultText: text,
+              isError: mm['isError'] == true,
+              details: mm['details'] is Map ? (mm['details'] as Map).cast<String, Object?>() : null,
+              endedAt: tsOf(e),
+            );
+          }
+        }
+        closeThinking(tsOf(byId[shownIds[i]!] ?? const <String, Object?>{}));
+        if (steps.isNotEmpty && shown[i].node != null) turnSteps[shown[i].node!] = steps;
+      }
+    }
+
     return ChatFile._(
       info: info,
       pin: pin,
       formatVersion: formatVersion,
       pcId: pcId,
       messages: messages,
-      path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0)),
+      path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0), bashRuns: bashRuns, turnSteps: turnSteps),
       notes: notes,
       parents: parents,
       shownByPlace: shownByPlace,
+      bashRuns: bashRuns,
+      turnSteps: turnSteps,
     );
   }
 }
