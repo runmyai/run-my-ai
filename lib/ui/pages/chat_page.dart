@@ -35,6 +35,7 @@ import '../../state/search.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
 import '../../theme.dart';
+import '../at_completion.dart';
 import '../attachment_widgets.dart';
 import '../buttons.dart';
 import '../chat_lines.dart';
@@ -1634,7 +1635,7 @@ class _MissingFolderDialog extends StatelessWidget {
 }
 
 class _MessageBoxState extends ConsumerState<_MessageBox> {
-  final _text = TextEditingController();
+  final _text = AtTokenController();
   final _focus = FocusNode(debugLabel: 'message box');
 
   /// The message box on screen (one at most).
@@ -1653,6 +1654,17 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   var _editing = false;
   var _attaching = false;
   String? _attachError;
+
+  /// The `@` completion: the streamed file list for the open chat's folders, the token being
+  /// typed and whether its list is open (dismissed with Esc for that token's start).
+  final _atFiles = <String>[];
+  StreamSubscription<String>? _atSub;
+  String _atListKey = '';
+  ({int start, String query})? _atToken;
+  var _atOpen = false;
+  var _atIndex = 0;
+  var _atDismissedStart = -1;
+  var _atSinceNotify = 0;
 
   static const _largePasteThreshold = 20000;
   // The attach button, left of the box: level with Send (the box's bottom padding). Its room stays while a message is
@@ -1673,12 +1685,16 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     _load(draftKey(chats.openId, chats.kind));
     if (chats.editing != null && chats.editing!.chatId == chats.openId) _loadEdit();
     _text.addListener(_typed);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _restartAtListing();
+    });
   }
 
   @override
   void dispose() {
     if (_shown == this) _shown = null;
     if (_chatsNotifier.missingFolderGate == _askMissingFolder) _chatsNotifier.missingFolderGate = null;
+    _atSub?.cancel();
     _text.removeListener(_typed);
     _text.dispose();
     _focus.dispose();
@@ -2015,10 +2031,133 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   void _typed() {
     if (_editing) {
       ref.read(chatsProvider.notifier).editText = _text.text;
-      return;
+    } else {
+      ref.read(draftsProvider.notifier).set(_draft, _text.text);
+      _cursors[_draft] = _text.selection;
     }
-    ref.read(draftsProvider.notifier).set(_draft, _text.text);
-    _cursors[_draft] = _text.selection;
+    _refreshAt();
+  }
+
+  /// The folders `@` completion lists for the open chat: a Projects chat's main folder and its
+  /// extras (none yet: just the extras), a Chat chat's own `files/`.
+  List<String> _atFolders() {
+    final chats = ref.read(chatsProvider);
+    final info = chats.openId == null ? null : chats.byId(chats.openId);
+    if (info == null) return const [];
+    if (info.kind == ChatKind.chat) {
+      final sep = Platform.pathSeparator;
+      return ['${ref.read(foldersProvider).chats}${sep}Chat$sep${info.id}${sep}files'];
+    }
+    return [if (info.mainFolder != null) info.mainFolder!, ...info.extraFolders];
+  }
+
+  /// (Re)starts the streamed `@` listing when the open chat's folders change; arrivals beyond
+  /// the cap stop the stream (the lister stops at 20,000 itself).
+  void _restartAtListing() {
+    final folders = _atFolders();
+    final key = folders.join('|');
+    if (key == _atListKey) return;
+    _atListKey = key;
+    _atSub?.cancel();
+    _atFiles.clear();
+    _atSinceNotify = 0;
+    if (folders.isEmpty) return;
+    _atSub = ref.read(atFileListerProvider)(folders).listen(
+      (path) {
+        if (_atFiles.length >= 20000) {
+          _atSub?.cancel();
+          return;
+        }
+        _atFiles.add(path);
+        if (_atOpen && mounted) {
+          // Repaint at once for the first arrival after opening, then batched.
+          if (++_atSinceNotify == 1 || _atSinceNotify >= 200) {
+            _atSinceNotify = 0;
+            setState(() {});
+          }
+        }
+      },
+      onError: (Object _) {},
+      onDone: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
+  /// Recomputes the `@` token at the caret (open unless Esc dismissed that token's start).
+  void _refreshAt() {
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.baseOffset.clamp(0, _text.text.length) : _text.text.length;
+    final token = atTokenAt(_text.text, caret);
+    final open = token != null && token.start != _atDismissedStart;
+    if (open == _atOpen && token?.query == _atToken?.query && token?.start == _atToken?.start) return;
+    if (!mounted) return;
+    setState(() {
+      _atToken = token;
+      _atOpen = open;
+      _atIndex = 0;
+    });
+  }
+
+  /// The completion items for the token being typed: a typed absolute path that is there comes
+  /// first (as typed), then the listed files containing the query (case-insensitive), at most 8.
+  List<String> get _atItems {
+    final token = _atToken;
+    if (token == null) return const [];
+    final q = token.query.toLowerCase();
+    final out = <String>[];
+    final abs = _typedAbsolute(token.query);
+    if (abs != null && FileSystemEntity.typeSync(abs) != FileSystemEntityType.notFound) out.add(token.query);
+    for (final f in _atFiles) {
+      if (out.length >= 8) break;
+      if (!out.contains(f) && f.toLowerCase().contains(q)) out.add(f);
+    }
+    return out;
+  }
+
+  String? _atSelected() {
+    final items = _atItems;
+    return items.isEmpty ? null : items[_atIndex.clamp(0, items.length - 1)];
+  }
+
+  String? _typedAbsolute(String query) {
+    var q = query;
+    if (q == '~' || q.startsWith('~/') || q.startsWith('~\\')) {
+      final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+      if (home == null) return null;
+      q = '$home${q.substring(1)}';
+    }
+    final absolute =
+        q.startsWith('/') || q.startsWith('\\') || (q.length > 2 && q[1] == ':' && (q[2] == '/' || q[2] == '\\'));
+    return absolute ? q : null;
+  }
+
+  /// Accepts [path] for the token being typed: `@<path> ` replaces it, cursor behind the space.
+  void _acceptAt(String path) {
+    final token = _atToken;
+    if (token == null) return;
+    final text = _text.text;
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.end.clamp(0, text.length) : text.length;
+    final insert = '@$path ';
+    _text.value = TextEditingValue(
+      text: text.substring(0, token.start) + insert + text.substring(caret),
+      selection: TextSelection.collapsed(offset: token.start + insert.length),
+    );
+    _focus.requestFocus();
+  }
+
+  void _moveAt(int delta) {
+    final items = _atItems;
+    if (items.isEmpty) return;
+    setState(() => _atIndex = (_atIndex + delta).clamp(0, items.length - 1));
+  }
+
+  void _dismissAt() {
+    setState(() {
+      _atDismissedStart = _atToken?.start ?? -1;
+      _atOpen = false;
+    });
   }
 
   /// Puts the text of the message being edited in the box, the cursor at its end.
@@ -2050,6 +2189,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   var _sending = false;
 
   Future<void> _send() async {
+    // Enter accepts an open `@` completion instead of sending.
+    if (_atOpen) {
+      final selected = _atSelected();
+      if (selected != null) {
+        _acceptAt(selected);
+        return;
+      }
+    }
     final model = ref.read(shownModelProvider);
     final chats = ref.read(chatsProvider);
     final text = _text.text;
@@ -2228,6 +2375,13 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     // Opening another chat (or a new one) puts the cursor back in the box, with that chat's draft.
     ref.listen(chatsProvider.select((s) => s.openId), (_, _) => _focus.requestFocus());
     ref.listen(chatsProvider.select((s) => draftKey(s.openId, s.kind)), (_, key) => _load(key));
+    ref.listen(
+      chatsProvider.select((s) {
+        final info = s.openId == null ? null : s.byId(s.openId);
+        return (s.openId, info?.kind, info?.mainFolder, info?.extraFolders);
+      }),
+      (_, _) => _restartAtListing(),
+    );
     // A message to edit comes into the box; when the editing ends, the draft comes back.
     ref.listen(chatsProvider.select((s) => s.editing), (before, now) {
       if (now != null && (before == null || before.node != now.node || before.chatId != now.chatId)) {
@@ -2267,6 +2421,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final showFolder = chats.openId != null && chats.byId(chats.openId)?.kind == ChatKind.code;
     final queue = ref.watch(queueProvider)[chats.openId];
     final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
+    final atShown = _atOpen ? _atItems : const <String>[];
     final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 
     return Column(
@@ -2361,6 +2516,45 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
               ],
             ),
           ),
+        if (atShown.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: _attachRoom, bottom: 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 520),
+                child: LookBox(
+                  padding: const EdgeInsets.all(4),
+                  fill: c.inputFill,
+                  edge: c.inputBorder,
+                  radius: 12,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < atShown.length; i++)
+                        InkWell(
+                          key: Key('at-item-$i'),
+                          onTap: () => _acceptAt(atShown[i]),
+                          child: Container(
+                            color: i == _atIndex.clamp(0, atShown.length - 1)
+                                ? c.inputBorder.withValues(alpha: 0.5)
+                                : null,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            child: Text(
+                              atShown[i],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 13, color: c.text),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
@@ -2421,6 +2615,15 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                           bindings: {
                             const SingleActivator(LogicalKeyboardKey.enter): _send,
                             const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                            if (_atOpen) ...{
+                              const SingleActivator(LogicalKeyboardKey.arrowDown): () => _moveAt(1),
+                              const SingleActivator(LogicalKeyboardKey.arrowUp): () => _moveAt(-1),
+                              const SingleActivator(LogicalKeyboardKey.tab): () {
+                                final selected = _atSelected();
+                                if (selected != null) _acceptAt(selected);
+                              },
+                              const SingleActivator(LogicalKeyboardKey.escape): _dismissAt,
+                            },
                           },
                           child: TextField(
                             key: const Key('message-box'),
