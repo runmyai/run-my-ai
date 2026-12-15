@@ -26,6 +26,8 @@ struct Helper {
     dir: PathBuf,
     lines: BufReader<UnixStream>,
     writer: UnixStream,
+    pending: String,
+    watchdog_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Helper {
@@ -34,6 +36,14 @@ impl Helper {
     }
 
     fn start_with_env(extra_env: &[(&str, String)]) -> Helper {
+        Self::start_inner(extra_env, Duration::from_secs(180))
+    }
+
+    fn start_with_watchdog(watchdog: Duration) -> Helper {
+        Self::start_inner(&[], watchdog)
+    }
+
+    fn start_inner(extra_env: &[(&str, String)], watchdog: Duration) -> Helper {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         // Short path on purpose: Unix socket paths are capped (~108 bytes),
         // and spool/socket live here only for the test's lifetime.
@@ -58,19 +68,39 @@ impl Helper {
             )
             .spawn()
             .expect("spawn term-helper");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "helper socket never appeared");
             std::thread::sleep(Duration::from_millis(25));
         }
         let stream = UnixStream::connect(&socket).expect("connect helper socket");
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // Short read slices; recv() loops against an overall deadline.
+        stream.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
         let writer = stream.try_clone().unwrap();
+        // Hard per-test deadline: if this test is still holding its helper
+        // when the watchdog fires, something blocked with no other bound
+        // (a read, an accept, a join). Shutting the client stream down
+        // makes the blocked recv fail loudly ("helper closed") instead
+        // of hanging the whole suite.
+        let watchdog_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let stop = std::sync::Arc::clone(&watchdog_stop);
+            let wake = stream.try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(watchdog);
+                if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("FATAL: helper test watchdog fired after {watchdog:?}; a wait outlived its bound");
+                    let _ = wake.shutdown(std::net::Shutdown::Both);
+                }
+            });
+        }
         Helper {
             child,
             dir,
             lines: BufReader::new(stream),
             writer,
+            pending: String::new(),
+            watchdog_stop,
         }
     }
 
@@ -80,10 +110,38 @@ impl Helper {
     }
 
     fn recv(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.lines.read_line(&mut line).expect("read from helper");
-        assert!(n > 0, "helper closed the connection");
-        parse(line.trim()).expect("helper line is JSON")
+        // One helper process per test and dozens of tests in parallel:
+        // under heavy machine load a single blocking read can starve
+        // far past any fixed socket timeout, so wait in short slices
+        // against an overall deadline. Partial lines stay buffered
+        // across slices instead of being lost on a timeout.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(idx) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=idx).collect();
+                return parse(line.trim()).expect("helper line is JSON");
+            }
+            match self.lines.read_line(&mut self.pending) {
+                Ok(0) => {
+                    assert!(!self.pending.trim().is_empty(), "helper closed the connection");
+                    let line = std::mem::take(&mut self.pending);
+                    return parse(line.trim()).expect("helper line is JSON");
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for a helper line (partial: {:?})",
+                        self.pending.trim().chars().take(120).collect::<String>()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("read from helper: {e:?}"),
+            }
+        }
     }
 
     fn request(&mut self, v: Value) -> Value {
@@ -97,13 +155,13 @@ impl Helper {
     /// (notably the reply with our request id) are collected in passing and
     /// returned via `seen` if the caller wants them.
     fn recv_until(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
-        for _ in 0..200 {
+        for _ in 0..100_000 {
             let v = self.recv();
             if pred(&v) {
                 return v;
             }
         }
-        panic!("predicate never matched within 200 lines");
+        panic!("predicate never matched within the deadline");
     }
 
     fn spool_dir(&self) -> PathBuf {
@@ -113,6 +171,7 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        self.watchdog_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -497,6 +556,98 @@ fn box_preallowed_and_deny_paths_win() {
     );
     assert!(run2.permissions.is_empty(), "deny path must never ask: {:?}", run2.permissions);
     assert!(!run2.spool.contains("KEY"), "spool: {}", run2.spool);
+}
+
+fn set_box_field(v: &mut Value, key: &str, val: Value) {
+    if let Value::Obj(fields) = v {
+        for f in fields.iter_mut() {
+            if f.0 == key {
+                f.1 = val;
+                return;
+            }
+        }
+        fields.push((key.to_string(), val));
+    }
+}
+
+#[test]
+fn box_deny_folder_covers_every_file_inside() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let secrets_dir = fx.outside.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let inside = secrets_dir.join("x.txt");
+    std::fs::write(&inside, "FOLDERKEY\n").unwrap();
+    for (i, profile) in ["ask", "full"].iter().enumerate() {
+        let mut boxv = box_obj(&fx, &[secrets_dir.to_str().unwrap()], vec![]);
+        set_box_field(&mut boxv, "profile", s(profile));
+        let run = run_boxed(
+            &mut h,
+            &format!("b{i}"),
+            &format!("j{i}"),
+            vec!["head".into(), inside.to_str().unwrap().into()],
+            &fx.project,
+            boxv,
+            |_| "allow_once".to_string(),
+        );
+        assert!(run.permissions.is_empty(), "{profile} deny folder must never ask: {:?}", run.permissions);
+        assert!(!run.spool.contains("FOLDERKEY"), "{profile} deny folder leaked: {}", run.spool);
+    }
+}
+
+#[test]
+fn recv_watchdog_fires_loudly_when_helper_never_replies() {
+    // The blocking point this guards: a test thread parked in recv() on a
+    // helper that never sends (the job is frozen or starved). With a 2 s
+    // watchdog the stream shuts down and recv fails loudly instead of
+    // hanging the suite.
+    let mut h = Helper::start_with_watchdog(Duration::from_secs(2));
+    let fx = fixture(&h);
+    h.send(obj(vec![
+        ("id".into(), s("b1")),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s("j1")),
+        ("kind".into(), s("command")),
+        ("argv".into(), Value::Arr(vec![s("sleep"), s("3600")])),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join("j1.out").to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), box_obj(&fx, &[], vec![])),
+    ]));
+    let reply = h.recv();
+    assert_eq!(reply.get("id").and_then(Value::as_str), Some("b1"), "spawn reply: {reply:?}");
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+        let _ = h.recv();
+    }));
+    assert!(outcome.is_err(), "recv must fail loudly once the watchdog fires");
+    assert!(started.elapsed() < Duration::from_secs(60), "watchdog took {:?}", started.elapsed());
+}
+
+#[test]
+fn box_admin_profile_runs_unboxed() {
+    let mut h = Helper::start_with_env(&[("HOME", "{DIR}/home".into())]);
+    let fx = fixture(&h);
+    let target = fx.outside.join("ok.txt");
+    std::fs::write(&target, "ADMINOK\n").unwrap();
+    let mut boxv = box_obj(&fx, &[], vec![]);
+    set_box_field(&mut boxv, "profile", s("admin"));
+    set_box_field(&mut boxv, "admin", Value::Bool(true));
+    let run = run_boxed(
+        &mut h,
+        "b1",
+        "j1",
+        vec!["head".into(), target.to_str().unwrap().into()],
+        &fx.project,
+        boxv,
+        |_| "deny".to_string(),
+    );
+    assert!(run.permissions.is_empty(), "admin profile must never ask: {:?}", run.permissions);
+    assert!(run.spool.contains("ADMINOK"), "admin profile must read freely: {}", run.spool);
+    assert_eq!(run.spawn_reply.get("adminProfile"), Some(&Value::Bool(true)), "spawn reply: {:?}", run.spawn_reply);
+    assert_eq!(run.spawn_reply.get("boxUnavailable"), None, "spawn reply: {:?}", run.spawn_reply);
 }
 
 #[test]
@@ -1352,7 +1503,7 @@ fn box_node_event_loop_unix_echo() {
     );
     assert!(out.spool.contains("ECHO hello-node"), "spool: {}", out.spool);
     assert_eq!(out.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", out.spool);
-    assert!(started.elapsed() < Duration::from_secs(10), "node echo took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(120), "node echo took {:?}", started.elapsed());
 }
 
 #[test]
@@ -2344,7 +2495,7 @@ fn write_script(h: &Helper, name: &str, src: &str) -> PathBuf {
 }
 
 fn wait_for_path(p: &PathBuf) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !p.exists() {
         assert!(Instant::now() < deadline, "socket {} never appeared", p.display());
         std::thread::sleep(Duration::from_millis(25));

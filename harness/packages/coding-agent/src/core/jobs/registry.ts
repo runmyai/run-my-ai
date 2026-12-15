@@ -23,6 +23,8 @@ import {
 	decidePermission,
 	declineLineFor,
 	effectivePermissionKind,
+	isDeniedPath,
+	isPathAllowed,
 	type PermissionAskLike,
 	type SafetySnapshot,
 	secretsDenyPaths,
@@ -122,6 +124,8 @@ interface PendingPermission {
 	host?: string;
 	program?: string;
 	commandLabel: string;
+	/** Harness-originated asks (tool gate, admin card) resolve in-process instead of forwarding to the helper. */
+	onAnswer?: (decision: "allow_once" | "always" | "deny") => void;
 }
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
@@ -272,6 +276,8 @@ export class JobRegistry {
 	>();
 	private readonly unknownAnswersNoted = new Set<string>();
 	private readonly declinedByDeletedJob = new Map<string, DeniedAccess[]>();
+	private harnessAskSeq = 0;
+	private readonly withdrawnPermissionIds = new Set<string>();
 	private landlockAbi: number | undefined;
 
 	constructor(opts: RegistryOptions) {
@@ -355,6 +361,7 @@ export class JobRegistry {
 	}
 
 	unregisterSession(sessionId: string): void {
+		this.withdrawPendingForSession(sessionId);
 		this.handles.delete(sessionId);
 	}
 
@@ -556,6 +563,38 @@ export class JobRegistry {
 	}
 
 	/**
+	 * Withdraw one pending card: the app is told it is gone, a
+	 * harness-side waiter resolves deny (with no decline record — the
+	 * turn or session ended, nobody declined), and a helper-side ask
+	 * is answered deny so its frozen thread unblocks. Late answers
+	 * for withdrawn ids are ignored quietly (see answerPermission).
+	 */
+	private withdrawPending(pending: PendingPermission): void {
+		if (!this.pendingPermissions.delete(pending.id)) return;
+		this.withdrawnPermissionIds.add(pending.id);
+		while (this.withdrawnPermissionIds.size > 256) {
+			const oldest = this.withdrawnPermissionIds.values().next().value;
+			if (oldest === undefined) break;
+			this.withdrawnPermissionIds.delete(oldest);
+		}
+		this.rpcEvent({ type: "permission_withdrawn", id: pending.id, sessionId: pending.sessionId });
+		if (pending.onAnswer) pending.onAnswer("deny");
+		else this.client.permissionReply(pending.id, "deny").catch(() => {});
+	}
+
+	private withdrawPendingForJob(jobId: string): void {
+		for (const pending of [...this.pendingPermissions.values()]) {
+			if (pending.jobId === jobId) this.withdrawPending(pending);
+		}
+	}
+
+	private withdrawPendingForSession(sessionId: string): void {
+		for (const pending of [...this.pendingPermissions.values()]) {
+			if (pending.sessionId === sessionId) this.withdrawPending(pending);
+		}
+	}
+
+	/**
 	 * Route the app's answer for one permission id: to the waiting unboxed
 	 * card, or to the helper (recording an Always entry or a denial on the
 	 * way). Unknown ids are dropped with one stderr line. Returns whether
@@ -570,6 +609,7 @@ export class JobRegistry {
 		}
 		const pending = this.pendingPermissions.get(id);
 		if (!pending) {
+			if (this.withdrawnPermissionIds.has(id)) return true;
 			this.noteUnknownAnswer(id);
 			return false;
 		}
@@ -577,7 +617,7 @@ export class JobRegistry {
 		const ask: PermissionAskLike = pending;
 		const kind = effectivePermissionKind(ask);
 		if (decision === "deny") {
-			this.recordDenied(pending.jobId, pending);
+			if (pending.jobId) this.recordDenied(pending.jobId, pending);
 			this.rpcEvent({ type: "safety_denied", jobId: pending.jobId, kind, place: pending.place });
 		} else if (decision === "always" && kind !== "admin") {
 			const owner = this.safetySnapshotOwner(pending.sessionId);
@@ -586,6 +626,10 @@ export class JobRegistry {
 				owner.alwaysAllow.push({ kind, value });
 			}
 		}
+		if (pending.onAnswer) {
+			pending.onAnswer(decision);
+			return true;
+		}
 		this.client.permissionReply(id, decision).then(
 			(resolved) => {
 				if (!resolved) this.noteUnknownAnswer(id);
@@ -593,6 +637,89 @@ export class JobRegistry {
 			() => {},
 		);
 		return true;
+	}
+
+	/**
+	 * One permission ask originated by the harness itself (the tool gate,
+	 * the admin card) — the same channel as a helper ask: the deny list
+	 * refuses without a card in every mode, free or Always-matched asks
+	 * answer at once, the rest become a `permission_request` RPC event
+	 * the app answers through `answerPermission`.
+	 */
+	async requestPermission(opts: {
+		sessionId: string;
+		kind: string;
+		place: string;
+		path?: string;
+		host?: string;
+		program?: string;
+		commandLabel: string;
+		/** The turn's abort signal: aborting withdraws the card and resolves deny. */
+		signal?: AbortSignal;
+		/** Canonical paths the user allowed reads to (chat-meta `@` allowances). */
+		allowedReads?: string[];
+	}): Promise<"allow_once" | "always" | "deny"> {
+		const ask: PermissionAskLike = {
+			kind: opts.kind,
+			place: opts.place,
+			path: opts.path,
+			host: opts.host,
+			program: opts.program,
+		};
+		const kind = effectivePermissionKind(ask);
+		const denyPaths = secretsDenyPaths(this.agentDir);
+		const targets = [opts.path, opts.place].filter((v): v is string => Boolean(v));
+		if (targets.some((t) => isDeniedPath(t, denyPaths))) {
+			this.rpcEvent({ type: "safety_denied", jobId: "", kind, place: opts.place });
+			return "deny";
+		}
+		if (
+			opts.allowedReads?.length &&
+			(kind === "read" || kind === "private") &&
+			isPathAllowed(opts.path ?? opts.place, opts.allowedReads)
+		) {
+			return "allow_once";
+		}
+		const handle = this.handle(opts.sessionId);
+		const roots = handle?.getProjectRoots?.() ?? (handle ? [handle.getCwd()] : []);
+		const decision = decidePermission(this.safetySnapshotFor(opts.sessionId), ask, roots);
+		if (decision.action === "allow") return "allow_once";
+		if (opts.signal?.aborted) return "deny";
+		const id = `tool:${++this.harnessAskSeq}`;
+		return new Promise<"allow_once" | "always" | "deny">((resolve) => {
+			this.pendingPermissions.set(id, {
+				id,
+				jobId: "",
+				sessionId: opts.sessionId,
+				kind: opts.kind,
+				place: opts.place,
+				path: opts.path,
+				host: opts.host,
+				program: opts.program,
+				commandLabel: opts.commandLabel,
+				onAnswer: (d) => resolve(d),
+			});
+			opts.signal?.addEventListener(
+				"abort",
+				() => {
+					const pending = this.pendingPermissions.get(id);
+					if (pending) this.withdrawPending(pending);
+				},
+				{ once: true },
+			);
+			this.rpcEvent({
+				type: "permission_request",
+				id,
+				jobId: "",
+				sessionId: opts.sessionId,
+				kind: decision.kind,
+				place: opts.place,
+				...(opts.path ? { path: opts.path } : {}),
+				...(opts.host ? { host: opts.host } : {}),
+				...(opts.program ? { program: opts.program } : {}),
+				commandLabel: opts.commandLabel,
+			});
+		});
 	}
 
 	/** Record one refused access on its job (once per kind+place). */
@@ -685,23 +812,41 @@ export class JobRegistry {
 	 * user allows running this one command without the safe workspace.
 	 * Rejecting (deny, or the registry going away) stops the command.
 	 */
-	private async askUnboxed(opts: { sessionId: string; command: string; cwd: string }, jobId: string): Promise<void> {
+	private async askUnboxed(
+		opts: { sessionId: string; command: string; cwd: string },
+		jobId: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (signal?.aborted) throw new Error("aborted");
 		const id = `${jobId}:unboxed`;
+		let settle: { resolve: (decision: string) => void; reject: (error: Error) => void } | undefined;
 		const answer = new Promise<string>((resolve, reject) => {
-			this.unboxedPending.set(id, { resolve, reject });
+			settle = { resolve, reject };
+			this.unboxedPending.set(id, settle);
 		});
-		this.rpcEvent({
-			type: "permission_request",
-			id,
-			jobId,
-			sessionId: opts.sessionId,
-			kind: "unboxed",
-			place: opts.cwd,
-			commandLabel: opts.command,
-			text: UNBOXED_CARD_TEXT,
-		});
-		const decision = await answer;
-		if (decision === "deny") throw new Error(unboxedDeclineLine());
+		const onAbort = () => {
+			if (!this.unboxedPending.delete(id)) return;
+			this.rpcEvent({ type: "permission_withdrawn", id, sessionId: opts.sessionId });
+			settle?.reject(new Error("aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			this.rpcEvent({
+				type: "permission_request",
+				id,
+				jobId,
+				sessionId: opts.sessionId,
+				kind: "unboxed",
+				place: opts.cwd,
+				commandLabel: opts.command,
+				text: UNBOXED_CARD_TEXT,
+			});
+			const decision = await answer;
+			if (decision === "deny") throw new Error(unboxedDeclineLine());
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			this.unboxedPending.delete(id);
+		}
 	}
 
 	/** Remove a job's box tmp folder (best effort). */
@@ -727,6 +872,7 @@ export class JobRegistry {
 		rows?: number;
 		readyText?: string;
 		admin?: boolean;
+		signal?: AbortSignal;
 		spoolPath?: string;
 	}): Promise<JobRecord> {
 		await this.client.ensureConnected();
@@ -748,12 +894,17 @@ export class JobRegistry {
 			const sessionFile = handle?.getSessionFile();
 			const base = sessionFile ? dirname(sessionFile) : this.agentDir;
 			tmpDir = join(base, "jobs", "tmp", jobId);
-			if (this.landlockAbi === 0) {
-				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId);
+			if (!opts.admin && this.landlockAbi === 0) {
+				// Admin spawns need no Landlock, so no unboxed card for them.
+				await this.askUnboxed(
+					{ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd },
+					jobId,
+					opts.signal,
+				);
 			} else {
 				box = {
 					version: 1,
-					profile: snapshot.mode === "full" ? "full" : "ask",
+					profile: opts.admin ? "admin" : snapshot.mode === "full" ? "full" : "ask",
 					projectRoots,
 					tmpDir,
 					backupDir: join(base, "backups"),
@@ -1027,6 +1178,7 @@ export class JobRegistry {
 		const record = this.jobs.get(jobId);
 		if (!record || record.exit) return;
 		record.stopBy ??= by;
+		this.withdrawPendingForJob(jobId);
 		try {
 			await this.client.stop(jobId, graceMs);
 		} catch {
@@ -1219,6 +1371,7 @@ export class JobRegistry {
 				break;
 			}
 			case "exit": {
+				this.withdrawPendingForJob(event.jobId);
 				if (record.quietTimer) {
 					clearTimeout(record.quietTimer);
 					record.quietTimer = undefined;

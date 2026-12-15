@@ -143,12 +143,15 @@ export type RpcCommand =
 			id?: string;
 			type: "set_safety";
 			sessionId?: string;
-			mode: SafetyMode;
-			switches: SafetySwitchValue[];
+			/** Any field may be absent (a minimal push carrying only the undo fields); absent keeps its last value. */
+			mode?: SafetyMode;
+			switches?: SafetySwitchValue[];
 			offline?: boolean;
 			alwaysAllow?: SafetyAlwaysAllow[];
 			/** Undo store limit in bytes; absent keeps the last value, null resets to the 2 GB default. */
 			undoLimitBytes?: number | null;
+			/** The user's extra undo skip patterns (one gitignore-style pattern each); absent keeps the last value. */
+			undoSkipPatterns?: string[];
 	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
@@ -412,7 +415,7 @@ export type RpcResponse =
 			type: "response";
 			command: "set_engine";
 			success: true;
-			data: { conversationId: string; models: string[] };
+			data: { conversationId: string; models: string[]; undoAvailable: boolean };
 	  }
 
 	// Safety policy (the safe workspace)
@@ -641,6 +644,17 @@ export interface RpcPermissionRequestEvent {
 	commandLabel: string;
 	/** Card line for the unboxed prompt (kind `unboxed` only). */
 	text?: string;
+}
+
+/**
+ * A permission card is gone without an answer: the turn was stopped,
+ * the job ended or was stopped, or the session closed or switched.
+ * The app removes the card by id; a late answer for it is ignored.
+ */
+export interface RpcPermissionWithdrawnEvent {
+	type: "permission_withdrawn";
+	id: string;
+	sessionId: string;
 }
 
 /** Informational: a judged access was refused (the model also gets the line). */

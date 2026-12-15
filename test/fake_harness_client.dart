@@ -77,6 +77,20 @@ class FakeHarnessClient extends HarnessChatClient {
   /// The extract_text answers given, in order.
   final extractResponses = <({String id, String? text, String? error})>[];
 
+  /// What `setEngine` answers for undo availability (git present in the harness).
+  bool undoAvailableResult = true;
+
+  /// The undo calls made, in order, and what `filesChangedSince` answers.
+  final undoFiles = <({String at, int step, String path})>[];
+  final restores = <({String at, String phase})>[];
+  final snapshotChangeCalls = <({String at, int? step})>[];
+  final filesChangedCalls = <String>[];
+  final deletedChatFiles = <String>[];
+  final safetyUndoCalls = <({int undoLimitBytes, List<String> undoSkipPatterns})>[];
+  bool filesChangedResult = false;
+  bool restoreFails = false;
+  List<({String path, String kind, String? diff})> snapshotChangesResult = const [];
+
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
   final followUps = <String>[];
@@ -284,7 +298,7 @@ class FakeHarnessClient extends HarnessChatClient {
   }
 
   @override
-  Future<({String conversationId, List<String> models})> setEngine({
+  Future<({String conversationId, List<String> models, bool undoAvailable})> setEngine({
     required String baseUrl,
     required String conversationId,
     bool? thinking,
@@ -303,7 +317,40 @@ class FakeHarnessClient extends HarnessChatClient {
       vision: vision,
       extractText: extractText,
     ));
-    return (conversationId: conversationId, models: const ['standin-model']);
+    return (conversationId: conversationId, models: const ['standin-model'], undoAvailable: undoAvailableResult);
+  }
+
+  @override
+  Future<List<({String path, String kind, String? diff})>> snapshotChanges(String at, {int? step}) async {
+    snapshotChangeCalls.add((at: at, step: step));
+    return snapshotChangesResult;
+  }
+
+  @override
+  Future<void> undoFile({required String at, required int step, required String path}) async {
+    undoFiles.add((at: at, step: step, path: path));
+  }
+
+  @override
+  Future<void> restoreTo({required String at, required String phase}) async {
+    restores.add((at: at, phase: phase));
+    if (restoreFails) throw HarnessCommandException('A reply is in progress');
+  }
+
+  @override
+  Future<bool> filesChangedSince(String at) async {
+    filesChangedCalls.add(at);
+    return filesChangedResult;
+  }
+
+  @override
+  Future<void> deleteChatFiles(String chatId) async {
+    deletedChatFiles.add(chatId);
+  }
+
+  @override
+  Future<void> setSafetyUndo({required int undoLimitBytes, required List<String> undoSkipPatterns}) async {
+    safetyUndoCalls.add((undoLimitBytes: undoLimitBytes, undoSkipPatterns: undoSkipPatterns));
   }
 
   @override

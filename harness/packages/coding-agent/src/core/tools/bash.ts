@@ -16,10 +16,27 @@ import {
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { getJobRegistry } from "../jobs/registry.ts";
+import { declineLineFor } from "../jobs/safety-policy.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
+
+/**
+ * Simple first-word admin detection: the first word of the first
+ * non-empty line, by basename. The model's `admin: true` flag is the
+ * reliable path; this catches the plain `sudo …` spelling.
+ */
+export function isAdminCommand(command: string): boolean {
+	const first = command
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.length > 0);
+	if (!first) return false;
+	const token = first.split(/\s+/)[0] ?? "";
+	const base = token.split("/").pop() ?? token;
+	return base === "sudo" || base === "doas" || base === "pkexec";
+}
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
@@ -532,6 +549,22 @@ export function createShellToolDefinition(
 					} else {
 						argv = [shellConfigForHelper.shell, ...shellConfigForHelper.args, spawnContext.command];
 					}
+					// Administrator commands card before anything spawns (Full
+					// access answers free inside requestPermission); a decline
+					// throws the settled line and no job is created.
+					const wantsAdmin = admin === true || isAdminCommand(command);
+					if (wantsAdmin) {
+						const decision = await registry.requestPermission({
+							sessionId: ctx?.sessionManager.getSessionId() ?? "",
+							kind: "admin",
+							place: command,
+							commandLabel: command,
+							signal,
+						});
+						if (decision === "deny") {
+							throw new Error(signal?.aborted ? "aborted" : declineLineFor({ kind: "admin", place: command }));
+						}
+					}
 					const record = await registry.spawnJob({
 						sessionId: ctx?.sessionManager.getSessionId() ?? "",
 						kind: "command",
@@ -540,7 +573,8 @@ export function createShellToolDefinition(
 						env: spawnEnv,
 						cwd: spawnContext.cwd,
 						readyText: ready_text,
-						admin,
+						admin: wantsAdmin,
+						signal,
 					});
 					helperJobId = record.jobId;
 					if (waitMs === 0) {

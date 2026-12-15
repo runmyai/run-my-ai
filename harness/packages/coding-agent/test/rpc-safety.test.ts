@@ -84,6 +84,29 @@ describe("safety RPC commands", () => {
 		tmp = undefined;
 	});
 
+	it("a minimal set_safety with only the undo fields keeps the other fields' last values", async () => {
+		await startHarness();
+		send({
+			id: "s1",
+			type: "set_safety",
+			sessionId: "sess-x",
+			mode: "full",
+			switches: Array(16).fill("free"),
+			offline: false,
+			alwaysAllow: [{ kind: "website", value: "example.com" }],
+		});
+		await waitFor(() => lines.some((l) => l.id === "s1" && l.success === true), "full set_safety response");
+
+		send({ id: "s2", type: "set_safety", sessionId: "sess-x", undoLimitBytes: 100, undoSkipPatterns: ["build/"] });
+		await waitFor(() => lines.some((l) => l.id === "s2"), "minimal set_safety response");
+		expect(lines.find((l) => l.id === "s2")).toMatchObject({
+			type: "response",
+			command: "set_safety",
+			success: true,
+			data: { sessionId: "sess-x", mode: "full" },
+		});
+	}, 90_000);
+
 	it("accepts a snapshot, refuses a malformed one, drops unknown answers", async () => {
 		await startHarness();
 		send({
