@@ -431,10 +431,17 @@ impl Registry {
         #[cfg(unix)]
         let mut box_unavailable = false;
         #[cfg(unix)]
+        let mut admin_profile = false;
+        #[cfg(unix)]
         let mut svc_proxies: Option<Arc<crate::svc::Proxies>> = None;
         #[cfg(unix)]
         if let Some(bs) = &spec.box_spec {
-            if bs.profile != "none" {
+            // The admin profile (design §10.4): no Landlock, no seccomp —
+            // the command needs the whole machine — but cgroup, PTY,
+            // detectors and masking apply exactly as for every other job.
+            if bs.profile == "admin" || bs.admin {
+                admin_profile = true;
+            } else if bs.profile != "none" {
                 match prepare_box(self, &shared_early, bs, &spec.env)? {
                     Some(prep) => {
                         if let Some(tmp) = &prep.eff.tmp_dir {
@@ -892,6 +899,10 @@ impl Registry {
             fields.push(("boxed".to_string(), Value::Bool(false)));
             fields.push(("boxUnavailable".to_string(), Value::Bool(true)));
             fields.push(("landlockAbi".to_string(), Value::Num(0.0)));
+        }
+        #[cfg(unix)]
+        if admin_profile {
+            fields.push(("adminProfile".to_string(), Value::Bool(true)));
         }
         Ok(Value::Obj(fields))
     }

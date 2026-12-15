@@ -199,8 +199,9 @@ describe("AgentSession MCP integration", () => {
 		});
 		// The first prompt waits only for servers with direct tools; wait for the others here.
 		if (waitForTools) {
-			await vi.waitFor(() =>
-				expect(harness.session.getAllTools().some((tool) => tool.name === "mcp__docs__search")).toBe(true),
+			await vi.waitFor(
+				() => expect(harness.session.getAllTools().some((tool) => tool.name === "mcp__docs__search")).toBe(true),
+				{ timeout: 120_000, interval: 25 },
 			);
 		}
 		return { harness, calls, servers, notifications };

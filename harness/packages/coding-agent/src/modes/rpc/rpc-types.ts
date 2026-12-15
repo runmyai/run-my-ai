@@ -643,6 +643,17 @@ export interface RpcPermissionRequestEvent {
 	text?: string;
 }
 
+/**
+ * A permission card is gone without an answer: the turn was stopped,
+ * the job ended or was stopped, or the session closed or switched.
+ * The app removes the card by id; a late answer for it is ignored.
+ */
+export interface RpcPermissionWithdrawnEvent {
+	type: "permission_withdrawn";
+	id: string;
+	sessionId: string;
+}
+
 /** Informational: a judged access was refused (the model also gets the line). */
 export interface RpcSafetyDeniedEvent {
 	type: "safety_denied";

@@ -1,0 +1,13 @@
+[
+	".ssh",
+	".aws",
+	".config/gh",
+	".gnupg",
+	".password-store",
+	".kube",
+	".config/gcloud",
+	".config/google-chrome",
+	".config/chromium",
+	".mozilla",
+	".docker"
+]

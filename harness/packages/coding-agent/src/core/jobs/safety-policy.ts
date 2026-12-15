@@ -4,7 +4,89 @@
 // functions over plain data — the wire (helper events in, app answers out)
 // lives in registry.ts, the texts are the app's settled wording.
 
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The shared sensitive-place list ships beside this module in every
+// layout: in source and in the unbundled dist (tsc copies the JSON
+// next to the JS), and at the bundle root (the package build copies
+// it there). An import attribute would be rejected by the package
+// build's module settings, and a bare require is left unbundled, so
+// read the file through fs where each layout keeps it.
+function loadSensitivePlaces(): string[] {
+	for (const rel of ["./sensitive-places.json", "../sensitive-places.json"]) {
+		try {
+			const raw: unknown = JSON.parse(readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"));
+			if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === "string");
+		} catch {
+			// Try the next layout.
+		}
+	}
+	return [];
+}
+
+const sensitivePlacesJson: string[] = loadSensitivePlaces();
+
+/**
+ * Home-relative places a boxed command may only enter after a card
+ * (password stores, browser profiles, cloud credentials). One shared
+ * JSON list: the helper embeds the same file, so the box judge and the
+ * tool gate always agree.
+ */
+export const SENSITIVE_PLACE_DIMS: readonly string[] = sensitivePlacesJson;
+
+/** Whether a canonical path sits at or under any of the given entries. */
+export function isPathAllowed(path: string, allowedPaths: string[]): boolean {
+	return allowedPaths.some((entry) => {
+		const base = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
+		return path === base || path.startsWith(`${base}/`);
+	});
+}
+
+/** Whether a canonical path sits at or under any deny-list entry. */
+export function isDeniedPath(path: string, denyPaths: string[]): boolean {
+	return isPathAllowed(path, denyPaths);
+}
+
+/** Whether a canonical path is at or under a sensitive place under [homeDir]. */
+export function isSensitivePath(path: string, homeDir: string): boolean {
+	return SENSITIVE_PLACE_DIMS.some((dim) => isDeniedPath(path, [join(homeDir, dim)]));
+}
+
+/** Whether [target] is at or under any of the project roots. */
+export function isInsideRoots(target: string, projectRoots: string[]): boolean {
+	return insideRoots(target, projectRoots);
+}
+
+export interface ClassifiedToolPath {
+	kind: string;
+	place: string;
+	path: string;
+}
+
+/**
+ * Classify one canonical tool target the way the box judge phrases it:
+ * a sensitive place is `private`; anything else is `read` or `write`
+ * with the containing folder as the place (or the target itself for
+ * directory targets like ls/grep/find).
+ */
+export function classifyToolPath(input: {
+	canonical: string;
+	homeDir: string;
+	isWrite: boolean;
+	targetIsDirectory?: boolean;
+}): ClassifiedToolPath {
+	const { canonical, homeDir, isWrite } = input;
+	if (isSensitivePath(canonical, homeDir)) {
+		return { kind: "private", place: canonical, path: canonical };
+	}
+	return {
+		kind: isWrite ? "write" : "read",
+		place: input.targetIsDirectory ? canonical : dirname(canonical),
+		path: canonical,
+	};
+}
 
 export type SafetyMode = "ask_every_time" | "ask_when_needed" | "full";
 export type SafetySwitchValue = "free" | "asks";
@@ -198,7 +280,8 @@ export function decidePermission(
 	const kind = effectivePermissionKind(ask);
 	if (kind === "read" && insideRoots(ask.place || ask.path || "", projectRoots)) return { action: "allow" };
 	if (snapshot.mode === "full") return { action: "allow" };
-	if (alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
+	// Admin has no Always button: every admin run cards in the ask modes.
+	if (kind !== "admin" && alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
 	const switchNo = permissionSwitch(kind, ask, projectRoots);
 	if (snapshot.mode === "ask_every_time") {
 		return switchNo === 2 ? { action: "allow" } : { action: "card", kind, switch: switchNo };
