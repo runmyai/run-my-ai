@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachments/file_extractor.dart';
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
 import '../data/attachments.dart';
@@ -884,6 +885,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
     _clientEventsSub?.cancel();
     _clientEventsSub = client.events.listen((msg) {
+      if (msg['type'] == 'extract_text_request') unawaited(_answerExtractRequest(msg));
       if (msg['type'] == 'queue_update') _onQueueUpdate(msg);
       if (msg['type'] == 'runmyai_stuck') _onStuckStop(msg);
       if (msg['type'] == 'job_password_wait') {
@@ -909,6 +911,39 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _rawSteering = textsOf(msg['steering']);
     _rawFollowUps = textsOf(msg['followUp']);
     _publishPending();
+  }
+
+  /// Answers one harness `extract_text_request`: the file's whole extracted text, from the extract
+  /// cache when the file is unchanged, else converted now. Any failure answers with the error.
+  Future<void> _answerExtractRequest(Map<String, Object?> msg) async {
+    final id = msg['id'] as String?;
+    final path = msg['path'] as String?;
+    final client = _harness;
+    if (client == null || id == null || path == null) return;
+    try {
+      final text = await _extractTextCached(path);
+      client.respondExtractText(id: id, text: text);
+    } catch (e) {
+      client.respondExtractText(id: id, error: '$e');
+    }
+  }
+
+  /// The whole text of the PDF/Word file at [path], cached under the main folder's extract cache
+  /// by path + mtime + size (temp file + rename, so a reader never sees half a conversion).
+  Future<String> _extractTextCached(String path) async {
+    final file = File(path);
+    final stat = await file.stat();
+    final cacheDir = FileAttachmentExtractor.extractCacheDirIn(ref.read(foldersProvider).main);
+    final key = FileAttachmentExtractor.extractCacheKey(path, stat.modified.millisecondsSinceEpoch, stat.size);
+    final cached = File('${cacheDir.path}/$key.txt');
+    if (await cached.exists()) return cached.readAsString();
+    final text = await FileAttachmentExtractor.extractWholeText(file);
+    await cacheDir.create(recursive: true);
+    final tmp = File('${cacheDir.path}/$key.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    await tmp.writeAsString(text, flush: true);
+    await tmp.rename(cached.path);
+    unawaited(FileAttachmentExtractor.pruneExtractCache(cacheDir).catchError((Object _) {}));
+    return text;
   }
 
   void _publishPending() {
@@ -1008,6 +1043,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       thinking: thinking,
       effort: effort,
       vision: vision,
+      extractText: true,
     );
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
     if (bound.models.isNotEmpty) await client.setModel(bound.models.first);

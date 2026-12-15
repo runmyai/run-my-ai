@@ -116,7 +116,11 @@ export type RpcCommand =
 			maxOutputTokens?: number;
 			/** Whether the engine takes images; absent leaves the decision to the engine's reported capabilities. */
 			vision?: boolean;
+			/** Whether the app answers `extract_text_request`s (PDF/Word conversion); absent/false means the tools fall back at once. */
+			extractText?: boolean;
 	  }
+	// The app's answer to one `extract_text_request` (its `id` is the request's, not a command correlation id). No response comes back for it.
+	| { id: string; type: "extract_text_response"; text?: string; error?: string }
 
 	// Background jobs (the terminal helper): list/stop jobs, deliver their
 	// notices, tell the harness which chat is on screen, drive the Terminal tab.
@@ -176,6 +180,13 @@ export interface RpcChatMetaPatch {
 	mainFolder?: string | null;
 	extraFolders?: string[];
 	bookmark?: { entryId: string; value: boolean };
+}
+
+/** A harness request for the app to convert one PDF/Word file to text (see `extract_text_response`). */
+export interface RpcExtractTextRequest {
+	type: "extract_text_request";
+	id: string;
+	path: string;
 }
 
 /** One file a step changed, with its text diff when it has one. */

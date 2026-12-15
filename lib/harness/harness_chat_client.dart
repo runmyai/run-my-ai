@@ -218,6 +218,18 @@ class HarnessChatClient {
   /// id-matched loop instead of running a second one over the manager).
   Future<Map<String, Object?>> request(String type, Map<String, Object?> fields) => _command(type, fields);
 
+  /// Answers one `extract_text_request` (the harness sends no reply for it): the converted [text], or
+  /// the [error] when conversion failed. [id] is the request's own id.
+  void respondExtractText({required String id, String? text, String? error}) {
+    if (_disposed || !_manager.running) return;
+    _manager.send({
+      'type': 'extract_text_response',
+      'id': id,
+      'text': ?text,
+      'error': ?error,
+    });
+  }
+
   Map<String, Object?> _dataOf(Map<String, Object?> response) =>
       response['data'] is Map
       ? (response['data'] as Map).cast<String, Object?>()
@@ -350,6 +362,7 @@ class HarnessChatClient {
     String? effort,
     int? maxOutputTokens,
     bool? vision,
+    bool? extractText,
   }) async {
     final data = _dataOf(
       await _command('set_engine', {
@@ -359,6 +372,7 @@ class HarnessChatClient {
           'thinking': {'enabled': thinking, 'effort': ?effort},
         'maxOutputTokens': ?maxOutputTokens,
         'vision': ?vision,
+        'extractText': ?extractText,
       }),
     );
     return (

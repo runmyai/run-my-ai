@@ -36,6 +36,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
+import { type ExtractTextResult, setExtractTextHandler } from "../../core/tools/extract-text.ts";
 import { truncateHead } from "../../core/tools/truncate.ts";
 import {
 	diffNoIndex,
@@ -75,6 +76,7 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcExtractTextRequest,
 	RpcFileChange,
 	RpcResponse,
 	RpcSessionState,
@@ -118,6 +120,32 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const error = (id: string | undefined, command: string, message: string): RpcResponse => {
 		return { id, type: "response", command, success: false, error: message };
 	};
+
+	// Pending PDF/Word extraction requests waiting for the app's answer.
+	// The app declares the capability on set_engine (its first bind
+	// command); without it the tools fall back at once instead of waiting.
+	let extractCapable = false;
+	let extractSeq = 0;
+	const pendingExtractRequests = new Map<string, (result: ExtractTextResult) => void>();
+	const EXTRACT_TIMEOUT_MS = 30_000;
+	const requestExtractViaApp = (path: string, signal: AbortSignal): Promise<ExtractTextResult> => {
+		if (!extractCapable) return Promise.resolve({ error: "the app cannot extract text" });
+		return new Promise<ExtractTextResult>((resolveRequest) => {
+			const id = `extract-${++extractSeq}`;
+			const done = (result: ExtractTextResult): void => {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", onAbort);
+				pendingExtractRequests.delete(id);
+				resolveRequest(result);
+			};
+			const onAbort = (): void => done({ error: "aborted" });
+			const timer = setTimeout(() => done({ error: "extraction timed out" }), EXTRACT_TIMEOUT_MS);
+			signal.addEventListener("abort", onAbort, { once: true });
+			pendingExtractRequests.set(id, done);
+			output({ type: "extract_text_request", id, path } as RpcExtractTextRequest);
+		});
+	};
+	setExtractTextHandler(requestExtractViaApp);
 
 	// Pending extension UI requests waiting for response
 	const pendingExtensionRequests = new Map<
@@ -2116,6 +2144,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (command.vision !== undefined && typeof command.vision !== "boolean") {
 					return error(id, "set_engine", "set_engine vision must be a boolean");
 				}
+				if (command.extractText !== undefined && typeof command.extractText !== "boolean") {
+					return error(id, "set_engine", "set_engine extractText must be a boolean");
+				}
+				extractCapable = command.extractText === true;
 				const settings: TokenWingEngineSettings = {
 					baseUrl: baseUrl.replace(/\/+$/, ""),
 					conversationId,
@@ -2264,6 +2296,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				pruneUndoNow();
 				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
+			}
+
+			case "extract_text_response": {
+				// The app's answer to one extract_text_request (its id is the
+				// request's). No command response goes back for it.
+				pendingExtractRequests.get(command.id)?.({
+					...(typeof command.text === "string" ? { text: command.text } : {}),
+					...(typeof command.error === "string" ? { error: command.error } : {}),
+				});
+				return undefined;
 			}
 
 			default: {

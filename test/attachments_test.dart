@@ -234,6 +234,61 @@ void main() {
       final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(scannedPdf)));
       expect(res.likelyScanned, isTrue);
     });
+
+    test('extractWholeText returns a .docx whole text from a file', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final docx = _zipOf({
+        'word/document.xml':
+            '<w:document><w:body><w:p><w:r><w:t>Alpha docx text</w:t></w:r></w:p></w:body></w:document>',
+      });
+      final file = File('${dir.path}/doc.docx')..writeAsBytesSync(docx);
+      expect(await FileAttachmentExtractor.extractWholeText(file), contains('Alpha docx text'));
+    });
+
+    test('extractWholeText does not head/tail-cut a long PDF', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-pdf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lines = [for (var i = 1; i <= 4000; i++) '(line $i padding padding padding) Tj'];
+      final pdfStr =
+          '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n'
+          '2 0 obj << /Length ${lines.join('\n').length} >>\nstream\nBT /F1 12 Tf\n${lines.join('\n')}\nET\nendstream\nendobj\n';
+      final file = File('${dir.path}/big.pdf')..writeAsStringSync(pdfStr);
+      final text = await FileAttachmentExtractor.extractWholeText(file);
+      expect(text.length, greaterThan(120000));
+      expect(text, contains('line 4000 padding'));
+      expect(text, isNot(contains('[Truncated:')));
+    });
+
+    test('extractWholeText rejects files over the size limit and non-docx .doc', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-big-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final big = File('${dir.path}/big.pdf');
+      await big.writeAsString(List.filled(51 * 1024 * 1024, 'x').join());
+      await expectLater(FileAttachmentExtractor.extractWholeText(big), throwsFormatException);
+      final doc = File('${dir.path}/old.doc')..writeAsStringSync('not a real doc');
+      await expectLater(FileAttachmentExtractor.extractWholeText(doc), throwsFormatException);
+    });
+
+    test('extract cache key changes with mtime and size; pruning caps oldest-first', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
+      expect(cacheDir.path, '${dir.path}/extract-cache');
+      final k1 = FileAttachmentExtractor.extractCacheKey('/x/doc.pdf', 1000, 42);
+      expect(k1, FileAttachmentExtractor.extractCacheKey('/x/doc.pdf', 1000, 42));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKey('/x/doc.pdf', 1001, 42)));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKey('/x/doc.pdf', 1000, 43)));
+
+      await cacheDir.create(recursive: true);
+      for (var i = 0; i < 3; i++) {
+        final f = File('${cacheDir.path}/f$i.txt')..writeAsStringSync('x' * 100);
+        await f.setLastModified(DateTime(2026, 1, 1).add(Duration(days: i)));
+      }
+      await FileAttachmentExtractor.pruneExtractCache(cacheDir, maxBytes: 150);
+      expect(File('${cacheDir.path}/f0.txt').existsSync(), isFalse);
+      expect(File('${cacheDir.path}/f2.txt').existsSync(), isTrue);
+    });
   });
 
   group('OpenAI payload, mmproj discovery, persistence, and DIB wrapping', () {
