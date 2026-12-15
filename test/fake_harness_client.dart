@@ -67,11 +67,15 @@ class FakeHarnessClient extends HarnessChatClient {
           String? effort,
           int? maxOutputTokens,
           bool? vision,
+          bool? extractText,
         })
       >[];
 
   /// The folder-moved paths appended for the next call, in order.
   final folderMovedPaths = <String>[];
+
+  /// The extract_text answers given, in order.
+  final extractResponses = <({String id, String? text, String? error})>[];
 
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
@@ -244,6 +248,7 @@ class FakeHarnessClient extends HarnessChatClient {
     String? effort,
     int? maxOutputTokens,
     bool? vision,
+    bool? extractText,
   }) async {
     commands.add('set_engine');
     setEngineCalls.add((
@@ -253,8 +258,14 @@ class FakeHarnessClient extends HarnessChatClient {
       effort: effort,
       maxOutputTokens: maxOutputTokens,
       vision: vision,
+      extractText: extractText,
     ));
     return (conversationId: conversationId, models: const ['standin-model']);
+  }
+
+  @override
+  void respondExtractText({required String id, String? text, String? error}) {
+    extractResponses.add((id: id, text: text, error: error));
   }
 
   @override

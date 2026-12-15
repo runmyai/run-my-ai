@@ -783,6 +783,17 @@ Response:
 
 The current session name is available via `get_state` in the `sessionName` field. To set the initial name when starting RPC mode, pass `--name <name>` or `-n <name>` to the `pi --mode rpc` process.
 
+## File text extraction
+
+### extract_text_response
+
+Answer a harness `extract_text_request` (emitted when the read or grep tool needs a PDF/Word (.docx) file converted to text). The `id` is the request's, and no command response comes back. Declare support first with `extractText: true` on `set_engine`; the harness waits at most 30 seconds and honors the tool's abort signal. With no declared support, no request is emitted and the tools fall back at once.
+
+```json
+{"type": "extract_text_response", "id": "extract-1", "text": "...converted text..."}
+{"type": "extract_text_response", "id": "extract-2", "error": "could not convert"}
+```
+
 ## Discoverable commands
 
 ### get_commands

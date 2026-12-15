@@ -47,6 +47,8 @@ Session events generally have no command ID because they describe session activi
 
 An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response.
 
+An `extract_text_response` likewise uses the ID supplied by its `extract_text_request` (the harness asking the client to convert a PDF/Word file to text for the read/grep tools) and produces no command response. Clients declare support with `extractText: true` on `set_engine`; without it (or outside RPC mode) no request is emitted and the tools fall back at once. See [RPC Commands](rpc-commands.md#extract_text_response).
+
 ## Framing
 
 RPC uses strict JSONL framing. Write one complete JSON object per record and terminate it with LF (`\n`). Read stdout as a byte or UTF-8 stream and split records only on LF. Strip an optional preceding carriage return to accept CRLF input.

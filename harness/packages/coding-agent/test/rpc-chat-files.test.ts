@@ -1321,4 +1321,103 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(existsSync(join(tempDir, "undo", "chat-new"))).toBe(false);
 		expect(existsSync(backupsNew)).toBe(false);
 	});
+
+	it("answers a read tool's extract_text_request and reads the returned text", async () => {
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "doc.pdf"), "%PDF-fake");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({
+			id: "se1",
+			type: "set_engine",
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			extractText: true,
+		});
+		await waitResponse("se1");
+		toolCallPlan = { name: "read", args: JSON.stringify({ path: "doc.pdf" }) };
+		const before = settledCount();
+		send({ id: "p1", type: "prompt", message: "read it" });
+		await waitResponse("p1");
+		await vi.waitFor(
+			() => {
+				const req = parsedLines().find((r) => r.type === "extract_text_request");
+				expect(req).toBeDefined();
+				expect(req!.path).toBe(join(projectDir, "doc.pdf"));
+			},
+			{ timeout: 15000, interval: 50 },
+		);
+		const req = parsedLines().find((r) => r.type === "extract_text_request")!;
+		send({ type: "extract_text_response", id: req.id, text: "pdf-body-one\npdf-body-two\n" });
+		await waitSettledSince(before);
+		const toolResults = (await entries()).filter((e) => e.type === "message" && e.message.role === "toolResult");
+		const joined = toolResults.map((e) => JSON.stringify(e.message.content)).join("\n");
+		expect(joined).toContain("pdf-body-one");
+		expect(joined).toContain("pdf-body-two");
+	});
+
+	it("without the extract capability, a PDF read falls back at once and no request is emitted", async () => {
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "doc.pdf"), "%PDF-fake");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await toolTurn("p1", "read it", "read", { path: "doc.pdf" });
+		expect(parsedLines().some((r) => r.type === "extract_text_request")).toBe(false);
+		const toolResults = (await entries()).filter((e) => e.type === "message" && e.message.role === "toolResult");
+		expect(toolResults.map((e) => JSON.stringify(e.message.content)).join("\n")).toContain(
+			"could not be turned into text here",
+		);
+	});
+
+	it("aborting during a pending extraction settles the turn at once", async () => {
+		const { chatPath } = await makeHost({ withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "doc.pdf"), "%PDF-fake");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({
+			id: "se1",
+			type: "set_engine",
+			baseUrl: "http://engine.test",
+			conversationId: "chat-1",
+			extractText: true,
+		});
+		await waitResponse("se1");
+		toolCallPlan = { name: "read", args: JSON.stringify({ path: "doc.pdf" }) };
+		const before = settledCount();
+		send({ id: "p1", type: "prompt", message: "read it" });
+		await waitResponse("p1");
+		await vi.waitFor(() => expect(parsedLines().some((r) => r.type === "extract_text_request")).toBe(true), {
+			timeout: 15000,
+			interval: 50,
+		});
+		send({ id: "ab1", type: "abort" });
+		await waitResponse("ab1");
+		await waitSettledSince(before);
+	});
 });
