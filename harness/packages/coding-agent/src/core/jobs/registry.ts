@@ -8,7 +8,27 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "nod
 import { dirname, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
-import { HelperClient, type HelperEvent, type HelperExitInfo, type HelperJobInfo } from "./helper-client.ts";
+import {
+	type HelperBoxSpec,
+	HelperClient,
+	type HelperEvent,
+	type HelperExitInfo,
+	type HelperJobInfo,
+	type HelperPermissionRequest,
+} from "./helper-client.ts";
+import {
+	alwaysValueFor,
+	cloneSafetySnapshot,
+	DEFAULT_SAFETY_SNAPSHOT,
+	decidePermission,
+	declineLineFor,
+	effectivePermissionKind,
+	type PermissionAskLike,
+	type SafetySnapshot,
+	secretsDenyPaths,
+	UNBOXED_CARD_TEXT,
+	unboxedDeclineLine,
+} from "./safety-policy.ts";
 
 export type JobKind = "command" | "user" | "terminal";
 export type StopBy = "user" | "model" | "system";
@@ -23,6 +43,16 @@ export interface SessionHandle {
 		content: string,
 		opts: { deliverAs?: "followUp" | "nextTurn"; triggerTurn?: boolean; noticeIds: string[] },
 	): Promise<void>;
+	/** The chat's project folders for the box spec; defaults to the session cwd. */
+	getProjectRoots?(): string[];
+}
+
+/** One judged access a job was refused (kind as the helper phrased it). */
+export interface DeniedAccess {
+	kind: string;
+	place: string;
+	path?: string;
+	host?: string;
 }
 
 export interface JobRecord {
@@ -39,6 +69,14 @@ export interface JobRecord {
 	readyText?: string;
 	/** Marked "needs admin" by the model; permission/sandbox effects are later chunks'. */
 	admin?: boolean;
+	/** Project roots the job's box was built with (policy reads them back). */
+	projectRoots?: string[];
+	/** The job's box tmp folder, removed when the job ends. */
+	tmpDir?: string;
+	/** The spawn reply said the box could not run (see the hello Landlock ABI). */
+	boxUnavailable?: boolean;
+	/** Judged accesses refused for this job, in order, one per kind+place. */
+	deniedAccesses?: DeniedAccess[];
 	/** Last output time (epoch ms) driving the quiet-reminder ladder. */
 	lastOutputAt: number;
 	/** Ladder points already fired in the current silence stretch. */
@@ -72,6 +110,18 @@ interface Waiter {
 	onData?: (chunk: Buffer) => void;
 	timer?: ReturnType<typeof setTimeout>;
 	onAbort?: () => void;
+}
+
+interface PendingPermission {
+	id: string;
+	jobId: string;
+	sessionId: string;
+	kind: string;
+	place: string;
+	path?: string;
+	host?: string;
+	program?: string;
+	commandLabel: string;
 }
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
@@ -210,6 +260,19 @@ export class JobRegistry {
 	private hosting = false;
 	private started = false;
 	private unsubscribers: Array<() => void> = [];
+	// Safety policy state: per-session snapshots over a global fallback, the
+	// permission asks waiting on the app, the unboxed cards waiting before a
+	// spawn, and the helper's Landlock ABI from its latest hello.
+	private readonly safetyBySession = new Map<string, SafetySnapshot>();
+	private globalSafety: SafetySnapshot | undefined;
+	private readonly pendingPermissions = new Map<string, PendingPermission>();
+	private readonly unboxedPending = new Map<
+		string,
+		{ resolve: (decision: string) => void; reject: (error: Error) => void }
+	>();
+	private readonly unknownAnswersNoted = new Set<string>();
+	private readonly declinedByDeletedJob = new Map<string, DeniedAccess[]>();
+	private landlockAbi: number | undefined;
 
 	constructor(opts: RegistryOptions) {
 		this.client = opts.client;
@@ -256,7 +319,11 @@ export class JobRegistry {
 		);
 		this.unsubscribers.push(
 			this.client.onWelcome((welcome) => {
-				void this.takeover(welcome.jobs, welcome.helperPid).catch(() => {});
+				this.landlockAbi = welcome.landlockAbi;
+				void this.takeover(welcome.jobs, welcome.helperPid)
+					.catch(() => {})
+					.then(() => this.reemitPendingPermissions(welcome.pendingPermissions ?? []))
+					.catch(() => {});
 			}),
 		);
 		try {
@@ -273,6 +340,8 @@ export class JobRegistry {
 		}
 		for (const timer of this.bundleTimers.values()) clearTimeout(timer);
 		this.bundleTimers.clear();
+		for (const pending of this.unboxedPending.values()) pending.reject(new Error("command was not started"));
+		this.unboxedPending.clear();
 		for (const off of this.unsubscribers) off();
 		this.unsubscribers = [];
 		this.client.close();
@@ -368,6 +437,10 @@ export class JobRegistry {
 							spoolPath: String(rec.spoolPath ?? ""),
 							pid: rec.pid as number | undefined,
 							helperPid: rec.helperPid as number | undefined,
+							projectRoots: Array.isArray(rec.projectRoots)
+								? (rec.projectRoots.filter((r) => typeof r === "string") as string[])
+								: undefined,
+							tmpDir: rec.tmpDir as string | undefined,
 							backgrounded: false,
 							lastOutputAt: Number(rec.startedAt ?? 0),
 							quietStage: 0,
@@ -422,6 +495,195 @@ export class JobRegistry {
 		return join(dir, `${jobId}.out`);
 	}
 
+	// -- safety policy ----------------------------------------------------------
+
+	/** Cache a safety snapshot (per session, or global when no session is named). */
+	setSafety(snapshot: SafetySnapshot, sessionId?: string): void {
+		const copy = cloneSafetySnapshot(snapshot);
+		if (sessionId) this.safetyBySession.set(sessionId, copy);
+		else this.globalSafety = copy;
+	}
+
+	/** The snapshot in force for a session: its own, else the global, else the defaults. */
+	safetySnapshotFor(sessionId?: string): SafetySnapshot {
+		const own = sessionId ? this.safetyBySession.get(sessionId) : undefined;
+		if (own) return own;
+		if (!this.globalSafety) this.globalSafety = cloneSafetySnapshot(DEFAULT_SAFETY_SNAPSHOT);
+		return this.globalSafety;
+	}
+
+	private safetySnapshotOwner(sessionId: string): SafetySnapshot {
+		const own = this.safetyBySession.get(sessionId);
+		if (own) return own;
+		if (!this.globalSafety) this.globalSafety = cloneSafetySnapshot(DEFAULT_SAFETY_SNAPSHOT);
+		return this.globalSafety;
+	}
+
+	private noteUnknownAnswer(id: string): void {
+		if (this.unknownAnswersNoted.has(id)) return;
+		this.unknownAnswersNoted.add(id);
+		process.stderr.write(`safety: permission_response for unknown id ${id} dropped\n`);
+	}
+
+	/**
+	 * Route the app's answer for one permission id: to the waiting unboxed
+	 * card, or to the helper (recording an Always entry or a denial on the
+	 * way). Unknown ids are dropped with one stderr line. Returns whether
+	 * the id was known.
+	 */
+	answerPermission(id: string, decision: "allow_once" | "always" | "deny"): boolean {
+		const unboxed = this.unboxedPending.get(id);
+		if (unboxed) {
+			this.unboxedPending.delete(id);
+			unboxed.resolve(decision);
+			return true;
+		}
+		const pending = this.pendingPermissions.get(id);
+		if (!pending) {
+			this.noteUnknownAnswer(id);
+			return false;
+		}
+		this.pendingPermissions.delete(id);
+		const ask: PermissionAskLike = pending;
+		const kind = effectivePermissionKind(ask);
+		if (decision === "deny") {
+			this.recordDenied(pending.jobId, pending);
+			this.rpcEvent({ type: "safety_denied", jobId: pending.jobId, kind, place: pending.place });
+		} else if (decision === "always" && kind !== "admin") {
+			const owner = this.safetySnapshotOwner(pending.sessionId);
+			const value = alwaysValueFor(kind, ask);
+			if (!owner.alwaysAllow.some((a) => a.kind === kind && a.value === value)) {
+				owner.alwaysAllow.push({ kind, value });
+			}
+		}
+		this.client.permissionReply(id, decision).then(
+			(resolved) => {
+				if (!resolved) this.noteUnknownAnswer(id);
+			},
+			() => {},
+		);
+		return true;
+	}
+
+	/** Record one refused access on its job (once per kind+place). */
+	private recordDenied(jobId: string, denied: DeniedAccess): boolean {
+		const record = this.jobs.get(jobId);
+		if (!record) return false;
+		record.deniedAccesses ??= [];
+		if (record.deniedAccesses.some((d) => d.kind === denied.kind && d.place === denied.place)) return false;
+		record.deniedAccesses.push({ ...denied });
+		return true;
+	}
+
+	/**
+	 * The settled decline lines for a job's refused accesses, in order.
+	 * Foreground records are dropped at exit (below), so denials of a
+	 * dropped record are kept in a small side map until read — bounded,
+	 * oldest first, since only refused foreground commands add entries.
+	 */
+	declineLinesFor(jobId: string): string[] {
+		const denied = this.jobs.get(jobId)?.deniedAccesses ?? this.declinedByDeletedJob.get(jobId);
+		if (!denied) return [];
+		return denied.map((d) => declineLineFor({ kind: d.kind, place: d.place, path: d.path, host: d.host }));
+	}
+
+	/** A finished/failed notice text plus the job's decline lines, when it has any. */
+	private noticeWithDeclines(jobId: string, text: string): string {
+		const lines = this.declineLinesFor(jobId);
+		return lines.length ? `${text}\n${lines.join("\n")}` : text;
+	}
+
+	/**
+	 * Decide one helper ask: auto-allow (free switch, Always entry, Full)
+	 * answers at once; anything else becomes a card for the app. Returns
+	 * whether the helper got an answer without a card.
+	 */
+	private handlePermissionAsk(ask: HelperPermissionRequest): boolean {
+		const record = this.jobs.get(ask.jobId);
+		if (!record) {
+			// An ask for a job we do not know (never spawned here, or its record
+			// was lost): fail closed and say so once.
+			this.client.permissionReply(ask.id, "deny").catch(() => {});
+			this.noteUnknownAnswer(ask.jobId);
+			return true;
+		}
+		const snapshot = this.safetySnapshotFor(record.sessionId);
+		const decision = decidePermission(snapshot, ask, record.projectRoots ?? []);
+		if (decision.action === "allow") {
+			this.pendingPermissions.delete(ask.id);
+			this.client.permissionReply(ask.id, "allow_once").catch(() => {});
+			return true;
+		}
+		const pending: PendingPermission = {
+			id: ask.id,
+			jobId: ask.jobId,
+			sessionId: record.sessionId,
+			kind: ask.kind,
+			place: ask.place,
+			path: ask.path,
+			host: ask.host,
+			program: ask.program,
+			commandLabel: record.command,
+		};
+		this.pendingPermissions.set(ask.id, pending);
+		this.rpcEvent({
+			type: "permission_request",
+			id: ask.id,
+			jobId: ask.jobId,
+			sessionId: record.sessionId,
+			kind: decision.kind,
+			place: ask.place,
+			...(ask.path ? { path: ask.path } : {}),
+			...(ask.host ? { host: ask.host } : {}),
+			...(ask.program ? { program: ask.program } : {}),
+			commandLabel: record.command,
+		});
+		return false;
+	}
+
+	/** Re-run the helper's still-pending asks after a (re)connect: the card round trip survives a harness restart. */
+	private reemitPendingPermissions(pending: HelperPermissionRequest[]): void {
+		for (const item of pending) {
+			if (typeof item?.id !== "string" || typeof item?.jobId !== "string" || typeof item?.kind !== "string")
+				continue;
+			this.handlePermissionAsk(item);
+		}
+	}
+
+	/**
+	 * The no-Landlock card, before anything spawns: resolves true when the
+	 * user allows running this one command without the safe workspace.
+	 * Rejecting (deny, or the registry going away) stops the command.
+	 */
+	private async askUnboxed(opts: { sessionId: string; command: string; cwd: string }, jobId: string): Promise<void> {
+		const id = `${jobId}:unboxed`;
+		const answer = new Promise<string>((resolve, reject) => {
+			this.unboxedPending.set(id, { resolve, reject });
+		});
+		this.rpcEvent({
+			type: "permission_request",
+			id,
+			jobId,
+			sessionId: opts.sessionId,
+			kind: "unboxed",
+			place: opts.cwd,
+			commandLabel: opts.command,
+			text: UNBOXED_CARD_TEXT,
+		});
+		const decision = await answer;
+		if (decision === "deny") throw new Error(unboxedDeclineLine());
+	}
+
+	/** Remove a job's box tmp folder (best effort). */
+	private cleanupTmpDir(record: JobRecord): void {
+		if (!record.tmpDir) return;
+		try {
+			rmSync(record.tmpDir, { recursive: true, force: true });
+		} catch {
+			// A leftover tmp folder is harmless.
+		}
+	}
+
 	// -- spawning -------------------------------------------------------------
 
 	async spawnJob(opts: {
@@ -441,16 +703,61 @@ export class JobRegistry {
 		const jobId = this.mintJobId();
 		const spoolPath = opts.spoolPath ?? this.spoolPathFor(opts.sessionId, jobId);
 		mkdirSync(dirname(spoolPath), { recursive: true });
-		const { pid } = await this.client.spawn({
-			jobId,
-			kind: opts.kind,
-			argv: opts.argv,
-			env: opts.env,
-			cwd: opts.cwd,
-			spoolPath,
-			cols: opts.cols ?? 120,
-			rows: opts.rows ?? 30,
-		});
+		// Model commands run boxed; the user's own commands and the Terminal
+		// tab do not. The box check reads the helper's hello Landlock ABI
+		// (the same probe the spawn reply uses), so a system with no
+		// Landlock gets its card before anything runs, not after.
+		let box: HelperBoxSpec | undefined;
+		let projectRoots: string[] | undefined;
+		let tmpDir: string | undefined;
+		if (opts.kind === "command") {
+			const snapshot = this.safetySnapshotFor(opts.sessionId);
+			const handle = this.handle(opts.sessionId);
+			projectRoots = [...new Set(handle?.getProjectRoots?.() ?? [opts.cwd])].filter(Boolean);
+			if (projectRoots.length === 0) projectRoots = [opts.cwd];
+			const sessionFile = handle?.getSessionFile();
+			const base = sessionFile ? dirname(sessionFile) : this.agentDir;
+			tmpDir = join(base, "jobs", "tmp", jobId);
+			if (this.landlockAbi === 0) {
+				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId);
+			} else {
+				box = {
+					version: 1,
+					profile: snapshot.mode === "full" ? "full" : "ask",
+					projectRoots,
+					tmpDir,
+					backupDir: join(base, "backups"),
+					denyPaths: secretsDenyPaths(this.agentDir),
+					preallowed: snapshot.alwaysAllow.map((a) => ({ kind: a.kind, path: a.value })),
+					offline: snapshot.offline,
+					admin: opts.admin ?? false,
+				};
+			}
+		}
+		let spawnReply: Awaited<ReturnType<HelperClient["spawn"]>>;
+		try {
+			spawnReply = await this.client.spawn({
+				jobId,
+				kind: opts.kind,
+				argv: opts.argv,
+				env: opts.env,
+				cwd: opts.cwd,
+				spoolPath,
+				cols: opts.cols ?? 120,
+				rows: opts.rows ?? 30,
+				...(box ? { box } : {}),
+			});
+		} catch (error) {
+			if (tmpDir) {
+				try {
+					rmSync(tmpDir, { recursive: true, force: true });
+				} catch {
+					// Best effort.
+				}
+			}
+			throw error;
+		}
+		const { pid } = spawnReply;
 		const record: JobRecord = {
 			jobId,
 			sessionId: opts.sessionId,
@@ -463,6 +770,9 @@ export class JobRegistry {
 			backgrounded: false,
 			readyText: opts.readyText,
 			admin: opts.admin,
+			projectRoots,
+			tmpDir,
+			boxUnavailable: spawnReply.boxUnavailable,
 			lastOutputAt: this.now(),
 			quietStage: 0,
 			waiting: false,
@@ -477,6 +787,8 @@ export class JobRegistry {
 			spoolPath,
 			pid,
 			helperPid: record.helperPid,
+			...(projectRoots ? { projectRoots } : {}),
+			...(tmpDir ? { tmpDir } : {}),
 		});
 		try {
 			this.handle(opts.sessionId)?.appendJobEntry({
@@ -891,7 +1203,26 @@ export class JobRegistry {
 					signal: exit.signal,
 					durationMs: exit.durationMs,
 				});
+				// Refusals the helper recorded itself (offline, the deny list)
+				// never reached a card; merge them before the waiter settles
+				// so the tool result can carry their decline lines.
+				try {
+					const snap = await this.client.snapshot(event.jobId, 1024);
+					for (const denied of snap.job.deniedAccesses ?? []) {
+						if (this.recordDenied(event.jobId, denied)) {
+							this.rpcEvent({
+								type: "safety_denied",
+								jobId: event.jobId,
+								kind: effectivePermissionKind(denied),
+								place: denied.place,
+							});
+						}
+					}
+				} catch {
+					// Snapshot unavailable: card-recorded denials still stand.
+				}
 				this.settleWaiter(event.jobId, { status: "exited", exit });
+				this.cleanupTmpDir(record);
 				this.rpcEvent({
 					type: "job_finished",
 					jobId: event.jobId,
@@ -913,6 +1244,16 @@ export class JobRegistry {
 					} catch {
 						// Already gone.
 					}
+					// The waiter settles after this handler returns, and the
+					// bash tool reads decline lines then — keep them aside.
+					if (record.deniedAccesses?.length) {
+						this.declinedByDeletedJob.set(event.jobId, record.deniedAccesses);
+						while (this.declinedByDeletedJob.size > 128) {
+							const oldest = this.declinedByDeletedJob.keys().next().value;
+							if (oldest === undefined) break;
+							this.declinedByDeletedJob.delete(oldest);
+						}
+					}
 					this.jobs.delete(event.jobId);
 					break;
 				}
@@ -926,11 +1267,16 @@ export class JobRegistry {
 					this.createNotice(
 						record.sessionId,
 						"finished",
-						finishedNoticeText(record.command, exit, tail),
+						this.noticeWithDeclines(event.jobId, finishedNoticeText(record.command, exit, tail)),
 						event.jobId,
 					);
 				} else {
-					this.createNotice(record.sessionId, "failed", failedNoticeText(record.command, exit, tail), event.jobId);
+					this.createNotice(
+						record.sessionId,
+						"failed",
+						this.noticeWithDeclines(event.jobId, failedNoticeText(record.command, exit, tail)),
+						event.jobId,
+					);
 				}
 				break;
 			}
@@ -999,6 +1345,10 @@ export class JobRegistry {
 				this.scheduleQuiet(record);
 				break;
 			}
+			case "permission_request": {
+				this.handlePermissionAsk(event);
+				break;
+			}
 		}
 	}
 
@@ -1064,6 +1414,8 @@ export class JobRegistry {
 						signal: info.signal,
 						durationMs: info.durationMs,
 					});
+					for (const denied of info.deniedAccesses ?? []) this.recordDenied(record.jobId, denied);
+					this.cleanupTmpDir(record);
 					const tail = toModelText(Buffer.from(snap.dataB64, "base64"));
 					if (record.stopBy === "user") {
 						this.createNotice(record.sessionId, "stopped", stoppedByUserNoticeText(record.command), record.jobId);
@@ -1071,14 +1423,14 @@ export class JobRegistry {
 						this.createNotice(
 							record.sessionId,
 							"finished",
-							finishedNoticeText(record.command, record.exit, tail),
+							this.noticeWithDeclines(record.jobId, finishedNoticeText(record.command, record.exit, tail)),
 							record.jobId,
 						);
 					} else {
 						this.createNotice(
 							record.sessionId,
 							"failed",
-							failedNoticeText(record.command, record.exit, tail),
+							this.noticeWithDeclines(record.jobId, failedNoticeText(record.command, record.exit, tail)),
 							record.jobId,
 						);
 					}
@@ -1088,6 +1440,7 @@ export class JobRegistry {
 				// Snapshot failed: fall through to the ended-by-helper path.
 			}
 			record.exit = { signal: "unknown", durationMs: this.now() - record.startedAt };
+			this.cleanupTmpDir(record);
 			const list = crashedBySession.get(record.sessionId) ?? [];
 			list.push(record);
 			crashedBySession.set(record.sessionId, list);

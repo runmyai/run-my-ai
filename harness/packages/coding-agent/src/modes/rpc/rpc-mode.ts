@@ -12,7 +12,8 @@
  */
 
 import * as crypto from "node:crypto";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
@@ -26,6 +27,7 @@ import type {
 } from "../../core/extensions/index.ts";
 import type { ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
+import { projectRootsFor, validateSafetySnapshot } from "../../core/jobs/safety-policy.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
@@ -34,7 +36,23 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { nearestMessageAncestorId, repairSessionFile, shownMessagePath } from "../../core/session-manager.ts";
-import { canonicalFolderPath, ShadowSnapshots, snapshotRepoName, undoGitAvailable } from "../../core/undo/snapshots.ts";
+import { truncateHead } from "../../core/tools/truncate.ts";
+import {
+	diffNoIndex,
+	type ManifestLine,
+	pruneUndoChats,
+	readManifest,
+	restoreOutsideLine,
+	restoreSnapshotPath,
+	scanUndoChats,
+} from "../../core/undo/restores.ts";
+import {
+	canonicalFolderPath,
+	ShadowSnapshots,
+	snapshotRepoName,
+	undoGitAvailable,
+	undoTrackedFolders,
+} from "../../core/undo/snapshots.ts";
 import {
 	clearTokenWingEngine,
 	onTokenWingEngineEvent,
@@ -46,6 +64,7 @@ import {
 	tokenWingEngineSettingsEqual,
 } from "../../extensions/tokenwing/engine-state.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
+import { isPathWithin } from "../../utils/paths.ts";
 import { getShellConfig, killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
@@ -56,6 +75,7 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFileChange,
 	RpcResponse,
 	RpcSessionState,
 	RpcSlashCommand,
@@ -896,39 +916,45 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	// Tracked folders, canonicalised (trailing slashes and symlinks
 	// resolved) and deduped by identity: the same folder named three
 	// ways is one folder with one repo, whatever order the list changes in.
+	// A Chat-kind chat tracks exactly its own folder (never its extras).
 	const snapshotFolders = (): string[] => {
-		const folders: string[] = [];
-		const seen = new Set<string>();
-		const add = (folder: string | null): void => {
-			if (!folder) return;
-			const canonical = canonicalFolderPath(folder);
-			if (seen.has(canonical)) return;
-			seen.add(canonical);
-			folders.push(canonical);
-		};
-		add(session.sessionManager.getCwd());
 		const meta = readChatMetaData();
-		add(meta.mainFolder);
-		for (const folder of meta.extraFolders) add(folder);
-		return folders;
+		return undoTrackedFolders({
+			cwd: session.sessionManager.getCwd(),
+			mainFolder: meta.mainFolder,
+			extraFolders: meta.extraFolders,
+			kind: meta.kind,
+		});
 	};
 
-	const takeSnapshots = (kind: "before" | "after" | "turn-end", step: number, toolCallId?: string): void => {
+	const undoRootFor = (chatId: string): string =>
+		join(dirname(dirname(runtimeHost.services.agentDir)), "undo", chatId);
+
+	const repoForFolder = (folder: string): ShadowSnapshots => {
+		let repo = snapshotRepos.get(folder);
+		if (!repo) {
+			repo = new ShadowSnapshots(join(undoRootFor(session.sessionId), snapshotRepoName(folder)), folder);
+			snapshotRepos.set(folder, repo);
+		}
+		return repo;
+	};
+
+	const takeSnapshots = (
+		kind: "before" | "after" | "turn-end",
+		step: number,
+		toolCallId?: string,
+		atOverride?: string,
+	): void => {
 		try {
 			if (!undoGitAvailable()) return;
-			const at = latestUserEntryId();
+			const at = atOverride ?? latestUserEntryId();
 			if (!at) return;
-			const undoRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "undo", session.sessionId);
 			const folders: Array<{ path: string; commit: string }> = [];
 			const tracked = snapshotFolders();
 			for (const folder of tracked) {
-				let repo = snapshotRepos.get(folder);
-				if (!repo) {
-					// Named by the folder's identity, not its position: removing an
-					// earlier folder must never hand its history to the next one.
-					repo = new ShadowSnapshots(join(undoRoot, snapshotRepoName(folder)), folder);
-					snapshotRepos.set(folder, repo);
-				}
+				// Named by the folder's identity, not its position: removing an
+				// earlier folder must never hand its history to the next one.
+				const repo = repoForFolder(folder);
 				try {
 					const result = repo.snapshot(kind);
 					if (!result.deduped) folders.push({ path: folder, commit: result.commit });
@@ -963,8 +989,139 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		} else if (event.type === "agent_end") {
 			takeSnapshots("turn-end", snapshotStep);
 			snapshotStep = 0;
+			pruneUndoNow();
 		}
 	};
+
+	// ---- Undo restores, outside backups and pruning (H14-T2) ----
+	// The undo limit rides set_safety's optional undoLimitBytes (one
+	// channel for the app's settings); default 2 GB for all chats' stores.
+	let undoLimitBytes = 2_000_000_000;
+
+	const chatBackupsDir = (): string | undefined => {
+		const file = session.sessionManager.getSessionFile();
+		return file ? join(dirname(file), "backups") : undefined;
+	};
+
+	const backupDirByChat = (): Map<string, string> => {
+		const map = new Map<string, string>();
+		const chatsRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "chats");
+		try {
+			for (const kind of readdirSync(chatsRoot)) {
+				for (const chatId of readdirSync(join(chatsRoot, kind))) {
+					const dir = join(chatsRoot, kind, chatId, "backups");
+					if (existsSync(dir)) map.set(chatId, dir);
+				}
+			}
+		} catch {}
+		return map;
+	};
+
+	const pruneUndoNow = (): void => {
+		try {
+			const undoRoot = join(dirname(dirname(runtimeHost.services.agentDir)), "undo");
+			const removed = pruneUndoChats(scanUndoChats(undoRoot, backupDirByChat()), undoLimitBytes, session.sessionId);
+			if (removed.length > 0) console.error(`[undo] pruned undo stores over the limit: ${removed.join(", ")}`);
+		} catch (error) {
+			console.error(`[undo] prune failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	};
+
+	interface SnapshotFolderRef {
+		path: string;
+		commit: string;
+	}
+	interface SnapshotRec {
+		index: number;
+		id: string;
+		at: string;
+		step: number;
+		kind: string;
+		folders: SnapshotFolderRef[];
+	}
+	const snapshotRecs = (): SnapshotRec[] => {
+		const out: SnapshotRec[] = [];
+		const entries = session.sessionManager.getEntries();
+		entries.forEach((entry, index) => {
+			if (entry.type !== "custom" || entry.customType !== "runmyai-snapshot") return;
+			const data = entry.data as Record<string, unknown> | undefined;
+			if (!data || typeof data !== "object") return;
+			if (typeof data.at !== "string" || typeof data.step !== "number" || typeof data.kind !== "string") return;
+			if (!Array.isArray(data.folders)) return;
+			const folders: SnapshotFolderRef[] = [];
+			for (const f of data.folders as Array<Record<string, unknown>>) {
+				if (f && typeof f.path === "string" && typeof f.commit === "string") {
+					folders.push({ path: canonicalFolderPath(f.path), commit: f.commit });
+				}
+			}
+			out.push({ index, id: entry.id, at: data.at, step: data.step, kind: data.kind, folders });
+		});
+		return out;
+	};
+
+	const userTurnIds = (): string[] =>
+		session.sessionManager
+			.getEntries()
+			.filter((e) => e.type === "message" && e.message.role === "user")
+			.map((e) => e.id);
+
+	/** jobId -> the user entry of the turn that started it (the user entry before its runmyai-job entry). */
+	const jobTurnById = (): Map<string, string> => {
+		const map = new Map<string, string>();
+		let latestUser: string | undefined;
+		for (const entry of session.sessionManager.getEntries()) {
+			if (entry.type === "message" && entry.message.role === "user") latestUser = entry.id;
+			if (entry.type === "custom" && entry.customType === "runmyai-job" && latestUser) {
+				const data = entry.data as Record<string, unknown> | undefined;
+				if (data && typeof data.jobId === "string") map.set(data.jobId, latestUser);
+			}
+		}
+		return map;
+	};
+
+	const folderTimeline = (recs: SnapshotRec[], folder: string) =>
+		recs.flatMap((r) => {
+			const f = r.folders.find((x) => x.path === folder);
+			return f ? [{ index: r.index, at: r.at, step: r.step, kind: r.kind, commit: f.commit }] : [];
+		});
+
+	const turnCommits = (
+		recs: SnapshotRec[],
+		folder: string,
+		at: string,
+	): { before?: string; after?: string } | undefined => {
+		const full = folderTimeline(recs, folder);
+		const mine = full.filter((x) => x.at === at);
+		if (mine.length === 0) return undefined;
+		const beforeEntry = mine.find((x) => x.kind === "before");
+		const before = beforeEntry?.commit ?? [...full].reverse().find((x) => x.index < mine[0].index)?.commit;
+		return { before, after: mine.at(-1)!.commit };
+	};
+
+	const stepCommits = (
+		recs: SnapshotRec[],
+		folder: string,
+		at: string,
+		step: number,
+	): { before?: string; after?: string } => {
+		const full = folderTimeline(recs, folder);
+		const beforeEntry = full.find((x) => x.at === at && x.step === step && x.kind === "before");
+		const afterEntry = full.find((x) => x.at === at && x.step === step && x.kind === "after");
+		const bound = afterEntry?.index ?? full.find((x) => x.at === at)?.index ?? Number.POSITIVE_INFINITY;
+		const before = beforeEntry?.commit ?? [...full].reverse().find((x) => x.index < bound)?.commit;
+		return { before, after: afterEntry?.commit ?? before };
+	};
+
+	const recordUndo = (files: string[]): void => {
+		if (files.length > 0) session.sessionManager.appendCustomEntry("runmyai-undo", { files });
+	};
+
+	const canonicalFilePath = (path: string): string => join(canonicalFolderPath(dirname(path)), basename(path));
+
+	const folderOfFile = (absCanonical: string): string | undefined =>
+		snapshotFolders()
+			.filter((f) => isPathWithin(f, absCanonical))
+			.sort((a, b) => b.length - a.length)[0];
 
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
@@ -987,6 +1144,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			sessionId: session.sessionId,
 			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
 			getCwd: () => session.sessionManager.getCwd(),
+			getProjectRoots: () => {
+				const meta = readChatMetaData();
+				return projectRootsFor({
+					cwd: session.sessionManager.getCwd(),
+					mainFolder: meta.mainFolder,
+					extraFolders: meta.extraFolders,
+					chatKind: meta.kind,
+				});
+			},
 			isStreaming: () => session.isStreaming,
 			appendJobEntry: (data) => {
 				session.sessionManager.appendCustomEntry("runmyai-job", data);
@@ -1065,6 +1231,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		});
 		await restoreSavedEngineSettings();
 		restoreShownLeaf();
+		pruneUndoNow();
 	};
 
 	const registerSignalHandlers = (): void => {
@@ -1430,6 +1597,241 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						checkShutdownRequested();
 					});
 				return undefined;
+			}
+
+			case "snapshot_changes": {
+				if (!session.sessionManager.getEntry(command.at)) {
+					return error(id, "snapshot_changes", `Entry not found: ${command.at}`);
+				}
+				try {
+					const changes: RpcFileChange[] = [];
+					const recs = snapshotRecs();
+					for (const folder of snapshotFolders()) {
+						const repo = repoForFolder(folder);
+						const range =
+							command.step !== undefined
+								? stepCommits(recs, folder, command.at, command.step)
+								: turnCommits(recs, folder, command.at);
+						if (!range?.before || !range.after) continue;
+						if (!repo.hasCommit(range.before) || !repo.hasCommit(range.after)) continue;
+						for (const change of repo.diffEntries(range.before, range.after)) {
+							const entry: RpcFileChange = {
+								path: join(folder, ...change.path.split("/")),
+								kind: change.kind,
+							};
+							const diff = repo.diffText(range.before, range.after, change.path);
+							if (diff) entry.diff = truncateHead(diff).content;
+							changes.push(entry);
+						}
+					}
+					const backupDir = chatBackupsDir();
+					if (backupDir) {
+						const jobs = jobTurnById();
+						const seenOutside = new Set<string>();
+						for (const line of readManifest(backupDir)) {
+							if (jobs.get(line.jobId) !== command.at || seenOutside.has(line.path)) continue;
+							seenOutside.add(line.path);
+							const diff =
+								line.existed && line.backup
+									? diffNoIndex(join(backupDir, line.backup), line.path)
+									: !line.existed
+										? diffNoIndex(null, line.path)
+										: undefined;
+							changes.push({
+								path: line.path,
+								kind: line.existed ? "modified" : "added",
+								...(diff ? { diff: truncateHead(diff).content } : {}),
+							});
+						}
+					}
+					changes.sort((a, b) => a.path.localeCompare(b.path));
+					return success(id, "snapshot_changes", { changes });
+				} catch (e) {
+					return error(id, "snapshot_changes", e instanceof Error ? e.message : String(e));
+				}
+			}
+
+			case "undo_file": {
+				const guard = replyGuard();
+				if (guard) return error(id, "undo_file", guard);
+				if (!session.sessionManager.getEntry(command.at)) {
+					return error(id, "undo_file", `Entry not found: ${command.at}`);
+				}
+				if (!isAbsolute(command.path)) {
+					return error(id, "undo_file", "undo_file path must be absolute");
+				}
+				try {
+					const target = canonicalFilePath(command.path);
+					const folder = folderOfFile(target);
+					if (folder) {
+						const rel = relative(folder, target).split(sep).join("/");
+						const repo = repoForFolder(folder);
+						const range = stepCommits(snapshotRecs(), folder, command.at, command.step);
+						if (!range.before || !repo.hasCommit(range.before)) {
+							return error(id, "undo_file", "no snapshot for this step (it may have been pruned)");
+						}
+						const changed =
+							range.after && repo.hasCommit(range.after)
+								? repo.diffEntries(range.before, range.after).map((c) => c.path)
+								: [];
+						if (!changed.includes(rel)) {
+							return error(id, "undo_file", "this file was not changed in this step");
+						}
+						const status = restoreSnapshotPath(repo, range.before, rel);
+						if (status === "refused") {
+							return error(id, "undo_file", "undo_file refused: the file is over the 2 MB undo limit");
+						}
+						recordUndo([target]);
+						return success(id, "undo_file");
+					}
+					const backupDir = chatBackupsDir();
+					const jobs = jobTurnById();
+					const line = backupDir
+						? readManifest(backupDir).find(
+								(l) => jobs.get(l.jobId) === command.at && canonicalFilePath(l.path) === target,
+							)
+						: undefined;
+					if (!line || !backupDir) {
+						return error(
+							id,
+							"undo_file",
+							"this file is not in the chat's folders and was not changed by this turn's jobs",
+						);
+					}
+					if (restoreOutsideLine(line, backupDir) === "refused") {
+						return error(
+							id,
+							"undo_file",
+							"undo_file refused: the file was not backed up or is over the 2 MB undo limit",
+						);
+					}
+					recordUndo([target]);
+					return success(id, "undo_file");
+				} catch (e) {
+					return error(id, "undo_file", e instanceof Error ? e.message : String(e));
+				}
+			}
+
+			case "restore_to": {
+				const guard = replyGuard();
+				if (guard) return error(id, "restore_to", guard);
+				if (!session.sessionManager.getEntry(command.at)) {
+					return error(id, "restore_to", `Entry not found: ${command.at}`);
+				}
+				const turns = userTurnIds();
+				const atIdx = turns.indexOf(command.at);
+				if (atIdx < 0) {
+					return error(id, "restore_to", "restore_to at must be a user message");
+				}
+				try {
+					// Targets are resolved before any pre-flip snapshot is taken.
+					const recsBefore = snapshotRecs();
+					const targets = new Map<string, string | undefined>();
+					for (const folder of snapshotFolders()) {
+						const range = turnCommits(recsBefore, folder, command.at);
+						targets.set(folder, command.phase === "before-turn" ? range?.before : range?.after);
+					}
+					if (command.phase === "after-turn") {
+						// Before switching, snapshot the current tree as the current
+						// version's turn-end: the user's own edits since are kept
+						// with the version they belong to (flipping back is redo).
+						const shown = shownMessagePath(session.sessionManager.getEntries());
+						const deepest = shown.at(-1);
+						const shownUser = deepest ? userPlaceOf(deepest) : undefined;
+						if (shownUser) {
+							const stepCount = recsBefore.filter((r) => r.at === shownUser && r.kind === "after").length;
+							takeSnapshots("turn-end", stepCount, undefined, shownUser);
+						}
+					}
+					const restored: string[] = [];
+					const recsNow = snapshotRecs();
+					for (const folder of snapshotFolders()) {
+						const target = targets.get(folder);
+						if (!target) continue;
+						const repo = repoForFolder(folder);
+						if (!repo.hasCommit(target)) continue;
+						const latest = folderTimeline(recsNow, folder).at(-1)?.commit ?? repo.lastCommit();
+						if (!latest || !repo.hasCommit(latest)) continue;
+						for (const change of repo.diffEntries(target, latest)) {
+							const status = restoreSnapshotPath(repo, target, change.path);
+							if (status === "restored" || status === "deleted") {
+								restored.push(join(folder, ...change.path.split("/")));
+							}
+						}
+					}
+					const backupDir = chatBackupsDir();
+					if (backupDir) {
+						const jobs = jobTurnById();
+						const minTurn = command.phase === "before-turn" ? atIdx : atIdx + 1;
+						const chosen = new Map<string, ManifestLine>();
+						for (const line of readManifest(backupDir)) {
+							const turnId = jobs.get(line.jobId);
+							if (!turnId || turns.indexOf(turnId) < minTurn) continue;
+							const key = canonicalFilePath(line.path);
+							if (!chosen.has(key)) chosen.set(key, line);
+						}
+						for (const [abs, line] of chosen) {
+							const status = restoreOutsideLine(line, backupDir);
+							if (status === "restored" || status === "deleted") restored.push(abs);
+						}
+					}
+					recordUndo([...new Set(restored)]);
+					return success(id, "restore_to");
+				} catch (e) {
+					return error(id, "restore_to", e instanceof Error ? e.message : String(e));
+				}
+			}
+
+			case "files_changed_since": {
+				const entry = session.sessionManager.getEntry(command.at);
+				if (!entry) {
+					return error(id, "files_changed_since", `Entry not found: ${command.at}`);
+				}
+				try {
+					const entries = session.sessionManager.getEntries();
+					const atIndex = entries.findIndex((e) => e.id === command.at);
+					let changed = snapshotRecs().some((r) => r.index > atIndex);
+					const backupDir = chatBackupsDir();
+					if (!changed && backupDir) {
+						const turns = userTurnIds();
+						const atIdx = turns.indexOf(command.at);
+						if (atIdx >= 0) {
+							const jobs = jobTurnById();
+							changed = readManifest(backupDir).some((l) => {
+								const turnId = jobs.get(l.jobId);
+								return turnId !== undefined && turns.indexOf(turnId) >= atIdx;
+							});
+						}
+					}
+					return success(id, "files_changed_since", { changed });
+				} catch (e) {
+					return error(id, "files_changed_since", e instanceof Error ? e.message : String(e));
+				}
+			}
+
+			case "delete_chat_files": {
+				if (
+					!command.chatId?.trim() ||
+					!/^[A-Za-z0-9._-]+$/.test(command.chatId) ||
+					command.chatId === "." ||
+					command.chatId === ".."
+				) {
+					return error(id, "delete_chat_files", "delete_chat_files requires a chatId");
+				}
+				if (command.chatId === session.sessionId) {
+					return error(id, "delete_chat_files", "the open chat cannot be deleted this way");
+				}
+				try {
+					rmSync(join(dirname(dirname(runtimeHost.services.agentDir)), "undo", command.chatId), {
+						recursive: true,
+						force: true,
+					});
+					const backups = backupDirByChat().get(command.chatId);
+					if (backups) rmSync(backups, { recursive: true, force: true });
+					return success(id, "delete_chat_files");
+				} catch (e) {
+					return error(id, "delete_chat_files", e instanceof Error ? e.message : String(e));
+				}
 			}
 
 			// =================================================================
@@ -1859,6 +2261,22 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "terminal_resize", {});
 			}
 
+			case "set_safety": {
+				const validated = validateSafetySnapshot(command);
+				if (!validated.ok) return error(id, "set_safety", validated.error);
+				// No session named: this bind's chat (the app re-sends on every bind).
+				const sessionId = command.sessionId ?? session.sessionId;
+				jobRegistry.setSafety(validated.snapshot, sessionId);
+				// The undo limit rides this snapshot: a value resets it (null →
+				// the 2 GB default), absent keeps the last one. Pruning runs on
+				// every push, with whichever limit now stands.
+				if (command.undoLimitBytes !== undefined) {
+					undoLimitBytes = command.undoLimitBytes ?? 2_000_000_000;
+				}
+				pruneUndoNow();
+				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -1925,6 +2343,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		) {
 			const response = parsed as RpcExtensionUIResponse;
 			queueExtensionResponse(response);
+			return;
+		}
+
+		// Permission answers ride the same side channel (no command response;
+		// unknown ids are dropped by the registry with a stderr line).
+		if (typeof parsed === "object" && parsed !== null && "type" in parsed && parsed.type === "permission_response") {
+			const response = parsed as { id?: unknown; decision?: unknown };
+			const decision =
+				response.decision === "allow_once" || response.decision === "always" ? response.decision : "deny";
+			jobRegistry.answerPermission(typeof response.id === "string" ? response.id : "", decision);
 			return;
 		}
 
