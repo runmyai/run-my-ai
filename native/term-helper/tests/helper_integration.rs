@@ -88,7 +88,7 @@ impl Helper {
         // far past any fixed socket timeout, so wait in short slices
         // against an overall deadline. Partial lines stay buffered
         // across slices instead of being lost on a timeout.
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(idx) = self.pending.find('\n') {
                 let line: String = self.pending.drain(..=idx).collect();
