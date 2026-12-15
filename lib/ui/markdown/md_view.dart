@@ -8,12 +8,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 
 import '../../search/chat_search.dart' show Span;
-import '../../system/open_url.dart';
+import '../../system/open_target.dart';
 import '../../theme.dart';
 import '../buttons.dart';
 import 'md_parse.dart';
 import 'md_style.dart';
 import 'reveal_text.dart';
+
+/// Absolute paths as written bare in text (`/…`, `~/…`, `C:\…`): tappable when they are there.
+final _barePathRe = RegExp(r'~/[^\s]+|/[^\s]+|[a-zA-Z]:\\[^\s]+');
 
 /// The theme's colours; a plain light or dark set where the app's theme is not in place (some tests).
 AppColors mdColors(BuildContext context) {
@@ -311,25 +314,76 @@ class MdBuilder {
           );
         case RunKind.text:
           final s = _runStyle(r, style, look);
-          GestureRecognizer? tap;
-          final link = r.link;
-          if (link != null && taps != null) {
-            tap = TapGestureRecognizer()..onTap = () => openUrl(link);
+          if (r.link != null && taps != null) {
+            // A markdown link: a web address in the browser, a path by the open rule (a program
+            // file's folder, not the file).
+            final tap = TapGestureRecognizer()..onTap = () => unawaited(openTargetForTap(r.link!));
             taps!.add(tap);
+            var at = r.from;
+            for (final m in marks) {
+              final a = m.start.clamp(r.from, r.to), b = m.end.clamp(r.from, r.to);
+              if (b <= a || a < at) continue;
+              if (a > at) out.add(TextSpan(text: text.substring(at, a), style: s, recognizer: tap, mouseCursor: SystemMouseCursors.click));
+              out.add(
+                TextSpan(text: text.substring(a, b), style: s.merge(markStyle), recognizer: tap, mouseCursor: SystemMouseCursors.click),
+              );
+              at = b;
+            }
+            if (at < r.to) {
+              out.add(TextSpan(text: text.substring(at, r.to), style: s, recognizer: tap, mouseCursor: SystemMouseCursors.click));
+            }
+            break;
           }
-          final cursor = tap == null ? MouseCursor.defer : SystemMouseCursors.click;
-          var at = r.from;
+          // Bare absolute paths written in the text are tappable too, but only ones that are
+          // there (a program file's folder opens, as for links).
+          final cuts = <int>{r.from, r.to};
+          final pathAt = <int, String>{};
+          if (taps != null) {
+            final seg = text.substring(r.from, r.to);
+            for (final m in _barePathRe.allMatches(seg)) {
+              var end = m.end;
+              var cand = seg.substring(m.start, m.end);
+              while (cand.isNotEmpty && '.,;:!?'.contains(cand[cand.length - 1])) {
+                cand = cand.substring(0, cand.length - 1);
+                end--;
+              }
+              if (cand.endsWith(')') && !cand.contains('(')) {
+                cand = cand.substring(0, cand.length - 1);
+                end--;
+              }
+              if (cand.isEmpty) continue;
+              final verdict = classifyOpenTarget(cand);
+              if (verdict.kind == OpenTargetKind.folder ||
+                  verdict.kind == OpenTargetKind.file ||
+                  verdict.kind == OpenTargetKind.programFile) {
+                cuts.add(r.from + m.start);
+                cuts.add(r.from + end);
+                pathAt[r.from + m.start] = cand;
+              }
+            }
+          }
           for (final m in marks) {
-            final a = m.start.clamp(r.from, r.to), b = m.end.clamp(r.from, r.to);
-            if (b <= a || a < at) continue;
-            if (a > at) out.add(TextSpan(text: text.substring(at, a), style: s, recognizer: tap, mouseCursor: cursor));
-            out.add(
-              TextSpan(text: text.substring(a, b), style: s.merge(markStyle), recognizer: tap, mouseCursor: cursor),
-            );
-            at = b;
+            cuts.add(m.start.clamp(r.from, r.to));
+            cuts.add(m.end.clamp(r.from, r.to));
           }
-          if (at < r.to) {
-            out.add(TextSpan(text: text.substring(at, r.to), style: s, recognizer: tap, mouseCursor: cursor));
+          final bounds = cuts.toList()..sort();
+          for (var i = 0; i + 1 < bounds.length; i++) {
+            final a = bounds[i], b = bounds[i + 1];
+            if (b <= a) continue;
+            final target = pathAt[a];
+            GestureRecognizer? tap;
+            var segStyle = s;
+            var cursor = MouseCursor.defer;
+            if (target != null) {
+              tap = TapGestureRecognizer()..onTap = () => unawaited(openTargetForTap(target));
+              taps!.add(tap);
+              cursor = SystemMouseCursors.click;
+              segStyle = s.copyWith(decoration: TextDecoration.underline, decorationColor: look.colors.textMuted);
+            }
+            for (final mk in marks) {
+              if (a >= mk.start && b <= mk.end && markStyle != null) segStyle = segStyle.merge(markStyle!);
+            }
+            out.add(TextSpan(text: text.substring(a, b), style: segStyle, recognizer: tap, mouseCursor: cursor));
           }
       }
     }
