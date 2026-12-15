@@ -25,6 +25,7 @@ import 'library.dart';
 import 'notifications.dart';
 import 'providers.dart';
 import 'queue.dart';
+import 'safety.dart';
 import 'section.dart';
 import 'serve.dart';
 import 'thinking.dart';
@@ -1125,6 +1126,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
     // message per turn boundary and the sentence-end steering cut never happens.
     await client.setSteeringMode('all');
     await client.setFollowUpMode('all');
+    // The safety snapshot rides every bind too (whole snapshot, from the
+    // safety state alone): its reply also brings back any card still
+    // waiting for this chat (the restart case).
+    unawaited(ref.read(safetyProvider.notifier).pushBound(chatId: chat.id, sessionId: client.sessionId));
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
@@ -1505,6 +1510,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Send next lets them out); another chat's waiting ones go out as this reply ends.
   void stop() {
     final id = state.replyingId;
+    // A permission card waiting on this chat goes with the Stop: no
+    // decision is sent for it (the abort below stops the command).
+    if (id != null) ref.read(safetyProvider.notifier).dropCardsForChat(id);
     if (id != null) ref.read(queueProvider.notifier).hold(id, QueueHold.stopped);
     _reply?.cancel();
     _finish();

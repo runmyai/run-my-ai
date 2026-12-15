@@ -152,6 +152,47 @@ class FakeHarnessClient extends HarnessChatClient {
     return _turn(entryId);
   }
 
+  /// The session id the fake last opened (the real client's is private state).
+  String? _fakeSessionId;
+
+  @override
+  String? get sessionId => _fakeSessionId;
+
+  /// Every set_safety snapshot pushed, in order.
+  final safetyCalls = <Map<String, Object?>>[];
+
+  /// The pending cards the next setSafety answers with (tests set these).
+  List<Map<String, Object?>> nextSafetyPending = const [];
+
+  /// The permission answers given, in order.
+  final permissionResponses = <({String id, String decision})>[];
+
+  @override
+  Future<List<Map<String, Object?>>> setSafety({
+    String? sessionId,
+    required String mode,
+    required List<String> switches,
+    required bool offline,
+    required List<Map<String, Object?>> alwaysAllow,
+    Map<String, Object?> extra = const {},
+  }) async {
+    commands.add('set_safety');
+    safetyCalls.add({
+      'sessionId': sessionId,
+      'mode': mode,
+      'switches': switches,
+      'offline': offline,
+      'alwaysAllow': alwaysAllow,
+      ...extra,
+    });
+    return nextSafetyPending;
+  }
+
+  @override
+  void respondPermission(String id, String decision) {
+    permissionResponses.add((id: id, decision: decision));
+  }
+
   @override
   Future<bool> newSession({
     String? id,
@@ -163,6 +204,7 @@ class FakeHarnessClient extends HarnessChatClient {
     commands.add('new_session');
     if (sessionPath != null) newSessionPaths.add(sessionPath);
     newSessionCwds.add(cwd);
+    _fakeSessionId = id;
     return false;
   }
 
@@ -178,6 +220,7 @@ class FakeHarnessClient extends HarnessChatClient {
     commands.add('open_session');
     openedPaths.add(path);
     openedCwds.add(cwd);
+    _fakeSessionId = 'sess-fake';
     return (cancelled: false, sessionId: 'sess-fake', repaired: null);
   }
 

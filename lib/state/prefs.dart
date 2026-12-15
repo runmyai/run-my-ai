@@ -284,36 +284,42 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void _save(Prefs prefs) {
     state = prefs;
-    ref
-        .read(storageProvider)
-        .writePrefs(
-          PrefsData(
-            theme: switch (prefs.theme) {
-              ThemeMode.dark => prefs.darkStyle,
-              ThemeMode.light => prefs.lightStyle,
-              ThemeMode.system => 'system',
-            },
-            sidebarHidden: prefs.sidebarHidden,
-            textScale: prefs.textScale,
-            bell: prefs.bell,
-            thinking: prefs.thinking,
-            engineFolder: prefs.engineFolder,
-            speedHighlighted: prefs.speedHighlighted,
-            showSpeed: prefs.showSpeed,
-            stateLimitGiB: prefs.stateLimitGiB,
-            soundName: prefs.soundName,
-            soundFile: prefs.soundFile,
-            shareBenchmarks: prefs.shareBenchmarks,
-            vramHeadroomGiB: prefs.vramHeadroomGiB,
-            vramHeadroom: prefs.vramHeadroom,
-            thinkingChoices: prefs.thinkingChoices,
-            starReplies: prefs.starReplies,
-            starCardClosed: prefs.starCardClosed,
-            keepAwake: prefs.keepAwake,
-            backgroundNotifications: prefs.backgroundNotifications,
-            jobsPanelWidth: prefs.jobsPanelWidth,
-          ),
-        );
+    final storage = ref.read(storageProvider);
+    // The safety settings (lib/state/safety.dart) ride the same file: keep
+    // whatever is saved there now, this writer does not own them.
+    final saved = storage.readPrefs();
+    storage.writePrefs(
+      PrefsData(
+        theme: switch (prefs.theme) {
+          ThemeMode.dark => prefs.darkStyle,
+          ThemeMode.light => prefs.lightStyle,
+          ThemeMode.system => 'system',
+        },
+        sidebarHidden: prefs.sidebarHidden,
+        textScale: prefs.textScale,
+        bell: prefs.bell,
+        thinking: prefs.thinking,
+        engineFolder: prefs.engineFolder,
+        speedHighlighted: prefs.speedHighlighted,
+        showSpeed: prefs.showSpeed,
+        stateLimitGiB: prefs.stateLimitGiB,
+        soundName: prefs.soundName,
+        soundFile: prefs.soundFile,
+        shareBenchmarks: prefs.shareBenchmarks,
+        vramHeadroomGiB: prefs.vramHeadroomGiB,
+        vramHeadroom: prefs.vramHeadroom,
+        thinkingChoices: prefs.thinkingChoices,
+        starReplies: prefs.starReplies,
+        starCardClosed: prefs.starCardClosed,
+        keepAwake: prefs.keepAwake,
+        backgroundNotifications: prefs.backgroundNotifications,
+        jobsPanelWidth: prefs.jobsPanelWidth,
+        safetySwitches: saved.safetySwitches,
+        safetyOffline: saved.safetyOffline,
+        safetyAlwaysAllow: saved.safetyAlwaysAllow,
+        safetyModes: saved.safetyModes,
+      ),
+    );
   }
 }
 

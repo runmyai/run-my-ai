@@ -230,6 +230,39 @@ class HarnessChatClient {
     });
   }
 
+  /// Pushes the safety snapshot for one session (the whole snapshot, every
+  /// time) and answers with the session's still-waiting permission cards, so
+  /// a card that waited through an app restart comes back on the rebind.
+  Future<List<Map<String, Object?>>> setSafety({
+    String? sessionId,
+    required String mode,
+    required List<String> switches,
+    required bool offline,
+    required List<Map<String, Object?>> alwaysAllow,
+    Map<String, Object?> extra = const {},
+  }) async {
+    final data = _dataOf(
+      await _command('set_safety', {
+        'sessionId': ?sessionId,
+        'mode': mode,
+        'switches': switches,
+        'offline': offline,
+        'alwaysAllow': alwaysAllow,
+        ...extra,
+      }),
+    );
+    return [
+      for (final e in data['pending'] as List? ?? const [])
+        if (e is Map) e.cast<String, Object?>(),
+    ];
+  }
+
+  /// Answers one permission card (the harness sends no reply for it).
+  void respondPermission(String id, String decision) {
+    if (_disposed || !_manager.running) return;
+    _manager.send({'type': 'permission_response', 'id': id, 'decision': decision});
+  }
+
   Map<String, Object?> _dataOf(Map<String, Object?> response) =>
       response['data'] is Map
       ? (response['data'] as Map).cast<String, Object?>()

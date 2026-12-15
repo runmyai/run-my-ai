@@ -36,6 +36,10 @@ class PrefsData {
     this.keepAwake = true,
     this.backgroundNotifications = true,
     this.jobsPanelWidth = 300,
+    this.safetySwitches = const [],
+    this.safetyOffline = false,
+    this.safetyAlwaysAllow = const [],
+    this.safetyModes = const {},
   });
 
   static const defaultStateLimitGiB = 10.0;
@@ -101,6 +105,18 @@ class PrefsData {
   /// The remembered width of the right (jobs) panel.
   final double jobsPanelWidth;
 
+  /// The sixteen safety switches as saved ('free' / 'asks', switch 1 first); empty: the defaults.
+  final List<String> safetySwitches;
+
+  /// Whether the safe workspace's offline mode is on.
+  final bool safetyOffline;
+
+  /// The Always-allow entries ({kind, value} pairs), as saved.
+  final List<({String kind, String value})> safetyAlwaysAllow;
+
+  /// Each chat's safety mode by chat id, as saved (the wire words).
+  final Map<String, String> safetyModes;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -128,6 +144,44 @@ class PrefsData {
     keepAwake: keepAwake,
     backgroundNotifications: backgroundNotifications,
     jobsPanelWidth: jobsPanelWidth,
+    safetySwitches: safetySwitches,
+    safetyOffline: safetyOffline,
+    safetyAlwaysAllow: safetyAlwaysAllow,
+    safetyModes: safetyModes,
+  );
+
+  /// This with the safety settings changed; every other one kept as it is.
+  PrefsData copyWithSafety({
+    List<String>? switches,
+    bool? offline,
+    List<({String kind, String value})>? alwaysAllow,
+    Map<String, String>? modes,
+  }) => PrefsData(
+    theme: theme,
+    sidebarHidden: sidebarHidden,
+    textScale: textScale,
+    bell: bell,
+    soundName: soundName,
+    soundFile: soundFile,
+    thinking: thinking,
+    engineFolder: engineFolder,
+    speedHighlighted: speedHighlighted,
+    showSpeed: showSpeed,
+    stateLimitGiB: stateLimitGiB,
+    shareBenchmarks: shareBenchmarks,
+    vramHeadroomGiB: vramHeadroomGiB,
+    vramHeadroom: vramHeadroom,
+    thinkingChoices: thinkingChoices,
+    starReplies: starReplies,
+    starCardClosed: starCardClosed,
+    harnessBundlePath: harnessBundlePath,
+    keepAwake: keepAwake,
+    backgroundNotifications: backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth,
+    safetySwitches: switches ?? safetySwitches,
+    safetyOffline: offline ?? safetyOffline,
+    safetyAlwaysAllow: alwaysAllow ?? safetyAlwaysAllow,
+    safetyModes: modes ?? safetyModes,
   );
 }
 
@@ -228,6 +282,17 @@ class Storage {
       keepAwake: json['keepAwake'] as bool? ?? true,
       backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
       jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
+      safetySwitches: [for (final v in json['safetySwitches'] as List? ?? const []) if (v is String) v],
+      safetyOffline: json['safetyOffline'] as bool? ?? false,
+      safetyAlwaysAllow: [
+        for (final e in json['safetyAlwaysAllow'] as List? ?? const [])
+          if (e is Map && e['kind'] is String && e['value'] is String)
+            (kind: e['kind'] as String, value: e['value'] as String),
+      ],
+      safetyModes: {
+        for (final MapEntry(:key, :value) in (json['safetyModes'] as Map? ?? const {}).entries)
+          if (value is String) '$key': value,
+      },
     );
   }
 
@@ -253,6 +318,11 @@ class Storage {
     if (!data.keepAwake) 'keepAwake': false,
     if (!data.backgroundNotifications) 'backgroundNotifications': false,
     'jobsPanelWidth': data.jobsPanelWidth,
+    if (data.safetySwitches.isNotEmpty) 'safetySwitches': data.safetySwitches,
+    if (data.safetyOffline) 'safetyOffline': true,
+    if (data.safetyAlwaysAllow.isNotEmpty)
+      'safetyAlwaysAllow': [for (final a in data.safetyAlwaysAllow) {'kind': a.kind, 'value': a.value}],
+    if (data.safetyModes.isNotEmpty) 'safetyModes': data.safetyModes,
   });
 
   WindowData? readWindow() {
