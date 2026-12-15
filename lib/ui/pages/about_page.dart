@@ -45,6 +45,7 @@ const bundledLicenses = [
   ('num-bigint', 'assets/licenses/LICENSE-num-bigint'),
   ('num-integer', 'assets/licenses/LICENSE-num-integer'),
   ('num-traits', 'assets/licenses/LICENSE-num-traits'),
+  ('pipreqs (mapping)', 'assets/licenses/LICENSE-pipreqs'),
   ('portable-pty', 'assets/licenses/LICENSE-portable-pty'),
   ('proc-macro2', 'assets/licenses/LICENSE-proc-macro2'),
   ('quote', 'assets/licenses/LICENSE-quote'),

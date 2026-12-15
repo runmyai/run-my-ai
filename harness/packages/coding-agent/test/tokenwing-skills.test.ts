@@ -7,6 +7,8 @@ import {
 	getSkillCatalog,
 	isSkillDisabled,
 	openSkill,
+	packageForImport,
+	pythonStdlibNames,
 	setDisabledSkills,
 } from "../src/extensions/tokenwing/skills.ts";
 
@@ -99,9 +101,37 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		const catalog = getSkillCatalog({ projectDir: null, oursDir: ours });
 		const entry = catalog.find((e) => e.name === "needs-skill")!;
 		expect(entry.needs.programs).toEqual(["git", "ffmpeg"]);
-		expect(entry.needs.python).toEqual(expect.arrayContaining(["requests", "httpx"]));
-		expect(entry.needs.python).not.toContain("os");
-		expect(entry.needs.python).not.toContain("helper");
+		// Each python need carries both names: the import and the package to install.
+		expect(entry.needs.python).toEqual(
+			expect.arrayContaining([
+				{ module: "requests", package: "requests>=2" },
+				{ module: "httpx", package: "httpx" },
+			]),
+		);
+		expect(entry.needs.python.map((n) => n.module)).not.toContain("os");
+		expect(entry.needs.python.map((n) => n.module)).not.toContain("helper");
+	});
+
+	it("maps import names to install packages via the vendored pipreqs mapping", () => {
+		expect(packageForImport("cv2")).toBe("opencv-python");
+		expect(packageForImport("yaml")).toBe("PyYAML");
+		expect(packageForImport("PIL")).toBe("Pillow");
+		expect(packageForImport("sklearn")).toBe("scikit-learn");
+		expect(packageForImport("bs4")).toBe("beautifulsoup4");
+		expect(packageForImport("requests")).toBe("requests");
+		expect(packageForImport("some_unknown_module_xyz")).toBe("some_unknown_module_xyz");
+	});
+
+	it("asks the env python for the stdlib list (cached), with a small built-in fallback", () => {
+		const fromEnv = pythonStdlibNames("python3");
+		expect(fromEnv.has("json")).toBe(true);
+		expect(fromEnv.has("zoneinfo")).toBe(true);
+		expect(fromEnv.size).toBeGreaterThan(200);
+		// Cached per interpreter: the same Set comes back.
+		expect(pythonStdlibNames("python3")).toBe(fromEnv);
+		const fallback = pythonStdlibNames(null);
+		expect(fallback.has("os")).toBe(true);
+		expect(fallback.size).toBeLessThan(200);
 	});
 
 	it("checks program and python needs against the environment", async () => {
@@ -109,17 +139,25 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		mkdirSync(binDir, { recursive: true });
 		writeFileSync(join(binDir, "git"), "#!/bin/sh\n");
 		const { missingPrograms, missingPython } = await checkSkillNeeds(
-			{ programs: ["git", "definitely-not-a-program-xyz"], python: ["json", "definitely_not_a_real_module_xyz"] },
+			{
+				programs: ["git", "definitely-not-a-program-xyz"],
+				python: [
+					{ module: "json", package: "json" },
+					{ module: "definitely_not_a_real_module_xyz", package: "definitely-not-a-real-module-xyz" },
+				],
+			},
 			{ pythonPath: "python3", pathDirs: [binDir] },
 		);
 		expect(missingPrograms).toEqual(["definitely-not-a-program-xyz"]);
-		expect(missingPython).toEqual(["definitely_not_a_real_module_xyz"]);
+		expect(missingPython).toEqual([
+			{ module: "definitely_not_a_real_module_xyz", package: "definitely-not-a-real-module-xyz" },
+		]);
 
 		const noEnv = await checkSkillNeeds(
-			{ programs: ["git"], python: ["json"] },
+			{ programs: ["git"], python: [{ module: "json", package: "json" }] },
 			{ pythonPath: null, pathDirs: [binDir] },
 		);
-		expect(noEnv.missingPython).toEqual(["json"]);
+		expect(noEnv.missingPython).toEqual([{ module: "json", package: "json" }]);
 		expect(noEnv.missingPrograms).toEqual([]);
 	});
 

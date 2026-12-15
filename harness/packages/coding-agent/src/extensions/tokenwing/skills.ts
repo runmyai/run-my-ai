@@ -6,6 +6,7 @@ import { loadSkillsFromDir, type Skill } from "../../core/skills.ts";
 import { getResourcePathKey, type SourceInfo } from "../../core/source-info.ts";
 import { parseFrontmatter, stripFrontmatter } from "../../utils/frontmatter.ts";
 import { estimateTextTokens } from "./context-fit.ts";
+import { PIPREQS_MAPPING } from "./pipreqs-mapping.ts";
 
 /**
  * The skills catalog for our sessions: sources, precedence, switches and
@@ -16,9 +17,15 @@ import { estimateTextTokens } from "./context-fit.ts";
  * not), and the menu/switches/needs live in the extension.
  */
 
+/** One python need: the import to probe and the package to install for it. */
+export interface PythonNeed {
+	module: string;
+	package: string;
+}
+
 export interface SkillNeeds {
 	programs: string[];
-	python: string[];
+	python: PythonNeed[];
 }
 
 export interface SkillCatalogEntry {
@@ -101,185 +108,75 @@ export function declaredNeedsOf(metadata: Record<string, unknown> | undefined): 
 	};
 	return {
 		programs: list("runmyai.needs-programs"),
-		python: list("runmyai.needs-python").map((s) => s.split(/[<>=!~ ]/)[0]),
+		python: list("runmyai.needs-python").map((spec) => ({
+			module: moduleForPackage(spec.split(/[<>=!~ ;]/)[0] ?? spec),
+			package: spec,
+		})),
 	};
 }
 
-/** Python 3.14 standard library top-level module names (generated from the pinned runtime's list). */
-const PYTHON_STDLIB: ReadonlySet<string> = new Set([
+/** The package to install for an import name, from the vendored pipreqs mapping (itself when unknown). */
+export function packageForImport(moduleName: string): string {
+	return PIPREQS_MAPPING[moduleName] ?? moduleName;
+}
+
+let packageToModuleCache: Map<string, string> | undefined;
+/** The import name a declared package provides (pipreqs reversed; else its name with -/. as _). */
+function moduleForPackage(packageName: string): string {
+	packageToModuleCache ??= (() => {
+		const map = new Map<string, string>();
+		for (const [mod, pkg] of Object.entries(PIPREQS_MAPPING)) {
+			const key = pkg.toLowerCase();
+			if (!map.has(key)) map.set(key, mod);
+		}
+		return map;
+	})();
+	return packageToModuleCache.get(packageName.toLowerCase()) ?? packageName.replace(/[-.]/g, "_");
+}
+
+/**
+ * A small built-in stdlib list, used only until the env python can be asked for its own
+ * `sys.stdlib_module_names` (cached per interpreter path + mtime): the common top-level modules.
+ */
+const FALLBACK_PYTHON_STDLIB: ReadonlySet<string> = new Set([
 	"__future__",
-	"_abc",
-	"_aix_support",
-	"_android_support",
-	"_apple_support",
-	"_ast",
-	"_ast_unparse",
-	"_asyncio",
-	"_bisect",
-	"_blake2",
-	"_bz2",
-	"_codecs",
-	"_codecs_cn",
-	"_codecs_hk",
-	"_codecs_iso2022",
-	"_codecs_jp",
-	"_codecs_kr",
-	"_codecs_tw",
-	"_collections",
-	"_collections_abc",
-	"_colorize",
-	"_compat_pickle",
-	"_contextvars",
-	"_csv",
-	"_ctypes",
-	"_curses",
-	"_curses_panel",
-	"_datetime",
-	"_dbm",
-	"_decimal",
-	"_elementtree",
-	"_frozen_importlib",
-	"_frozen_importlib_external",
-	"_functools",
-	"_gdbm",
-	"_hashlib",
-	"_heapq",
-	"_hmac",
-	"_imp",
-	"_interpchannels",
-	"_interpqueues",
-	"_interpreters",
-	"_io",
-	"_ios_support",
-	"_json",
-	"_locale",
-	"_lsprof",
-	"_lzma",
-	"_markupbase",
-	"_md5",
-	"_multibytecodec",
-	"_multiprocessing",
-	"_opcode",
-	"_opcode_metadata",
-	"_operator",
-	"_osx_support",
-	"_overlapped",
-	"_pickle",
-	"_posixshmem",
-	"_posixsubprocess",
-	"_py_abc",
-	"_py_warnings",
-	"_pydatetime",
-	"_pydecimal",
-	"_pyio",
-	"_pylong",
-	"_pyrepl",
-	"_queue",
-	"_random",
-	"_remote_debugging",
-	"_scproxy",
-	"_sha1",
-	"_sha2",
-	"_sha3",
-	"_signal",
-	"_sitebuiltins",
-	"_socket",
-	"_sqlite3",
-	"_sre",
-	"_ssl",
-	"_stat",
-	"_statistics",
-	"_string",
-	"_strptime",
-	"_struct",
-	"_suggestions",
-	"_symtable",
-	"_sysconfig",
-	"_thread",
-	"_threading_local",
-	"_tkinter",
-	"_tokenize",
-	"_tracemalloc",
-	"_types",
-	"_typing",
-	"_uuid",
-	"_warnings",
-	"_weakref",
-	"_weakrefset",
-	"_winapi",
-	"_wmi",
-	"_zoneinfo",
-	"_zstd",
 	"abc",
-	"annotationlib",
-	"antigravity",
 	"argparse",
 	"array",
 	"ast",
 	"asyncio",
-	"atexit",
 	"base64",
-	"bdb",
 	"binascii",
 	"bisect",
-	"builtins",
-	"bz2",
-	"cProfile",
 	"calendar",
-	"cmath",
-	"cmd",
-	"code",
-	"codecs",
-	"codeop",
 	"collections",
-	"colorsys",
-	"compileall",
-	"compression",
 	"concurrent",
 	"configparser",
 	"contextlib",
-	"contextvars",
 	"copy",
-	"copyreg",
 	"csv",
-	"ctypes",
-	"curses",
 	"dataclasses",
 	"datetime",
-	"dbm",
 	"decimal",
 	"difflib",
-	"dis",
-	"doctest",
 	"email",
-	"encodings",
-	"ensurepip",
 	"enum",
 	"errno",
 	"faulthandler",
-	"fcntl",
-	"filecmp",
 	"fileinput",
 	"fnmatch",
 	"fractions",
 	"ftplib",
 	"functools",
 	"gc",
-	"genericpath",
 	"getopt",
-	"getpass",
 	"gettext",
 	"glob",
-	"graphlib",
-	"grp",
 	"gzip",
 	"hashlib",
 	"heapq",
-	"hmac",
 	"html",
 	"http",
-	"idlelib",
-	"imaplib",
 	"importlib",
 	"inspect",
 	"io",
@@ -287,124 +184,95 @@ const PYTHON_STDLIB: ReadonlySet<string> = new Set([
 	"itertools",
 	"json",
 	"keyword",
-	"linecache",
-	"locale",
 	"logging",
-	"lzma",
-	"mailbox",
-	"marshal",
 	"math",
-	"mimetypes",
 	"mmap",
-	"modulefinder",
-	"msvcrt",
-	"multiprocessing",
-	"netrc",
-	"nt",
-	"ntpath",
-	"nturl2path",
-	"numbers",
-	"opcode",
 	"operator",
-	"optparse",
 	"os",
 	"pathlib",
-	"pdb",
 	"pickle",
-	"pickletools",
-	"pkgutil",
 	"platform",
-	"plistlib",
-	"poplib",
-	"posix",
-	"posixpath",
 	"pprint",
-	"profile",
-	"pstats",
-	"pty",
-	"pwd",
-	"py_compile",
-	"pyclbr",
-	"pydoc",
-	"pydoc_data",
-	"pyexpat",
 	"queue",
-	"quopri",
 	"random",
 	"re",
-	"readline",
-	"reprlib",
-	"resource",
-	"rlcompleter",
-	"runpy",
-	"sched",
 	"secrets",
 	"select",
-	"selectors",
-	"shelve",
-	"shlex",
 	"shutil",
 	"signal",
-	"site",
-	"smtplib",
 	"socket",
-	"socketserver",
 	"sqlite3",
-	"sre_compile",
-	"sre_constants",
-	"sre_parse",
-	"ssl",
-	"stat",
 	"statistics",
 	"string",
-	"stringprep",
 	"struct",
 	"subprocess",
-	"symtable",
 	"sys",
 	"sysconfig",
-	"syslog",
-	"tabnanny",
-	"tarfile",
 	"tempfile",
-	"termios",
 	"textwrap",
-	"this",
 	"threading",
 	"time",
-	"timeit",
 	"tkinter",
-	"token",
 	"tokenize",
-	"tomllib",
 	"trace",
 	"traceback",
-	"tracemalloc",
-	"tty",
-	"turtle",
-	"turtledemo",
 	"types",
 	"typing",
 	"unicodedata",
 	"unittest",
 	"urllib",
 	"uuid",
-	"venv",
 	"warnings",
-	"wave",
 	"weakref",
-	"webbrowser",
-	"winreg",
-	"winsound",
-	"wsgiref",
 	"xml",
-	"xmlrpc",
-	"zipapp",
 	"zipfile",
-	"zipimport",
-	"zlib",
 	"zoneinfo",
+	"zlib",
 ]);
+
+const stdlibCache = new Map<string, { mtimeMs: number; names: ReadonlySet<string> }>();
+
+function resolvePythonExecutable(pythonPath: string): string | undefined {
+	if (pythonPath.includes("/") || pythonPath.includes("\\")) return pythonPath;
+	for (const dir of (process.env.PATH ?? "").split(":").filter(Boolean)) {
+		const candidate = join(dir, pythonPath);
+		try {
+			if (statSync(candidate).isFile()) return candidate;
+		} catch {}
+	}
+	return undefined;
+}
+
+/**
+ * The stdlib module names of the env python at [pythonPath] (`sys.stdlib_module_names`, asked once
+ * and cached per interpreter path + mtime); the small built-in list when no python is there yet.
+ */
+export function pythonStdlibNames(pythonPath: string | null | undefined): ReadonlySet<string> {
+	if (!pythonPath) return FALLBACK_PYTHON_STDLIB;
+	const resolved = resolvePythonExecutable(pythonPath);
+	if (!resolved) return FALLBACK_PYTHON_STDLIB;
+	let mtimeMs: number;
+	try {
+		mtimeMs = statSync(resolved).mtimeMs;
+	} catch {
+		return FALLBACK_PYTHON_STDLIB;
+	}
+	const cached = stdlibCache.get(resolved);
+	if (cached && cached.mtimeMs === mtimeMs) return cached.names;
+	try {
+		const r = spawnSync(resolved, ["-c", "import sys,json;print(json.dumps(sorted(sys.stdlib_module_names)))"], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		const parsed = JSON.parse((r.stdout ?? "").trim()) as unknown;
+		if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+			const names = new Set(parsed as string[]);
+			stdlibCache.set(resolved, { mtimeMs, names });
+			return names;
+		}
+	} catch {}
+	return FALLBACK_PYTHON_STDLIB;
+}
 
 function localModuleNames(scriptsDir: string): Set<string> {
 	const names = new Set<string>();
@@ -416,17 +284,25 @@ function localModuleNames(scriptsDir: string): Set<string> {
 	return names;
 }
 
-function pythonImportsOf(code: string, local: ReadonlySet<string>): string[] {
+function pythonImportsOf(
+	code: string,
+	local: ReadonlySet<string>,
+	stdlib: ReadonlySet<string> = FALLBACK_PYTHON_STDLIB,
+): string[] {
 	const found = new Set<string>();
 	for (const match of code.matchAll(/^\s*(?:import|from)\s+([A-Za-z_][\w]*)/gm)) {
 		const name = match[1];
-		if (name && !PYTHON_STDLIB.has(name) && !local.has(name)) found.add(name);
+		if (name && !stdlib.has(name) && !local.has(name)) found.add(name);
 	}
 	return [...found];
 }
 
 /** Declared needs plus python imports detected in the skill's scripts and fenced python blocks. */
-export function detectSkillNeeds(entry: { baseDir: string; filePath: string }, body: string): SkillNeeds {
+export function detectSkillNeeds(
+	entry: { baseDir: string; filePath: string },
+	body: string,
+	stdlib: ReadonlySet<string> = FALLBACK_PYTHON_STDLIB,
+): SkillNeeds {
 	let metadata: Record<string, unknown> | undefined;
 	try {
 		const parsed = parseFrontmatter<Record<string, unknown>>(readFileSync(entry.filePath, "utf-8"));
@@ -435,9 +311,11 @@ export function detectSkillNeeds(entry: { baseDir: string; filePath: string }, b
 	const declared = declaredNeedsOf(metadata);
 	const scriptsDir = join(entry.baseDir, "scripts");
 	const local = localModuleNames(scriptsDir);
-	const detected = new Set<string>(declared.python);
+	const byModule = new Map<string, PythonNeed>(declared.python.map((n) => [n.module, n]));
 	const scan = (code: string): void => {
-		for (const name of pythonImportsOf(code, local)) detected.add(name);
+		for (const name of pythonImportsOf(code, local, stdlib)) {
+			if (!byModule.has(name)) byModule.set(name, { module: name, package: packageForImport(name) });
+		}
 	};
 	try {
 		for (const entryName of readdirSync(scriptsDir, { withFileTypes: true })) {
@@ -450,7 +328,7 @@ export function detectSkillNeeds(entry: { baseDir: string; filePath: string }, b
 	for (const block of body.matchAll(/```python\n([\s\S]*?)```/g)) {
 		if (block[1]) scan(block[1]);
 	}
-	return { programs: declared.programs, python: [...detected] };
+	return { programs: declared.programs, python: [...byModule.values()] };
 }
 
 export interface SkillSources {
@@ -541,7 +419,7 @@ export function getSkillCatalog(sources: SkillSources): SkillCatalogEntry[] {
 
 export interface SkillNeedsCheck {
 	missingPrograms: string[];
-	missingPython: string[];
+	missingPython: PythonNeed[];
 }
 
 /**
@@ -559,7 +437,7 @@ export async function checkSkillNeeds(
 		const names = process.platform === "win32" ? [program, `${program}.exe`] : [program];
 		return !dirs.some((dir) => names.some((name) => existsSync(join(dir, name))));
 	});
-	let missingPython: string[] = [];
+	let missingPython: PythonNeed[] = [];
 	if (needs.python.length > 0) {
 		if (!options.pythonPath) {
 			missingPython = [...needs.python];
@@ -568,13 +446,15 @@ export async function checkSkillNeeds(
 				"import importlib.util, json, sys",
 				"print(json.dumps([m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]))",
 			].join("\n");
-			const r = spawnSync(options.pythonPath, ["-c", script, ...needs.python], {
+			const r = spawnSync(options.pythonPath, ["-c", script, ...needs.python.map((n) => n.module)], {
 				encoding: "utf8",
 				timeout: 10_000,
 			});
 			try {
 				const parsed = JSON.parse((r.stdout ?? "").trim()) as unknown;
-				missingPython = Array.isArray(parsed) ? needs.python.filter((m) => parsed.includes(m)) : [...needs.python];
+				missingPython = Array.isArray(parsed)
+					? needs.python.filter((n) => parsed.includes(n.module))
+					: [...needs.python];
 			} catch {
 				missingPython = [...needs.python];
 			}
@@ -599,7 +479,7 @@ export interface OpenSkillResult {
 	cut: boolean;
 	needs: SkillNeeds;
 	missingPrograms: string[];
-	missingPython: string[];
+	missingPython: PythonNeed[];
 }
 
 const OUTLINE = (body: string): Array<{ text: string; line: number }> => {
@@ -624,7 +504,7 @@ export async function openSkill(
 ): Promise<OpenSkillResult> {
 	const content = readFileSync(entry.filePath, "utf-8");
 	const body = stripFrontmatter(content).trim();
-	const needs = detectSkillNeeds(entry, body);
+	const needs = detectSkillNeeds(entry, body, pythonStdlibNames(options.pythonPath));
 	const { missingPrograms, missingPython } = await checkSkillNeeds(needs, options);
 
 	const free = options.freeTokens ?? options.contextWindow ?? 0;
@@ -673,7 +553,10 @@ export async function openSkill(
 		opened = `${framing}${kept}${kept ? "\n" : ""}${cutLine(headingCount)}`;
 	}
 
-	const missing = [...missingPrograms, ...missingPython.map((m) => `Python library ${m}`)];
+	const missing = [
+		...missingPrograms,
+		...missingPython.map((n) => (n.package === n.module ? `Python library ${n.package}` : `Python library ${n.package} (import ${n.module})`)),
+	];
 	const text =
 		missing.length > 0
 			? `${opened}\n\nMissing: ${missing.join(", ")}. Say exactly what's missing and how to get it, try another way first, and carry on with the rest.`

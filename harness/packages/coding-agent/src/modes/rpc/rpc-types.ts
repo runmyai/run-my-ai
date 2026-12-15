@@ -223,7 +223,7 @@ export interface RpcSlashCommand {
 	/** Skills only: an enabled-on-this-machine shadowed duplicate exists (a higher-precedence same-name skill wins). */
 	shadowed?: boolean;
 	/** Skills only: declared needs (programs and python libraries). */
-	skillNeeds?: { programs: string[]; python: string[] };
+	skillNeeds?: { programs: string[]; python: Array<{ module: string; package: string }> };
 }
 
 // ============================================================================
