@@ -44,7 +44,7 @@ describe("open tool", () => {
 		expect(classifyOpenTarget(shebang, root)).toMatchObject({ kind: "open", spawn: root, program: true });
 		expect(classifyOpenTarget(execBit, root)).toMatchObject({ kind: "open", spawn: root, program: true });
 		expect(classifyOpenTarget(desktop, root)).toMatchObject({ kind: "open", spawn: root, program: true });
-		expect(classifyOpenTarget(installer, root)).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(installer, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
 		// A .app bundle is a directory: it opens as a folder.
 		expect(classifyOpenTarget(appBundle, root)).toMatchObject({ kind: "open", spawn: appBundle, program: false });
 		expect(classifyOpenTarget(join(root, "nope.txt"), root)).toEqual({
@@ -59,15 +59,55 @@ describe("open tool", () => {
 		expect(classifyOpenTarget("http://example.com", root)).toEqual({ kind: "website" });
 	});
 
-	it("couldRunFile follows the one list: extensions, shebang, exec bit", () => {
-		expect(couldRunFile(file("a.exe"))).toBe(true);
-		expect(couldRunFile(file("a.bat"))).toBe(true);
-		expect(couldRunFile(file("a.cmd"))).toBe(true);
-		expect(couldRunFile(file("a.ps1"))).toBe(true);
-		expect(couldRunFile(file("a.AppImage"))).toBe(true);
-		expect(couldRunFile(file("a.txt"))).toBe(false);
-		expect(couldRunFile(file("script", "#!/usr/bin/env python3\n"))).toBe(true);
-		expect(couldRunFile(file("plain", "no shebang here\n"))).toBe(false);
+	it("classifies by platform: a Windows .js, a macOS .command, a Linux .desktop open their folder", () => {
+		const js = file("run.js");
+		expect(classifyOpenTarget(js, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(js, root, { platform: "linux" })).toMatchObject({ kind: "open", spawn: js, program: false });
+		const cmd = file("setup.command");
+		expect(classifyOpenTarget(cmd, root, { platform: "darwin" })).toMatchObject({ kind: "open", spawn: root, program: true });
+		const desktop = file("app.desktop", "[Desktop Entry]\n");
+		expect(classifyOpenTarget(desktop, root, { platform: "linux" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
+		const lnk = file("shortcut.lnk");
+		expect(classifyOpenTarget(lnk, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
+	});
+
+	it("couldRunFile follows Chromium's per-platform lists, plus PATHEXT on Windows", () => {
+		const win = { platform: "win32" };
+		const mac = { platform: "darwin" };
+		const linux = { platform: "linux" };
+		// Windows: ShellExecute runs all of these.
+		expect(couldRunFile(file("a.exe"), win)).toBe(true);
+		expect(couldRunFile(file("a.bat"), win)).toBe(true);
+		expect(couldRunFile(file("a.cmd"), win)).toBe(true);
+		expect(couldRunFile(file("a.ps1"), win)).toBe(true);
+		expect(couldRunFile(file("a.js"), win)).toBe(true);
+		expect(couldRunFile(file("a.lnk"), win)).toBe(true);
+		expect(couldRunFile(file("a.scr"), win)).toBe(true);
+		expect(couldRunFile(file("a.msi"), win)).toBe(true);
+		// macOS: open runs these.
+		expect(couldRunFile(file("a.command"), mac)).toBe(true);
+		expect(couldRunFile(file("a.dmg"), mac)).toBe(true);
+		expect(couldRunFile(file("a.pkg"), mac)).toBe(true);
+		expect(couldRunFile(file("a.scpt"), mac)).toBe(true);
+		// Linux: .desktop and friends.
+		expect(couldRunFile(file("a.desktop"), linux)).toBe(true);
+		expect(couldRunFile(file("a.deb"), linux)).toBe(true);
+		// The lists are per platform: the same file is plain elsewhere.
+		expect(couldRunFile(file("b.js"), linux)).toBe(false);
+		expect(couldRunFile(file("b.exe"), linux)).toBe(false);
+		expect(couldRunFile(file("b.desktop"), win)).toBe(false);
+		expect(couldRunFile(file("b.command"), linux)).toBe(false);
+		expect(couldRunFile(file("a.txt"), win)).toBe(false);
+		// PATHEXT adds Windows extensions at run time (and is ignored elsewhere).
+		expect(couldRunFile(file("a.foo"), { platform: "win32", pathext: ".FOO;.BAR" })).toBe(true);
+		expect(couldRunFile(file("a.foo"), { platform: "linux", pathext: ".FOO" })).toBe(false);
+		// Shebang and (off Windows) the executable bit count on every platform.
+		expect(couldRunFile(file("script", "#!/usr/bin/env python3\n"), linux)).toBe(true);
+		expect(couldRunFile(file("plain", "no shebang here\n"), linux)).toBe(false);
 		// A missing file is not classified by extension alone.
 		expect(couldRunFile(join(root, "missing.sh"))).toBe(false);
 	});
