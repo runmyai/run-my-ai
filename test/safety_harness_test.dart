@@ -4,7 +4,6 @@
 // the file to the model, Don't allow returns the decline line. Runs only
 // when RUNMYAI_TEST_NODE and RUNMYAI_TEST_HARNESS_CLI are set and the
 // helper binary has been built; skipped otherwise (like the jobs seam).
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';

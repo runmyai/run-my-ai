@@ -20,7 +20,6 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/safety.dart';
 import 'package:runmyai/state/today.dart';
 import 'package:runmyai/theme.dart';
-import 'package:runmyai/ui/pages/chat_page.dart';
 import 'package:runmyai/ui/safety_card.dart';
 import 'package:runmyai/ui/shell.dart';
 import 'package:runmyai/ui/welcome.dart';

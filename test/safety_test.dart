@@ -28,9 +28,7 @@ class _Chats extends ChatsNotifier {
 }
 
 class _Platform implements NotificationsPlatform {
-  _Platform({this.focused = true});
-
-  bool focused;
+  bool focused = true;
   final popups = <String>[];
 
   @override
