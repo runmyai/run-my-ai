@@ -13,7 +13,13 @@ path = "src/main.rs"
 portable-pty = { path = "vendor/portable-pty" }
 
 [target.'cfg(unix)'.dependencies]
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
 libc = "0.2"
+num-bigint = "=0.4.8"
+sha2 = "=0.10.9"
+# D-Bus wire messages only (no connection, proxy, object server or runtime).
+zbus = { version = "=6.6.0", default-features = false, features = ["core"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

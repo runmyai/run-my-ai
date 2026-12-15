@@ -3035,3 +3035,390 @@ fn mask_secret_write_is_masked_in_echo() {
     assert!(!spool.contains("hunter2"), "spool leaks the secret: {spool}");
     assert!(spool.contains("[hidden]"), "spool: {spool}");
 }
+
+// ---- Session-bus broker (H10 T4b): keyring per program, notifications ----
+
+struct PrivateBus {
+    dir: PathBuf,
+    bus_pid: i64,
+    svc_pid: Option<Child>,
+    bus_path: PathBuf,
+    notify_log: PathBuf,
+}
+
+impl PrivateBus {
+    fn start(seed_json: &str) -> PrivateBus {
+        static BUS_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "runmyai-th-dbus-{}-{}",
+            std::process::id(),
+            BUS_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus_path = dir.join("bus");
+        let out = Command::new("dbus-daemon")
+            .args(["--session", &format!("--address=unix:path={}", bus_path.display()), "--fork", "--print-pid"])
+            .output()
+            .expect("dbus-daemon");
+        assert!(out.status.success(), "dbus-daemon: {}", String::from_utf8_lossy(&out.stderr));
+        let bus_pid: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("bus pid");
+        wait_for_path(&bus_path);
+        let seed = dir.join("seed.json");
+        std::fs::write(&seed, seed_json).unwrap();
+        let notify_log = dir.join("notify.log");
+        let ready = dir.join("ready");
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/secret_service.py");
+        let svc = Command::new("python3")
+            .arg(&script)
+            .arg(&seed)
+            .arg(&notify_log)
+            .arg(&ready)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus_path.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("secret stand-in");
+        wait_for_path(&ready);
+        PrivateBus {
+            dir,
+            bus_pid,
+            svc_pid: Some(svc),
+            bus_path,
+            notify_log,
+        }
+    }
+
+    fn helper(&self) -> Helper {
+        Helper::start_with_env(&[(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", self.bus_path.display()),
+        )])
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.svc_pid.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = Command::new("kill").arg(self.bus_pid.to_string()).output();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sh(script: &str) -> Vec<String> {
+    vec!["sh".to_string(), "-c".to_string(), script.to_string()]
+}
+
+#[test]
+fn dbus_secret_tool_store_lookup_masked() {
+    let bus = PrivateBus::start(r#"{"items":[]}"#);
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    // libsecret also makes plain connects (journal) that must not be carded away.
+    let allow_reads_connects = |p: &Value| {
+        if matches!(p.get("kind").and_then(Value::as_str), Some("read") | Some("other")) {
+            "allow_once".to_string()
+        } else {
+            "deny".to_string()
+        }
+    };
+    let stored = run_boxed(
+        &mut h,
+        "d1",
+        "j1",
+        sh("printf 'storedpw\\n' | secret-tool store --label='svc X' service X; echo STORE:$?"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        allow_reads_connects,
+    );
+    assert!(stored.spool.contains("STORE:0"), "store spool: {}", stored.spool);
+    let looked = run_boxed(
+        &mut h,
+        "d2",
+        "j2",
+        sh("secret-tool lookup service X; echo LOOKUP:$?"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        allow_reads_connects,
+    );
+    assert!(looked.spool.contains("LOOKUP:0"), "lookup spool: {}", looked.spool);
+    assert!(looked.spool.contains("[hidden]"), "lookup spool masked: {}", looked.spool);
+    assert!(!looked.spool.contains("storedpw"), "lookup spool leaks: {}", looked.spool);
+}
+
+#[test]
+fn dbus_other_program_lookup_cards_private_and_is_denied() {
+    let bus = PrivateBus::start(
+        r#"{"items":[{"label":"y","attrs":{"service":"Y"},"secret":"topsecretY"}]}"#,
+    );
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    // A python D-Bus client (not secret-tool/gh): an "anything else" caller.
+    let client = r#"
+import dbus
+bus = dbus.SessionBus()
+svc = bus.get_object('org.freedesktop.secrets', '/org/freedesktop/secrets')
+attrs = dbus.Dictionary({'service': dbus.String('Y')}, signature='sv')
+try:
+    svc.SearchItems(attrs, dbus_interface='org.freedesktop.Secret.Service')
+    print('ALLOWED')
+except dbus.DBusException as e:
+    print('DENIED:' + e.get_dbus_name())
+"#;
+    let run = run_boxed(
+        &mut h,
+        "d1",
+        "j1",
+        vec!["python3".to_string(), "-c".to_string(), client.to_string()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    assert!(run.spool.contains("DENIED:org.freedesktop.DBus.Error.AccessDenied"), "spool: {}", run.spool);
+    assert!(!run.spool.contains("topsecretY"), "spool leaks: {}", run.spool);
+    assert!(
+        run.permissions.iter().any(|p| p.get("kind").and_then(Value::as_str) == Some("private")),
+        "asks private: {:?}",
+        run.permissions
+    );
+    let denied = denied_of(&mut h, "j1");
+    assert!(
+        format!("{denied:?}").contains("private"),
+        "deniedAccesses records the private refusal: {denied:?}"
+    );
+}
+
+#[test]
+fn dbus_go_keyring_flow_masked() {
+    // The go-keyring flow gh uses (collection SearchItems with a{ss} attrs,
+    // DH session, Item.GetSecret), driven by a python client: the gh binary
+    // itself fails against this stand-in even with no broker in the path
+    // (godbus reply parsing), which is a stand-in fidelity limit, not the
+    // broker's — the broker forwards these calls byte-faithfully.
+    let bus = PrivateBus::start(
+        r#"{"items":[{"label":"gh:github.com","attrs":{"service":"gh:github.com","username":"fixture"},"secret":"ghp_fixturetoken123"}]}"#,
+    );
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    let client = r#"
+import hashlib, dbus
+from cryptography.hazmat.primitives.asymmetric import dh
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+P = int("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF", 16)
+params = dh.DHParameterNumbers(P, 2).parameters(default_backend())
+priv = params.generate_private_key()
+pub = priv.public_key().public_numbers().y.to_bytes(128, "big")
+bus = dbus.SessionBus()
+svc = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
+props = dbus.Interface(svc, "org.freedesktop.DBus.Properties")
+colls = props.Get("org.freedesktop.Secret.Service", "Collections")
+print("COLLS:", list(colls), flush=True)
+iface = dbus.Interface(svc, "org.freedesktop.Secret.Service")
+iface.Unlock(colls)
+out, session = iface.OpenSession("dh-ietf1024-sha256-aes128-cbc-pkcs7", dbus.Array(pub, signature="y"), signature="sv")
+print("DH_OK", session, flush=True)
+shared = pow(int.from_bytes(bytes(out), "big"), priv.private_numbers().x, P).to_bytes(128, "big")
+key = HKDF(algorithm=hashes.SHA256(), length=16, salt=None, info=b"").derive(shared)
+coll = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default")
+ci = dbus.Interface(coll, "org.freedesktop.Secret.Collection")
+items = ci.SearchItems(dbus.Dictionary({"service": "gh:github.com", "username": ""}, signature="ss"))
+if isinstance(items, tuple):
+    items = items[0]
+print("ITEMS:", list(items), flush=True)
+item = bus.get_object("org.freedesktop.secrets", items[0])
+ii = dbus.Interface(item, "org.freedesktop.Secret.Item")
+sess2, iv, blob, ctype = ii.GetSecret(session)
+iv = bytes(iv); blob = bytes(blob)
+dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+padder = padding.PKCS7(128).unpadder()
+plain = padder.update(dec.update(blob) + dec.finalize()) + padder.finalize()
+print("TOKEN:", plain.decode(), flush=True)
+sess_obj = bus.get_object("org.freedesktop.secrets", session)
+dbus.Interface(sess_obj, "org.freedesktop.Secret.Session").Close()
+print("GK_DONE", flush=True)
+"#;
+    let run = run_boxed(
+        &mut h,
+        "g1",
+        "j1",
+        vec!["python3".to_string(), "-c".to_string(), client.to_string()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("allow_once"),
+    );
+    assert!(run.spool.contains("DH_OK"), "flow spool: {}", run.spool);
+    assert!(run.spool.contains("GK_DONE"), "flow spool: {}", run.spool);
+    assert!(run.spool.contains("[hidden]"), "flow spool masked: {}", run.spool);
+    assert!(!run.spool.contains("ghp_fixturetoken123"), "flow spool leaks: {}", run.spool);
+    assert!(!run.spool.contains("Traceback"), "client errored: {}", run.spool);
+}
+
+#[test]
+fn dbus_notify_send_reaches_standin() {
+    let bus = PrivateBus::start(r#"{"items":[]}"#);
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "n1",
+        "j1",
+        sh("notify-send shipped-ok; echo NOTIFY:$?"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        read_allow("deny"),
+    );
+    assert!(run.spool.contains("NOTIFY:0"), "notify spool: {}", run.spool);
+    let log = std::fs::read_to_string(&bus.notify_log).unwrap_or_default();
+    assert!(log.contains("shipped-ok"), "stand-in notify log: {log}");
+}
+
+#[test]
+fn dbus_systemd1_denied_and_recorded() {
+    let bus = PrivateBus::start(r#"{"items":[]}"#);
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    let run = run_boxed(
+        &mut h,
+        "s1",
+        "j1",
+        sh("busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager ListUnits 2>&1; echo BUSCTL:$?"),
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        // Reads and plain connects (journal socket) allowed; cards denied.
+        |p| {
+            if matches!(p.get("kind").and_then(Value::as_str), Some("read") | Some("other")) {
+                "allow_once".to_string()
+            } else {
+                "deny".to_string()
+            }
+        },
+    );
+    assert!(run.spool.contains("Access denied"), "busctl spool: {}", run.spool);
+    let denied = denied_of(&mut h, "j1");
+    assert!(
+        format!("{denied:?}").contains("org.freedesktop.systemd1.Manager.ListUnits"),
+        "deniedAccesses records systemd1: {denied:?}"
+    );
+}
+
+#[test]
+fn dbus_dh_session_terminated_and_values_decrypt() {
+    // A full DH client in the box (python): broker terminates the DH session,
+    // opens its own plain session upstream, and the returned secret arrives
+    // masked in the spool (the client prints it decrypted).
+    let bus = PrivateBus::start(
+        r#"{"items":[{"label":"x","attrs":{"service":"X"},"secret":"correct-horse-battery"}]}"#,
+    );
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    let client = r#"
+import hashlib, os, dbus
+from cryptography.hazmat.primitives.asymmetric import dh
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+P = int("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF", 16)
+params = dh.DHParameterNumbers(P, 2).parameters(default_backend())
+priv = params.generate_private_key()
+pub = priv.public_key().public_numbers().y.to_bytes(128, "big")
+bus = dbus.SessionBus()
+svc = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
+iface = dbus.Interface(svc, "org.freedesktop.Secret.Service")
+out, session = iface.OpenSession("dh-ietf1024-sha256-aes128-cbc-pkcs7", dbus.Array(pub, signature="y"), signature="sv")
+print("DH_OK", session)
+shared = pow(int.from_bytes(bytes(out), "big"), priv.private_numbers().x, P).to_bytes(128, "big")
+key = HKDF(algorithm=hashes.SHA256(), length=16, salt=None, info=b"").derive(shared)
+attrs = dbus.Dictionary({"service": dbus.String("X")}, signature="sv")
+items, _locked = iface.SearchItems(attrs)
+secrets = iface.GetSecrets(items, session)
+for path, tup in secrets.items():
+    iv, ct = bytes(tup[1]), bytes(tup[2])
+    # tuple is (session, parameters, secret, content-type) on the wire for libsecret;
+    # print whichever field decrypts is left to the broker format: try field2 as ct with field1 iv.
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padder = padding.PKCS7(128).unpadder()
+    plain = padder.update(dec.update(ct) + dec.finalize()) + padder.finalize()
+    print("PLAIN:", plain.decode())
+"#;
+    let run = run_boxed(
+        &mut h,
+        "h1",
+        "j1",
+        vec!["python3".to_string(), "-c".to_string(), client.to_string()],
+        &fx.project,
+        box_obj(&fx, &[], vec![]),
+        // reads allowed; the private card for this unidentified caller allowed once
+        |p| {
+            if p.get("kind").and_then(Value::as_str) == Some("private") {
+                "allow_once".to_string()
+            } else {
+                "allow_once".to_string()
+            }
+        },
+    );
+    assert!(run.spool.contains("DH_OK"), "dh spool: {}", run.spool);
+    assert!(run.spool.contains("[hidden]"), "dh spool masked: {}", run.spool);
+    assert!(!run.spool.contains("correct-horse-battery"), "dh spool leaks: {}", run.spool);
+    // The client itself decrypted successfully (its print is masked in the spool,
+    // so correctness shows only as absence of a client error):
+    assert!(!run.spool.contains("Traceback"), "client errored: {}", run.spool);
+}
+
+#[test]
+fn dbus_outside_process_refused_at_accept() {
+    let bus = PrivateBus::start(r#"{"items":[]}"#);
+    let mut h = bus.helper();
+    let fx = fixture(&h);
+    // Spawn a boxed sleeper and, while it runs, connect to its bus proxy from
+    // this (outside) process: the connection must be refused at accept.
+    let argv_v = Value::Arr(vec![s("sh"), s("-c"), s("sleep 3; echo SLEPT")]);
+    h.send(obj(vec![
+        ("id".into(), s("o1")),
+        ("type".into(), s("spawn")),
+        ("jobId".into(), s("j1")),
+        ("kind".into(), s("command")),
+        ("argv".into(), argv_v),
+        ("env".into(), obj(vec![("PATH".into(), s("/usr/bin:/bin"))])),
+        ("cwd".into(), s(fx.project.to_str().unwrap())),
+        ("spoolPath".into(), s(h.spool_dir().join("j1.out").to_str().unwrap())),
+        ("cols".into(), n(120)),
+        ("rows".into(), n(30)),
+        ("box".into(), box_obj(&fx, &[], vec![])),
+    ]));
+    // Wait for the spawn reply (proxies are started by then).
+    let mut spawned = false;
+    while !spawned {
+        let v = h.recv();
+        if v.get("id").and_then(Value::as_str) == Some("o1") {
+            spawned = true;
+        }
+    }
+    let proxy = fx.tmp.join("svc/bus");
+    assert!(proxy.exists(), "broker socket should exist during the job");
+    let mut stream = std::os::unix::net::UnixStream::connect(&proxy).expect("connect to broker socket");
+    use std::io::{Read as _, Write as _};
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _ = stream.write_all(b"AUTH EXTERNAL 31\r\nBEGIN\r\n");
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(n == 0 || !got.contains("OK"), "outside process must not be greeted: {got:?}");
+    // Let the job finish.
+    loop {
+        let v = h.recv();
+        if v.get("type").and_then(Value::as_str) == Some("exit") {
+            break;
+        }
+    }
+    assert!(!proxy.exists(), "broker socket gone after the job");
+}

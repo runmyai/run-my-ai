@@ -776,6 +776,35 @@ enum Action {
     Done(i32),
 }
 
+/// Who connected to a service socket, recorded when the supervisor performs
+/// a judged dial to the job's bus proxy: judged connects run on the child's
+/// own socket in the helper process, so SO_PEERCRED at the proxy only ever
+/// names the helper — the dialling thread's identity is recorded here by
+/// socket inode instead (the bus broker reads it).
+#[derive(Clone)]
+pub struct CallerInfo {
+    pub exe: String,
+    pub cmdline: Vec<String>,
+}
+
+pub(crate) fn caller_info(tid: u32) -> Option<CallerInfo> {
+    let exe_raw = std::fs::read_link(format!("/proc/{tid}/exe")).ok()?;
+    let exe = exe_raw.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let tgid: u32 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Tgid:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(tid);
+    let raw = std::fs::read(format!("/proc/{tgid}/cmdline")).ok()?;
+    let cmdline: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Some(CallerInfo { exe, cmdline })
+}
+
 pub struct Supervisor {
     spec: EffectiveSpec,
     job_id: String,
@@ -789,6 +818,8 @@ pub struct Supervisor {
     harness_pid: Arc<Mutex<i64>>,
     bind_ports: Mutex<HashSet<u16>>,
     listener: RawFd,
+    /// Child socket inode -> caller, for dials to this job's svc/bus socket.
+    dial_callers: Arc<Mutex<std::collections::HashMap<u64, CallerInfo>>>,
 }
 
 fn read_mem(pid: u32, addr: u64, buf: &mut [u8]) -> bool {
@@ -1015,8 +1046,15 @@ impl Supervisor {
             seq: AtomicU64::new(0),
             harness_pid,
             bind_ports: Mutex::new(HashSet::new()),
+            dial_callers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             listener,
         }
+    }
+
+    /// Takes the caller recorded for a dialled bus-proxy socket inode (the
+    /// broker's identification of its client; see CallerInfo).
+    pub fn take_caller_for_inode(&self, inode: u64) -> Option<CallerInfo> {
+        self.dial_callers.lock().unwrap().remove(&inode)
     }
 
     /// Whether (kind, place) holds already for this job (a session grant or
@@ -1696,6 +1734,25 @@ impl Supervisor {
         } else {
             (0, -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES))
         };
+        // Record who dialled this job's bus proxy (the broker identifies its
+        // caller by this socket's inode — see CallerInfo). The dup shares the
+        // child's socket, so its inode is the child's socket inode.
+        if !job.bind && r == 0 {
+            if let Some(SockAddr::Unix(path)) = parse_sockaddr(&job.raw) {
+                let is_bus = self.spec.tmp_dir.as_ref().map_or(false, |t| {
+                    let pstr = String::from_utf8_lossy(&path).into_owned();
+                    Path::new(&pstr) == t.join("svc").join("bus").as_path()
+                });
+                if is_bus {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(dup, &mut st) } == 0 {
+                        if let Some(info) = caller_info(pid) {
+                            self.dial_callers.lock().unwrap().insert(st.st_ino as u64, info);
+                        }
+                    }
+                }
+            }
+        }
         unsafe { libc::close(dup) };
         result
     }
@@ -2057,6 +2114,13 @@ impl Supervisor {
                             let at = off + 16 + i * 4;
                             rights.push(i32::from_le_bytes(cbytes[at..at + 4].try_into().unwrap()));
                         }
+                    } else if level == libc::SOL_SOCKET && ctype == libc::SCM_CREDENTIALS {
+                        // GIO/godbus D-Bus clients attach their credentials to
+                        // the first send on every connection. Credentials are
+                        // not rights: a continued send keeps the child's own
+                        // (kernel-validated), a supervisor-performed send
+                        // simply goes without them — identification happens
+                        // by socket inode, never by ancillary claims.
                     } else {
                         bad_control = true;
                         break;
