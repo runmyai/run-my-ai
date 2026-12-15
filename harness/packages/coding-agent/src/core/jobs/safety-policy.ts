@@ -15,12 +15,17 @@ import sensitivePlacesJson from "./sensitive-places.json" with { type: "json" };
  */
 export const SENSITIVE_PLACE_DIMS: readonly string[] = sensitivePlacesJson;
 
-/** Whether a canonical path sits at or under any deny-list entry. */
-export function isDeniedPath(path: string, denyPaths: string[]): boolean {
-	return denyPaths.some((entry) => {
+/** Whether a canonical path sits at or under any of the given entries. */
+export function isPathAllowed(path: string, allowedPaths: string[]): boolean {
+	return allowedPaths.some((entry) => {
 		const base = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
 		return path === base || path.startsWith(`${base}/`);
 	});
+}
+
+/** Whether a canonical path sits at or under any deny-list entry. */
+export function isDeniedPath(path: string, denyPaths: string[]): boolean {
+	return isPathAllowed(path, denyPaths);
 }
 
 /** Whether a canonical path is at or under a sensitive place under [homeDir]. */

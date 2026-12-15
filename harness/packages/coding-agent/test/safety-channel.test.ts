@@ -367,6 +367,31 @@ describe("safety channel over the fake helper", () => {
 		registry.registerSession(makeHandle(tmp, project));
 	});
 
+	it("aborting during the admin card withdraws it, spawns nothing, and ends the tool at once", async () => {
+		const tool = createBashToolDefinition(project);
+		const ctx2 = {
+			cwd: project,
+			sessionManager: {
+				getSessionId: () => "sess-1",
+				getSessionFile: () => join(tmp, "chat.jsonl"),
+			},
+			model: undefined,
+			thinkingLevel: undefined,
+		} as unknown as ExtensionToolContext;
+		const controller = new AbortController();
+		const running = tool.execute("a3", { command: "sudo true", wait_seconds: 10 }, controller.signal, undefined, ctx2);
+		await vi.waitFor(() =>
+			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		);
+		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+		controller.abort();
+		await expect(running).rejects.toThrow("aborted");
+		expect(
+			events.some((e) => e.type === "permission_withdrawn" && e.id === card.id && e.sessionId === "sess-1"),
+		).toBe(true);
+		expect(fake.jobs.size).toBe(0);
+	});
+
 	it("keeps safety snapshots per session over the global fallback", () => {
 		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "full" }, "sess-1");
 		expect(registry.safetySnapshotFor("sess-1").mode).toBe("full");
@@ -639,4 +664,34 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 			else process.env.PATH = savedPath;
 		}
 	}, 30_000);
+
+	it(
+		"aborting during the unboxed card withdraws it and nothing spawns",
+		async () => {
+			await startHelper({ RUNMYAI_TEST_LANDLOCK_ABI: "0" });
+			const events: RpcEvent[] = [];
+			const registry = makeRegistry(events);
+			await registry.start();
+			const tool = createBashToolDefinition(project);
+			const marker = join(project, "marker-abort.txt");
+			const controller = new AbortController();
+			const running = tool.execute(
+				"s9",
+				{ command: `touch ${marker}`, wait_seconds: 10 },
+				controller.signal,
+				undefined,
+				ctx(),
+			);
+			await vi.waitFor(() => expect(events.some((e) => e.kind === "unboxed")).toBe(true));
+			const card = events.find((e) => e.kind === "unboxed")!;
+			controller.abort();
+			await expect(running).rejects.toThrow("aborted");
+			expect(
+				events.some((e) => e.type === "permission_withdrawn" && e.id === card.id && e.sessionId === "sess-1"),
+			).toBe(true);
+			expect(existsSync(marker)).toBe(false);
+		},
+		30_000,
+	);
+
 });

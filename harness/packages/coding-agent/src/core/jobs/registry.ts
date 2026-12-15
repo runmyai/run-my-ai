@@ -24,6 +24,7 @@ import {
 	declineLineFor,
 	effectivePermissionKind,
 	isDeniedPath,
+	isPathAllowed,
 	type PermissionAskLike,
 	type SafetySnapshot,
 	secretsDenyPaths,
@@ -625,6 +626,8 @@ export class JobRegistry {
 		commandLabel: string;
 		/** The turn's abort signal: aborting withdraws the card and resolves deny. */
 		signal?: AbortSignal;
+		/** Canonical paths the user allowed reads to (chat-meta `@` allowances). */
+		allowedReads?: string[];
 	}): Promise<"allow_once" | "always" | "deny"> {
 		const ask: PermissionAskLike = {
 			kind: opts.kind,
@@ -639,6 +642,13 @@ export class JobRegistry {
 		if (targets.some((t) => isDeniedPath(t, denyPaths))) {
 			this.rpcEvent({ type: "safety_denied", jobId: "", kind, place: opts.place });
 			return "deny";
+		}
+		if (
+			opts.allowedReads?.length &&
+			(kind === "read" || kind === "private") &&
+			isPathAllowed(opts.path ?? opts.place, opts.allowedReads)
+		) {
+			return "allow_once";
 		}
 		const handle = this.handle(opts.sessionId);
 		const roots = handle?.getProjectRoots?.() ?? (handle ? [handle.getCwd()] : []);
@@ -772,23 +782,41 @@ export class JobRegistry {
 	 * user allows running this one command without the safe workspace.
 	 * Rejecting (deny, or the registry going away) stops the command.
 	 */
-	private async askUnboxed(opts: { sessionId: string; command: string; cwd: string }, jobId: string): Promise<void> {
+	private async askUnboxed(
+		opts: { sessionId: string; command: string; cwd: string },
+		jobId: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (signal?.aborted) throw new Error("aborted");
 		const id = `${jobId}:unboxed`;
+		let settle: { resolve: (decision: string) => void; reject: (error: Error) => void } | undefined;
 		const answer = new Promise<string>((resolve, reject) => {
-			this.unboxedPending.set(id, { resolve, reject });
+			settle = { resolve, reject };
+			this.unboxedPending.set(id, settle);
 		});
-		this.rpcEvent({
-			type: "permission_request",
-			id,
-			jobId,
-			sessionId: opts.sessionId,
-			kind: "unboxed",
-			place: opts.cwd,
-			commandLabel: opts.command,
-			text: UNBOXED_CARD_TEXT,
-		});
-		const decision = await answer;
-		if (decision === "deny") throw new Error(unboxedDeclineLine());
+		const onAbort = () => {
+			if (!this.unboxedPending.delete(id)) return;
+			this.rpcEvent({ type: "permission_withdrawn", id, sessionId: opts.sessionId });
+			settle?.reject(new Error("aborted"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			this.rpcEvent({
+				type: "permission_request",
+				id,
+				jobId,
+				sessionId: opts.sessionId,
+				kind: "unboxed",
+				place: opts.cwd,
+				commandLabel: opts.command,
+				text: UNBOXED_CARD_TEXT,
+			});
+			const decision = await answer;
+			if (decision === "deny") throw new Error(unboxedDeclineLine());
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			this.unboxedPending.delete(id);
+		}
 	}
 
 	/** Remove a job's box tmp folder (best effort). */
@@ -814,6 +842,7 @@ export class JobRegistry {
 		rows?: number;
 		readyText?: string;
 		admin?: boolean;
+		signal?: AbortSignal;
 		spoolPath?: string;
 	}): Promise<JobRecord> {
 		await this.client.ensureConnected();
@@ -837,7 +866,7 @@ export class JobRegistry {
 			tmpDir = join(base, "jobs", "tmp", jobId);
 			if (!opts.admin && this.landlockAbi === 0) {
 				// Admin spawns need no Landlock, so no unboxed card for them.
-				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId);
+				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId, opts.signal);
 			} else {
 				box = {
 					version: 1,

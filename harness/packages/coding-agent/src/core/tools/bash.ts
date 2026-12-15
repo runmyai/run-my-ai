@@ -562,7 +562,7 @@ export function createShellToolDefinition(
 							signal,
 						});
 						if (decision === "deny") {
-							throw new Error(declineLineFor({ kind: "admin", place: command }));
+							throw new Error(signal?.aborted ? "aborted" : declineLineFor({ kind: "admin", place: command }));
 						}
 					}
 					const record = await registry.spawnJob({
@@ -574,6 +574,7 @@ export function createShellToolDefinition(
 						cwd: spawnContext.cwd,
 						readyText: ready_text,
 						admin: wantsAdmin,
+						signal,
 					});
 					helperJobId = record.jobId;
 					if (waitMs === 0) {

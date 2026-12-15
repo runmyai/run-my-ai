@@ -10,7 +10,7 @@ import { appendFileSync, copyFileSync, lstatSync, mkdirSync, readlinkSync, type 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
-import type { ExtensionAPI, ToolCallEvent } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "../../core/extensions/types.ts";
 import { isToolCallEventType } from "../../core/extensions/types.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
 import {
@@ -178,6 +178,11 @@ function backupBeforeToolWrite(input: { backupDir: string; canonical: string; to
 	appendFileSync(join(backupDir, "manifest.jsonl"), `${JSON.stringify(fields)}\n`, "utf8");
 }
 
+/** The chat meta `@` read allowances for this session (empty when none). */
+function metaAllowedReads(ctx: ExtensionContext): string[] {
+	return chatMetaFromEntries(ctx.sessionManager.getEntries()).allowedReads;
+}
+
 export default function safetyExtension(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
 		if (ctx.mode !== "rpc") return undefined;
@@ -205,6 +210,7 @@ export default function safetyExtension(pi: ExtensionAPI): void {
 			path: ask.path,
 			commandLabel: target.label,
 			signal: ctx.signal ?? undefined,
+			allowedReads: target.isWrite ? undefined : metaAllowedReads(ctx),
 		});
 		if (decision === "deny") {
 			return { block: true, reason: declineLineFor(ask) };

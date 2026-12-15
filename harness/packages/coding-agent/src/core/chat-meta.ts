@@ -15,6 +15,7 @@ export interface ChatMetaData {
 	contextLength: number | null;
 	mainFolder: string | null;
 	extraFolders: string[];
+	allowedReads: string[];
 }
 
 /** The latest `runmyai-chat` snapshot in [entries], with defaults before the first one. */
@@ -28,6 +29,7 @@ export function chatMetaFromEntries(entries: readonly SessionEntry[]): ChatMetaD
 		contextLength: null,
 		mainFolder: null,
 		extraFolders: [],
+		allowedReads: [],
 	};
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
@@ -43,6 +45,9 @@ export function chatMetaFromEntries(entries: readonly SessionEntry[]): ChatMetaD
 		if (typeof raw.mainFolder === "string") data.mainFolder = raw.mainFolder;
 		if (Array.isArray(raw.extraFolders)) {
 			data.extraFolders = raw.extraFolders.filter((f): f is string => typeof f === "string");
+		}
+		if (Array.isArray(raw.allowedReads)) {
+			data.allowedReads = raw.allowedReads.filter((f): f is string => typeof f === "string");
 		}
 		return data;
 	}

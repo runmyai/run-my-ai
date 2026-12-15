@@ -48,6 +48,8 @@ describe("the tool gate (safety extension)", () => {
 	let handler: GateHandler;
 	let savedHome: string | undefined;
 
+	let sessionEntries: unknown[] = [];
+
 	function extCtx(mode = "rpc", signal?: AbortSignal): ExtensionContext {
 		return {
 			mode,
@@ -57,7 +59,7 @@ describe("the tool gate (safety extension)", () => {
 				getSessionId: () => "sess-1",
 				getSessionFile: () => join(tmp, "chat.jsonl"),
 				getCwd: () => project,
-				getEntries: () => [],
+				getEntries: () => sessionEntries,
 			},
 		} as unknown as ExtensionContext;
 	}
@@ -578,6 +580,68 @@ describe("the tool gate (safety extension)", () => {
 		}
 		expect(text).toContain(`The user declined: changing files in ${homeDir}`);
 	}, 30_000);
+
+
+	it("@ allowance frees a read in every mode; writes still ask; the deny list still refuses", async () => {
+		const outsideDir = join(tmp, "outside");
+		mkdirSync(outsideDir, { recursive: true });
+		const allowedFile = join(outsideDir, "shared.txt");
+		writeFileSync(allowedFile, "shared\n");
+		const denyTarget = join(dataSecrets, "store.json");
+		writeFileSync(denyTarget, "{}\n");
+		sessionEntries = [
+			{
+				type: "custom",
+				customType: "runmyai-chat",
+				data: { kind: "code", mainFolder: project, extraFolders: [], allowedReads: [allowedFile, denyTarget] },
+			},
+		];
+		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "ask_every_time" }, "sess-1");
+		// Exact-file read: free even in ask-every-time, no card.
+		const readResult = await handler(
+			{ type: "tool_call", toolCallId: "call-at1", toolName: "read", input: { path: allowedFile } },
+			extCtx(),
+		);
+		expect(readResult?.block).toBeUndefined();
+		expect(cards()).toEqual([]);
+		// A write to the same allowed file still asks.
+		const writePending = handler(
+			{ type: "tool_call", toolCallId: "call-at2", toolName: "write", input: { path: allowedFile, content: "x\n" } },
+			extCtx(),
+		);
+		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		expect(cards()[0]).toMatchObject({ kind: "write" });
+		await answerLastCard("deny");
+		expect((await writePending)?.block).toBe(true);
+		// The deny list refuses even an explicitly allowed read, card-free.
+		const before = cards().length;
+		const denyResult = await handler(
+			{ type: "tool_call", toolCallId: "call-at3", toolName: "read", input: { path: denyTarget } },
+			extCtx(),
+		);
+		expect(denyResult?.block).toBe(true);
+		expect(cards()).toHaveLength(before);
+	});
+
+	it("a folder in allowedReads frees reads under it (grep included)", async () => {
+		const outsideDir = join(tmp, "outside2");
+		mkdirSync(outsideDir, { recursive: true });
+		writeFileSync(join(outsideDir, "a.txt"), "needle\n");
+		sessionEntries = [
+			{
+				type: "custom",
+				customType: "runmyai-chat",
+				data: { kind: "code", mainFolder: project, extraFolders: [], allowedReads: [outsideDir] },
+			},
+		];
+		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "ask_every_time" }, "sess-1");
+		const result = await handler(
+			{ type: "tool_call", toolCallId: "call-at4", toolName: "grep", input: { pattern: "needle", path: outsideDir } },
+			extCtx(),
+		);
+		expect(result?.block).toBeUndefined();
+		expect(cards()).toEqual([]);
+	});
 
 	it("grep, find and ls outside the project ask as read", async () => {
 		const outsideDir = join(tmp, "outside");
