@@ -10,11 +10,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/models.dart';
 import '../data/storage.dart';
 import '../harness/harness_chat_client.dart';
+import '../serve_net/serve_session.dart';
 import '../system/chime.dart';
 import 'chats.dart';
 import 'notifications.dart';
+import 'prefs.dart' show prefsProvider, undoSafetyFields;
 import 'providers.dart';
 
 /// The three permission modes, picked under the message box (per chat).
@@ -199,10 +202,14 @@ class SafetyState {
 }
 
 /// The model's short name as the card titles speak of it (Qwen, Flint,
-/// Ling); unknown: "The model".
-String shortModelName(String? fullName) {
-  final match = RegExp(r'^[A-Za-z]+').firstMatch(fullName?.trim() ?? '');
-  return match?.group(0) ?? 'The model';
+/// Ling): the app's one short-name source — the leading letters of the
+/// model's serve alias (`serveAlias`, the same word the command-line
+/// program matches by), capitalized. Unknown: "The model".
+String shortModelName(CatalogModel? model) {
+  if (model == null) return 'The model';
+  final word = RegExp(r'^[a-z]+').firstMatch(serveAlias(model))?[0];
+  if (word == null || word.isEmpty) return 'The model';
+  return word[0].toUpperCase() + word.substring(1);
 }
 
 String _basename(String path) {
@@ -296,8 +303,9 @@ class SafetyNotifier extends Notifier<SafetyState> {
   HarnessChatClient? _client;
   StreamSubscription<Map<String, Object?>>? _sub;
 
-  /// Extra set_safety fields another surface contributes (the undo store
-  /// limit is pushed this way once it has its own settings); null: none.
+  /// Extra set_safety fields another surface contributes; null: none.
+  /// (The undo fields always ride the push from `undoSafetyFields`; a
+  /// field set here wins over them.)
   Map<String, Object?> Function()? extraFields;
 
   @override
@@ -371,13 +379,18 @@ class SafetyNotifier extends Notifier<SafetyState> {
     final client = _client;
     if (client == null) return;
     try {
+      final undo = undoSafetyFields(ref.read(prefsProvider));
       final pending = await client.setSafety(
         sessionId: sessionId,
         mode: state.prefs.modeFor(chatId).wire,
         switches: state.prefs.wireSwitches,
         offline: state.prefs.offline,
         alwaysAllow: state.prefs.wireAlwaysAllow,
-        extra: extraFields?.call() ?? const {},
+        extra: {
+          'undoLimitBytes': undo.undoLimitBytes,
+          'undoSkipPatterns': undo.undoSkipPatterns,
+          ...?extraFields?.call(),
+        },
       );
       _ingestPending(pending, sessionId ?? client.sessionId ?? chatId);
     } catch (e) {
@@ -441,6 +454,13 @@ class SafetyNotifier extends Notifier<SafetyState> {
     unawaited(_pushAll());
   }
 
+  /// Clears the whole Always list (Settings -> Always allowed -> Remove all).
+  void removeAllAlways() {
+    if (state.prefs.alwaysAllow.isEmpty) return;
+    _apply(state.prefs.copyWith(alwaysAllow: const []));
+    unawaited(_pushAll());
+  }
+
   // -- cards ------------------------------------------------------------------
 
   String? _chatForSession(String sessionId) {
@@ -464,7 +484,7 @@ class SafetyNotifier extends Notifier<SafetyState> {
       final info = chatId == null ? null : ref.read(chatsProvider).byId(chatId);
       final modelId = info?.modelId;
       if (modelId == null) return 'The model';
-      return shortModelName(ref.read(catalogFilesProvider)[modelId]?.model.name);
+      return shortModelName(ref.read(catalogFilesProvider)[modelId]?.model);
     } catch (_) {
       return 'The model';
     }

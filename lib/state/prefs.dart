@@ -185,8 +185,7 @@ class Prefs {
   );
 }
 
-/// The undo fields the safety payload carries, read from [prefs] in one place (the safety settings
-/// payload and today's minimal undo-only push both take them from here).
+/// The undo fields the safety payload carries, read from [prefs] in one place.
 ({int undoLimitBytes, List<String> undoSkipPatterns}) undoSafetyFields(Prefs prefs) => (
   undoLimitBytes: prefs.undoLimitBytes,
   undoSkipPatterns: prefs.undoSkipPatterns,

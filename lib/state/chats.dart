@@ -1216,14 +1216,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
       extractText: true,
     );
     _undoAvailable = bound.undoAvailable;
-    // The undo settings ride a minimal set_safety (only those fields) until the safety settings
-    // payload lands; the harness keeps the other fields' last values.
-    final undo = undoSafetyFields(ref.read(prefsProvider));
-    try {
-      await client.setSafetyUndo(undoLimitBytes: undo.undoLimitBytes, undoSkipPatterns: undo.undoSkipPatterns);
-    } catch (e) {
-      debugPrint('Run My AI: the undo settings were not sent to the harness: $e');
-    }
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
     if (bound.models.isNotEmpty) await client.setModel(bound.models.first);
     // Both queue modes pinned to "all" at every bind (the design): without them Pi delivers one queued

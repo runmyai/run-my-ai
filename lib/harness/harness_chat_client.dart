@@ -465,15 +465,6 @@ class HarnessChatClient {
     _dataOf(await _command('delete_chat_files', {'chatId': chatId}));
   }
 
-  /// Pushes only the undo fields on `set_safety` (until the safety settings payload lands, this is how
-  /// the undo limit and skip patterns reach the harness; absent safety fields keep their last values).
-  Future<void> setSafetyUndo({required int undoLimitBytes, required List<String> undoSkipPatterns}) async {
-    _dataOf(await _command('set_safety', {
-      'undoLimitBytes': undoLimitBytes,
-      'undoSkipPatterns': undoSkipPatterns,
-    }));
-  }
-
   /// Selects the engine's model ([modelId], as `set_engine` listed it) for the session; the harness skips it when that
   /// model is already the session's.
   Future<void> setModel(String modelId) async {

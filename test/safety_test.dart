@@ -10,6 +10,7 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/notifications.dart';
+import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/safety.dart';
 import 'package:runmyai/system/chime.dart';
@@ -137,9 +138,8 @@ void main() {
     expect(prefs.alwaysAllow, [(kind: 'website', value: 'example.com')]);
   });
 
-  test('push sends the whole snapshot for the bound session, with the extra-fields seam', () async {
+  test('push sends the whole snapshot for the bound session, undo fields inside it, extra-fields seam on top', () async {
     safety().noteSession('cA', 'sess-1');
-    safety().extraFields = () => {'undoLimitBytes': 12345};
     await safety().pushBound(chatId: 'cA', sessionId: 'sess-1');
     expect(client.safetyCalls, hasLength(1));
     final call = client.safetyCalls.single;
@@ -148,7 +148,53 @@ void main() {
     expect(call['switches'], ['free', 'free', 'free', 'free', 'free', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks', 'asks']);
     expect(call['offline'], isFalse);
     expect(call['alwaysAllow'], isEmpty);
-    expect(call['undoLimitBytes'], 12345);
+    // The undo fields ride the one full push (no separate minimal push).
+    expect(call['undoLimitBytes'], 2000000000);
+    expect(call['undoSkipPatterns'], isEmpty);
+
+    container.read(prefsProvider.notifier).setUndoLimitBytes(3000000000);
+    container.read(prefsProvider.notifier).setUndoSkipPatterns(['build/']);
+    await safety().pushBound(chatId: 'cA', sessionId: 'sess-1');
+    expect(client.safetyCalls.last['undoLimitBytes'], 3000000000);
+    expect(client.safetyCalls.last['undoSkipPatterns'], ['build/']);
+
+    safety().extraFields = () => {'undoLimitBytes': 12345};
+    await safety().pushBound(chatId: 'cA', sessionId: 'sess-1');
+    expect(client.safetyCalls.last['undoLimitBytes'], 12345, reason: 'the seam wins over the undo fields');
+  });
+
+  test('the short model name is the one the app already uses, for every catalog model today', () {
+    CatalogModel model(String name) => CatalogModel(
+      id: name,
+      name: name,
+      lab: 'x',
+      parameters: '1B',
+      activeParameters: '1B',
+      madeBy: '',
+      country: '',
+      released: '',
+      type: '',
+      input: '',
+      output: '',
+      maxContext: '',
+      files: const [],
+    );
+    // The catalog as shipped (engine_backend.dart): Ling 3.0 Flash, Flint 40B, Qwen3.8 Flash Next.
+    expect(shortModelName(model('Ling 3.0 Flash')), 'Ling');
+    expect(shortModelName(model('Flint 40B')), 'Flint');
+    expect(shortModelName(model('Qwen3.8 Flash Next')), 'Qwen');
+    expect(shortModelName(model('Qwen4 Something')), 'Qwen');
+    expect(shortModelName(null), 'The model');
+  });
+
+  test('removeAllAlways clears the list and the next push carries the empty list', () async {
+    safety().noteSession('cA', 'sess-1');
+    safety().addAlways((kind: 'website', value: 'example.com'));
+    safety().addAlways((kind: 'read', value: '/outside'));
+    safety().removeAllAlways();
+    await settle();
+    expect(safetyState().prefs.alwaysAllow, isEmpty);
+    expect(client.safetyCalls.last['alwaysAllow'], isEmpty);
   });
 
   test('cards queue one at a time; answering the head sends the decision and advances', () async {

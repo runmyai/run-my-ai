@@ -86,7 +86,6 @@ class FakeHarnessClient extends HarnessChatClient {
   final snapshotChangeCalls = <({String at, int? step})>[];
   final filesChangedCalls = <String>[];
   final deletedChatFiles = <String>[];
-  final safetyUndoCalls = <({int undoLimitBytes, List<String> undoSkipPatterns})>[];
   bool filesChangedResult = false;
   bool restoreFails = false;
   List<({String path, String kind, String? diff})> snapshotChangesResult = const [];
@@ -346,11 +345,6 @@ class FakeHarnessClient extends HarnessChatClient {
   @override
   Future<void> deleteChatFiles(String chatId) async {
     deletedChatFiles.add(chatId);
-  }
-
-  @override
-  Future<void> setSafetyUndo({required int undoLimitBytes, required List<String> undoSkipPatterns}) async {
-    safetyUndoCalls.add((undoLimitBytes: undoLimitBytes, undoSkipPatterns: undoSkipPatterns));
   }
 
   @override
