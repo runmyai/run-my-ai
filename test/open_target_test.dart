@@ -52,6 +52,11 @@ void main() {
       expect(kindOf(execBit), OpenTargetKind.programFile, reason: 'any executable bit could run');
     }
     expect(kindOf(appBundle.path), OpenTargetKind.folder, reason: 'a .app bundle is a directory');
+    expect(
+      classifyOpenTarget(appBundle.path, cwd: root.path, platform: 'macos').kind,
+      OpenTargetKind.reveal,
+      reason: 'on macOS a .app bundle is revealed in Finder, not launched',
+    );
     expect(kindOf('${root.path}/nope.txt'), OpenTargetKind.missing);
     expect(pathOf('${root.path}/nope.txt'), '${root.path}/nope.txt');
 

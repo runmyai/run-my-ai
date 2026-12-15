@@ -4,6 +4,7 @@
 // (section 4), word for word. The Dart side keeps the same could-run list for link taps
 // (lib/system/open_target.dart) — one rule, written once per language.
 
+import { spawn } from "node:child_process";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -399,7 +400,7 @@ export function couldRunFile(path: string, opts: OpenPlatformOptions = {}): bool
 export type OpenVerdict =
 	| { kind: "missing"; target: string }
 	| { kind: "website" }
-	| { kind: "open"; spawn: string; shown: string; program: boolean };
+	| { kind: "open"; spawn: string; shown: string; program: boolean; reveal?: boolean };
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 
@@ -445,6 +446,15 @@ function classifyPath(path: string, cwd: string, shown: string, opts: OpenPlatfo
 	} catch {
 		return { kind: "missing", target: shown };
 	}
+	// A .app bundle is launched by `open` on macOS, not shown: reveal it in Finder instead
+	// (other bundles Chromium does not list, .bundle/.framework, open as folders).
+	if (
+		isDir &&
+		platformKey(opts.platform ?? process.platform) === "macos" &&
+		extname(resolved).toLowerCase() === ".app"
+	) {
+		return { kind: "open", spawn: resolved, shown: resolved, program: false, reveal: true };
+	}
 	if (isDir) return { kind: "open", spawn: resolved, shown: resolved, program: false };
 	if (couldRunFile(resolved, opts)) return { kind: "open", spawn: dirname(resolved), shown: resolved, program: true };
 	return { kind: "open", spawn: resolved, shown: resolved, program: false };
@@ -460,13 +470,28 @@ export const OPEN_TOOL_DESCRIPTION =
 
 export interface OpenToolOptions {
 	/** How opening happens (tests record instead of spawning); default the platform opener. */
-	openTarget?: (target: string) => void;
+	openTarget?: (target: string, reveal?: boolean) => void;
+	/** Platform overrides for the could-run rule (tests); defaults are this process's. */
+	platform?: string;
+	pathext?: string;
+}
+
+/** Reveals [target] in Finder (`open -R`), detached: a macOS .app bundle must not be launched. */
+function revealInFinder(target: string): void {
+	spawn("open", ["-R", target], { stdio: "ignore", detached: true, cwd: "/" })
+		.on("error", () => {})
+		.unref();
 }
 
 export function createOpenToolDefinition(
 	options: OpenToolOptions = {},
 ): ToolDefinition<typeof openSchema, { target: string } | undefined> {
-	const openTarget = options.openTarget ?? openBrowser;
+	const openTarget =
+		options.openTarget ??
+		((target: string, reveal?: boolean) => {
+			if (reveal) revealInFinder(target);
+			else openBrowser(target);
+		});
 	return {
 		name: "open",
 		label: "open",
@@ -474,7 +499,7 @@ export function createOpenToolDefinition(
 		parameters: openSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			if (signal?.aborted) throw new Error("Operation aborted");
-			const verdict = classifyOpenTarget(params.path, ctx.cwd);
+			const verdict = classifyOpenTarget(params.path, ctx.cwd, options);
 			const text =
 				verdict.kind === "missing"
 					? `${verdict.target} doesn't exist.`
@@ -483,7 +508,7 @@ export function createOpenToolDefinition(
 						: verdict.program
 							? `${verdict.shown} is a program, so its folder was opened instead.`
 							: `Opened ${verdict.shown}.`;
-			if (verdict.kind === "open") openTarget(verdict.spawn);
+			if (verdict.kind === "open") openTarget(verdict.spawn, verdict.reveal);
 			return { content: [{ type: "text" as const, text }], details: { target: params.path } };
 		},
 	};

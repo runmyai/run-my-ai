@@ -4,7 +4,7 @@ import 'open_url.dart';
 
 /// What opening a target (a link tap, a path in a message) should do. The harness `open` tool
 /// keeps the same could-run list (its `couldRunFile`); one rule, written once per language.
-enum OpenTargetKind { missing, website, localWeb, folder, file, programFile }
+enum OpenTargetKind { missing, website, localWeb, folder, file, programFile, reveal }
 
 /// Extensions whose files could run something when opened, per platform: Chromium's dangerous
 /// download types (components/safe_browsing/content/resources/download_file_types.asciipb
@@ -155,7 +155,16 @@ const _localHosts = {'localhost', '127.0.0.1', '::1'};
   final resolved = _resolve(path, cwd);
   final type = FileSystemEntity.typeSync(resolved);
   if (type == FileSystemEntityType.notFound) return (kind: OpenTargetKind.missing, path: shown);
-  if (type == FileSystemEntityType.directory) return (kind: OpenTargetKind.folder, path: resolved);
+  if (type == FileSystemEntityType.directory) {
+    // A .app bundle is launched by `open` on macOS, not shown: reveal it in Finder instead
+    // (other bundles Chromium does not list, .bundle/.framework, open as folders).
+    final plat = platform ?? Platform.operatingSystem;
+    final base = resolved.substring(resolved.lastIndexOf(RegExp(r'[/\\]')) + 1).toLowerCase();
+    if (_platformKey(plat) == 'macos' && base.endsWith('.app')) {
+      return (kind: OpenTargetKind.reveal, path: resolved);
+    }
+    return (kind: OpenTargetKind.folder, path: resolved);
+  }
   if (couldRunFile(resolved, platform: platform, pathext: pathext)) return (kind: OpenTargetKind.programFile, path: resolved);
   return (kind: OpenTargetKind.file, path: resolved);
 }
@@ -241,5 +250,18 @@ Future<bool> openTargetForTap(String target) async {
     OpenTargetKind.website || OpenTargetKind.localWeb => openUrl(verdict.path),
     OpenTargetKind.folder || OpenTargetKind.file => openPath(verdict.path),
     OpenTargetKind.programFile => openPath(File(verdict.path).parent.path),
+    OpenTargetKind.reveal => _revealInFinder(verdict.path),
   };
+}
+
+/// Reveals [path] in Finder (`open -R`): a macOS .app bundle must not be launched. Off macOS
+/// (where the kind never arises from classification) it falls back to opening the folder.
+Future<bool> _revealInFinder(String path) async {
+  if (!Platform.isMacOS) return openPath(path);
+  try {
+    final result = await Process.run('open', ['-R', path]);
+    return result.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
 }

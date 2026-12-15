@@ -132,9 +132,12 @@ describe("open tool", () => {
 		expect(couldRunFile(join(root, "missing.sh"))).toBe(false);
 	});
 
-	async function run(target: string): Promise<{ text: string; spawned: string[] }> {
+	async function run(target: string, platform?: string): Promise<{ text: string; spawned: string[] }> {
 		const spawned: string[] = [];
-		const tool = createOpenToolDefinition({ openTarget: (t) => spawned.push(t) });
+		const tool = createOpenToolDefinition({
+			platform,
+			openTarget: (t, reveal) => spawned.push(reveal ? `${t} (reveal)` : t),
+		});
 		const result = await tool.execute("call1", { path: target }, undefined, undefined, {
 			cwd: root,
 		} as unknown as ExtensionToolContext);
@@ -172,6 +175,24 @@ describe("open tool", () => {
 			text: `${shebang} is a program, so its folder was opened instead.`,
 			spawned: [root],
 		});
+	});
+
+	it("a macOS .app bundle is revealed in Finder, not launched; elsewhere it is a folder", async () => {
+		const app = join(root, "Thing.app");
+		mkdirSync(app);
+		expect(classifyOpenTarget(app, root, { platform: "darwin" })).toMatchObject({
+			kind: "open",
+			spawn: app,
+			program: false,
+			reveal: true,
+		});
+		expect(classifyOpenTarget(app, root, { platform: "linux" })).toMatchObject({
+			kind: "open",
+			spawn: app,
+			program: false,
+		});
+		expect(await run(app, "darwin")).toEqual({ text: `Opened ${app}.`, spawned: [`${app} (reveal)`] });
+		expect(await run(app, "linux")).toEqual({ text: `Opened ${app}.`, spawned: [app] });
 	});
 
 	it("a website opens nothing and says so; a missing path says so", async () => {
