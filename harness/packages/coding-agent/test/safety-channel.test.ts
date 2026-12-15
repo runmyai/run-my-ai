@@ -39,7 +39,7 @@ function makeHandle(tmp: string, project: string, roots?: () => string[]): Sessi
 // Condition waits with a generous bound: under heavy machine load the
 // bare vi.waitFor default (1 s) is not enough for events that are merely
 // slow, which made these suites flaky while passing alone.
-const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+const waitFor = (cond: () => void, opts?: { timeout?: number; interval?: number }) =>
 	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
 
 describe("safety channel over the fake helper", () => {
@@ -220,9 +220,7 @@ describe("safety channel over the fake helper", () => {
 		expect(registry.answerPermission(id, "deny")).toBe(true);
 		fake.emitOutput(record.jobId, "partial\n");
 		fake.emitExit(record.jobId, 1);
-		await waitFor(() =>
-			expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true),
-		);
+		await waitFor(() => expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true));
 		const notice = registry.pendingNotices("sess-1").find((n) => n.jobId === record.jobId)!;
 		expect(notice.text).toContain("Background job failed");
 		expect(notice.text).toContain(
@@ -249,9 +247,7 @@ describe("safety channel over the fake helper", () => {
 		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.id === id)).toBe(true));
 		expect(registry.answerPermission(id, "deny")).toBe(true);
 		fake.emitExit(record.jobId, 0);
-		await waitFor(() =>
-			expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true),
-		);
+		await waitFor(() => expect(registry.pendingNotices("sess-1").some((n) => n.jobId === record.jobId)).toBe(true));
 		const notice = registry.pendingNotices("sess-1").find((n) => n.jobId === record.jobId)!;
 		expect(notice.text).toContain("Background job finished");
 		expect(notice.text).toContain(
@@ -283,9 +279,7 @@ describe("safety channel over the fake helper", () => {
 			thinkingLevel: undefined,
 		} as unknown as ExtensionToolContext;
 		const running = tool.execute("a1", { command: "sudo true", wait_seconds: 10 }, undefined, undefined, ctx2);
-		await waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
-		);
+		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true));
 		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
 		expect(card).toMatchObject({ sessionId: "sess-1", commandLabel: "sudo true" });
 		expect(registry.answerPermission(String(card.id), "deny")).toBe(true);
@@ -313,9 +307,7 @@ describe("safety channel over the fake helper", () => {
 			undefined,
 			ctx2,
 		);
-		await waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
-		);
+		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true));
 		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
 		expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
 		await waitFor(() => expect(fake.jobs.size).toBe(1));
@@ -387,10 +379,14 @@ describe("safety channel over the fake helper", () => {
 			thinkingLevel: undefined,
 		} as unknown as ExtensionToolContext;
 		const controller = new AbortController();
-		const running = tool.execute("a3", { command: "sudo true", wait_seconds: 10 }, controller.signal, undefined, ctx2);
-		await waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		const running = tool.execute(
+			"a3",
+			{ command: "sudo true", wait_seconds: 10 },
+			controller.signal,
+			undefined,
+			ctx2,
 		);
+		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true));
 		const card = events.find((e) => e.type === "permission_request" && e.kind === "admin")!;
 		controller.abort();
 		await expect(running).rejects.toThrow("aborted");
@@ -479,10 +475,7 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		registries.length = 0;
 		helper?.kill();
 		if (helper && helper.exitCode === null && helper.signalCode === null) {
-			await Promise.race([
-				new Promise((r) => helper!.once("exit", r)),
-				new Promise((r) => setTimeout(r, 60_000)),
-			]);
+			await Promise.race([new Promise((r) => helper!.once("exit", r)), new Promise((r) => setTimeout(r, 60_000))]);
 		}
 		helper = undefined;
 		rmSync(sockDir, { recursive: true, force: true });
@@ -498,9 +491,7 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		const command = `cat ${outsideFile}`;
 
 		const deniedRun = tool.execute("s1", { command, wait_seconds: 10 }, undefined, undefined, ctx());
-		await waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.kind === "read")).toBe(true),
-		);
+		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.kind === "read")).toBe(true));
 		const card = events.find((e) => e.type === "permission_request")!;
 		expect(card).toMatchObject({ sessionId: "sess-1", commandLabel: command });
 		expect(registry.answerPermission(String(card.id), "deny")).toBe(true);
@@ -555,9 +546,7 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 			undefined,
 			ctx(),
 		);
-		await waitFor(() =>
-			expect(events.some((e) => e.type === "permission_request" && e.kind === "write")).toBe(true),
-		);
+		await waitFor(() => expect(events.some((e) => e.type === "permission_request" && e.kind === "write")).toBe(true));
 		const card = events.find((e) => e.type === "permission_request")!;
 		registry.answerPermission(String(card.id), "deny");
 		const result = await run;
@@ -589,9 +578,7 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		const events2: RpcEvent[] = [];
 		const registry2 = makeRegistry(events2);
 		await registry2.start();
-		await waitFor(() =>
-			expect(events2.some((e) => e.type === "permission_request" && e.id === cardId)).toBe(true),
-		);
+		await waitFor(() => expect(events2.some((e) => e.type === "permission_request" && e.id === cardId)).toBe(true));
 		expect(registry2.answerPermission(cardId, "allow_once")).toBe(true);
 		// The redirect creates the file before the read freezes, so wait for content.
 		await waitFor(
@@ -678,33 +665,28 @@ describe.skipIf(!existsSync(HELPER_BIN))("safety end to end on the real helper",
 		}
 	}, 30_000);
 
-	it(
-		"aborting during the unboxed card withdraws it and nothing spawns",
-		async () => {
-			await startHelper({ RUNMYAI_TEST_LANDLOCK_ABI: "0" });
-			const events: RpcEvent[] = [];
-			const registry = makeRegistry(events);
-			await registry.start();
-			const tool = createBashToolDefinition(project);
-			const marker = join(project, "marker-abort.txt");
-			const controller = new AbortController();
-			const running = tool.execute(
-				"s9",
-				{ command: `touch ${marker}`, wait_seconds: 10 },
-				controller.signal,
-				undefined,
-				ctx(),
-			);
-			await waitFor(() => expect(events.some((e) => e.kind === "unboxed")).toBe(true));
-			const card = events.find((e) => e.kind === "unboxed")!;
-			controller.abort();
-			await expect(running).rejects.toThrow("aborted");
-			expect(
-				events.some((e) => e.type === "permission_withdrawn" && e.id === card.id && e.sessionId === "sess-1"),
-			).toBe(true);
-			expect(existsSync(marker)).toBe(false);
-		},
-		30_000,
-	);
-
+	it("aborting during the unboxed card withdraws it and nothing spawns", async () => {
+		await startHelper({ RUNMYAI_TEST_LANDLOCK_ABI: "0" });
+		const events: RpcEvent[] = [];
+		const registry = makeRegistry(events);
+		await registry.start();
+		const tool = createBashToolDefinition(project);
+		const marker = join(project, "marker-abort.txt");
+		const controller = new AbortController();
+		const running = tool.execute(
+			"s9",
+			{ command: `touch ${marker}`, wait_seconds: 10 },
+			controller.signal,
+			undefined,
+			ctx(),
+		);
+		await waitFor(() => expect(events.some((e) => e.kind === "unboxed")).toBe(true));
+		const card = events.find((e) => e.kind === "unboxed")!;
+		controller.abort();
+		await expect(running).rejects.toThrow("aborted");
+		expect(
+			events.some((e) => e.type === "permission_withdrawn" && e.id === card.id && e.sessionId === "sess-1"),
+		).toBe(true);
+		expect(existsSync(marker)).toBe(false);
+	}, 30_000);
 });

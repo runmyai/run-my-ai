@@ -866,7 +866,11 @@ export class JobRegistry {
 			tmpDir = join(base, "jobs", "tmp", jobId);
 			if (!opts.admin && this.landlockAbi === 0) {
 				// Admin spawns need no Landlock, so no unboxed card for them.
-				await this.askUnboxed({ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd }, jobId, opts.signal);
+				await this.askUnboxed(
+					{ sessionId: opts.sessionId, command: opts.command, cwd: opts.cwd },
+					jobId,
+					opts.signal,
+				);
 			} else {
 				box = {
 					version: 1,

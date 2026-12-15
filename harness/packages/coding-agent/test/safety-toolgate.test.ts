@@ -40,7 +40,7 @@ type GateHandler = (event: Record<string, unknown>, ctx: ExtensionContext) => Pr
 // Condition waits with a generous bound: under heavy machine load the
 // bare vi.waitFor default (1 s) is not enough for events that are merely
 // slow, which made these suites flaky while passing alone.
-const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+const waitFor = (cond: () => void, opts?: { timeout?: number; interval?: number }) =>
 	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
 
 describe("the tool gate (safety extension)", () => {
@@ -587,7 +587,6 @@ describe("the tool gate (safety extension)", () => {
 		expect(text).toContain(`The user declined: changing files in ${homeDir}`);
 	}, 30_000);
 
-
 	it("@ allowance frees a read in every mode; writes still ask; the deny list still refuses", async () => {
 		const outsideDir = join(tmp, "outside");
 		mkdirSync(outsideDir, { recursive: true });
@@ -642,7 +641,12 @@ describe("the tool gate (safety extension)", () => {
 		];
 		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "ask_every_time" }, "sess-1");
 		const result = await handler(
-			{ type: "tool_call", toolCallId: "call-at4", toolName: "grep", input: { pattern: "needle", path: outsideDir } },
+			{
+				type: "tool_call",
+				toolCallId: "call-at4",
+				toolName: "grep",
+				input: { pattern: "needle", path: outsideDir },
+			},
 			extCtx(),
 		);
 		expect(result?.block).toBeUndefined();

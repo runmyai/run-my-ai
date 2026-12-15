@@ -17,7 +17,7 @@ interface SentNotice {
 // Condition waits with a generous bound: under heavy machine load the
 // bare vi.waitFor default (1 s) is not enough for events that are merely
 // slow, which made these suites flaky while passing alone.
-const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+const waitFor = (cond: () => void, opts?: { timeout?: number; interval?: number }) =>
 	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
 
 describe("job registry", () => {
