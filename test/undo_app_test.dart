@@ -13,6 +13,7 @@ import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
+import 'package:runmyai/ui/pages/chat_page.dart' show putFilesBackFailedText;
 import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/watch.dart';
@@ -153,6 +154,13 @@ void main() {
     container.dispose();
     await store.close();
     if (dir.existsSync()) dir.deleteSync(recursive: true);
+  });
+
+  test('the put-files-back refusal line is the approved wording, for both cases', () {
+    expect(
+      putFilesBackFailedText,
+      "Couldn't put the files back, so nothing was sent. Try again, or keep the files as they are.",
+    );
   });
 
   test('undo prefs default to 2 GB and persist; undoSafetyFields carries them', () async {

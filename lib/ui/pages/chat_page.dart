@@ -469,7 +469,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                       if (!started && choice == GoBackChoice.putBack && context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
-                            content: Text('The files could not be put back. The reply was not written again.'),
+                            content: Text(putFilesBackFailedText),
                           ),
                         );
                       }
@@ -1646,6 +1646,11 @@ Future<GoBackChoice?> showGoBackFilesDialog(BuildContext context) => showDialog<
       ),
     );
 
+/// If putting files back fails (either case): the approved wording, used for both the edit and the
+/// regenerate refusal (harness texts, section 3).
+const putFilesBackFailedText =
+    "Couldn't put the files back, so nothing was sent. Try again, or keep the files as they are.";
+
 enum _MissingFolderChoice { findIt, newFolder }
 
 /// The project folder was moved or deleted: find it in a picker, or use a new folder.
@@ -2155,7 +2160,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         if (!mounted) return;
         // Dismissed: nothing was sent and the text stays. Refused restore: say so, text still stays.
         if (!sent && choice == GoBackChoice.putBack) {
-          setState(() => _attachError = 'The files could not be put back. Your message was not sent.');
+          setState(() => _attachError = putFilesBackFailedText);
         }
       }
       _focus.requestFocus();
