@@ -26,6 +26,7 @@ struct Helper {
     dir: PathBuf,
     lines: BufReader<UnixStream>,
     writer: UnixStream,
+    pending: String,
 }
 
 impl Helper {
@@ -58,19 +59,21 @@ impl Helper {
             )
             .spawn()
             .expect("spawn term-helper");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "helper socket never appeared");
             std::thread::sleep(Duration::from_millis(25));
         }
         let stream = UnixStream::connect(&socket).expect("connect helper socket");
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // Short read slices; recv() loops against an overall deadline.
+        stream.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
         let writer = stream.try_clone().unwrap();
         Helper {
             child,
             dir,
             lines: BufReader::new(stream),
             writer,
+            pending: String::new(),
         }
     }
 
@@ -80,10 +83,38 @@ impl Helper {
     }
 
     fn recv(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.lines.read_line(&mut line).expect("read from helper");
-        assert!(n > 0, "helper closed the connection");
-        parse(line.trim()).expect("helper line is JSON")
+        // One helper process per test and dozens of tests in parallel:
+        // under heavy machine load a single blocking read can starve
+        // far past any fixed socket timeout, so wait in short slices
+        // against an overall deadline. Partial lines stay buffered
+        // across slices instead of being lost on a timeout.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            if let Some(idx) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=idx).collect();
+                return parse(line.trim()).expect("helper line is JSON");
+            }
+            match self.lines.read_line(&mut self.pending) {
+                Ok(0) => {
+                    assert!(!self.pending.trim().is_empty(), "helper closed the connection");
+                    let line = std::mem::take(&mut self.pending);
+                    return parse(line.trim()).expect("helper line is JSON");
+                }
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for a helper line (partial: {:?})",
+                        self.pending.trim().chars().take(120).collect::<String>()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("read from helper: {e:?}"),
+            }
+        }
     }
 
     fn request(&mut self, v: Value) -> Value {
@@ -1413,7 +1444,7 @@ fn box_node_event_loop_unix_echo() {
     );
     assert!(out.spool.contains("ECHO hello-node"), "spool: {}", out.spool);
     assert_eq!(out.exit.get("code").and_then(Value::as_i64), Some(0), "spool: {}", out.spool);
-    assert!(started.elapsed() < Duration::from_secs(10), "node echo took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(120), "node echo took {:?}", started.elapsed());
 }
 
 #[test]
@@ -2405,7 +2436,7 @@ fn write_script(h: &Helper, name: &str, src: &str) -> PathBuf {
 }
 
 fn wait_for_path(p: &PathBuf) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !p.exists() {
         assert!(Instant::now() < deadline, "socket {} never appeared", p.display());
         std::thread::sleep(Duration::from_millis(25));

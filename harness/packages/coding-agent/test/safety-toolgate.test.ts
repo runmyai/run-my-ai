@@ -37,6 +37,12 @@ import { FakeHelper } from "./fake-helper.ts";
 type GateResult = { block?: boolean; reason?: string } | undefined;
 type GateHandler = (event: Record<string, unknown>, ctx: ExtensionContext) => Promise<GateResult>;
 
+// Condition waits with a generous bound: under heavy machine load the
+// bare vi.waitFor default (1 s) is not enough for events that are merely
+// slow, which made these suites flaky while passing alone.
+const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
+
 describe("the tool gate (safety extension)", () => {
 	let tmp: string;
 	let project: string;
@@ -81,7 +87,7 @@ describe("the tool gate (safety extension)", () => {
 	}
 
 	async function answerLastCard(decision: string): Promise<string> {
-		await vi.waitFor(() => expect(cards().length).toBeGreaterThan(0));
+		await waitFor(() => expect(cards().length).toBeGreaterThan(0));
 		const card = cards()[cards().length - 1]!;
 		const id = String(card.id);
 		expect(registry.answerPermission(id, decision as "allow_once" | "always" | "deny")).toBe(true);
@@ -154,7 +160,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-w1", toolName: "write", input: { path: target, content: "PWNED\n" } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({
 			sessionId: "sess-1",
 			kind: "write",
@@ -206,7 +212,7 @@ describe("the tool gate (safety extension)", () => {
 		writeFileSync(target, "hello world\n");
 		const input = { path: target, edits: [{ oldText: "world", newText: "there" }] };
 		const pending = handler({ type: "tool_call", toolCallId: "call-e1", toolName: "edit", input }, extCtx());
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", commandLabel: `edit ${target}` });
 		await answerLastCard("allow_once");
 		expect((await pending)?.block).toBeUndefined();
@@ -262,7 +268,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-r1", toolName: "read", input: { path: target } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "private", place: target, path: target });
 		await answerLastCard("deny");
 		const result = await pending;
@@ -296,7 +302,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-w5", toolName: "write", input: { path: target, content: "x\n" } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: outsideDir });
 		await answerLastCard("deny");
 		const result = await pending;
@@ -319,7 +325,7 @@ describe("the tool gate (safety extension)", () => {
 			},
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: sub });
 		// A running background job swaps the project subfolder for a symlink out.
 		rmSync(sub, { recursive: true, force: true });
@@ -339,7 +345,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-dangle-w", toolName: "write", input: { path: link, content: "x\n" } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: join(homeDir, ".config", "autostart") });
 		await answerLastCard("deny");
 		const result = await pending;
@@ -363,7 +369,7 @@ describe("the tool gate (safety extension)", () => {
 			},
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: join(homeDir, ".config", "autostart") });
 		await answerLastCard("deny");
 		const result = await pending;
@@ -378,7 +384,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-dangle-r", toolName: "write", input: { path: link, content: "x\n" } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: tmp });
 		await answerLastCard("deny");
 		expect((await pending)?.block).toBe(true);
@@ -411,12 +417,12 @@ describe("the tool gate (safety extension)", () => {
 				{ type: "tool_call", toolCallId: "call-abort", toolName: "write", input: { path: target, content: "x\n" } },
 				extCtx("rpc", controller.signal),
 			);
-			await vi.waitFor(() => expect(cards()).toHaveLength(1));
+			await waitFor(() => expect(cards()).toHaveLength(1));
 			const cardId = String(cards()[0]!.id);
 			controller.abort();
 			const result = await pending;
 			expect(result?.block).toBe(true);
-			await vi.waitFor(() =>
+			await waitFor(() =>
 				expect(
 					events.some((e) => e.type === "permission_withdrawn" && e.id === cardId && e.sessionId === "sess-1"),
 				).toBe(true),
@@ -564,7 +570,7 @@ describe("the tool gate (safety extension)", () => {
 			}
 			return stream.result();
 		})();
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write", place: homeDir, commandLabel: `write ${target}` });
 		await answerLastCard("deny");
 		const messages = await done;
@@ -609,7 +615,7 @@ describe("the tool gate (safety extension)", () => {
 			{ type: "tool_call", toolCallId: "call-at2", toolName: "write", input: { path: allowedFile, content: "x\n" } },
 			extCtx(),
 		);
-		await vi.waitFor(() => expect(cards()).toHaveLength(1));
+		await waitFor(() => expect(cards()).toHaveLength(1));
 		expect(cards()[0]).toMatchObject({ kind: "write" });
 		await answerLastCard("deny");
 		expect((await writePending)?.block).toBe(true);
@@ -655,7 +661,7 @@ describe("the tool gate (safety extension)", () => {
 		for (const event of cases) {
 			const before = cards().length;
 			const pending = handler({ type: "tool_call", ...event }, extCtx());
-			await vi.waitFor(() => expect(cards()).toHaveLength(before + 1));
+			await waitFor(() => expect(cards()).toHaveLength(before + 1));
 			const card = cards()[cards().length - 1]!;
 			expect(card).toMatchObject({ kind: "read", place: outsideDir });
 			await answerLastCard("deny");

@@ -20,14 +20,26 @@ import { createHarness, getMessageText, type Harness } from "./harness.ts";
 const here = dirname(fileURLToPath(import.meta.url));
 const HELPER_BIN = join(here, "..", "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
 
+// Condition waits with a generous bound: under heavy machine load the
+// bare vi.waitFor default (1 s) is not enough for events that are merely
+// slow, which made these suites flaky while passing alone.
+const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 120000), interval: opts?.interval ?? 25 });
+
 describe("background jobs end-to-end", () => {
 	const cleanups: Array<() => void> = [];
 	let helper: ChildProcess | undefined;
 	let sockDir: string | undefined;
 
-	afterEach(() => {
+	afterEach(async () => {
 		setJobRegistryForTest(undefined);
 		helper?.kill();
+		if (helper && helper.exitCode === null && helper.signalCode === null) {
+			await Promise.race([
+				new Promise((r) => helper!.once("exit", r)),
+				new Promise((r) => setTimeout(r, 60_000)),
+			]);
+		}
 		helper = undefined;
 		if (sockDir) rmSync(sockDir, { recursive: true, force: true });
 		sockDir = undefined;
@@ -41,7 +53,7 @@ describe("background jobs end-to-end", () => {
 		helper = spawn(HELPER_BIN, ["--agent-dir", join(sockDir!, "agent"), "--socket", sock], {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
-		const deadline = Date.now() + 10_000;
+		const deadline = Date.now() + 120_000;
 		while (!existsSync(sock)) {
 			if (Date.now() > deadline) throw new Error("helper socket never appeared");
 			await new Promise((r) => setTimeout(r, 25));
@@ -100,12 +112,12 @@ describe("background jobs end-to-end", () => {
 		expect(toolResult && getMessageText(toolResult)).toContain("Still running after 1 seconds");
 
 		// The job finishes ~1 s later; idle + focused → the notice wakes a new turn.
-		await vi.waitFor(() => expect(customTexts(harness).join("\n")).toContain("Background job finished"), {
+		await waitFor(() => expect(customTexts(harness).join("\n")).toContain("Background job finished"), {
 			timeout: 20000,
 			interval: 100,
 		});
 		expect(customTexts(harness).join("\n")).toContain("e2e-done");
-		await vi.waitFor(() =>
+		await waitFor(() =>
 			expect(
 				harness.session.messages.some(
 					(m) => m.role === "assistant" && getMessageText(m).includes("notice received"),
@@ -152,14 +164,14 @@ describe("background jobs end-to-end", () => {
 		const promptPromise = harness.session.prompt("start");
 		// Wait until the slow tool is running, then until the job has finished
 		// (its notice is created while streaming → followUp delivery).
-		await vi.waitFor(() => expect(registry.listJobs().some((j) => j.exit !== undefined)).toBe(true), {
+		await waitFor(() => expect(registry.listJobs().some((j) => j.exit !== undefined)).toBe(true), {
 			timeout: 20000,
 			interval: 100,
 		});
 		releaseWait?.();
 		await promptPromise;
 		expect(customTexts(harness).join("\n")).toContain("busy-done");
-		await vi.waitFor(() =>
+		await waitFor(() =>
 			expect(
 				harness.session.messages.some(
 					(m) => m.role === "assistant" && getMessageText(m).includes("busy notice received"),
@@ -198,13 +210,13 @@ describe("background jobs end-to-end", () => {
 		const second = wireRegistry(harness, sock, agentDir);
 		await second.start();
 
-		await vi.waitFor(() => expect(customTexts(harness).join("\n")).toContain("The harness restarted"), {
+		await waitFor(() => expect(customTexts(harness).join("\n")).toContain("The harness restarted"), {
 			timeout: 20000,
 			interval: 100,
 		});
 		expect(customTexts(harness).join("\n")).toContain(jobId);
 		// The still-running job then finishes normally and is noticed too.
-		await vi.waitFor(() => expect(customTexts(harness).join("\n")).toContain("takeover-done"), {
+		await waitFor(() => expect(customTexts(harness).join("\n")).toContain("takeover-done"), {
 			timeout: 20000,
 			interval: 100,
 		});

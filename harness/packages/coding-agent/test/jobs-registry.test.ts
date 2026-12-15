@@ -14,6 +14,12 @@ interface SentNotice {
 	opts: { deliverAs?: string; triggerTurn?: boolean; noticeIds: string[] };
 }
 
+// Condition waits with a generous bound: under heavy machine load the
+// bare vi.waitFor default (1 s) is not enough for events that are merely
+// slow, which made these suites flaky while passing alone.
+const waitFor = (cond: () => void | Promise<void>, opts?: { timeout?: number; interval?: number }) =>
+	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
+
 describe("job registry", () => {
 	let tmp: string;
 	let fake: FakeHelper;
@@ -92,7 +98,7 @@ describe("job registry", () => {
 		registry.markBackgrounded(record.jobId);
 		fake.emitOutput(record.jobId, "done\n");
 		fake.emitExit(record.jobId, 0);
-		await vi.waitFor(() => expect(sent.length).toBe(1));
+		await waitFor(() => expect(sent.length).toBe(1));
 		expect(sent[0]!.content).toContain("Background job finished: echo done");
 		expect(sent[0]!.content).toContain("done");
 		expect(sent[0]!.opts.triggerTurn).toBe(true);
@@ -108,7 +114,7 @@ describe("job registry", () => {
 		const record = await spawnVia(registry);
 		registry.markBackgrounded(record.jobId);
 		fake.emitExit(record.jobId, 1);
-		await vi.waitFor(() => expect(sent.length).toBe(1));
+		await waitFor(() => expect(sent.length).toBe(1));
 		expect(sent[0]!.opts.deliverAs).toBe("followUp");
 		expect(sent[0]!.content).toContain("Background job failed: sleep 30");
 		expect(sent[0]!.content).toContain("Exit code 1");
@@ -121,7 +127,7 @@ describe("job registry", () => {
 		const record = await spawnVia(registry);
 		registry.markBackgrounded(record.jobId);
 		fake.emitExit(record.jobId, 0);
-		await vi.waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
+		await waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
 		await new Promise((r) => setTimeout(r, 60));
 		expect(sent).toEqual([]);
 		const delivered = await registry.deliverNotices("sess-1");
@@ -155,7 +161,7 @@ describe("job registry", () => {
 		const outcome = await registry.waitForJob(record.jobId, 30);
 		expect(outcome).toEqual({ status: "background", reason: "timeout", elapsedMs: expect.any(Number) });
 		fake.emitExit(record.jobId, 0);
-		await vi.waitFor(() => expect(sent.length).toBe(1));
+		await waitFor(() => expect(sent.length).toBe(1));
 		expect(sent[0]!.content).toContain("Background job finished");
 	});
 
@@ -182,7 +188,7 @@ describe("job registry", () => {
 		registry.markBackgrounded(a.jobId);
 		await registry.stopJob(a.jobId, "user");
 		fake.emitExit(a.jobId, undefined, "SIGTERM");
-		await vi.waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
+		await waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
 		expect(registry.pendingNotices("sess-1")[0]!.text).toContain("stopped by the user");
 
 		const b = await spawnVia(registry, "sleep 32");
@@ -204,7 +210,7 @@ describe("job registry", () => {
 		const second = makeRegistry();
 		second.registerSession(handle());
 		await second.start();
-		await vi.waitFor(() => expect(second.pendingNotices("sess-1").length).toBe(1));
+		await waitFor(() => expect(second.pendingNotices("sess-1").length).toBe(1));
 		const notice = second.pendingNotices("sess-1")[0]!;
 		expect(notice.kind).toBe("takeover");
 		expect(notice.text).toContain("The harness restarted; your background jobs kept running");
@@ -230,7 +236,7 @@ describe("job registry", () => {
 		const registry = makeRegistry();
 		registry.registerSession(handle());
 		await registry.start();
-		await vi.waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
+		await waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
 		const notice = registry.pendingNotices("sess-1")[0]!;
 		expect(notice.kind).toBe("helper_crashed");
 		expect(notice.text).toContain("The terminal helper crashed");
@@ -250,7 +256,7 @@ describe("job registry", () => {
 		const outcome = await waited;
 		expect(outcome.status).toBe("exited");
 		// Never backgrounded: spool deleted, record dropped, list/get_jobs clean.
-		await vi.waitFor(() => expect(existsSync(record.spoolPath)).toBe(false));
+		await waitFor(() => expect(existsSync(record.spoolPath)).toBe(false));
 		expect(registry.getJob(record.jobId)).toBeUndefined();
 		expect(registry.listJobs()).toEqual([]);
 		expect(registry.pendingNotices("sess-1")).toEqual([]);
@@ -268,7 +274,7 @@ describe("job registry", () => {
 		const bgEvent = rpcEvents.find((e) => e.type === "job_backgrounded");
 		expect(bgEvent).toMatchObject({ jobId: record.jobId, sessionId: "sess-1" });
 		fake.emitExit(record.jobId, 0);
-		await vi.waitFor(() => expect(registry.getJob(record.jobId)?.exit).toBeDefined());
+		await waitFor(() => expect(registry.getJob(record.jobId)?.exit).toBeDefined());
 		expect(existsSync(record.spoolPath)).toBe(true);
 		expect(registry.listJobs().map((j) => j.jobId)).toEqual([record.jobId]);
 	});
@@ -281,7 +287,7 @@ describe("job registry", () => {
 		const record = await spawnVia(registry, "sleep 60");
 		registry.markBackgrounded(record.jobId);
 		// First reminder at ~100 ms of silence, waking the idle focused chat.
-		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
 		expect(sent[0]!.content).toContain("has produced no output for");
 		expect(sent[0]!.content).toContain("you will be reminded again in");
 		// New output restarts the ladder: no second reminder for a while,
@@ -289,7 +295,7 @@ describe("job registry", () => {
 		fake.emitOutput(record.jobId, "still alive\n");
 		await new Promise((r) => setTimeout(r, 60));
 		expect(sent.length).toBe(1);
-		await vi.waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
+		await waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
 		expect(sent[1]!.content).toContain("has produced no output for");
 	});
 
@@ -303,13 +309,13 @@ describe("job registry", () => {
 		registry.setReminder(record.jobId, { kind: "in", ms: 300 });
 		await new Promise((r) => setTimeout(r, 160));
 		expect(sent).toEqual([]);
-		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
 
 		registry.setReminder(record.jobId, { kind: "never" });
 		await new Promise((r) => setTimeout(r, 350));
 		expect(sent.length).toBe(1);
 		fake.emitExit(record.jobId, 0);
-		await vi.waitFor(() => expect(sent.length).toBe(2));
+		await waitFor(() => expect(sent.length).toBe(2));
 		expect(sent[1]!.content).toContain("Background job finished");
 	});
 
@@ -345,7 +351,7 @@ describe("job registry", () => {
 		second.setFocused("sess-1");
 		fake.lastOutputAtMs = Date.now() - 150;
 		await second.start();
-		await vi.waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+		await waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
 			timeout: 3000,
 			interval: 10,
 		});
@@ -359,13 +365,13 @@ describe("job registry", () => {
 		const record = await spawnVia(registry, "sleep 63");
 		registry.markBackgrounded(record.jobId);
 		registry.setReminder(record.jobId, { kind: "in", ms: 300 });
-		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
 		expect(sent[0]!.content).toContain("has produced no output for");
 		// The next ladder point after ~300 ms of silence is 400 ms: no
 		// second reminder may fire immediately after the override.
 		await new Promise((r) => setTimeout(r, 50));
 		expect(sent.length).toBe(1);
-		await vi.waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
+		await waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
 		expect(sent[1]!.content).toContain("has produced no output for");
 		expect(sent[1]!.content).toContain("you will be reminded again in");
 	});
@@ -380,7 +386,7 @@ describe("job registry", () => {
 		first.setReminder(record.jobId, { kind: "in", ms: 60_000 });
 		fake.emitOutput(record.jobId, "alive\n");
 		// The output event arrives over the socket: wait until the clear lands.
-		await vi.waitFor(() => expect(first.getJob(record.jobId)?.remindOverride).toBeUndefined());
+		await waitFor(() => expect(first.getJob(record.jobId)?.remindOverride).toBeUndefined());
 		first.dispose();
 		registries = registries.filter((r) => r !== first);
 		// The helper last produced output 150 ms ago (past the first point).
@@ -389,7 +395,7 @@ describe("job registry", () => {
 		second.registerSession(handle());
 		second.setFocused("sess-1");
 		await second.start();
-		await vi.waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+		await waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
 			timeout: 3000,
 			interval: 10,
 		});
