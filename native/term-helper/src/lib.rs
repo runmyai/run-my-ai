@@ -10,5 +10,7 @@ pub mod gate;
 #[cfg(unix)]
 pub mod sandbox;
 #[cfg(unix)]
+pub mod dbus;
+#[cfg(unix)]
 pub mod svc;
 pub mod spool;

@@ -20,6 +20,7 @@ const bundledLicenses = [
   ('TokenWing, the engine (with llama.cpp and ggml)', 'assets/licenses/LICENSE-tokenwing'),
   ('ik_llama.cpp', 'assets/licenses/LICENSE-ik_llama.cpp'),
   ('PDFium', 'assets/licenses/LICENSE-pdfium'),
+  ('zbus and its Rust dependencies (zvariant, num-bigint, sha2, aes, cbc)', 'assets/licenses/LICENSE-zbus'),
 ];
 
 /// The projects and papers the engine draws on, and the people behind its first designs of expert streaming. Kept the

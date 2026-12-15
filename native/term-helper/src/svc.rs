@@ -18,7 +18,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,8 @@ enum SvcKind {
     Docker,
     Wayland,
     PipeWire,
+    /// The session-bus broker (dbus.rs): cards and policy are per-message there.
+    Bus,
 }
 
 impl SvcKind {
@@ -38,7 +40,7 @@ impl SvcKind {
             SvcKind::Docker => Some("run"),
             SvcKind::Wayland => Some("window"),
             SvcKind::PipeWire => Some("device"),
-            SvcKind::SshAgent | SvcKind::GpgAgent | SvcKind::Keyboxd => None,
+            SvcKind::SshAgent | SvcKind::GpgAgent | SvcKind::Keyboxd | SvcKind::Bus => None,
         }
     }
 }
@@ -62,6 +64,9 @@ pub struct RealSockets {
     pub docker: Option<PathBuf>,
     pub wayland: Option<PathBuf>,
     pub pipewire: Option<PathBuf>,
+    /// The real session bus socket (from DBUS_SESSION_BUS_ADDRESS, else the
+    /// well-known `$XDG_RUNTIME_DIR/bus`).
+    pub session_bus: Option<PathBuf>,
 }
 
 fn is_socket_file(p: &Path) -> bool {
@@ -130,6 +135,14 @@ pub fn real_sockets() -> RealSockets {
     let xdg = env_path("XDG_RUNTIME_DIR");
     let wayland = xdg.as_ref().map(|d| d.join("wayland-0")).filter(|p| is_socket_file(p));
     let pipewire = xdg.as_ref().map(|d| d.join("pipewire-0")).filter(|p| is_socket_file(p));
+    let session_bus = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        Ok(v) => v
+            .split(',')
+            .find_map(|part| part.strip_prefix("unix:path="))
+            .map(PathBuf::from)
+            .filter(|p| is_socket_file(p)),
+        Err(_) => xdg.as_ref().map(|d| d.join("bus")).filter(|p| is_socket_file(p)),
+    };
     RealSockets {
         ssh_agent,
         gpg_agent,
@@ -141,6 +154,7 @@ pub fn real_sockets() -> RealSockets {
         docker,
         wayland,
         pipewire,
+        session_bus,
     }
 }
 
@@ -186,7 +200,7 @@ pub fn peer_in_job_tree(leader: u32, peer: u32) -> bool {
 }
 
 /// Whether the accepted client is still connected (no hangup pending).
-fn peer_still_connected(stream: &UnixStream) -> bool {
+pub(crate) fn peer_still_connected(stream: &UnixStream) -> bool {
     let mut pfd = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
@@ -334,6 +348,15 @@ impl Proxies {
             proxies.push(p);
             env.push(("PIPEWIRE_RUNTIME_DIR".to_string(), xdg_dir.to_string_lossy().into_owned()));
         }
+        // The session-bus broker (dbus.rs), when a real session bus exists.
+        if let Some(p) = bind_proxy(SvcKind::Bus, svc_dir.join("bus"), real.session_bus.clone(), tmp_dir) {
+            cleanup.push(svc_dir.join("bus"));
+            proxies.push(p);
+            env.push((
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                format!("unix:path={}", svc_dir.join("bus").display()),
+            ));
+        }
         if proxies.iter().any(|p| matches!(p.kind, SvcKind::SshAgent | SvcKind::GpgAgent | SvcKind::Docker)) {
             cleanup.push(svc_dir);
         }
@@ -358,7 +381,14 @@ impl Proxies {
     /// Starts one accept thread per proxy. [leader] is the job leader's pid
     /// (peer checks), [sup] answers the cards (ask profile), [full] pumps
     /// without asking.
-    pub fn start(&self, leader: u32, sup: Arc<crate::sandbox::Supervisor>, state: Arc<crate::sandbox::JobBoxState>, full: bool) {
+    pub fn start(
+        &self,
+        leader: u32,
+        sup: Arc<crate::sandbox::Supervisor>,
+        state: Arc<crate::sandbox::JobBoxState>,
+        full: bool,
+        masks: Arc<Mutex<crate::jobs::MaskRegistry>>,
+    ) {
         for proxy in &self.proxies {
             let listener = match proxy.listener.try_clone() {
                 Ok(l) => l,
@@ -370,6 +400,7 @@ impl Proxies {
             let stop = Arc::clone(&self.stop);
             let sup = Arc::clone(&sup);
             let state = Arc::clone(&state);
+            let masks = Arc::clone(&masks);
             let _ = std::thread::Builder::new()
                 .name("svc-proxy".to_string())
                 .spawn(move || {
@@ -379,8 +410,9 @@ impl Proxies {
                                 let real = real.clone();
                                 let sup = Arc::clone(&sup);
                                 let state = Arc::clone(&state);
+                                let masks = Arc::clone(&masks);
                                 let _ = std::thread::Builder::new().name("svc-conn".to_string()).spawn(move || {
-                                    handle_connection(stream, leader, kind, &real, &sup, &state, full);
+                                    handle_connection(stream, leader, kind, &real, &sup, &state, full, masks);
                                 });
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -417,6 +449,7 @@ fn handle_connection(
     sup: &crate::sandbox::Supervisor,
     state: &crate::sandbox::JobBoxState,
     full: bool,
+    masks: Arc<Mutex<crate::jobs::MaskRegistry>>,
 ) {
     let place = real.to_string_lossy().into_owned();
     // Peer check at accept: only this job's own processes may use its proxies.
@@ -435,6 +468,11 @@ fn handle_connection(
     // The program the card names: the connecting peer, or the job leader when
     // the supervisor dialed (its dup carries no child pid).
     let card_pid = if via_supervisor { leader } else { peer };
+    // The bus broker does its own per-message policy from here.
+    if kind == SvcKind::Bus {
+        crate::dbus::handle(client, leader, peer, sup, state, masks, full, real);
+        return;
+    }
     // The card, where the service asks (docker/display/audio), in ask profiles.
     if let Some(card_kind) = kind.card_kind() {
         if !full && !sup.already_granted(card_kind, &place) {

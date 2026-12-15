@@ -390,6 +390,7 @@ impl Registry {
         // fork; the pre-exec hook applies them inside the child, after the
         // cgroup move and before exec.
         let shared_early = Arc::new(JobShared::new());
+        let masks_early = Arc::new(Mutex::new(MaskRegistry::new()));
         #[cfg(unix)]
         let mut box_prep: Option<BoxPrep> = None;
         #[cfg(unix)]
@@ -567,6 +568,7 @@ impl Registry {
                             Arc::clone(&sup),
                             Arc::clone(&state),
                             matches!(bp.eff.profile, crate::sandbox::Profile::Full),
+                            Arc::clone(&masks_early),
                         );
                     }
                     unsafe {
@@ -621,7 +623,7 @@ impl Registry {
             spool: Arc::new(Mutex::new(spool)),
             seq: AtomicU64::new(0),
             shared: Arc::clone(&shared_early),
-            masks: Arc::new(Mutex::new(MaskRegistry::new())),
+            masks: masks_early,
             #[cfg(unix)]
             svc: svc_proxies,
             cgroup_path,
