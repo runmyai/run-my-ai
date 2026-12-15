@@ -397,4 +397,26 @@ void main() {
       expect(() => ChatFile.parse(''), throwsFormatException);
     });
   });
+
+  group('bash runs', () {
+    test('! commands surface as bashRuns, not messages, placed after the message they follow', () {
+      final chat = _read('bash.jsonl');
+      expect(chat.messages.map((m) => m.text), ['first question', 'done']);
+      expect(chat.messages.map((m) => m.node), [0, 1], reason: 'bash entries take no node');
+      expect(chat.path.messages.map((m) => m.text), ['first question', 'done']);
+
+      final runs = chat.bashRuns;
+      expect(runs, hasLength(2));
+      expect(runs[0].command, 'echo hi');
+      expect(runs[0].output, 'hi\n');
+      expect(runs[0].exitCode, 0);
+      expect(runs[0].cancelled, isFalse);
+      expect(runs[0].placeNode, 0);
+      expect(runs[1].command, 'sleep 30');
+      expect(runs[1].exitCode, isNull);
+      expect(runs[1].cancelled, isTrue);
+      expect(runs[1].placeNode, 1);
+      expect(chat.path.bashRuns, runs);
+    });
+  });
 }

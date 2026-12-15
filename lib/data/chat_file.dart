@@ -65,6 +65,7 @@ class ChatFile {
     required this.notes,
     required this.parents,
     required this.shownByPlace,
+    required this.bashRuns,
   });
 
   /// The `runmyai-header` format version this reader supports.
@@ -95,6 +96,9 @@ class ChatFile {
 
   /// The damaged-message notes, in file order.
   final List<ChatFileNote> notes;
+
+  /// The `!` commands run in this chat, in file order (their entries are not messages).
+  final List<BashRun> bashRuns;
 
   /// Each message's place, parallel to [messages]: the node of the message it follows (null: it starts the
   /// chat). The tree the shown path walks, as numbers.
@@ -270,6 +274,7 @@ class ChatFile {
         notes: const [],
         parents: const [],
         shownByPlace: const {},
+        bashRuns: const [],
       );
     }
 
@@ -597,16 +602,33 @@ class ChatFile {
       );
     }
 
+    // The user's own `!` commands, in file order (their entries are not messages, so they never
+    // took a node or a place above; the run's place is the message it follows).
+    final bashRuns = <BashRun>[
+      for (final e in entries)
+        if (e['type'] == 'message' &&
+            e['message'] is Map &&
+            (e['message'] as Map)['role'] == 'bashExecution')
+          BashRun(
+            command: ((e['message'] as Map)['command'] as String?) ?? '',
+            output: ((e['message'] as Map)['output'] as String?) ?? '',
+            exitCode: ((e['message'] as Map)['exitCode'] as num?)?.toInt(),
+            cancelled: (e['message'] as Map)['cancelled'] == true,
+            placeNode: idOf(e) == null ? null : nodeOf[nearestMessageAncestor(idOf(e)!)],
+          ),
+    ];
+
     return ChatFile._(
       info: info,
       pin: pin,
       formatVersion: formatVersion,
       pcId: pcId,
       messages: messages,
-      path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0)),
+      path: ChatPath(shown, messages.length + (halfReplyShown ? 1 : 0), bashRuns: bashRuns),
       notes: notes,
       parents: parents,
       shownByPlace: shownByPlace,
+      bashRuns: bashRuns,
     );
   }
 }

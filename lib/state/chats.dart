@@ -109,6 +109,7 @@ class ChatsState {
     this.editing,
     this.pendingSteering = const [],
     this.pendingFollowUps = const [],
+    this.runningBash,
   });
 
   /// Whose chats the sidebar shows: Chat's or Code's (the last of the two the user was in).
@@ -153,6 +154,9 @@ class ChatsState {
 
   /// Follow-up texts queued during the reply being written and not yet read.
   final List<String> pendingFollowUps;
+
+  /// The user's own `!` command running right now (its chat and text); null when none is.
+  final ({String chatId, String command})? runningBash;
 
   ChatInfo? byId(String? id) => id == null ? null : chats.where((c) => c.id == id).firstOrNull;
 
@@ -200,6 +204,7 @@ class ChatsState {
     Editing? Function()? editing,
     List<String>? pendingSteering,
     List<String>? pendingFollowUps,
+    ({String chatId, String command})? Function()? runningBash,
   }) =>
       ChatsState(
         kind: kind ?? this.kind,
@@ -215,6 +220,7 @@ class ChatsState {
         editing: editing != null ? editing() : this.editing,
         pendingSteering: pendingSteering ?? this.pendingSteering,
         pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
+        runningBash: runningBash != null ? runningBash() : this.runningBash,
       );
 }
 
@@ -435,7 +441,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final path = await ref.read(chatStoreProvider).pathTo(id, node);
     final info = state.byId(id);
     if (!ref.mounted || state.openId != id || info == null || path == null || _replying?.id == id) return null;
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns);
     state = state.copyWith(open: () => chat);
     _pendingFlip[id] = node;
     unawaited(_applyPendingFlip(id));
@@ -481,7 +487,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// The chat with the messages of [path]. If the reply being written is among them it is the copy kept here (the
   /// database is a moment behind); if it is not, the user is looking at another version ([_away]).
   Chat _pathChat(ChatInfo info, ChatPath path) {
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns);
     final writing = _replying;
     if (writing == null || writing.id != info.id) return chat;
     final reply = writing.messages.last;
@@ -573,6 +579,39 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// Sends [text] to run after the reply being written in the open chat ends (Ctrl+Enter).
   Future<bool> followUp(String text, {List<ChatAttachment> attachments = const []}) =>
       _quiet(text, attachments, followUp: true);
+
+  /// Runs [command] as the open chat's `!` command: the user's own command in the chat's folder,
+  /// waited to its end (Stop via [stopUserCommand]); the next message is not blocked by it, and
+  /// its output reaches the model with that message through the harness's context. Refused —
+  /// like a send — in a legacy chat, while any reply is being written, and without a harness.
+  /// True once the command was handed to the harness (its run is then in the chat file).
+  Future<bool> runUserCommand(String command) async {
+    final openId = state.openId;
+    if (openId == null || command.trim().isEmpty || _benchmarking) return false;
+    if (_isLegacy(openId) || state.replyingId != null || state.runningBash != null) return false;
+    final client = _harness;
+    if (client == null) return false;
+    state = state.copyWith(runningBash: () => (chatId: openId, command: command));
+    try {
+      await client.bash(command);
+    } catch (e) {
+      debugPrint('Run My AI: the command could not run in the harness: $e');
+    } finally {
+      if (state.runningBash?.command == command) state = state.copyWith(runningBash: () => null);
+    }
+    // The run is in the chat file now: refresh the open chat's plain rows from it.
+    final path = await ref.read(chatStoreProvider).path(openId);
+    if (ref.mounted && state.openId == openId && state.open != null) {
+      state = state.copyWith(open: () => state.open!.copyWith(bashRuns: path.bashRuns));
+    }
+    return true;
+  }
+
+  /// Stops the `!` command running in the open chat, if any.
+  void stopUserCommand() {
+    if (state.runningBash == null || state.runningBash!.chatId != state.openId) return;
+    unawaited(_harness?.abortBash().catchError((Object _) {}));
+  }
 
   Future<bool> _quiet(String text, List<ChatAttachment> attachments, {required bool followUp}) async {
     text = text.trim();

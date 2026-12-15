@@ -428,11 +428,21 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     final mark = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.12));
     final markHere = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.28));
 
+    // Where each `!` run's plain row goes: after the message it follows (before the first when
+    // it follows none; after the shown message at or past its place otherwise).
+    final bashRowsAt = <int, List<BashRun>>{};
+    for (final run in chat?.bashRuns ?? const <BashRun>[]) {
+      final at = run.placeNode == null
+          ? -1
+          : messages.indexWhere((m) => m.node != null && m.node! >= run.placeNode!);
+      (bashRowsAt[at < 0 && run.placeNode != null ? messages.length - 1 : at] ??= []).add(run);
+    }
+
     Widget message(int index) {
       final message = messages[index];
       final last = index == messages.length - 1;
       final live = last && writingShown;
-      return Center(
+      final bubble = Center(
         key: _keys.putIfAbsent(index, GlobalKey.new),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -479,6 +489,27 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
             ),
           ),
         ),
+      );
+      final rows = [
+        if (index == 0) ...?bashRowsAt[-1],
+        ...?bashRowsAt[index],
+      ];
+      if (rows.isEmpty) return bubble;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          bubble,
+          for (final run in rows)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: _BashRunRow(run: run),
+                ),
+              ),
+            ),
+        ],
       );
     }
 
@@ -1573,6 +1604,46 @@ bool typeIntoMessageBox(String text) {
   return true;
 }
 
+/// One `!` run as a plain row (its command and what it printed); the step-block rendering is
+/// a later chunk's.
+class _BashRunRow extends StatelessWidget {
+  const _BashRunRow({required this.run});
+
+  final BashRun run;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: c.inputFill,
+        border: Border.all(color: c.inputBorder),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SelectableText(
+            '!${run.command}',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: c.text),
+          ),
+          if (run.output.trim().isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              run.output.trimRight(),
+              maxLines: 12,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, color: c.textMuted),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 /// Which one is the project folder, when several folders were dropped on a chat with none yet:
 /// one button per folder (its name); the picked folder's path, or null when dismissed.
 class _FolderChooserDialog extends StatelessWidget {
@@ -2207,6 +2278,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     // (In the chat being replied to, Enter steers it; a reply elsewhere does not block: the message waits
     // in this chat's queue. A legacy chat takes no sends.)
     if (chats.replyingId != null && chats.replyingId == chats.openId) {
+      // A `!` command is not steering text: while a reply runs here it simply does not go.
+      if (attachments.isEmpty && text.trimLeft().startsWith('!')) return;
       if (!(chats.editing != null && chats.editing!.chatId == chats.openId)) {
         if (text.trim().isEmpty && attachments.isEmpty) {
           if (ref.read(queueProvider)[chats.openId]?.hold != null) {
@@ -2246,6 +2319,27 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
       if (text.trim().isNotEmpty) unawaited(ref.read(chatsProvider.notifier).sendEdit(text, model.file));
+      _focus.requestFocus();
+      return;
+    }
+    // A message starting with `!` (not while editing, no attachments) is the user's own command:
+    // it runs in the chat's folder without becoming a message; refused like a send in a legacy
+    // chat or while a reply runs (the text then stays in the box).
+    final bangText = text.trimLeft();
+    if (bangText.startsWith('!') && attachments.isEmpty) {
+      final command = bangText.substring(1).trim();
+      if (command.isEmpty) return;
+      _text.clear();
+      setState(() => _attachError = null);
+      _sending = true;
+      var taken = false;
+      try {
+        taken = await ref.read(chatsProvider.notifier).runUserCommand(command);
+      } finally {
+        _sending = false;
+      }
+      if (!mounted) return;
+      if (!taken) return _restoreDraft(key, text);
       _focus.requestFocus();
       return;
     }
@@ -2394,7 +2488,11 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
     // Only what the box shows: not the open chat's messages, which change with every piece of a reply.
-    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing, s.pendingSteering, s.pendingFollowUps)));
+    ref.watch(
+      chatsProvider.select(
+        (s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing, s.pendingSteering, s.pendingFollowUps, s.runningBash),
+      ),
+    );
     final chats = ref.read(chatsProvider);
     final replyingHere = chats.replyingId != null && chats.replyingId == chats.openId;
     final replyingElsewhere = chats.replyingId != null && !replyingHere;
@@ -2512,6 +2610,30 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                   label: 'Cancel',
                   dense: true,
                   onTap: () => ref.read(chatsProvider.notifier).cancelEdit(),
+                ),
+              ],
+            ),
+          ),
+        if (chats.runningBash case final running? when running.chatId == chats.openId)
+          Padding(
+            padding: const EdgeInsets.only(left: _attachRoom, bottom: 8),
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    '!${running.command}',
+                    key: const Key('bash-running'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, color: c.textMuted),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                AppButton(
+                  key: const Key('bash-stop'),
+                  label: 'Stop',
+                  dense: true,
+                  onTap: () => ref.read(chatsProvider.notifier).stopUserCommand(),
                 ),
               ],
             ),

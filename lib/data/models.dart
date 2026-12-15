@@ -277,6 +277,18 @@ class ChatInfo {
       : ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: now, kind: kind, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 }
 
+/// One `!` command the user ran in a chat, as the chat file holds it (its command, what it
+/// printed, and how it ended); [placeNode] is the message it follows (null: before the first).
+class BashRun {
+  const BashRun({required this.command, required this.output, this.exitCode, this.cancelled = false, this.placeNode});
+
+  final String command;
+  final String output;
+  final int? exitCode;
+  final bool cancelled;
+  final int? placeNode;
+}
+
 class Chat {
   const Chat({
     required this.id,
@@ -286,6 +298,7 @@ class Chat {
     required this.messages,
     this.kind = ChatKind.chat,
     this.nextNode = 0,
+    this.bashRuns = const [],
   });
 
   final String id;
@@ -301,7 +314,11 @@ class Chat {
   /// version.
   final int nextNode;
 
-  Chat copyWith({String? title, DateTime? updatedAt, List<ChatMessage>? messages, int? nextNode}) => Chat(
+  /// The `!` commands run in this chat, in file order (shown as plain rows for now).
+  final List<BashRun> bashRuns;
+
+  Chat copyWith({String? title, DateTime? updatedAt, List<ChatMessage>? messages, int? nextNode, List<BashRun>? bashRuns}) =>
+      Chat(
         id: id,
         title: title ?? this.title,
         createdAt: createdAt,
@@ -309,6 +326,7 @@ class Chat {
         messages: messages ?? this.messages,
         kind: kind,
         nextNode: nextNode ?? this.nextNode,
+        bashRuns: bashRuns ?? this.bashRuns,
       );
 
   /// The conversation the engine answers the next message in: that of the last message shown ([ChatMessage.conv]),
@@ -317,14 +335,15 @@ class Chat {
 
   ChatInfo get info => ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind);
 
-  factory Chat.of(ChatInfo info, List<ChatMessage> messages, {int nextNode = 0}) => Chat(
+  factory Chat.of(ChatInfo info, List<ChatMessage> messages, {int nextNode = 0, List<BashRun> bashRuns = const []}) => Chat(
       id: info.id,
       title: info.title,
       createdAt: info.createdAt,
       updatedAt: info.updatedAt,
       messages: messages,
       kind: info.kind,
-      nextNode: nextNode);
+      nextNode: nextNode,
+      bashRuns: bashRuns);
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -347,8 +366,11 @@ class Chat {
 
 /// A chat's messages as shown (one path through its versions) and the number its next new message gets.
 class ChatPath {
-  const ChatPath(this.messages, this.nextNode);
+  const ChatPath(this.messages, this.nextNode, {this.bashRuns = const []});
 
   final List<ChatMessage> messages;
   final int nextNode;
+
+  /// The `!` commands run in this chat, in file order.
+  final List<BashRun> bashRuns;
 }

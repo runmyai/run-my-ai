@@ -73,6 +73,13 @@ class FakeHarnessClient extends HarnessChatClient {
   /// The folder-moved paths appended for the next call, in order.
   final folderMovedPaths = <String>[];
 
+  /// The `!` commands handed to bash, in order, and how often bash was aborted.
+  final bashCommands = <String>[];
+  var bashAborts = 0;
+
+  /// While set, `bash` waits on it (a running command the test finishes or aborts).
+  Completer<BashResult>? bashGate;
+
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
   final followUps = <String>[];
@@ -196,6 +203,23 @@ class FakeHarnessClient extends HarnessChatClient {
   Future<void> appendFolderMoved(String path) async {
     commands.add('folder_moved');
     folderMovedPaths.add(path);
+  }
+
+  @override
+  Future<BashResult> bash(String command) async {
+    commands.add('bash');
+    bashCommands.add(command);
+    final gate = bashGate;
+    if (gate != null) return gate.future;
+    return const BashResult(output: 'ran\n', exitCode: 0);
+  }
+
+  @override
+  Future<void> abortBash() async {
+    commands.add('abort_bash');
+    bashAborts++;
+    final gate = bashGate;
+    if (gate != null && !gate.isCompleted) gate.complete(const BashResult(output: '', cancelled: true));
   }
 
   HarnessChatMeta _meta(Map<String, Object?> patch) => HarnessChatMeta(

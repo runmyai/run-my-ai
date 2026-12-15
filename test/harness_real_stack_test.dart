@@ -12,6 +12,7 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
 
+final _helperBin = File('${Directory.current.path}/native/term-helper/target/debug/term-helper');
 final _node = Platform.environment['RUNMYAI_TEST_NODE'];
 final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
 final _skip = _node == null || _cli == null ? 'set RUNMYAI_TEST_NODE and RUNMYAI_TEST_HARNESS_CLI' : null;
@@ -340,5 +341,60 @@ void main() {
     shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
     expect(shown.where((m) => m.role == Role.user).map((m) => m.text), ['where am I now?', 'and now?']);
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('a ! command runs in the session and abort stops a long one', () async {
+    // `bash` runs through the terminal helper (kind "user"), so this one starts the real
+    // helper binary beside its own manager, under a short root (socket paths are capped).
+    final root = Directory(
+      '${Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-bang-$pid',
+    )..createSync(recursive: true);
+    final helper = await Process.start(_helperBin.path, ['--agent-dir', '${root.path}/agent']);
+    addTearDown(() {
+      helper.kill();
+      root.deleteSync(recursive: true);
+    });
+    final helperDeadline = DateTime.now().add(const Duration(seconds: 10));
+    while (!File('${root.path}/agent/term-helper.sock').existsSync()) {
+      if (DateTime.now().isAfter(helperDeadline)) fail('helper socket never appeared');
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    final manager = HarnessManager(
+      bundleCli: _cli!,
+      nodePath: _node!,
+      agentDir: '${root.path}/agent',
+      homeDir: '${root.path}/home',
+    );
+    await manager.start();
+    addTearDown(() async {
+      await manager.stop();
+      await manager.dispose();
+    });
+    final c = HarnessChatClient(manager);
+
+    final path = '${root.path}/chats/Chat/cbash/chat.jsonl';
+    Directory('${root.path}/chats/Chat/cbash/files').createSync(recursive: true);
+    await c.newSession(id: 'cbash', cwd: '${root.path}/chats/Chat/cbash/files', sessionPath: path, pcId: 'pc');
+    await bind(c, 'cbash');
+
+    final done = await c.bash('echo bang-out');
+    expect(done.output, contains('bang-out'));
+    expect(done.exitCode, 0);
+    expect(done.cancelled, isFalse);
+
+    final sleeping = c.bash('sleep 30');
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    await c.abortBash();
+    final stopped = await sleeping;
+    expect(stopped.cancelled, isTrue);
+
+    // The runs are in the chat file as bashExecution entries the reader surfaces (the file is
+    // flushed by the prompt after them, as in the app where the next send follows).
+    final r = await _drain(c.sendPrompt(message: 'hi', content: const [HarnessTextPart('hi')]));
+    expect(r.error, isNull);
+    final shown = ChatFile.parse(File(path).readAsStringSync());
+    expect(shown.bashRuns.map((r) => r.command), ['echo bang-out', 'sleep 30']);
+    expect(shown.bashRuns.last.cancelled, isTrue);
+    expect(shown.path.messages.first.text, 'hi');
+  }, skip: _skip ?? (_helperBin.existsSync() ? null : 'build native/term-helper'), timeout: const Timeout(Duration(minutes: 2)));
 }
 

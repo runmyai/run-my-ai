@@ -67,6 +67,23 @@ class HarnessChatMeta {
   }
 }
 
+/// What a `bash` run (the user's own `!` command) came back with, as the harness reports it.
+class BashResult {
+  const BashResult({required this.output, this.exitCode, this.cancelled = false, this.truncated = false});
+
+  final String output;
+  final int? exitCode;
+  final bool cancelled;
+  final bool truncated;
+
+  factory BashResult.fromJson(Map<String, Object?> json) => BashResult(
+        output: json['output'] as String? ?? '',
+        exitCode: (json['exitCode'] as num?)?.toInt(),
+        cancelled: json['cancelled'] == true,
+        truncated: json['truncated'] == true,
+      );
+}
+
 /// One part of a verbatim prompt (order preserved, as the app sends it today): text, or an image.
 sealed class HarnessPromptPart {
   const HarnessPromptPart();
@@ -318,6 +335,15 @@ class HarnessChatClient {
   /// entry naming the chat's new main folder [path] (the harness folds the line into that call;
   /// it never becomes part of a user message).
   Future<void> appendFolderMoved(String path) => _command('folder_moved', {'path': path});
+
+  /// Runs [command] as the user's own command in the open session (its cwd: the chat's main
+  /// folder or `files/`), waits for it to end, and answers what it printed. The harness records
+  /// the run in the chat file (a `bashExecution` entry the model reads with its next message).
+  Future<BashResult> bash(String command) async =>
+      BashResult.fromJson(_dataOf(await _command('bash', {'command': command})));
+
+  /// Stops the `bash` run in progress in the open session, if any.
+  Future<void> abortBash() => _command('abort_bash', {});
 
   /// Records a branch's conversation id at its first message [entryId].
   Future<void> registerBranch(
