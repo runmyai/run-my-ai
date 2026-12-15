@@ -467,6 +467,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 						sort: 1.5,
 						mainFolder: "/work/proj",
 						extraFolders: ["/work/other"],
+						allowedReads: ["/work/reads/a.txt", "/work/reads/a.txt", "/work/reads/b.txt"],
 					},
 				});
 				return "mc1";
@@ -483,6 +484,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(got.data.chat.modelFileId).toBe("m1");
 		expect(got.data.chat.mainFolder).toBe("/work/proj");
 		expect(got.data.chat.extraFolders).toEqual(["/work/other"]);
+		expect(got.data.chat.allowedReads).toEqual(["/work/reads/a.txt", "/work/reads/b.txt"]);
 		expect(got.data.chat.sort).toBe(1.5);
 		expect(got.data.chat.createdAt).toBeTypeOf("string");
 	});
@@ -499,10 +501,16 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(relExtras.success).toBe(false);
 		expect(relExtras.error).toContain("extraFolders");
 
+		send({ id: "mc-rel4", type: "set_chat_meta", patch: { allowedReads: ["/abs/ok", "rel/no"] } });
+		const relReads = await waitResponse("mc-rel4");
+		expect(relReads.success).toBe(false);
+		expect(relReads.error).toContain("allowedReads");
+
 		send({ id: "mc-rel3", type: "get_chat_meta" });
 		const got = await waitResponse("mc-rel3");
 		expect(got.data.chat.mainFolder).toBeNull();
 		expect(got.data.chat.extraFolders).toEqual([]);
+		expect(got.data.chat.allowedReads).toEqual([]);
 	});
 
 	it("register_branch is idempotent and select_version moves the shown path", async () => {

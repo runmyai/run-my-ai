@@ -163,6 +163,8 @@ export interface RpcChatMeta {
 	contextLength: number | null;
 	mainFolder: string | null;
 	extraFolders: string[];
+	/** Canonical paths the user picked with `@` in this chat (read-only allowances), deduped. */
+	allowedReads: string[];
 }
 
 /** A partial update for `set_chat_meta`; absent keys stay unchanged, null clears. */
@@ -176,6 +178,7 @@ export interface RpcChatMetaPatch {
 	contextLength?: number | null;
 	mainFolder?: string | null;
 	extraFolders?: string[];
+	allowedReads?: string[];
 	bookmark?: { entryId: string; value: boolean };
 }
 
