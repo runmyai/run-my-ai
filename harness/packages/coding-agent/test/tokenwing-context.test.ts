@@ -48,6 +48,9 @@ function captureHandler(): ContextHandler {
 	let handler: ContextHandler | undefined;
 	const pi = {
 		registerProvider: vi.fn(),
+		registerTool: vi.fn(),
+		getAllTools: () => [],
+		getActiveTools: () => [],
 		on: vi.fn((event: string, fn: ContextHandler) => {
 			if (event === "context") handler = fn;
 			return () => {};

@@ -555,7 +555,9 @@ export async function openSkill(
 
 	const missing = [
 		...missingPrograms,
-		...missingPython.map((n) => (n.package === n.module ? `Python library ${n.package}` : `Python library ${n.package} (import ${n.module})`)),
+		...missingPython.map((n) =>
+			n.package === n.module ? `Python library ${n.package}` : `Python library ${n.package} (import ${n.module})`,
+		),
 	];
 	const text =
 		missing.length > 0
