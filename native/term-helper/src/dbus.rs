@@ -36,8 +36,11 @@ use crate::sandbox::{CallerInfo, JobBoxState, Supervisor};
 
 static CHILD_UNIQUE_SEQ: AtomicU32 = AtomicU32::new(1);
 
-/// The 1024-bit MODP prime (RFC 2409 group 1) of the Secret Service DH
-/// algorithm `dh-ietf1024-sha256-aes128-cbc-pkcs7`.
+/// The 1024-bit MODP prime of the Secret Service DH algorithm
+/// `dh-ietf1024-sha256-aes128-cbc-pkcs7`: the Second Oakley Group
+/// (RFC 2409, section 6.2), defined there as
+/// 2^1024 - 2^960 - 1 + 2^64 * (floor(2^894 * pi) + 129093) —
+/// recomputed from the formula in `dh_prime_matches_rfc2409_formula`.
 const DH_PRIME_HEX: &str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF";
 const DH_ALGORITHM: &str = "dh-ietf1024-sha256-aes128-cbc-pkcs7";
 
@@ -110,6 +113,45 @@ fn hkdf_matches_reference() {
 
 fn dh_prime() -> BigUint {
     BigUint::parse_bytes(DH_PRIME_HEX.as_bytes(), 16).expect("dh prime hex")
+}
+
+/// Recomputes the Second Oakley Group prime (RFC 2409 §6.2) from its
+/// defining formula, with pi from a Machin series in integer arithmetic:
+/// p = 2^1024 - 2^960 - 1 + 2^64 * (floor(2^894 * pi) + 129093).
+#[cfg(test)]
+fn oakley1024_prime_from_formula() -> BigUint {
+    fn arctan_inv(x: u32, scale: &BigUint) -> BigUint {
+        let x = BigUint::from(x);
+        let x2 = &x * &x;
+        let mut term = scale / &x;
+        let mut sum = term.clone();
+        let mut n = 1u64;
+        loop {
+            term /= &x2;
+            if term.bits() == 0 {
+                break;
+            }
+            let add = &term / (2 * n + 1);
+            if n % 2 == 1 {
+                sum -= add;
+            } else {
+                sum += add;
+            }
+            n += 1;
+        }
+        sum
+    }
+    let guard = 128u32;
+    let scale = BigUint::from(1u32) << (894 + guard);
+    let pi_scaled = 16u32 * arctan_inv(5, &scale) - 4u32 * arctan_inv(239, &scale);
+    let scaled = pi_scaled >> guard;
+    (BigUint::from(1u32) << 1024) - (BigUint::from(1u32) << 960) - BigUint::from(1u32)
+        + ((scaled + BigUint::from(129093u32)) << 64)
+}
+
+#[test]
+fn dh_prime_matches_rfc2409_formula() {
+    assert_eq!(oakley1024_prime_from_formula(), dh_prime());
 }
 
 fn to_fixed_be(v: &BigUint, n: usize) -> Vec<u8> {
