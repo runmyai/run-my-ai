@@ -177,6 +177,22 @@ void main() {
     expect(third.text, contains('BravoText'));
   });
 
+  test('parallel extract requests are all answered', () async {
+    final a = File('${dir.path}/a.pdf')..writeAsStringSync(minimalPdf('AlphaText'));
+    final b = File('${dir.path}/b.pdf')..writeAsStringSync(minimalPdf('BravoText'));
+    await sendHeld();
+    client.emitEvent({'type': 'extract_text_request', 'id': 'ex-a', 'path': a.path});
+    client.emitEvent({'type': 'extract_text_request', 'id': 'ex-b', 'path': b.path});
+    final deadline = DateTime.now().add(const Duration(seconds: 15));
+    while (client.extractResponses.length < 2) {
+      if (DateTime.now().isAfter(deadline)) fail('parallel extract requests not both answered');
+      await settle(20);
+    }
+    final byId = {for (final r in client.extractResponses) r.id: r};
+    expect(byId['ex-a']!.text, contains('AlphaText'));
+    expect(byId['ex-b']!.text, contains('BravoText'));
+  });
+
   test('an oversized PDF answers with an error, not text', () async {
     final big = File('${dir.path}/big.pdf');
     await big.writeAsString(List.filled(51 * 1024 * 1024, 'x').join());

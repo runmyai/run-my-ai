@@ -134,6 +134,46 @@ describe("PDF/Word in the read and grep tools", { timeout: 60000 }, () => {
 		expect(handler.mock.calls).toHaveLength(0);
 	});
 
+	it("grep converts at most 4 documents at a time", async () => {
+		for (let i = 0; i < 20; i++) writeFileSync(join(dir, `c${String(i).padStart(2, "0")}.pdf`), "fake");
+		let outstanding = 0;
+		let maxOutstanding = 0;
+		setExtractTextHandler(async () => {
+			outstanding++;
+			maxOutstanding = Math.max(maxOutstanding, outstanding);
+			await new Promise((r) => setTimeout(r, 25));
+			outstanding--;
+			return { text: "needle\n" };
+		});
+		const tool = createGrepTool(dir);
+		const result = await tool.execute("g1", { pattern: "needle", limit: 1000 });
+		const text = (result.content[0] as { text: string }).text;
+		expect(maxOutstanding).toBeLessThanOrEqual(4);
+		expect(maxOutstanding).toBeGreaterThan(1);
+		expect(text).toContain("c00.pdf:1: needle");
+		expect(text).toContain("c19.pdf:1: needle");
+	});
+
+	it("bounds the session extract cache by total characters, oldest out first", async () => {
+		const big = "x".repeat(20_000_000);
+		writeFileSync(join(dir, "a.pdf"), "fake");
+		writeFileSync(join(dir, "b.pdf"), "fake");
+		const calls = new Map<string, number>();
+		setExtractTextHandler(async (path) => {
+			calls.set(path, (calls.get(path) ?? 0) + 1);
+			return { text: big };
+		});
+		const tool = createGrepTool(dir);
+		await tool.execute("g1", { pattern: "needle" });
+		expect(calls.get(join(dir, "a.pdf"))).toBe(1);
+		expect(calls.get(join(dir, "b.pdf"))).toBe(1);
+		// Two 20M texts exceed the 32M-char bound: the oldest (a.pdf) was evicted, so a
+		// second search reconverts a.pdf from the app cache but not b.pdf.
+		await tool.execute("g2", { pattern: "needle" });
+		expect(calls.get(join(dir, "a.pdf"))).toBe(2);
+		expect(calls.get(join(dir, "b.pdf"))).toBe(1);
+	});
+
 	it("grep without an extract handler does not search documents and does not crash", async () => {
 		setExtractTextHandler(undefined);
 		writeFileSync(join(dir, "b.docx"), "fake-docx");

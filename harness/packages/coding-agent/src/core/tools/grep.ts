@@ -86,8 +86,35 @@ export function createGrepToolDefinition(
 	options?: GrepToolOptions,
 ): ToolDefinition<typeof grepSchema, GrepToolDetails | undefined> {
 	const customOps = options?.operations;
-	// Session cache of extracted document texts, by path + mtime + size.
+	// Session cache of extracted document texts, by path + mtime + size, bounded by total
+	// characters (32 MB): the oldest entry goes first; the app's disk cache makes refills cheap.
+	const EXTRACT_CACHE_MAX_CHARS = 32 * 1024 * 1024;
 	const extractCache = new Map<string, string | undefined>();
+	let extractCacheChars = 0;
+	const extractCacheGet = (key: string): string | undefined => {
+		const value = extractCache.get(key);
+		if (value !== undefined) {
+			// Refresh recency: reinserting moves the entry to the newest end.
+			extractCache.delete(key);
+			extractCache.set(key, value);
+		}
+		return value;
+	};
+	const extractCacheSet = (key: string, text: string | undefined): void => {
+		const previous = extractCache.get(key);
+		if (previous !== undefined) extractCacheChars -= previous.length;
+		extractCache.set(key, text);
+		if (text !== undefined) extractCacheChars += text.length;
+	};
+	/** Evict oldest entries until the cache is back under its character bound (after a conversion batch). */
+	const pruneExtractCache = (): void => {
+		while (extractCacheChars > EXTRACT_CACHE_MAX_CHARS && extractCache.size > 0) {
+			const oldestKey = extractCache.keys().next().value as string;
+			const oldest = extractCache.get(oldestKey);
+			extractCache.delete(oldestKey);
+			if (oldest !== undefined) extractCacheChars -= oldest.length;
+		}
+	};
 	return {
 		name: "grep",
 		label: "grep",
@@ -340,22 +367,37 @@ export function createGrepToolDefinition(
 									? `Searched inside the first 100 of ${total} PDF and Word files here. Search a smaller folder to cover the rest.`
 									: undefined;
 							const take = candidates.slice(0, 100);
-							const texts = await Promise.all(
-								take.map(async (abs) => {
-									let key: string;
-									try {
-										const st = await fsStat(abs);
-										if (!st.isFile()) return undefined;
-										key = `${abs}\0${st.mtimeMs}\0${st.size}`;
-									} catch {
-										return undefined;
-									}
-									if (extractCache.has(key)) return extractCache.get(key);
-									const res = await requestExtractedText(abs, signal);
-									extractCache.set(key, res.text);
-									return res.text;
-								}),
-							);
+							// Convert at most 4 documents at a time: the app runs each
+							// conversion on its own (pdfium/isolate), and 100 at once would
+							// spike memory on a small laptop.
+							const texts: Array<string | undefined> = new Array(take.length);
+							const convertOne = async (index: number): Promise<void> => {
+								const abs = take[index];
+								let key: string;
+								try {
+									const st = await fsStat(abs);
+									if (!st.isFile()) return;
+									key = `${abs}\0${st.mtimeMs}\0${st.size}`;
+								} catch {
+									return;
+								}
+								if (extractCache.has(key)) {
+									texts[index] = extractCacheGet(key);
+									return;
+								}
+								const res = await requestExtractedText(abs, signal);
+								extractCacheSet(key, res.text);
+								texts[index] = res.text;
+							};
+							let nextIndex = 0;
+							const worker = async (): Promise<void> => {
+								while (nextIndex < take.length) {
+									const index = nextIndex++;
+									await convertOne(index);
+								}
+							};
+							await Promise.all(Array.from({ length: Math.min(4, take.length) }, () => worker()));
+							pruneExtractCache();
 							if (signal?.aborted) return cap;
 							const tempFiles: string[] = [];
 							const realByTemp = new Map<string, string>();

@@ -913,6 +913,29 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _publishPending();
   }
 
+  /// Conversions in flight for extract requests (at most 4, like the harness side): a queue of
+  /// waiters hands its slot straight to the next request.
+  int _extractRunning = 0;
+  final _extractWaiters = <Completer<void>>[];
+
+  Future<void> _acquireExtractSlot() async {
+    if (_extractRunning < 4) {
+      _extractRunning++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _extractWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseExtractSlot() {
+    if (_extractWaiters.isNotEmpty) {
+      _extractWaiters.removeAt(0).complete();
+      return;
+    }
+    _extractRunning--;
+  }
+
   /// Answers one harness `extract_text_request`: the file's whole extracted text, from the extract
   /// cache when the file is unchanged, else converted now. Any failure answers with the error.
   Future<void> _answerExtractRequest(Map<String, Object?> msg) async {
@@ -920,11 +943,14 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final path = msg['path'] as String?;
     final client = _harness;
     if (client == null || id == null || path == null) return;
+    await _acquireExtractSlot();
     try {
       final text = await _extractTextCached(path);
       client.respondExtractText(id: id, text: text);
     } catch (e) {
       client.respondExtractText(id: id, error: '$e');
+    } finally {
+      _releaseExtractSlot();
     }
   }
 
