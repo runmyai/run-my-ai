@@ -1461,6 +1461,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "get_chat_meta", { chat: chatMetaSnapshot() });
 			}
 
+			case "folder_moved": {
+				// The app picked a new main folder for this chat (the old one was moved or
+				// deleted): leave the line as a custom entry for the next model call to fold
+				// in (tokenwing's context_with_system), never as part of a user message.
+				if (typeof command.path !== "string" || !isAbsolute(command.path)) {
+					return error(id, "folder_moved", "folder_moved path must be an absolute path");
+				}
+				const entryId = session.sessionManager.appendCustomEntry("runmyai-folder-moved", { path: command.path });
+				return success(id, "folder_moved", { entryId });
+			}
+
 			case "register_branch": {
 				if (!session.sessionManager.getEntry(command.entryId)) {
 					return error(id, "register_branch", `Entry not found: ${command.entryId}`);

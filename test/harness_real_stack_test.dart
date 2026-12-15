@@ -311,5 +311,34 @@ void main() {
       expect(shown[3].interrupted, isFalse);
     }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
   }
+
+  test('the folder-moved entry folds into the next call and never shows as the user text', () async {
+    final (_, c) = await start();
+    final path = '${tmp.path}/chats/Chat/cfolder/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/cfolder/files').createSync(recursive: true);
+    await c.newSession(id: 'cfolder', cwd: '${tmp.path}/chats/Chat/cfolder/files', sessionPath: path, pcId: 'pc');
+    await bind(c, 'cfolder');
+
+    // As the app sends it after Use-a-new-folder: the custom entry first, then the plain prompt.
+    await c.appendFolderMoved('/tmp/x/project');
+    var r = await _drain(c.sendPrompt(message: 'where am I now?', content: const [HarnessTextPart('where am I now?')]));
+    expect(r.error, isNull);
+
+    // The model was sent the line folded in (the fake engine logged the request body it received).
+    String lastRequest() =>
+        File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+    expect(lastRequest(), contains('/tmp/x/project. Files from the old folder may be missing.'));
+
+    // The chat file, read the way the app reads it, shows only what the user typed.
+    var shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
+    expect(shown.where((m) => m.role == Role.user).single.text, 'where am I now?');
+
+    // Once: the next call does not fold it again.
+    r = await _drain(c.sendPrompt(message: 'and now?', content: const [HarnessTextPart('and now?')]));
+    expect(r.error, isNull);
+    expect(lastRequest(), isNot(contains('Files from the old folder may be missing.')));
+    shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
+    expect(shown.where((m) => m.role == Role.user).map((m) => m.text), ['where am I now?', 'and now?']);
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
 }
 

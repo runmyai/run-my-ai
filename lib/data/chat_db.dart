@@ -445,6 +445,10 @@ class ChatDb {
     if (_num.containsKey(chat.id)) return;
     _insertChat(
         chat.id, chat.title, chat.createdAt.millisecondsSinceEpoch, chat.updatedAt.millisecondsSinceEpoch, chat.kind);
+    // A chat created with its folders already known keeps them (the caller need not re-set them).
+    if (chat.mainFolder != null || chat.extraFolders.isNotEmpty) {
+      setFolders(chat.id, chat.mainFolder, chat.extraFolders);
+    }
     _changed(chat.id);
   }
 
@@ -561,6 +565,16 @@ class ChatDb {
   /// The model file and context length the chat uses.
   void setChoices(String chatId, String? modelId, int? contextLength) {
     _db.execute('UPDATE chats SET model = ?, context = ? WHERE id = ?', [modelId, contextLength, chatId]);
+    _changed(chatId);
+  }
+
+  /// The chat's folders: its main folder (Projects only) and its extras.
+  void setFolders(String chatId, String? mainFolder, List<String> extraFolders) {
+    _db.execute('UPDATE chats SET main_folder = ?, extra_folders = ? WHERE id = ?', [
+      mainFolder,
+      jsonEncode(extraFolders),
+      chatId,
+    ]);
     _changed(chatId);
   }
 

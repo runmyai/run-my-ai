@@ -7,7 +7,7 @@ import type { CustomMessage } from "../../core/messages.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
-import { assembleProjectNotesText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import { computeUndoNotice } from "./undo-notice.ts";
 
@@ -132,6 +132,13 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 				timestamp: Date.now(),
 			};
 			messages = [...messages, message];
+			changed = true;
+		}
+		// A folder-moved line the app left for the next call (its custom entry stands just
+		// before that prompt): told once, here, never as part of the user's own message.
+		const moved = folderMovedNoticeText(entries);
+		if (moved) {
+			messages = insertProjectNotes(messages, moved);
 			changed = true;
 		}
 		return changed ? { messages } : undefined;

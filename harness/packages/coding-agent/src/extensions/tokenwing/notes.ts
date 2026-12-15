@@ -342,6 +342,35 @@ export function assembleProjectNotesText(options: ProjectNotesOptions): string |
 	return estimateTextTokens(text) <= budget ? text : undefined;
 }
 
+/**
+ * The folder-moved line for the next model call, or null. The app appends a
+ * `runmyai-folder-moved` custom entry {path} just before the prompt that follows picking a new
+ * main folder for a chat whose old one was moved or deleted; it folds into that call (and its
+ * tool-loop calls) only — once a second user message stands after the entry, the line has been
+ * told and is never repeated. (At the first call the current user message already stands after
+ * the entry: the prompt is persisted before the call runs.)
+ */
+export function folderMovedNoticeText(entries: readonly SessionEntry[]): string | null {
+	let movedAt = -1;
+	let movedPath: string | null = null;
+	let usersAfter = 0;
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type === "message" && entry.message.role === "user") {
+			if (movedAt >= 0) usersAfter++;
+		} else if (entry.type === "custom" && entry.customType === "runmyai-folder-moved") {
+			const path = (entry.data as { path?: unknown } | undefined)?.path;
+			if (typeof path === "string" && isAbsolute(path)) {
+				movedAt = i;
+				movedPath = path;
+				usersAfter = 0;
+			}
+		}
+	}
+	if (movedPath === null || usersAfter > 1) return null;
+	return `The project folder moved or was deleted, so this chat now works in a new folder: ${movedPath}. Files from the old folder may be missing.`;
+}
+
 /** The notes as one system message right after the existing system messages (or first when there are none). */
 export function insertProjectNotes(messages: readonly AgentMessage[], text: string): AgentMessage[] {
 	let at = 0;

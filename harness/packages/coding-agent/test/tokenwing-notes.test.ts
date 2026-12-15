@@ -7,6 +7,7 @@ import type { SessionEntry } from "../src/core/session-manager.ts";
 import { applyContextFit, countMessageTokens, estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
 import {
 	assembleProjectNotesText,
+	folderMovedNoticeText,
 	insertProjectNotes,
 	notesBudgetTokens,
 	notesReserveTokens,
@@ -305,6 +306,35 @@ describe("project notes assembly", () => {
 		expect(text).toBeDefined();
 		expect(estimateTextTokens(text!)).toBeLessThanOrEqual(notesBudgetTokens(10_000));
 		expect(text).toContain("main-end");
+	});
+
+	it("the folder-moved line folds in only for the next call (entry after the last user message)", () => {
+		const moved = (id: string, path: unknown) => ({
+			id,
+			type: "custom",
+			customType: "runmyai-folder-moved",
+			data: { path },
+			timestamp: "2026-01-01T00:00:00.000Z",
+		});
+		const line = (path: string) =>
+			`The project folder moved or was deleted, so this chat now works in a new folder: ${path}. Files from the old folder may be missing.`;
+
+		expect(folderMovedNoticeText(asEntries([userMsg("u1")]))).toBeNull();
+		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj")]))).toBe(line("/tmp/newproj"));
+		// Appended just before its prompt: at the call, that user message already stands after
+		// the entry — still told (that turn only).
+		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj"), userMsg("u2")]))).toBe(
+			line("/tmp/newproj"),
+		);
+		// A second user message after the entry: already told, never again.
+		expect(
+			folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj"), userMsg("u2"), userMsg("u3")])),
+		).toBeNull();
+		// The latest entry after the last user message wins; a relative path is not one.
+		expect(
+			folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/first"), moved("m2", "/tmp/second")])),
+		).toBe(line("/tmp/second"));
+		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "relative/path")]))).toBeNull();
 	});
 
 	it("inserts the notes right after the existing system messages, or first when there are none", () => {
