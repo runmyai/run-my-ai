@@ -66,6 +66,7 @@ import {
 	tokenWingEngineSettingsEqual,
 } from "../../extensions/tokenwing/engine-state.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
+import { getSkillCatalog, setDisabledSkills } from "../../extensions/tokenwing/skills.ts";
 import { isPathWithin } from "../../utils/paths.ts";
 import { getShellConfig, killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
@@ -2136,7 +2137,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					});
 				}
 
+				// Our catalog (project skills win, then ours) merges ahead of the loader's own
+				// list; switched-off skills are hidden. Loader duplicates of catalog names drop.
+				const catalogNames = new Set<string>();
+				const skillMeta = readChatMetaData();
+				const catalog = getSkillCatalog({
+					projectDir: skillMeta.mainFolder,
+					oursDir: join(dirname(dirname(runtimeHost.services.agentDir)), "skills"),
+				});
+				for (const entry of catalog) {
+					if (entry.disabled) continue;
+					catalogNames.add(entry.name);
+					commands.push({
+						name: `skill:${entry.name}`,
+						description: entry.description,
+						source: "skill",
+						sourceInfo: entry.sourceInfo,
+						skillSource: entry.sourceLabel,
+						skillPath: entry.filePath,
+						...(entry.shadowed ? { shadowed: true } : {}),
+						skillNeeds: entry.needs,
+					});
+				}
+
 				for (const skill of session.resourceLoader.getSkills().skills) {
+					if (catalogNames.has(skill.name)) continue;
 					commands.push({
 						name: `skill:${skill.name}`,
 						description: skill.description,
@@ -2331,6 +2356,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						: base.undoSkipPatterns !== undefined
 							? { undoSkipPatterns: base.undoSkipPatterns }
 							: {}),
+					...(validated.snapshot.skillsDisabled !== undefined
+						? { skillsDisabled: validated.snapshot.skillsDisabled }
+						: base.skillsDisabled !== undefined
+							? { skillsDisabled: base.skillsDisabled }
+							: {}),
 				};
 				jobRegistry.setSafety(merged, sessionId);
 				// The undo limit rides this snapshot: a value resets it (null →
@@ -2342,6 +2372,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				if (validated.snapshot.undoSkipPatterns !== undefined) {
 					setUndoSkipPatterns(validated.snapshot.undoSkipPatterns);
+				}
+				if (validated.snapshot.skillsDisabled !== undefined) {
+					setDisabledSkills(validated.snapshot.skillsDisabled);
 				}
 				pruneUndoNow();
 				return success(id, "set_safety", { sessionId, mode: merged.mode });
