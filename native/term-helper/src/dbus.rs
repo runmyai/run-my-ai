@@ -172,6 +172,7 @@ struct BodyReader<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // variant() materializes these; only Str/Bytes/Dict are read
 enum V {
     Str(String),
     Bytes(Vec<u8>),
@@ -181,6 +182,8 @@ enum V {
     Byte(u8),
     PathBytes(String, Vec<u8>), // (o, ay) struct
     Dict(Vec<(String, V)>),
+    DictSS(Vec<(String, String)>),
+    Paths(Vec<String>),
 }
 
 impl<'a> BodyReader<'a> {
@@ -250,8 +253,89 @@ impl<'a> BodyReader<'a> {
                 Some(V::PathBytes(p, v))
             }
             "a{sv}" => Some(V::Dict(self.dict_sv()?)),
+            "a{ss}" => Some(V::DictSS(self.dict_ss()?)),
+            "ao" => Some(V::Paths(self.paths()?)),
             _ => None,
         }
+    }
+    /// Skips one value of the given complete signature / single type at
+    /// `sig[*i]`, advancing `i` past that type. Generic over container
+    /// types so callers can walk bodies they don't fully materialize
+    /// (e.g. CreateItem's a{sv} properties, whose variants include a{ss}
+    /// attribute dicts).
+    fn skip_value_str(&mut self, s: &str) -> Option<()> {
+        let sch: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < sch.len() {
+            self.skip_single(&sch, &mut i)?;
+        }
+        Some(())
+    }
+    fn skip_single(&mut self, sig: &[char], i: &mut usize) -> Option<()> {
+        let c = *sig.get(*i)?;
+        match c {
+            'y' => {
+                self.bytes(1)?;
+                *i += 1;
+            }
+            'n' | 'q' => {
+                self.align(2);
+                self.bytes(2)?;
+                *i += 1;
+            }
+            'b' | 'i' | 'u' | 'h' => {
+                self.align(4);
+                self.bytes(4)?;
+                *i += 1;
+            }
+            'x' | 't' | 'd' => {
+                self.align(8);
+                self.bytes(8)?;
+                *i += 1;
+            }
+            's' | 'o' => {
+                self.string()?;
+                *i += 1;
+            }
+            'g' => {
+                self.signature_str()?;
+                *i += 1;
+            }
+            'v' => {
+                let inner = self.signature_str()?;
+                self.skip_value_str(&inner)?;
+                *i += 1;
+            }
+            'a' => {
+                let elem_start = *i + 1;
+                let elem_align = type_align(sig, elem_start);
+                let len = self.u32v()? as usize;
+                self.align(elem_align);
+                let end = self.pos + len;
+                while self.pos < end {
+                    let mut j = elem_start;
+                    self.skip_single(sig, &mut j)?;
+                }
+                *i = type_end(sig, elem_start);
+            }
+            '(' => {
+                self.align(8);
+                *i += 1;
+                while *sig.get(*i)? != ')' {
+                    self.skip_single(sig, i)?;
+                }
+                *i += 1;
+            }
+            '{' => {
+                self.align(8);
+                *i += 1;
+                self.skip_single(sig, i)?;
+                self.skip_single(sig, i)?;
+                *i += 1; // consume '}'
+            }
+            _ => return None,
+        }
+        Some(())
     }
     /// a{sv}: Vec of (key, variant value). The array length counts from the
     /// first entry (after its alignment padding), per GVariant marshaling.
@@ -355,6 +439,39 @@ fn marshal_string_body(s: &str, le: bool) -> Vec<u8> {
     out
 }
 
+fn type_align(sig: &[char], i: usize) -> usize {
+    match sig.get(i) {
+        Some('y') | Some('g') | Some('v') => 1,
+        Some('n') | Some('q') => 2,
+        Some('a') => 4,
+        Some('(') | Some('{') => 8,
+        Some('x') | Some('t') | Some('d') => 8,
+        _ => 4,
+    }
+}
+
+/// Index just past the (possibly container) type starting at `i`.
+fn type_end(sig: &[char], i: usize) -> usize {
+    match sig.get(i) {
+        Some('a') => type_end(sig, i + 1),
+        Some('(') => {
+            let mut j = i + 1;
+            while j < sig.len() && sig[j] != ')' {
+                j = type_end(sig, j);
+            }
+            j + 1
+        }
+        Some('{') => {
+            let mut j = i + 1;
+            while j < sig.len() && sig[j] != '}' {
+                j = type_end(sig, j);
+            }
+            j + 1
+        }
+        _ => i + 1,
+    }
+}
+
 /// D-Bus signatures arrive parenthesized (`(aoo)`); strip one layer.
 fn norm_sig(sig: &str) -> &str {
     sig.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(sig)
@@ -404,6 +521,16 @@ fn parse_getsecrets_reply(body: &[u8], le: bool) -> Option<Vec<(String, Vec<u8>,
         out.push((key, f1, f2));
     }
     Some(out)
+}
+
+/// The value field (3rd) of a plain secret struct `(oayays)`, as in an
+/// upstream Item.GetSecret reply or a plain-session SetSecret/CreateItem.
+fn parse_secret_value_plain(body: &[u8], le: bool) -> Option<Vec<u8>> {
+    let mut r = BodyReader::new(body, le);
+    r.align(8);
+    let _session = r.string()?;
+    let _params = r.bytearray()?;
+    r.bytearray()
 }
 
 // ---------- framing over a UnixStream (with SCM_RIGHTS reception) ----------
@@ -647,15 +774,18 @@ fn identify_caller(client: &UnixStream, peer: u32, sup: &Supervisor) -> Option<C
 
 // ---------- the broker ----------
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Tag {
     Plain,
     SearchItems(Option<String>), // the service searched for (recorded per item on reply)
     GetSecretsPlain,
     GetSecretsDh(String), // child session path
     ItemGetSecretDh(String),
+    ItemGetSecretPlain,
     CreateItemDh(String),
+    CreateItemPlain,
     SetSecretDh(String),
+    SetSecretPlain,
     CloseDh(String),
     Notify,
     Portal,
@@ -1029,24 +1159,33 @@ fn forward_reply(msg: &Message, child_serial: u32, tag: &Tag, shared: &Shared) -
                 }
             }
             Tag::ItemGetSecretDh(child_session) => {
-                // Upstream reply (o session, ay plain) -> child (o session, ay IV||ct).
+                // Upstream reply is the secret struct (oayays) with the plain
+                // value in field 3; the child gets (oayays) again: child
+                // session, IV in field 2, ciphertext in field 3.
                 let key = shared.dh_sessions.lock().unwrap().get(child_session).map(|s| s.key);
                 if let Some(key) = key {
                     let body = body_bytes(msg);
                     let mut r = BodyReader::new(&body, is_le(msg));
+                    r.align(8);
                     let _ = r.string();
+                    let _ = r.bytearray();
                     if let Some(plain) = r.bytearray() {
                         shared.masks.lock().unwrap().register(&plain);
                         let iv = rand_bytes(16);
                         let enc = aes_cbc_encrypt(&key, &iv, &plain);
                         let mut v = Vec::new();
                         put_string(&mut v, child_session, is_le(msg));
-                        let mut blob = iv.clone();
-                        blob.extend_from_slice(&enc);
-                        put_ay(&mut v, &blob, is_le(msg));
+                        put_ay(&mut v, &iv, is_le(msg));
+                        put_ay(&mut v, &enc, is_le(msg));
+                        put_string(&mut v, "text/plain", is_le(msg));
                         out_body = Some(v);
-                        out_sig = Some("oay".to_string());
+                        out_sig = Some("(oayays)".to_string());
                     }
+                }
+            }
+            Tag::ItemGetSecretPlain => {
+                if let Some(plain) = parse_secret_value_plain(&body_bytes(msg), is_le(msg)) {
+                    shared.masks.lock().unwrap().register(&plain);
                 }
             }
             Tag::Notify => {
@@ -1449,12 +1588,12 @@ fn decide_secrets(
             if is_dh {
                 Decision::Forward(Tag::ItemGetSecretDh(session))
             } else {
-                Decision::Forward(Tag::Plain)
+                Decision::Forward(Tag::ItemGetSecretPlain)
             }
         }
         "CreateItem" => {
             let mut r = BodyReader::new(body, le);
-            let _ = r.dict_sv();
+            let _ = r.skip_value_str("a{sv}");
             r.align(8);
             let session = r.string().unwrap_or_default();
             let allowed = identified(caller)
@@ -1465,7 +1604,7 @@ fn decide_secrets(
             if shared.dh_sessions.lock().unwrap().contains_key(&session) {
                 Decision::Forward(Tag::CreateItemDh(session))
             } else {
-                Decision::Forward(Tag::Plain)
+                Decision::Forward(Tag::CreateItemPlain)
             }
         }
         "SetSecret" => {
@@ -1479,7 +1618,7 @@ fn decide_secrets(
             if shared.dh_sessions.lock().unwrap().contains_key(&session) {
                 Decision::Forward(Tag::SetSecretDh(session))
             } else {
-                Decision::Forward(Tag::Plain)
+                Decision::Forward(Tag::SetSecretPlain)
             }
         }
         "Delete" => match identified(caller) {
@@ -1651,21 +1790,47 @@ fn translate_call_body(msg: &Message, tag: &Tag, shared: &Shared) -> Option<Vec<
             Some(out)
         }
         Tag::CreateItemDh(child_session) => create_item_rewrite(&body, child_session, shared, le),
-        Tag::SetSecretDh(child_session) => {
+        Tag::CreateItemPlain => {
+            // Register the plain value for masking; forward unchanged.
             let mut r = BodyReader::new(&body, le);
+            r.skip_value_str("a{sv}")?;
+            r.align(8);
             let _sess = r.string()?;
-            let secret = r.bytearray()?;
+            let _params = r.bytearray()?;
+            let plain = r.bytearray()?;
+            if !plain.is_empty() {
+                shared.masks.lock().unwrap().register(&plain);
+            }
+            None
+        }
+        Tag::SetSecretDh(child_session) => {
+            // Body is one secret struct (oayays): session, IV, ciphertext, type.
+            let mut r = BodyReader::new(&body, le);
+            r.align(8);
+            let _sess = r.string()?;
+            let iv = r.bytearray()?;
+            let ct = r.bytearray()?;
             let (key, up) = {
                 let m = shared.dh_sessions.lock().unwrap();
                 let s = m.get(child_session)?;
                 (s.key, s.upstream_path.clone())
             };
-            let plain = decrypt_dh_value(&key, &secret)?;
+            let plain = aes_cbc_decrypt(&key, &iv, &ct)?;
             shared.masks.lock().unwrap().register(&plain);
             let mut out = Vec::new();
             put_string(&mut out, &up, le);
+            put_ay(&mut out, &[], le);
             put_ay(&mut out, &plain, le);
+            put_string(&mut out, "text/plain", le);
             Some(out)
+        }
+        Tag::SetSecretPlain => {
+            if let Some(plain) = parse_secret_value_plain(&body, le) {
+                if !plain.is_empty() {
+                    shared.masks.lock().unwrap().register(&plain);
+                }
+            }
+            None
         }
         _ => {
             let _ = member;
@@ -1674,19 +1839,15 @@ fn translate_call_body(msg: &Message, tag: &Tag, shared: &Shared) -> Option<Vec<
     }
 }
 
-fn decrypt_dh_value(key: &[u8; 16], blob: &[u8]) -> Option<Vec<u8>> {
-    if blob.len() < 16 {
-        return None;
-    }
-    let (iv, ct) = blob.split_at(16);
-    aes_cbc_decrypt(key, iv, ct)
-}
-
 fn create_item_rewrite(body: &[u8], child_session: &str, shared: &Shared, le: bool) -> Option<Vec<u8>> {
-    // (a{sv} properties, (oayays) secret, b replace): the secret struct is
-    // (session, parameters/IV, secret-or-ciphertext, content-type).
+    // (a{sv} properties, (oayays) secret, b replace). The properties are
+    // spliced through verbatim (only their extent is walked, with the
+    // generic skipper — their variants include a{ss} attribute dicts);
+    // the secret struct is rebuilt for the plain upstream session:
+    // (upstream session, "" params, plain value, "text/plain").
     let mut r = BodyReader::new(body, le);
-    let props = r.dict_sv()?;
+    r.skip_value_str("a{sv}")?;
+    let props_end = r.pos;
     r.align(8);
     let _sess_in = r.string()?;
     let iv = r.bytearray()?;
@@ -1700,20 +1861,7 @@ fn create_item_rewrite(body: &[u8], child_session: &str, shared: &Shared, le: bo
     };
     let plain = aes_cbc_decrypt(&key, &iv, &enc)?;
     shared.masks.lock().unwrap().register(&plain);
-    // Rebuild for the plain upstream session: field1 "", field2 = plain secret.
-    // Built directly into `out` (array length excludes the leading pad).
-    let mut out = Vec::new();
-    let len_pos = out.len();
-    out.extend_from_slice(&[0; 4]);
-    align_out(&mut out, 8);
-    let dict_start = out.len();
-    for (k, v) in &props {
-        align_out(&mut out, 8);
-        put_string(&mut out, k, le);
-        put_variant(&mut out, v, le);
-    }
-    let dlen = (out.len() - dict_start) as u32;
-    out[len_pos..len_pos + 4].copy_from_slice(&if le { dlen.to_le_bytes() } else { dlen.to_be_bytes() });
+    let mut out = body[..props_end].to_vec();
     align_out(&mut out, 8);
     put_string(&mut out, &up, le);
     put_ay(&mut out, &[], le);
@@ -1723,57 +1871,6 @@ fn create_item_rewrite(body: &[u8], child_session: &str, shared: &Shared, le: bo
     Some(out)
 }
 
-fn put_variant(out: &mut Vec<u8>, v: &V, le: bool) {
-    match v {
-        V::Str(s) => {
-            put_variant_sig(out, "s");
-            align_out(out, 4);
-            put_string(out, s, le);
-        }
-        V::Bytes(b) => {
-            put_variant_sig(out, "ay");
-            put_ay(out, b, le);
-        }
-        V::U32(x) => {
-            put_variant_sig(out, "u");
-            put_u32(out, *x, le);
-        }
-        V::U64(x) => {
-            put_variant_sig(out, "t");
-            align_out(out, 8);
-            out.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() });
-        }
-        V::Bool(b) => {
-            put_variant_sig(out, "b");
-            put_u32(out, *b as u32, le);
-        }
-        V::Byte(y) => {
-            put_variant_sig(out, "y");
-            out.push(*y);
-        }
-        V::PathBytes(p, b) => {
-            put_variant_sig(out, "(oay)");
-            align_out(out, 8);
-            put_string(out, p, le);
-            put_ay(out, b, le);
-        }
-        V::Dict(entries) => {
-            put_variant_sig(out, "a{sv}");
-            align_out(out, 4);
-            let len_pos = out.len();
-            out.extend_from_slice(&[0; 4]);
-            align_out(out, 8);
-            let start = out.len();
-            for (k, v) in entries {
-                align_out(out, 8);
-                put_string(out, k, le);
-                put_variant(out, v, le);
-            }
-            let len = (out.len() - start) as u32;
-            out[len_pos..len_pos + 4].copy_from_slice(&if le { len.to_le_bytes() } else { len.to_be_bytes() });
-        }
-    }
-}
 
 fn handle_dh_open(msg: &Message, shared: &Shared, up_write: &UnixStream, up_serial: &mut u32) {
     let hdr = msg.header();

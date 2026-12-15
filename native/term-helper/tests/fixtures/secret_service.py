@@ -150,10 +150,10 @@ def on_item_method(conn, sender, path, iface, method, params, inv):
         return
     if method == "GetSecret":
         session = params.get_child_value(0).get_string()
-        inv.return_value(GLib.Variant("(oay)", (session, GLib.Variant("ay", rec["secret"]))))
+        inv.return_value(GLib.Variant("((oayays))", ((session, GLib.Variant("ay", b""), GLib.Variant("ay", rec["secret"]), "text/plain"),)))
     elif method == "SetSecret":
-        sess = params.get_child_value(0)
-        val = params.get_child_value(1)
+        struct = params.get_child_value(0)
+        val = struct.get_child_value(2)
         rec["secret"] = val.get_data_as_bytes().get_data()
         rec["modified"] = int(time.time())
         inv.return_value(GLib.Variant("()", ()))
@@ -274,7 +274,7 @@ XML = """
     <property name="Modified" type="t" access="read"/>
   </interface>
   <interface name="org.freedesktop.Secret.Item">
-    <method name="GetSecret"><arg name="session" type="o" direction="in"/><arg name="session_out" type="o" direction="out"/><arg name="secret" type="ay" direction="out"/></method>
+    <method name="GetSecret"><arg name="session" type="o" direction="in"/><arg name="secret" type="(oayays)" direction="out"/></method>
     <method name="SetSecret"><arg name="session" type="o" direction="in"/><arg name="value" type="ay" direction="in"/></method>
     <method name="Delete"/>
     <property name="Label" type="s" access="read"/>

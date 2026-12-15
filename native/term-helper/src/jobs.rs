@@ -82,10 +82,29 @@ impl MaskRegistry {
     }
 
     pub fn register(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.values.iter().any(|v| v == bytes) {
+        if bytes.is_empty() {
             return;
         }
-        self.values.push(bytes.to_vec());
+        let mut variants: Vec<Vec<u8>> = vec![bytes.to_vec()];
+        // A value printed to a terminal arrives with \n translated to \r\n
+        // (and the printing tool may add its own newline), so the exact
+        // stored bytes may never appear verbatim in the output. Also
+        // register the value without a trailing CRLF/LF/CR.
+        let stripped = if bytes.ends_with(b"\r\n") {
+            &bytes[..bytes.len() - 2]
+        } else if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
+            &bytes[..bytes.len() - 1]
+        } else {
+            bytes
+        };
+        if !stripped.is_empty() && stripped != bytes {
+            variants.push(stripped.to_vec());
+        }
+        for v in variants {
+            if !self.values.iter().any(|x| *x == v) {
+                self.values.push(v);
+            }
+        }
         self.values.sort_by(|a, b| b.len().cmp(&a.len()));
     }
 
