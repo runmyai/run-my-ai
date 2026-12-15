@@ -294,7 +294,87 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
                   onRemove: (dir) => notifier.set(folders.copyWith(readFrom: [...folders.readFrom]..remove(dir))),
                 ),
               ),
+              const _UndoSettings(),
             ],
+    );
+  }
+}
+
+/// The undo store's size cap and the user's extra skip patterns (Settings only; first start leaves them out).
+class _UndoSettings extends ConsumerStatefulWidget {
+  const _UndoSettings();
+
+  @override
+  ConsumerState<_UndoSettings> createState() => _UndoSettingsState();
+}
+
+class _UndoSettingsState extends ConsumerState<_UndoSettings> {
+  late final _patterns = TextEditingController(text: ref.read(prefsProvider).undoSkipPatterns.join('\n'));
+
+  static const _sizes = [(0.5, '0.5 GB'), (1.0, '1 GB'), (2.0, '2 GB'), (5.0, '5 GB'), (10.0, '10 GB')];
+
+  @override
+  void dispose() {
+    _patterns.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final prefs = ref.watch(prefsProvider);
+    final notifier = ref.read(prefsProvider.notifier);
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SettingName('Undo storage', size: 14),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final (gib, label) in _sizes)
+                OptionPill(
+                  key: Key('undo-storage-$label'),
+                  label: label,
+                  chosen: prefs.undoLimitBytes == (gib * 1024 * 1024 * 1024).round(),
+                  onTap: () => notifier.setUndoLimitBytes((gib * 1024 * 1024 * 1024).round()),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          const SettingName('Folders undo skips', size: 14),
+          const SizedBox(height: 6),
+          SizedBox(
+            width: 400,
+            child: TextField(
+              key: const Key('undo-skip-patterns'),
+              controller: _patterns,
+              minLines: 3,
+              maxLines: null,
+              onChanged: (text) => notifier.setUndoSkipPatterns([
+                for (final line in text.split('\n'))
+                  if (line.trim().isNotEmpty) line.trim(),
+              ]),
+              style: TextStyle(fontSize: 13, color: c.text),
+              cursorColor: c.text,
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(color: c.inputBorder),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(color: c.text.withValues(alpha: 0.35)),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

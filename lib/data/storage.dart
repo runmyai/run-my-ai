@@ -36,9 +36,14 @@ class PrefsData {
     this.keepAwake = true,
     this.backgroundNotifications = true,
     this.jobsPanelWidth = 300,
+    this.undoLimitBytes = defaultUndoLimitBytes,
+    this.undoSkipPatterns = const [],
   });
 
   static const defaultStateLimitGiB = 10.0;
+
+  /// The most all chats' undo stores may take together, unless Settings picks another.
+  static const defaultUndoLimitBytes = 2000000000;
 
   /// 'system', 'light' or 'dark'.
   final String theme;
@@ -101,6 +106,12 @@ class PrefsData {
   /// The remembered width of the right (jobs) panel.
   final double jobsPanelWidth;
 
+  /// The most all chats' undo stores (shadow repos and outside backups) may take together.
+  final int undoLimitBytes;
+
+  /// The user's own extra folders undo skips (one gitignore-style pattern each).
+  final List<String> undoSkipPatterns;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -128,6 +139,8 @@ class PrefsData {
     keepAwake: keepAwake,
     backgroundNotifications: backgroundNotifications,
     jobsPanelWidth: jobsPanelWidth,
+    undoLimitBytes: undoLimitBytes,
+    undoSkipPatterns: undoSkipPatterns,
   );
 }
 
@@ -228,6 +241,11 @@ class Storage {
       keepAwake: json['keepAwake'] as bool? ?? true,
       backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
       jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
+      undoLimitBytes: (json['undoLimitBytes'] as num?)?.toInt() ?? PrefsData.defaultUndoLimitBytes,
+      undoSkipPatterns: [
+        for (final p in json['undoSkipPatterns'] as List? ?? const [])
+          if (p is String) p,
+      ],
     );
   }
 
@@ -253,6 +271,8 @@ class Storage {
     if (!data.keepAwake) 'keepAwake': false,
     if (!data.backgroundNotifications) 'backgroundNotifications': false,
     'jobsPanelWidth': data.jobsPanelWidth,
+    'undoLimitBytes': data.undoLimitBytes,
+    if (data.undoSkipPatterns.isNotEmpty) 'undoSkipPatterns': data.undoSkipPatterns,
   });
 
   WindowData? readWindow() {
