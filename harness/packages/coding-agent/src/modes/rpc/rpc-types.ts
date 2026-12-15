@@ -47,6 +47,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "open_session"; path: string; cwd?: string }
 	| { id?: string; type: "set_chat_meta"; patch: RpcChatMetaPatch }
+	| { id?: string; type: "folder_moved"; path: string }
 	| { id?: string; type: "get_chat_meta" }
 	| { id?: string; type: "register_branch"; entryId: string; conversationId: string; forkedFrom?: string }
 	| { id?: string; type: "select_version"; entryId: string }
@@ -56,6 +57,7 @@ export type RpcCommand =
 	| { id?: string; type: "undo_file"; at: string; step: number; path: string }
 	| { id?: string; type: "restore_to"; at: string; phase: "before-turn" | "after-turn" }
 	| { id?: string; type: "files_changed_since"; at: string }
+	| { id?: string; type: "delete_chat_files"; chatId: string }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -115,7 +117,11 @@ export type RpcCommand =
 			maxOutputTokens?: number;
 			/** Whether the engine takes images; absent leaves the decision to the engine's reported capabilities. */
 			vision?: boolean;
+			/** Whether the app answers `extract_text_request`s (PDF/Word conversion); absent/false means the tools fall back at once. */
+			extractText?: boolean;
 	  }
+	// The app's answer to one `extract_text_request` (its `id` is the request's, not a command correlation id). No response comes back for it.
+	| { id: string; type: "extract_text_response"; text?: string; error?: string }
 
 	// Background jobs (the terminal helper): list/stop jobs, deliver their
 	// notices, tell the harness which chat is on screen, drive the Terminal tab.
@@ -141,6 +147,8 @@ export type RpcCommand =
 			switches: SafetySwitchValue[];
 			offline?: boolean;
 			alwaysAllow?: SafetyAlwaysAllow[];
+			/** Undo store limit in bytes; absent keeps the last value, null resets to the 2 GB default. */
+			undoLimitBytes?: number | null;
 	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
@@ -175,10 +183,17 @@ export interface RpcChatMetaPatch {
 	bookmark?: { entryId: string; value: boolean };
 }
 
+/** A harness request for the app to convert one PDF/Word file to text (see `extract_text_response`). */
+export interface RpcExtractTextRequest {
+	type: "extract_text_request";
+	id: string;
+	path: string;
+}
+
 /** One file a step changed, with its text diff when it has one. */
 export interface RpcFileChange {
 	path: string;
-	kind: "modified" | "created" | "deleted";
+	kind: "added" | "modified" | "deleted";
 	diff?: string;
 }
 
@@ -254,6 +269,7 @@ export type RpcResponse =
 			};
 	  }
 	| { id?: string; type: "response"; command: "set_chat_meta"; success: true; data: { chat: RpcChatMeta } }
+	| { id?: string; type: "response"; command: "folder_moved"; success: true; data: { entryId: string } }
 	| { id?: string; type: "response"; command: "get_chat_meta"; success: true; data: { chat: RpcChatMeta } }
 	| { id?: string; type: "response"; command: "register_branch"; success: true }
 	| {
@@ -281,6 +297,7 @@ export type RpcResponse =
 			success: true;
 			data: { changed: boolean };
 	  }
+	| { id?: string; type: "response"; command: "delete_chat_files"; success: true }
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }

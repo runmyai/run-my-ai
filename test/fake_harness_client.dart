@@ -48,6 +48,7 @@ class FakeHarnessClient extends HarnessChatClient {
   /// Every command name, in order.
   final commands = <String>[];
   final openedPaths = <String>[];
+  final openedCwds = <String?>[];
   final newSessionPaths = <String>[];
   final newSessionCwds = <String?>[];
   final metas = <Map<String, Object?>>[];
@@ -66,8 +67,15 @@ class FakeHarnessClient extends HarnessChatClient {
           String? effort,
           int? maxOutputTokens,
           bool? vision,
+          bool? extractText,
         })
       >[];
+
+  /// The folder-moved paths appended for the next call, in order.
+  final folderMovedPaths = <String>[];
+
+  /// The extract_text answers given, in order.
+  final extractResponses = <({String id, String? text, String? error})>[];
 
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
@@ -169,6 +177,7 @@ class FakeHarnessClient extends HarnessChatClient {
   openSession(String path, {String? cwd}) async {
     commands.add('open_session');
     openedPaths.add(path);
+    openedCwds.add(cwd);
     return (cancelled: false, sessionId: 'sess-fake', repaired: null);
   }
 
@@ -186,6 +195,12 @@ class FakeHarnessClient extends HarnessChatClient {
 
   @override
   Future<HarnessChatMeta> getChatMeta() async => _meta(const {});
+
+  @override
+  Future<void> appendFolderMoved(String path) async {
+    commands.add('folder_moved');
+    folderMovedPaths.add(path);
+  }
 
   HarnessChatMeta _meta(Map<String, Object?> patch) => HarnessChatMeta(
     title: patch['title'] as String?,
@@ -233,6 +248,7 @@ class FakeHarnessClient extends HarnessChatClient {
     String? effort,
     int? maxOutputTokens,
     bool? vision,
+    bool? extractText,
   }) async {
     commands.add('set_engine');
     setEngineCalls.add((
@@ -242,8 +258,14 @@ class FakeHarnessClient extends HarnessChatClient {
       effort: effort,
       maxOutputTokens: maxOutputTokens,
       vision: vision,
+      extractText: extractText,
     ));
     return (conversationId: conversationId, models: const ['standin-model']);
+  }
+
+  @override
+  void respondExtractText({required String id, String? text, String? error}) {
+    extractResponses.add((id: id, text: text, error: error));
   }
 
   @override

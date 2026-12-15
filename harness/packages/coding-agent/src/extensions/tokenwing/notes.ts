@@ -139,19 +139,24 @@ function mainChainDirs(main: string): string[] {
 	return dirs;
 }
 
-interface SubfolderTouch {
-	folder: string;
+/** One file the model read/edited/wrote, with its touch count and recency. */
+export interface TouchedFile {
+	/** Canonical absolute path. */
+	path: string;
 	touches: number;
+	/** User-message count at its last touch (1-based). */
 	lastTurn: number;
+	/** Global touch order of its last touch. */
 	lastOrder: number;
 }
 
 /**
- * Folders the model read/edited/wrote in, rebuilt from the shown-path
+ * The files the model read/edited/wrote, rebuilt from the shown-path
  * entries: an assistant tool call counts only matched to its result.
- * Relative paths resolve against the session cwd.
+ * Relative paths resolve against the session cwd. Shared by the notes
+ * subfolder rule and the changed-outside line — one scan.
  */
-function touchedSubfolders(entries: readonly SessionEntry[], cwd: string, main: string, currentTurn: number): string[] {
+export function touchedFiles(entries: readonly SessionEntry[], cwd: string): TouchedFile[] {
 	const resultIds = new Set<string>();
 	for (const entry of entries) {
 		if (entry.type === "message" && entry.message.role === "toolResult") {
@@ -159,7 +164,7 @@ function touchedSubfolders(entries: readonly SessionEntry[], cwd: string, main: 
 			if (typeof id === "string") resultIds.add(id);
 		}
 	}
-	const byFolder = new Map<string, SubfolderTouch>();
+	const byPath = new Map<string, TouchedFile>();
 	let userCount = 0;
 	let order = 0;
 	for (const entry of entries) {
@@ -174,15 +179,33 @@ function touchedSubfolders(entries: readonly SessionEntry[], cwd: string, main: 
 			if (block.type !== "toolCall" || !TOUCH_TOOLS.has(block.name) || !resultIds.has(block.id)) continue;
 			const args = block.arguments as { path?: unknown } | undefined;
 			if (!args || typeof args.path !== "string") continue;
-			const folder = canonicalizePath(dirname(resolve(cwd, args.path)));
-			if (!isPathWithin(main, folder) || pathsEqual(folder, main)) continue;
-			const key = getResourcePathKey(folder);
-			const touch = byFolder.get(key) ?? { folder, touches: 0, lastTurn: userCount, lastOrder: 0 };
+			const path = canonicalizePath(resolve(cwd, args.path));
+			const key = getResourcePathKey(path);
+			const touch = byPath.get(key) ?? { path, touches: 0, lastTurn: userCount, lastOrder: 0 };
 			touch.touches++;
 			touch.lastTurn = userCount;
 			touch.lastOrder = order++;
-			byFolder.set(key, touch);
+			byPath.set(key, touch);
 		}
+	}
+	return [...byPath.values()];
+}
+
+/**
+ * Folders the model read/edited/wrote in under [main], from the touched
+ * files grouped by folder, filtered by the window/count rule.
+ */
+function touchedSubfolders(entries: readonly SessionEntry[], cwd: string, main: string, currentTurn: number): string[] {
+	const byFolder = new Map<string, { folder: string; touches: number; lastTurn: number; lastOrder: number }>();
+	for (const file of touchedFiles(entries, cwd)) {
+		const folder = canonicalizePath(dirname(file.path));
+		if (!isPathWithin(main, folder) || pathsEqual(folder, main)) continue;
+		const key = getResourcePathKey(folder);
+		const touch = byFolder.get(key) ?? { folder, touches: 0, lastTurn: file.lastTurn, lastOrder: file.lastOrder };
+		touch.touches += file.touches;
+		touch.lastTurn = Math.max(touch.lastTurn, file.lastTurn);
+		touch.lastOrder = Math.max(touch.lastOrder, file.lastOrder);
+		byFolder.set(key, touch);
 	}
 	return [...byFolder.values()]
 		.filter((t) => t.touches >= SUBFOLDER_MIN_TOUCHES || currentTurn - t.lastTurn < SUBFOLDER_WINDOW_USER_MESSAGES)
@@ -317,6 +340,35 @@ export function assembleProjectNotesText(options: ProjectNotesOptions): string |
 	if (chosen.size === 0) return undefined;
 	const text = render();
 	return estimateTextTokens(text) <= budget ? text : undefined;
+}
+
+/**
+ * The folder-moved line for the next model call, or null. The app appends a
+ * `runmyai-folder-moved` custom entry {path} just before the prompt that follows picking a new
+ * main folder for a chat whose old one was moved or deleted; it folds into that call (and its
+ * tool-loop calls) only — once a second user message stands after the entry, the line has been
+ * told and is never repeated. (At the first call the current user message already stands after
+ * the entry: the prompt is persisted before the call runs.)
+ */
+export function folderMovedNoticeText(entries: readonly SessionEntry[]): string | null {
+	let movedAt = -1;
+	let movedPath: string | null = null;
+	let usersAfter = 0;
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type === "message" && entry.message.role === "user") {
+			if (movedAt >= 0) usersAfter++;
+		} else if (entry.type === "custom" && entry.customType === "runmyai-folder-moved") {
+			const path = (entry.data as { path?: unknown } | undefined)?.path;
+			if (typeof path === "string" && isAbsolute(path)) {
+				movedAt = i;
+				movedPath = path;
+				usersAfter = 0;
+			}
+		}
+	}
+	if (movedPath === null || usersAfter > 1) return null;
+	return `The project folder moved or was deleted, so this chat now works in a new folder: ${movedPath}. Files from the old folder may be missing.`;
 }
 
 /** The notes as one system message right after the existing system messages (or first when there are none). */

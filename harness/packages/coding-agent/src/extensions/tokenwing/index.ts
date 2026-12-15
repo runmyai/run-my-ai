@@ -1,11 +1,15 @@
+import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { getAgentDir } from "../../config.ts";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import type { CustomMessage } from "../../core/messages.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
-import { assembleProjectNotesText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
 import { createTokenWingProvider } from "./provider.ts";
+import { computeUndoNotice } from "./undo-notice.ts";
 
 /**
  * The entry ids aligned with the hook's messages, when the zip between the
@@ -81,25 +85,62 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 	// After the fit, with the full transcript: the project notes as one
 	// system message right after the existing system messages. Pi's own
 	// loader never loads notes for our sessions (--no-context-files); this
-	// extension is the only notes source, rebuilt per call from disk.
+	// extension is the only notes source, rebuilt per call from disk. The
+	// same handler folds in the after-undo / changed-outside notice (one
+	// custom message, reported once via its persisted marker entry).
 	pi.on("context_with_system", (event, ctx) => {
 		const manager = ctx.sessionManager;
 		let entries: ReturnType<typeof manager.getEntries>;
+		let contextEntries: ReturnType<typeof manager.buildContextEntries>;
 		try {
 			entries = manager.getEntries();
+			contextEntries = manager.buildContextEntries();
 		} catch {
 			return undefined;
 		}
 		const meta = chatMetaFromEntries(entries);
-		if (!meta.mainFolder) return undefined;
-		const text = assembleProjectNotesText({
-			mainFolder: meta.mainFolder,
-			kind: meta.kind,
+		let messages = event.messages;
+		let changed = false;
+		if (meta.mainFolder) {
+			const text = assembleProjectNotesText({
+				mainFolder: meta.mainFolder,
+				kind: meta.kind,
+				cwd: manager.getCwd(),
+				entries: contextEntries,
+				contextWindow: ctx.model?.contextWindow,
+			});
+			if (text) {
+				messages = insertProjectNotes(messages, text);
+				changed = true;
+			}
+		}
+		const notice = computeUndoNotice({
+			allEntries: entries,
+			contextEntries,
 			cwd: manager.getCwd(),
-			entries: manager.buildContextEntries(),
-			contextWindow: ctx.model?.contextWindow,
+			meta,
+			undoRoot: join(dirname(dirname(getAgentDir())), "undo", manager.getSessionId()),
 		});
-		if (!text) return undefined;
-		return { messages: insertProjectNotes(event.messages, text) };
+		if (notice) {
+			pi.appendEntry("runmyai-outside", notice.marker);
+			const message: CustomMessage = {
+				role: "custom",
+				customType: notice.marker.files.length > 0 ? "runmyai-outside" : "runmyai-undo",
+				content: notice.content,
+				display: false,
+				details: notice.marker,
+				timestamp: Date.now(),
+			};
+			messages = [...messages, message];
+			changed = true;
+		}
+		// A folder-moved line the app left for the next call (its custom entry stands just
+		// before that prompt): told once, here, never as part of the user's own message.
+		const moved = folderMovedNoticeText(entries);
+		if (moved) {
+			messages = insertProjectNotes(messages, moved);
+			changed = true;
+		}
+		return changed ? { messages } : undefined;
 	});
 }

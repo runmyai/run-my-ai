@@ -15,7 +15,6 @@ import 'pages/chat_page.dart';
 import 'pages/community_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/engine_page.dart';
-import 'pages/simple_pages.dart';
 import 'pages/store_page.dart';
 import 'serve_panel.dart';
 import 'settings/feedback_section.dart';
@@ -38,7 +37,7 @@ class Shell extends ConsumerWidget {
     final section = ref.watch(sectionProvider);
     final page = switch (section) {
       Section.chat => const ChatPage(),
-      Section.code => const CodePage(),
+      Section.code => const ChatPage(),
       Section.store => const StorePage(),
       Section.engine => const EnginePage(),
       Section.community => const CommunityPage(),

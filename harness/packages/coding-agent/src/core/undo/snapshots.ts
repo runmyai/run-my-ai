@@ -74,6 +74,35 @@ export function snapshotRepoName(folder: string): string {
 	return `f-${hash}`;
 }
 
+/**
+ * The folders a chat snapshots and may restore, canonicalised and
+ * deduped: the session cwd, its main folder and its extras. A Chat-kind
+ * chat tracks exactly one folder (its own cwd) — its extras are never
+ * snapshotted or restored, even if one is stored later.
+ */
+export function undoTrackedFolders(input: {
+	cwd: string;
+	mainFolder: string | null;
+	extraFolders: readonly string[];
+	kind: "chat" | "code" | null;
+}): string[] {
+	const folders: string[] = [];
+	const seen = new Set<string>();
+	const add = (folder: string | null | undefined): void => {
+		if (!folder) return;
+		const canonical = canonicalFolderPath(folder);
+		if (seen.has(canonical)) return;
+		seen.add(canonical);
+		folders.push(canonical);
+	};
+	add(input.cwd);
+	if (input.kind !== "chat") {
+		add(input.mainFolder);
+		for (const folder of input.extraFolders) add(folder);
+	}
+	return folders;
+}
+
 let gitAvailableCache: boolean | undefined;
 
 /** Whether a `git` is on PATH (the harness runs with the user's PATH). Cached: it does not change mid-session. */
@@ -215,6 +244,76 @@ export class ShadowSnapshots {
 		if (from === to) return [];
 		const out = this.gitRaw(["diff", "--name-only", "-z", from, to]);
 		return out.split("\0").filter((p) => p.length > 0);
+	}
+
+	/** Whether [commit] exists in this repo (a pruned repo reads as no snapshot). */
+	hasCommit(commit: string): boolean {
+		try {
+			return this.git(["rev-parse", "--verify", "-q", `${commit}^{commit}`]).length > 0;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The parent commit, or undefined at the root commit. */
+	parentCommit(commit: string): string | undefined {
+		try {
+			return this.git(["rev-parse", `${commit}^`]) || undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Every/blob entry in a commit's tree, by work-tree-relative path. */
+	treeFiles(commit: string): Map<string, { sha: string; size: number; mode: string }> {
+		const out = this.gitRaw(["ls-tree", "-r", "-l", "-z", commit]);
+		const files = new Map<string, { sha: string; size: number; mode: string }>();
+		for (const entry of out.split("\0")) {
+			if (!entry) continue;
+			const tab = entry.indexOf("\t");
+			if (tab < 0) continue;
+			const meta = entry.slice(0, tab).split(/\s+/);
+			const path = entry.slice(tab + 1);
+			const size = Number(meta[3]);
+			files.set(path, { sha: meta[2], size: Number.isFinite(size) ? size : 0, mode: meta[0] });
+		}
+		return files;
+	}
+
+	/** A blob's bytes at [commit], or undefined when the path is absent there. */
+	readBlob(commit: string, relPath: string): Buffer | undefined {
+		const r = spawnSync(
+			"git",
+			["--git-dir", this.repoDir, "--work-tree", this.workTree, "cat-file", "blob", `${commit}:${relPath}`],
+			{ maxBuffer: 128 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: this.indexFile } },
+		);
+		return r.status === 0 ? r.stdout : undefined;
+	}
+
+	/** Named-status diff between two commits (renames read as delete + add). */
+	diffEntries(from: string, to: string): Array<{ path: string; kind: "added" | "modified" | "deleted" }> {
+		if (from === to) return [];
+		const out = this.gitRaw(["diff", "--name-status", "-z", "--no-renames", from, to]);
+		const tokens = out.split("\0");
+		const entries: Array<{ path: string; kind: "added" | "modified" | "deleted" }> = [];
+		for (let i = 0; i + 1 < tokens.length; i += 2) {
+			const status = tokens[i];
+			const path = tokens[i + 1];
+			if (!status || !path) continue;
+			const kind = status.startsWith("A") ? "added" : status.startsWith("D") ? "deleted" : "modified";
+			entries.push({ path, kind });
+		}
+		return entries;
+	}
+
+	/** The unified diff of one path between two commits; undefined for binary content. */
+	diffText(from: string, to: string, relPath: string): string | undefined {
+		const a = this.readBlob(from, relPath);
+		const b = this.readBlob(to, relPath);
+		const isBinary = (buf: Buffer | undefined): boolean => buf?.includes(0) ?? false;
+		if (isBinary(a) || isBinary(b)) return undefined;
+		const out = this.gitRaw(["diff", "--no-renames", from, to, "--", relPath]);
+		return out.trim() ? out : undefined;
 	}
 
 	/**

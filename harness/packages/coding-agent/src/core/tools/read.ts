@@ -6,6 +6,7 @@ import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { isExtractablePath, requestExtractedText } from "./extract-text.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -226,6 +227,50 @@ async function selectLinesFromStream(
 	return { totalFileLines: line + 1, truncation, firstLineBytes };
 }
 
+/** The read output for a text selection: truncation notices and the continuation hint. */
+function buildReadOutput(
+	selected: SelectedLines,
+	startLine: number,
+	limit: number | undefined,
+	path: string,
+): { outputText: string; details: ReadToolDetails | undefined } {
+	const { totalFileLines, truncation, firstLineBytes } = selected;
+	const startLineDisplay = startLine + 1;
+	// A user-specified limit is honored before truncation.
+	const userLimitedLines = limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
+	if (truncation.firstLineExceedsLimit) {
+		// First line alone exceeds the byte limit. Point the model at a bash fallback.
+		const firstLineSize = formatSize(firstLineBytes);
+		return {
+			outputText: `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`,
+			details: { truncation },
+		};
+	}
+	if (truncation.truncated) {
+		// Truncation occurred. Build an actionable continuation notice.
+		const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+		const nextOffset = endLineDisplay + 1;
+		let outputText = truncation.content;
+		if (truncation.truncatedBy === "lines") {
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
+		} else {
+			outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+		}
+		return { outputText, details: { truncation } };
+	}
+	if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
+		// User-specified limit stopped early, but the file still has more content.
+		const remaining = totalFileLines - (startLine + userLimitedLines);
+		const nextOffset = startLine + userLimitedLines + 1;
+		return {
+			outputText: `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`,
+			details: undefined,
+		};
+	}
+	// No truncation and no remaining user-limited content.
+	return { outputText: truncation.content, details: undefined };
+}
+
 export function createReadToolDefinition(
 	cwd: string,
 	options?: ReadToolOptions,
@@ -236,7 +281,7 @@ export function createReadToolDefinition(
 	return {
 		name: "read",
 		label: "read",
-		description: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+		description: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete. PDF and Word (.docx) files are read as text; pictures inside them are not included.`,
 		promptSnippet: readToolSystemPromptContribution.snippet,
 		promptGuidelines: [...readToolSystemPromptContribution.guidelines],
 		parameters: readSchema,
@@ -269,10 +314,43 @@ export function createReadToolDefinition(
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);
 							if (aborted) return;
-							const mimeType = ops.detectImageMimeType ? await ops.detectImageMimeType(absolutePath) : undefined;
+							// PDF/Word files are converted by the app (the same resolved
+							// path the tool reads, already allowed by the tool gate);
+							// custom remote operations keep the plain text path.
+							const startLine = offset ? Math.max(0, offset - 1) : 0;
+							const wantsExtract = ops === defaultReadOperations && isExtractablePath(absolutePath);
+							const mimeType =
+								wantsExtract || !ops.detectImageMimeType
+									? undefined
+									: await ops.detectImageMimeType(absolutePath);
 							let content: (TextContent | ImageContent)[];
 							let details: ReadToolDetails | undefined;
-							if (mimeType) {
+							if (wantsExtract) {
+								const extracted = await requestExtractedText(absolutePath, signal);
+								if (aborted) return;
+								if (extracted.text === undefined) {
+									content = [
+										{
+											type: "text",
+											text: `${path} could not be turned into text here. Read it with a command instead (for example pdftotext or pandoc), or ask the user to attach it.`,
+										},
+									];
+								} else {
+									const selected = selectLinesFromBuffer(
+										Buffer.from(extracted.text, "utf-8"),
+										startLine,
+										limit,
+									);
+									if (startLine >= selected.totalFileLines) {
+										throw new Error(
+											`Offset ${offset} is beyond end of file (${selected.totalFileLines} lines total)`,
+										);
+									}
+									const built = buildReadOutput(selected, startLine, limit, path);
+									content = [{ type: "text", text: built.outputText }];
+									details = built.details;
+								}
+							} else if (mimeType) {
 								// Read image as binary.
 								const buffer = await ops.readFile(absolutePath);
 								const processed = await processImage(buffer, mimeType, {
@@ -294,10 +372,8 @@ export function createReadToolDefinition(
 									}
 								}
 							} else {
-								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
-								const startLine = offset ? Math.max(0, offset - 1) : 0;
-								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } =
+								// Read text content through the same selection the extraction path uses.
+								const selected =
 									ops.createReadStream && isStreamableRange(offset, limit)
 										? await selectLinesFromStream(
 												ops.createReadStream(absolutePath, { signal }),
@@ -308,39 +384,14 @@ export function createReadToolDefinition(
 										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
 								if (aborted) return;
 								// Check if offset is out of bounds.
-								if (startLine >= totalFileLines) {
-									throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
+								if (startLine >= selected.totalFileLines) {
+									throw new Error(
+										`Offset ${offset} is beyond end of file (${selected.totalFileLines} lines total)`,
+									);
 								}
-								// A user-specified limit is honored before truncation.
-								const userLimitedLines =
-									limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
-								let outputText: string;
-								if (truncation.firstLineExceedsLimit) {
-									// First line alone exceeds the byte limit. Point the model at a bash fallback.
-									const firstLineSize = formatSize(firstLineBytes);
-									outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
-									details = { truncation };
-								} else if (truncation.truncated) {
-									// Truncation occurred. Build an actionable continuation notice.
-									const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
-									const nextOffset = endLineDisplay + 1;
-									outputText = truncation.content;
-									if (truncation.truncatedBy === "lines") {
-										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
-									} else {
-										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
-									}
-									details = { truncation };
-								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
-									// User-specified limit stopped early, but the file still has more content.
-									const remaining = totalFileLines - (startLine + userLimitedLines);
-									const nextOffset = startLine + userLimitedLines + 1;
-									outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
-								} else {
-									// No truncation and no remaining user-limited content.
-									outputText = truncation.content;
-								}
-								content = [{ type: "text", text: outputText }];
+								const built = buildReadOutput(selected, startLine, limit, path);
+								content = [{ type: "text", text: built.outputText }];
+								details = built.details;
 							}
 
 							if (aborted) return;
