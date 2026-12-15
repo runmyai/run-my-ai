@@ -100,7 +100,7 @@ describe("safety RPC commands", () => {
 			type: "response",
 			command: "set_safety",
 			success: true,
-			data: { sessionId: "sess-x", mode: "full" },
+			data: { sessionId: "sess-x", mode: "full", pending: [] },
 		});
 
 		send({

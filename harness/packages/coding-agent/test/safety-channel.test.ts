@@ -155,6 +155,40 @@ describe("safety channel over the fake helper", () => {
 		expect(events.some((e) => e.type === "permission_request")).toBe(false);
 	});
 
+	it("switching a session to full resolves its waiting cards as allow_once", async () => {
+		const record = await spawnCommand();
+		const id = fake.emitPermissionRequest(record.jobId, { kind: "read", place: "/outside" });
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+		registry.setSafety({ ...DEFAULT_SAFETY_SNAPSHOT, mode: "full" }, "sess-1");
+		await vi.waitFor(() => expect(fake.permissionReplies.map((r) => r.permissionId)).toContain(id));
+		expect(fake.permissionReplies.find((r) => r.permissionId === id)?.decision).toBe("allow_once");
+		expect(registry.pendingForSession("sess-1")).toEqual([]);
+		expect(registry.declineLinesFor(record.jobId)).toEqual([]);
+		// A late app answer for the resolved card is unknown now.
+		expect(registry.answerPermission(id, "deny")).toBe(false);
+	});
+
+	it("pendingForSession lists waiting cards shaped like permission_request events", async () => {
+		const first = await spawnCommand();
+		const id1 = fake.emitPermissionRequest(first.jobId, { kind: "read", place: "/outside", path: "/outside/x.txt" });
+		await vi.waitFor(() => expect(events.some((e) => e.type === "permission_request")).toBe(true));
+		const second = await spawnCommand("cat /etc/hosts");
+		const id2 = fake.emitPermissionRequest(second.jobId, { kind: "read", place: "/etc/../outside" });
+		await vi.waitFor(() => expect(registry.pendingForSession("sess-1")).toHaveLength(2));
+		expect(registry.pendingForSession("sess-1")).toEqual([
+			expect.objectContaining({
+				type: "permission_request",
+				id: id1,
+				jobId: first.jobId,
+				sessionId: "sess-1",
+				kind: "read",
+				commandLabel: "cat /outside/x.txt",
+			}),
+			expect.objectContaining({ type: "permission_request", id: id2, jobId: second.jobId, sessionId: "sess-1" }),
+		]);
+		expect(registry.pendingForSession("sess-other")).toEqual([]);
+	});
+
 	it("builds the box spec for command jobs and none for user jobs", async () => {
 		registry.setSafety(
 			{

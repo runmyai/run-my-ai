@@ -2306,7 +2306,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					undoLimitBytes = command.undoLimitBytes ?? 2_000_000_000;
 				}
 				pruneUndoNow();
-				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
+				return success(id, "set_safety", {
+					sessionId,
+					mode: validated.snapshot.mode,
+					pending: jobRegistry.pendingForSession(sessionId),
+				});
 			}
 
 			case "extract_text_response": {

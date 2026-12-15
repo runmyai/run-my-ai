@@ -502,6 +502,36 @@ export class JobRegistry {
 		const copy = cloneSafetySnapshot(snapshot);
 		if (sessionId) this.safetyBySession.set(sessionId, copy);
 		else this.globalSafety = copy;
+		// Switching to Full access answers waiting cards with yes (the spec):
+		// the command unfreezes without the app having to answer each card.
+		if (copy.mode === "full") {
+			for (const pending of [...this.pendingPermissions.values()]) {
+				if (sessionId && pending.sessionId !== sessionId) continue;
+				this.pendingPermissions.delete(pending.id);
+				this.client.permissionReply(pending.id, "allow_once").catch(() => {});
+			}
+		}
+	}
+
+	/** The waiting cards of one session, shaped like the permission_request events (for the set_safety reply). */
+	pendingForSession(sessionId: string): Array<Record<string, unknown>> {
+		const out: Array<Record<string, unknown>> = [];
+		for (const pending of this.pendingPermissions.values()) {
+			if (pending.sessionId !== sessionId) continue;
+			out.push({
+				type: "permission_request",
+				id: pending.id,
+				jobId: pending.jobId,
+				sessionId: pending.sessionId,
+				kind: effectivePermissionKind(pending),
+				place: pending.place,
+				...(pending.path ? { path: pending.path } : {}),
+				...(pending.host ? { host: pending.host } : {}),
+				...(pending.program ? { program: pending.program } : {}),
+				commandLabel: pending.commandLabel,
+			});
+		}
+		return out;
 	}
 
 	/** The snapshot in force for a session: its own, else the global, else the defaults. */

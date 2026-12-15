@@ -421,7 +421,7 @@ export type RpcResponse =
 			type: "response";
 			command: "set_safety";
 			success: true;
-			data: { sessionId: string; mode: SafetyMode };
+			data: { sessionId: string; mode: SafetyMode; pending?: RpcPermissionRequestEvent[] };
 	  }
 
 	// Error response (any command can fail)
