@@ -6,12 +6,102 @@ import 'open_url.dart';
 /// keeps the same could-run list (its `couldRunFile`); one rule, written once per language.
 enum OpenTargetKind { missing, website, localWeb, folder, file, programFile }
 
-/// Extensions whose files could run something when opened (checked case-insensitively).
-const programExtensions = ['.desktop', '.exe', '.bat', '.cmd', '.ps1', '.msi', '.app', '.sh', '.appimage'];
+/// Extensions whose files could run something when opened, per platform: Chromium's dangerous
+/// download types (components/safe_browsing/content/resources/download_file_types.asciipb
+/// @ c5d0c57a9a309f02995fd5674e8d3f6666a42d7d — the entries with danger_level DANGEROUS or
+/// ALLOW_ON_USER_GESTURE for the platform, platform-less settings applying everywhere), plus
+/// PATHEXT at run time on Windows. The harness open tool keeps the same lists.
+const chromiumProgramExtensions = <String, List<String>>{
+  'windows': [
+    'accda', 'accdb', 'accde', 'accdr', 'ad', 'ade',
+    'adp', 'app', 'application', 'appref-ms', 'appx', 'appxbundle',
+    'asp', 'asx', 'bas', 'bash', 'bat', 'bgi',
+    'cer', 'cfg', 'chi', 'chm', 'class', 'cmd',
+    'com', 'cpi', 'cpl', 'crt', 'crx', 'csh',
+    'der', 'diagcab', 'diagcfg', 'diagpkg', 'dll', 'drv',
+    'efi', 'eml', 'exe', 'fon', 'fxp', 'gadget',
+    'grp', 'hlp', 'hta', 'htt', 'img', 'inf',
+    'ini', 'ins', 'inx', 'iqy', 'isp', 'isu',
+    'jar', 'jnlp', 'job', 'js', 'jse', 'ksh',
+    'library-ms', 'lnk', 'local', 'mad', 'maf', 'mag',
+    'mam', 'manifest', 'maq', 'mar', 'mas', 'mat',
+    'mau', 'mav', 'maw', 'mda', 'mdb', 'mde',
+    'mdt', 'mdw', 'mdz', 'mht', 'mhtml', 'mmc',
+    'mof', 'msc', 'msg', 'msh', 'msh1', 'msh1xml',
+    'msh2', 'msh2xml', 'mshxml', 'msi', 'msix', 'msixbundle',
+    'msp', 'mst', 'ocx', 'ops', 'oxt', 'paf',
+    'partial', 'pcd', 'pif', 'pl', 'plg', 'prf',
+    'prg', 'ps1', 'ps1xml', 'ps2', 'ps2xml', 'psc1',
+    'psc2', 'psm1', 'pst', 'py', 'pyc', 'pyd',
+    'pyo', 'pyw', 'pyz', 'pyzw', 'rb', 'reg',
+    'rels', 'rgs', 'scf', 'scr', 'sct', 'search-ms',
+    'settingcontent-ms', 'sh', 'shar', 'shb', 'shs', 'slk',
+    'spl', 'swf', 'sys', 'tcsh', 'u3p', 'url',
+    'vb', 'vbe', 'vbs', 'vbscript', 'vdx', 'vsd',
+    'vsdm', 'vsdx', 'vsmacros', 'vss', 'vssm', 'vssx',
+    'vst', 'vstm', 'vstx', 'vsw', 'vsx', 'vtx',
+    'website', 'ws', 'wsc', 'wsf', 'wsh', 'xbap',
+    'xll', 'xml', 'xnk', 'xrm-ms', 'xsd', 'xsl',
+  ],
+  'macos': [
+    'action', 'applescript', 'as', 'atloc', 'bash', 'caction',
+    'cdr', 'class', 'command', 'configprofile', 'cpgz', 'crx',
+    'csh', 'dart', 'dc42', 'definition', 'diskcopy42', 'dmg',
+    'dmgpart', 'dvdr', 'dylib', 'efi', 'fileloc', 'ftploc',
+    'img', 'imgpart', 'inetloc', 'internetconnect', 'jar', 'jnlp',
+    'ksh', 'mobileconfig', 'mpkg', 'ndif', 'networkconnect', 'osas',
+    'osax', 'oxt', 'pax', 'pkg', 'pl', 'py',
+    'pyc', 'pyd', 'pyo', 'pyw', 'pyz', 'pyzw',
+    'rb', 'scpt', 'scptd', 'seplugin', 'service', 'sh',
+    'shar', 'smi', 'sparsebundle', 'sparseimage', 'spl', 'swf',
+    'tcsh', 'toast', 'udif', 'webloc', 'wflow', 'workflow',
+    'xip',
+  ],
+  'linux': [
+    'apk', 'bash', 'class', 'crx', 'csh', 'deb',
+    'desktop', 'efi', 'jar', 'jnlp', 'ksh', 'out',
+    'oxt', 'pet', 'pkg', 'pl', 'pup', 'py',
+    'pyc', 'pyd', 'pyo', 'pyw', 'pyz', 'pyzw',
+    'rb', 'rpm', 'run', 'sh', 'shar', 'slp',
+    'spl', 'swf', 'tcsh',
+  ],
+  'android': [
+    'apk', 'bash', 'class', 'crx', 'csh', 'dex',
+    'dng', 'jar', 'jnlp', 'ksh', 'oxt', 'sh',
+    'shar', 'spl', 'swf', 'tcsh',
+  ],
+  'chromeos': [
+    'apk', 'bash', 'class', 'crx', 'csh', 'dex',
+    'jar', 'jnlp', 'ksh', 'oxt', 'sh', 'shar',
+    'spl', 'swf', 'tcsh',
+  ],
+};
 
-/// Whether the existing file [path] could run something when opened: a program extension, any
-/// executable bit, or a shebang.
-bool couldRunFile(String path) {
+String _platformKey(String platform) => switch (platform) {
+      'win32' || 'windows' => 'windows',
+      'darwin' || 'macos' => 'macos',
+      'android' => 'android',
+      'chromeos' => 'chromeos',
+      _ => 'linux',
+    };
+
+/// The program extensions for [platform] (PATHEXT merged in on Windows), without dots, lowercased.
+Set<String> programExtensionsFor(String platform, {String? pathext}) {
+  final key = _platformKey(platform);
+  final out = {...chromiumProgramExtensions[key]!};
+  if (key == 'windows') {
+    for (final part in (pathext ?? '').split(';')) {
+      var ext = part.trim().toLowerCase();
+      if (ext.startsWith('.')) ext = ext.substring(1);
+      if (ext.isNotEmpty) out.add(ext);
+    }
+  }
+  return out;
+}
+
+/// Whether the existing file [path] could run something when opened: a program extension for
+/// the platform, any executable bit (not on Windows, where mode bits say nothing), or a shebang.
+bool couldRunFile(String path, {String? platform, String? pathext}) {
   FileStat stat;
   try {
     stat = FileStat.statSync(path);
@@ -19,9 +109,12 @@ bool couldRunFile(String path) {
     return false;
   }
   if (stat.type != FileSystemEntityType.file) return false;
-  final lower = path.toLowerCase();
-  if (programExtensions.any(lower.endsWith)) return true;
-  if (stat.mode & 0x49 != 0) return true; // any executable bit (0o111)
+  final plat = platform ?? Platform.operatingSystem;
+  final base = path.substring(path.lastIndexOf(RegExp(r'[/\\]')) + 1).toLowerCase();
+  final dot = base.lastIndexOf('.');
+  final ext = dot < 0 ? '' : base.substring(dot + 1);
+  if (ext.isNotEmpty && programExtensionsFor(plat, pathext: pathext).contains(ext)) return true;
+  if (_platformKey(plat) != 'windows' && stat.mode & 0x49 != 0) return true; // any executable bit (0o111)
   try {
     final raf = File(path).openSync();
     final bytes = raf.readSync(2);
@@ -37,7 +130,7 @@ const _localHosts = {'localhost', '127.0.0.1', '::1'};
 /// Classifies [target] (a path resolved against [cwd] when relative) for opening: a local web
 /// address, any other website, a folder, a file, a program file (its folder opens instead),
 /// or missing ([path] then holds the target as given).
-({OpenTargetKind kind, String path}) classifyOpenTarget(String target, {String? cwd}) {
+({OpenTargetKind kind, String path}) classifyOpenTarget(String target, {String? cwd, String? platform, String? pathext}) {
   final trimmed = target.trim();
   if (trimmed.isEmpty) return (kind: OpenTargetKind.missing, path: trimmed);
   // A Windows drive path is a path however it looks to a URI parser.
@@ -49,21 +142,21 @@ const _localHosts = {'localhost', '127.0.0.1', '::1'};
           : (kind: OpenTargetKind.website, path: trimmed);
     }
     if (uri != null && uri.scheme == 'file') {
-      return _classifyPath(uri.toFilePath(), trimmed);
+      return _classifyPath(uri.toFilePath(), trimmed, platform: platform, pathext: pathext);
     }
     if (uri != null && uri.hasScheme && trimmed.contains('://')) {
       return (kind: OpenTargetKind.website, path: trimmed);
     }
   }
-  return _classifyPath(trimmed, trimmed, cwd: cwd);
+  return _classifyPath(trimmed, trimmed, cwd: cwd, platform: platform, pathext: pathext);
 }
 
-({OpenTargetKind kind, String path}) _classifyPath(String path, String shown, {String? cwd}) {
+({OpenTargetKind kind, String path}) _classifyPath(String path, String shown, {String? cwd, String? platform, String? pathext}) {
   final resolved = _resolve(path, cwd);
   final type = FileSystemEntity.typeSync(resolved);
   if (type == FileSystemEntityType.notFound) return (kind: OpenTargetKind.missing, path: shown);
   if (type == FileSystemEntityType.directory) return (kind: OpenTargetKind.folder, path: resolved);
-  if (couldRunFile(resolved)) return (kind: OpenTargetKind.programFile, path: resolved);
+  if (couldRunFile(resolved, platform: platform, pathext: pathext)) return (kind: OpenTargetKind.programFile, path: resolved);
   return (kind: OpenTargetKind.file, path: resolved);
 }
 
@@ -100,7 +193,7 @@ String _normalize(String path) {
 /// click) in the browser, folders and files with their default program, a program file's
 /// folder instead of the file. False when there is nothing to open; never throws.
 Future<bool> openTargetForTap(String target) async {
-  final verdict = classifyOpenTarget(target);
+  final verdict = classifyOpenTarget(target, pathext: Platform.environment['PATHEXT']);
   return switch (verdict.kind) {
     OpenTargetKind.missing => false,
     OpenTargetKind.website || OpenTargetKind.localWeb => openUrl(verdict.path),
