@@ -8,6 +8,7 @@ import type { SessionEntry } from "../../core/session-manager.ts";
 import { applyContextFit, restoreUnfinishedReply } from "./context-fit.ts";
 import { getTokenWingEngine } from "./engine-state.ts";
 import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { createOpenToolDefinition } from "./open-tool.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import { computeUndoNotice } from "./undo-notice.ts";
 
@@ -32,6 +33,7 @@ function alignedEntryIds(
 
 export default function tokenWingExtension(pi: ExtensionAPI): void {
 	pi.registerProvider(createTokenWingProvider());
+	pi.registerTool(createOpenToolDefinition());
 
 	// Before each LLM call: put the latest unfinished reply back from its
 	// partial deltas, then drop the oldest messages until the rest fits the
