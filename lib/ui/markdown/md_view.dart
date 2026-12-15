@@ -28,12 +28,16 @@ AppColors mdColors(BuildContext context) {
 /// can be copied, and the parts in [marks] (places in [text], from search) drawn in [markStyle]. Read and built once
 /// per text, look and marks, not again on every rebuild of the chat.
 class MarkdownView extends StatefulWidget {
-  const MarkdownView({super.key, required this.text, required this.style, this.marks = const [], this.markStyle});
+  const MarkdownView({super.key, required this.text, required this.style, this.marks = const [], this.markStyle, this.pathProbe});
 
   final String text;
   final TextStyle style;
   final List<Span> marks;
   final TextStyle? markStyle;
+
+  /// Where bare paths in the text ask whether they are there (tests inject their own);
+  /// null: the session's shared [openPathCache].
+  final OpenPathCache? pathProbe;
 
   @override
   State<MarkdownView> createState() => _MarkdownViewState();
@@ -80,7 +84,16 @@ class _MarkdownViewState extends State<MarkdownView> {
     }
     if (_built == null) {
       _dropTaps();
-      final b = MdBuilder(text: widget.text, marks: widget.marks, markStyle: widget.markStyle, taps: _taps);
+      final b = MdBuilder(
+        text: widget.text,
+        marks: widget.marks,
+        markStyle: widget.markStyle,
+        taps: _taps,
+        pathProbe: widget.pathProbe ?? openPathCache,
+        onPathResolved: () {
+          if (mounted) setState(() => _built = null);
+        },
+      );
       // Footnotes go at the end, whatever place they were written in.
       final body = [
         for (final x in _blocks)
@@ -143,12 +156,20 @@ class MdBuilder {
     this.reveal,
     this.liveEnd,
     this.finished,
-  });
+    OpenPathCache? pathProbe,
+    this.onPathResolved,
+  }) : pathProbe = pathProbe ?? openPathCache;
 
   final String text;
   final List<Span> marks;
   final TextStyle? markStyle;
   final List<GestureRecognizer>? taps;
+
+  /// The bare-path existence cache (build only peeks it; see [OpenPathCache]).
+  final OpenPathCache pathProbe;
+
+  /// Called when an unknown bare path resolves as existing here (rebuild so it turns tappable).
+  final VoidCallback? onPathResolved;
   final Reveal? reveal;
   final int? liveEnd;
 
@@ -335,7 +356,10 @@ class MdBuilder {
             break;
           }
           // Bare absolute paths written in the text are tappable too, but only ones that are
-          // there (a program file's folder opens, as for links).
+          // there (a program file's folder opens, as for links). Building never asks the disk:
+          // a path is tappable only when an earlier async check ([OpenPathCache]) already said
+          // it exists; an unknown one stays plain text and its check runs off the build path
+          // (the tap itself re-checks through openTargetForTap).
           final cuts = <int>{r.from, r.to};
           final pathAt = <int, String>{};
           if (taps != null) {
@@ -352,13 +376,17 @@ class MdBuilder {
                 end--;
               }
               if (cand.isEmpty) continue;
-              final verdict = classifyOpenTarget(cand);
-              if (verdict.kind == OpenTargetKind.folder ||
-                  verdict.kind == OpenTargetKind.file ||
-                  verdict.kind == OpenTargetKind.programFile) {
+              final exists = pathProbe.peek(cand);
+              if (exists == true) {
                 cuts.add(r.from + m.start);
                 cuts.add(r.from + end);
                 pathAt[r.from + m.start] = cand;
+              } else if (exists == null) {
+                unawaited(
+                  pathProbe.resolve(cand).then((ok) {
+                    if (ok) onPathResolved?.call();
+                  }),
+                );
               }
             }
           }

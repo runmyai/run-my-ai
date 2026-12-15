@@ -189,6 +189,48 @@ String _normalize(String path) {
   return rooted ? '$sep$joined' : joined;
 }
 
+/// Checks whether [path] is there (the default checker does it synchronously, but only ever
+/// off the build path — see [OpenPathCache]).
+typedef PathExistsChecker = Future<bool> Function(String path);
+
+/// A session-long existence cache for the bare paths written in messages: building a message
+/// only ever [peek]s (a map lookup from the synchronous answer an earlier check left behind),
+/// while [resolve] runs the check later, once per path, off the build path. A tap re-checks
+/// anyway (it classifies afresh), so a stale entry can at worst underline a path that has
+/// since gone — never open the wrong thing.
+class OpenPathCache {
+  OpenPathCache([PathExistsChecker? checker]) : _checker = checker ?? _defaultCheck;
+
+  static Future<bool> _defaultCheck(String path) async =>
+      FileSystemEntity.typeSync(path) != FileSystemEntityType.notFound;
+
+  final PathExistsChecker _checker;
+  final _known = <String, bool>{};
+  final _pending = <String, Future<bool>>{};
+
+  /// The synchronous answer for [path] if a check has finished; null while unknown.
+  bool? peek(String path) => _known[path];
+
+  /// Checks [path] (once, deferred off the caller's stack), sharing the answer with every
+  /// other caller for the same path.
+  Future<bool> resolve(String path) {
+    final known = _known[path];
+    if (known != null) return Future.value(known);
+    final pending = _pending[path];
+    if (pending != null) return pending;
+    final future = Future<bool>.microtask(() => _checker(path)).then((exists) {
+      _known[path] = exists;
+      _pending.remove(path);
+      return exists;
+    });
+    _pending[path] = future;
+    return future;
+  }
+}
+
+/// The session's shared cache (one per app run; tests inject their own).
+final openPathCache = OpenPathCache();
+
 /// Opens [target] the way a tap on it should: web addresses (local or public — the user's own
 /// click) in the browser, folders and files with their default program, a program file's
 /// folder instead of the file. False when there is nothing to open; never throws.

@@ -2,10 +2,13 @@
 // classification: files, folders, programs (extension, shebang, exec bit, .desktop),
 // local addresses, websites, missing.
 // Run: flutter test test/open_target_test.dart
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/system/open_target.dart';
+import 'package:runmyai/ui/markdown/md_view.dart';
 
 void main() {
   late Directory root;
@@ -112,5 +115,71 @@ void main() {
     expect(classifyOpenTarget(desktop, cwd: root.path, platform: 'linux').kind, OpenTargetKind.programFile);
     final lnk = file('shortcut.lnk');
     expect(classifyOpenTarget(lnk, cwd: root.path, platform: 'windows').kind, OpenTargetKind.programFile);
+  });
+
+  test('OpenPathCache checks once per path, off the call stack', () async {
+    var calls = 0;
+    final cache = OpenPathCache((path) async {
+      calls++;
+      return path.endsWith('yes');
+    });
+    expect(cache.peek('/x/yes'), isNull);
+    final future = cache.resolve('/x/yes');
+    expect(calls, 0, reason: 'the check itself is deferred, not run inline');
+    expect(await future, isTrue);
+    expect(cache.peek('/x/yes'), isTrue);
+    expect(await cache.resolve('/x/yes'), isTrue);
+    expect(calls, 1);
+    expect(await cache.resolve('/x/no'), isFalse);
+    expect(cache.peek('/x/no'), isFalse);
+    expect(calls, 2);
+  });
+
+  testWidgets('building 200 bare paths does no sync disk check; they turn tappable when it lands', (tester) async {
+    final real = File('${root.path}/real.txt')..writeAsStringSync('x');
+    final pending = <String, Completer<bool>>{real.path: Completer<bool>()};
+    var checkerCalls = 0;
+    final cache = OpenPathCache((path) {
+      checkerCalls++;
+      return (pending[path] ??= Completer<bool>()).future;
+    });
+
+    bool tappable(String needle) {
+      var found = false;
+      void visit(InlineSpan s) {
+        if (s is TextSpan) {
+          if ((s.text ?? '').contains(needle) && s.recognizer != null) found = true;
+          s.children?.forEach(visit);
+        }
+      }
+
+      for (final t in tester.widgetList<RichText>(find.byType(RichText))) {
+        visit(t.text);
+      }
+      return found;
+    }
+
+    final text = [real.path, for (var i = 0; i < 200; i++) '/no/such/file$i.txt'].join(' ');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: MarkdownView(text: text, style: const TextStyle(fontSize: 14), pathProbe: cache),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tappable('real.txt'), isFalse, reason: 'build asked no disk: even the existing file is plain text yet');
+
+    // The deferred checks run off the build path; until one lands, still plain.
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(checkerCalls, greaterThan(0));
+    expect(tappable('real.txt'), isFalse, reason: 'still waiting on the async check');
+
+    pending[real.path]!.complete(true);
+    await tester.pump();
+    await tester.pump();
+    expect(tappable('real.txt'), isTrue, reason: 'tappable once the async check landed');
   });
 }
