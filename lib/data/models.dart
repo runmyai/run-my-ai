@@ -277,6 +277,81 @@ class ChatInfo {
       : ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: now, kind: kind, mainFolder: mainFolder, extraFolders: extraFolders, allowedReads: allowedReads);
 }
 
+/// One step of a turn: a tool call (or a stretch of thinking, named `thinking`), as the chat
+/// screen's step block shows it. Live steps accumulate in the chats state; finished turns'
+/// steps are rebuilt from the chat file with the same shapes.
+class StepData {
+  const StepData({
+    required this.callId,
+    required this.name,
+    required this.label,
+    this.argsText = '',
+    this.args,
+    this.resultText = '',
+    this.isError = false,
+    this.details,
+    this.startedAt,
+    this.endedAt,
+    this.durationMs,
+  });
+
+  /// The tool call's id (empty for thinking segments).
+  final String callId;
+
+  /// The tool's name as called (`read`, `bash`, …); `thinking` for a thinking segment.
+  final String name;
+
+  /// The display label (the harness's tool label; the name itself after a reload, `Thinking`
+  /// for thinking segments).
+  final String label;
+
+  /// The call's main input as one line (path, command, pattern…), for detail lines.
+  final String argsText;
+  final Map<String, Object?>? args;
+
+  /// What the call came back with (its result text, or the thinking so far).
+  final String resultText;
+  final bool isError;
+
+  /// Tool-specific details as sent (a diff for edit/write, an exit code for bash…).
+  final Map<String, Object?>? details;
+  final DateTime? startedAt;
+  final DateTime? endedAt;
+  final int? durationMs;
+
+  bool get running => endedAt == null;
+  bool get isThinking => name == 'thinking';
+
+  StepData copyWith({String? resultText, bool? isError, Map<String, Object?>? details, DateTime? endedAt, int? durationMs}) =>
+      StepData(
+        callId: callId,
+        name: name,
+        label: label,
+        argsText: argsText,
+        args: args,
+        resultText: resultText ?? this.resultText,
+        isError: isError ?? this.isError,
+        details: details ?? this.details,
+        startedAt: startedAt,
+        endedAt: endedAt ?? this.endedAt,
+        durationMs: durationMs ?? this.durationMs,
+      );
+}
+
+/// The main input of a tool call as one line, from its [args] (the first of path, command,
+/// pattern, query, url that is a non-empty string; else the first string value).
+String stepArgsText(String name, Map<String, Object?>? args) {
+  if (args == null) return '';
+  for (final key in const ['path', 'command', 'pattern', 'query', 'url']) {
+    final v = args[key];
+    if (v is String && v.isNotEmpty) return v;
+  }
+  for (final v in args.values) {
+    if (v is String && v.isNotEmpty) return v;
+  }
+  return '';
+}
+
 /// One `!` command the user ran in a chat, as the chat file holds it (its command, what it
 /// printed, and how it ended); [placeNode] is the message it follows (null: before the first).
 class BashRun {
@@ -299,6 +374,7 @@ class Chat {
     this.kind = ChatKind.chat,
     this.nextNode = 0,
     this.bashRuns = const [],
+    this.turnSteps = const {},
   });
 
   final String id;
@@ -317,8 +393,17 @@ class Chat {
   /// The `!` commands run in this chat, in file order (shown as plain rows for now).
   final List<BashRun> bashRuns;
 
-  Chat copyWith({String? title, DateTime? updatedAt, List<ChatMessage>? messages, int? nextNode, List<BashRun>? bashRuns}) =>
-      Chat(
+  /// Each finished turn's steps by its final assistant message's node (the step block's data).
+  final Map<int, List<StepData>> turnSteps;
+
+  Chat copyWith({
+    String? title,
+    DateTime? updatedAt,
+    List<ChatMessage>? messages,
+    int? nextNode,
+    List<BashRun>? bashRuns,
+    Map<int, List<StepData>>? turnSteps,
+  }) => Chat(
         id: id,
         title: title ?? this.title,
         createdAt: createdAt,
@@ -327,6 +412,7 @@ class Chat {
         kind: kind,
         nextNode: nextNode ?? this.nextNode,
         bashRuns: bashRuns ?? this.bashRuns,
+        turnSteps: turnSteps ?? this.turnSteps,
       );
 
   /// The conversation the engine answers the next message in: that of the last message shown ([ChatMessage.conv]),
@@ -335,7 +421,13 @@ class Chat {
 
   ChatInfo get info => ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind);
 
-  factory Chat.of(ChatInfo info, List<ChatMessage> messages, {int nextNode = 0, List<BashRun> bashRuns = const []}) => Chat(
+  factory Chat.of(
+    ChatInfo info,
+    List<ChatMessage> messages, {
+    int nextNode = 0,
+    List<BashRun> bashRuns = const [],
+    Map<int, List<StepData>> turnSteps = const {},
+  }) => Chat(
       id: info.id,
       title: info.title,
       createdAt: info.createdAt,
@@ -343,7 +435,8 @@ class Chat {
       messages: messages,
       kind: info.kind,
       nextNode: nextNode,
-      bashRuns: bashRuns);
+      bashRuns: bashRuns,
+      turnSteps: turnSteps);
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -366,11 +459,14 @@ class Chat {
 
 /// A chat's messages as shown (one path through its versions) and the number its next new message gets.
 class ChatPath {
-  const ChatPath(this.messages, this.nextNode, {this.bashRuns = const []});
+  const ChatPath(this.messages, this.nextNode, {this.bashRuns = const [], this.turnSteps = const {}});
 
   final List<ChatMessage> messages;
   final int nextNode;
 
   /// The `!` commands run in this chat, in file order.
   final List<BashRun> bashRuns;
+
+  /// Each finished turn's steps by its final assistant message's node.
+  final Map<int, List<StepData>> turnSteps;
 }

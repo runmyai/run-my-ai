@@ -111,6 +111,7 @@ class ChatsState {
     this.pendingSteering = const [],
     this.pendingFollowUps = const [],
     this.runningBash,
+    this.turnSteps = const [],
   });
 
   /// Whose chats the sidebar shows: Chat's or Code's (the last of the two the user was in).
@@ -159,6 +160,10 @@ class ChatsState {
   /// The user's own `!` command running right now (its chat and text); null when none is.
   final ({String chatId, String command})? runningBash;
 
+  /// The reply being written's accumulated steps (thinking segments and tool calls, in order);
+  /// empty when no reply is being written (finished turns read theirs from the chat file).
+  final List<StepData> turnSteps;
+
   ChatInfo? byId(String? id) => id == null ? null : chats.where((c) => c.id == id).firstOrNull;
 
   /// The chats of the section shown ([kind]), but the archived ones.
@@ -206,6 +211,7 @@ class ChatsState {
     List<String>? pendingSteering,
     List<String>? pendingFollowUps,
     ({String chatId, String command})? Function()? runningBash,
+    List<StepData>? turnSteps,
   }) =>
       ChatsState(
         kind: kind ?? this.kind,
@@ -222,6 +228,7 @@ class ChatsState {
         pendingSteering: pendingSteering ?? this.pendingSteering,
         pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
         runningBash: runningBash != null ? runningBash() : this.runningBash,
+        turnSteps: turnSteps ?? this.turnSteps,
       );
 }
 
@@ -319,6 +326,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// A flip made while another chat (or a reply) held the harness: the node to show there, applied when the
   /// harness is next opened on that chat (or the reply ends).
   final _pendingFlip = <String, int>{};
+
+  /// The reply being written's steps so far (thinking segments and tool calls, in order);
+  /// published into [ChatsState.turnSteps] as they change, cleared at the reply's end.
+  var _turnSteps = <StepData>[];
 
   /// A main-folder change made while a reply held the harness: the new cwd, applied (the session
   /// reopened there) when the reply ends, like a pending flip.
@@ -474,7 +485,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final path = await ref.read(chatStoreProvider).pathTo(id, node);
     final info = state.byId(id);
     if (!ref.mounted || state.openId != id || info == null || path == null || _replying?.id == id) return null;
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns, turnSteps: path.turnSteps);
     state = state.copyWith(open: () => chat);
     _pendingFlip[id] = node;
     unawaited(_applyPendingFlip(id));
@@ -520,7 +531,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// The chat with the messages of [path]. If the reply being written is among them it is the copy kept here (the
   /// database is a moment behind); if it is not, the user is looking at another version ([_away]).
   Chat _pathChat(ChatInfo info, ChatPath path) {
-    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns);
+    final chat = Chat.of(info, path.messages, nextNode: path.nextNode, bashRuns: path.bashRuns, turnSteps: path.turnSteps);
     final writing = _replying;
     if (writing == null || writing.id != info.id) return chat;
     final reply = writing.messages.last;
@@ -775,6 +786,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       );
     }
     _replying = chat;
+    _turnSteps = [];
     _failedReply = null;
     _turnModel = model;
     _turnThinking = thinking.on;
@@ -791,6 +803,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       replyingPath: _placesOf(chat.messages),
       failure: () => null,
       speed: () => null,
+      turnSteps: const [],
     );
     final promptContent = _promptParts(sent);
     unawaited(_startTurn(chat, model, thinking.on, thinking.effort, run, (client) async {
@@ -1987,9 +2000,88 @@ class ChatsNotifier extends Notifier<ChatsState> {
       case ReplyThinking(:final text):
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
+        _growThinkingStep(text);
       case ReplyText(:final text):
+        _closeThinkingStep();
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
+      case ReplyToolStart(:final callId, :final name, :final label, :final argsText, :final args):
+        _closeThinkingStep();
+        _turnSteps = [
+          ..._turnSteps,
+          StepData(callId: callId, name: name, label: label, argsText: argsText, args: args, startedAt: DateTime.now()),
+        ];
+        _publishTurnSteps();
+      case ReplyToolUpdate(:final callId, :final resultText, :final details):
+        _updateStep(callId, resultText: resultText, details: details);
+      case ReplyToolEnd(:final callId, :final name, :final label, :final resultText, :final isError, :final details, :final durationMs):
+        _closeThinkingStep();
+        _endStep(
+          callId,
+          StepData(
+            callId: callId,
+            name: name,
+            label: label,
+            resultText: resultText,
+            isError: isError,
+            details: details,
+            endedAt: DateTime.now(),
+            durationMs: durationMs,
+          ),
+        );
     }
+  }
+
+  void _publishTurnSteps() {
+    if (!ref.mounted) return;
+    state = state.copyWith(turnSteps: List.of(_turnSteps));
+  }
+
+  /// The index of the still-open thinking segment, or -1.
+  int get _openThinking => _turnSteps.isNotEmpty && _turnSteps.last.isThinking && _turnSteps.last.endedAt == null
+      ? _turnSteps.length - 1
+      : -1;
+
+  void _growThinkingStep(String text) {
+    final at = _openThinking;
+    if (at >= 0) {
+      _turnSteps[at] = _turnSteps[at].copyWith(resultText: _turnSteps[at].resultText + text);
+    } else {
+      _turnSteps = [
+        ..._turnSteps,
+        StepData(callId: '', name: 'thinking', label: 'Thinking', resultText: text, startedAt: DateTime.now()),
+      ];
+    }
+    _publishTurnSteps();
+  }
+
+  void _closeThinkingStep() {
+    final at = _openThinking;
+    if (at < 0) return;
+    _turnSteps[at] = _turnSteps[at].copyWith(endedAt: DateTime.now());
+  }
+
+  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at < 0) return;
+    _turnSteps[at] = _turnSteps[at].copyWith(resultText: resultText, details: details);
+    _publishTurnSteps();
+  }
+
+  void _endStep(String callId, StepData ended) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at < 0) {
+      _turnSteps = [..._turnSteps, ended];
+    } else {
+      final current = _turnSteps[at];
+      _turnSteps[at] = current.copyWith(
+        resultText: ended.resultText.isEmpty ? current.resultText : ended.resultText,
+        isError: ended.isError,
+        details: ended.details,
+        endedAt: ended.endedAt,
+        durationMs: ended.durationMs,
+      );
+    }
+    _publishTurnSteps();
   }
 
   /// Publishes [grown] as the reply being written (and on screen, unless the user looks elsewhere).
@@ -2103,6 +2195,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Lets go of the reply being written: its stream, its thinking time, its speed and its pending save.
   void _forgetReply() {
+    _turnSteps = [];
     _reply = null;
     _clientEventsSub?.cancel();
     _clientEventsSub = null;
@@ -2159,6 +2252,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         speed: () => average == null
             ? null
             : ShownSpeed(chatId: chat.id, tokensPerSecond: average, done: true, node: chat.messages.last.node),
+        turnSteps: const [],
       );
     }
     if (chat == null) {
@@ -2168,6 +2262,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         loadingModel: () => null,
         pendingSteering: const [],
         pendingFollowUps: const [],
+        turnSteps: const [],
       );
       return;
     }
@@ -2210,6 +2305,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       loadingModel: () => null,
       pendingSteering: const [],
       pendingFollowUps: const [],
+      turnSteps: const [],
       open: state.openId == chat.id && !away ? () => done : null,
     );
     if (multi && !away && state.openId == chat.id) {

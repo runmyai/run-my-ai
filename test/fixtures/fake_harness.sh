@@ -70,6 +70,25 @@ while IFS= read -r line; do
               echo '{"type":"agent_end","messages":[{"role":"user","content":"steerturn"},{"role":"assistant","content":[{"type":"text","text":"Hello. "}],"stopReason":"aborted"},{"role":"user","content":"The user sent a new message while you were working: please also add a line."},{"role":"assistant","content":[{"type":"text","text":"and more"}],"stopReason":"stop"}]}'
               echo '{"type":"agent_settled"}'
               continue ;;
+            *toolturn*)
+              echo '{"type":"agent_start"}'
+              echo '{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"toolturn"}]}}'
+              echo '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"toolturn"}]}}'
+              echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"plan "}}'
+              echo '{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","toolLabel":"Read","args":{"path":"notes.txt"}}'
+              echo '{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","toolLabel":"Read","result":{"content":[{"type":"text","text":"file body"}],"details":{}},"isError":false,"durationMs":120}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"now run "}}'
+              echo '{"type":"tool_execution_start","toolCallId":"c2","toolName":"bash","toolLabel":"Run","args":{"command":"echo hi"}}'
+              echo '{"type":"tool_execution_update","toolCallId":"c2","toolName":"bash","toolLabel":"Run","args":{"command":"echo hi"},"partialResult":{"output":"h"}}'
+              echo '{"type":"tool_execution_update","toolCallId":"c2","toolName":"bash","toolLabel":"Run","args":{"command":"echo hi"},"partialResult":{"output":"hi\n"}}'
+              echo '{"type":"tool_execution_end","toolCallId":"c2","toolName":"bash","toolLabel":"Run","result":{"content":[{"type":"text","text":"hi\n"}],"details":{"exitCode":1}},"isError":true,"durationMs":50}'
+              echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}'
+              echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}'
+              echo '{"type":"turn_end","message":{"role":"assistant"},"toolResults":[]}'
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"toolturn"},{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}]}'
+              echo '{"type":"agent_settled"}'
+              continue ;;
           esac
           echo '{"type":"agent_start"}'
           echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'

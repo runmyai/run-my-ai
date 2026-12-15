@@ -747,6 +747,42 @@ class _Turn {
             );
           }
         }
+      case 'tool_execution_start':
+        if (!_forThisSession(msg)) return;
+        final startArgs = _asMapOf(msg['args']);
+        final startName = msg['toolName'] as String? ?? '';
+        _out.add(
+          ReplyToolStart(
+            callId: msg['toolCallId'] as String? ?? '',
+            name: startName,
+            label: msg['toolLabel'] as String? ?? startName,
+            argsText: stepArgsText(startName, startArgs),
+            args: startArgs,
+          ),
+        );
+      case 'tool_execution_update':
+        if (!_forThisSession(msg)) return;
+        _out.add(
+          ReplyToolUpdate(
+            callId: msg['toolCallId'] as String? ?? '',
+            resultText: _toolTextOf(msg['partialResult']),
+            details: _toolDetailsOf(msg['partialResult']),
+          ),
+        );
+      case 'tool_execution_end':
+        if (!_forThisSession(msg)) return;
+        final endName = msg['toolName'] as String? ?? '';
+        _out.add(
+          ReplyToolEnd(
+            callId: msg['toolCallId'] as String? ?? '',
+            name: endName,
+            label: msg['toolLabel'] as String? ?? endName,
+            resultText: _toolTextOf(msg['result']),
+            isError: msg['isError'] == true,
+            details: _toolDetailsOf(msg['result']),
+            durationMs: (msg['durationMs'] as num?)?.toInt(),
+          ),
+        );
       case 'engine_progress':
         if (!_forThisSession(msg)) return;
         _out.add(
@@ -796,6 +832,32 @@ class _Turn {
     }
     return '';
   }
+
+  static Map<String, Object?>? _asMapOf(Object? v) => v is Map ? v.cast<String, Object?>() : null;
+
+  /// The text of a tool [result] (its content parts joined, or its output/text field).
+  static String _toolTextOf(Object? result) {
+    if (result is String) return result;
+    if (result is Map) {
+      final m = result.cast<String, Object?>();
+      final content = m['content'];
+      if (content is List) {
+        final joined = [
+          for (final p in content)
+            if (p is Map && p['type'] == 'text' && p['text'] is String) p['text'] as String,
+        ].join();
+        if (joined.isNotEmpty) return joined;
+      }
+      final output = m['output'];
+      if (output is String) return output;
+      final text = m['text'];
+      if (text is String) return text;
+    }
+    return '';
+  }
+
+  static Map<String, Object?>? _toolDetailsOf(Object? result) =>
+      result is Map ? _asMapOf(result['details']) : null;
 
   /// Emits what [now] adds over [before] (the partial message only grows) and returns [now] as the new total.
   String _emitSuffix(
