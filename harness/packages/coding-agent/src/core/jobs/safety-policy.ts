@@ -4,8 +4,29 @@
 // functions over plain data — the wire (helper events in, app answers out)
 // lives in registry.ts, the texts are the app's settled wording.
 
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import sensitivePlacesJson from "./sensitive-places.json" with { type: "json" };
+import { fileURLToPath } from "node:url";
+
+// The shared sensitive-place list ships beside this module in every
+// layout: in source and in the unbundled dist (tsc copies the JSON
+// next to the JS), and at the bundle root (the package build copies
+// it there). An import attribute would be rejected by the package
+// build's module settings, and a bare require is left unbundled, so
+// read the file through fs where each layout keeps it.
+function loadSensitivePlaces(): string[] {
+	for (const rel of ["./sensitive-places.json", "../sensitive-places.json"]) {
+		try {
+			const raw: unknown = JSON.parse(readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"));
+			if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === "string");
+		} catch {
+			// Try the next layout.
+		}
+	}
+	return [];
+}
+
+const sensitivePlacesJson: string[] = loadSensitivePlaces();
 
 /**
  * Home-relative places a boxed command may only enter after a card
