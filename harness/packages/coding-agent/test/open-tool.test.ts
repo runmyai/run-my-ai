@@ -44,7 +44,11 @@ describe("open tool", () => {
 		expect(classifyOpenTarget(shebang, root)).toMatchObject({ kind: "open", spawn: root, program: true });
 		expect(classifyOpenTarget(execBit, root)).toMatchObject({ kind: "open", spawn: root, program: true });
 		expect(classifyOpenTarget(desktop, root)).toMatchObject({ kind: "open", spawn: root, program: true });
-		expect(classifyOpenTarget(installer, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(installer, root, { platform: "win32" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
 		// A .app bundle is a directory: it opens as a folder.
 		expect(classifyOpenTarget(appBundle, root)).toMatchObject({ kind: "open", spawn: appBundle, program: false });
 		expect(classifyOpenTarget(join(root, "nope.txt"), root)).toEqual({
@@ -61,10 +65,22 @@ describe("open tool", () => {
 
 	it("classifies by platform: a Windows .js, a macOS .command, a Linux .desktop open their folder", () => {
 		const js = file("run.js");
-		expect(classifyOpenTarget(js, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
-		expect(classifyOpenTarget(js, root, { platform: "linux" })).toMatchObject({ kind: "open", spawn: js, program: false });
+		expect(classifyOpenTarget(js, root, { platform: "win32" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
+		expect(classifyOpenTarget(js, root, { platform: "linux" })).toMatchObject({
+			kind: "open",
+			spawn: js,
+			program: false,
+		});
 		const cmd = file("setup.command");
-		expect(classifyOpenTarget(cmd, root, { platform: "darwin" })).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(cmd, root, { platform: "darwin" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
 		const desktop = file("app.desktop", "[Desktop Entry]\n");
 		expect(classifyOpenTarget(desktop, root, { platform: "linux" })).toMatchObject({
 			kind: "open",
@@ -72,7 +88,11 @@ describe("open tool", () => {
 			program: true,
 		});
 		const lnk = file("shortcut.lnk");
-		expect(classifyOpenTarget(lnk, root, { platform: "win32" })).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(lnk, root, { platform: "win32" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
 	});
 
 	it("couldRunFile follows Chromium's per-platform lists, plus PATHEXT on Windows", () => {
