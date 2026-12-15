@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	canonicalFolderPath,
 	ShadowSnapshots,
+	setUndoSkipPatterns,
 	snapshotRepoName,
 	undoGitAvailable,
 } from "../src/core/undo/snapshots.ts";
@@ -34,7 +35,10 @@ describe("ShadowSnapshots", { timeout: 30000 }, () => {
 		repo = join(root, "undo", "chat-1", "f0");
 		mkdirSync(work, { recursive: true });
 	});
-	afterEach(() => rmSync(root, { recursive: true, force: true }));
+	afterEach(() => {
+		setUndoSkipPatterns([]);
+		rmSync(root, { recursive: true, force: true });
+	});
 
 	it.skipIf(!undoGitAvailable())(
 		"snapshots before/after an edit, dedupes unchanged trees, and never puts .git in the folder",
@@ -110,6 +114,24 @@ describe("ShadowSnapshots", { timeout: 30000 }, () => {
 		expect(snapshotRepoName(link)).toBe(snapshotRepoName(a));
 		expect(snapshotRepoName(b)).not.toBe(snapshotRepoName(a));
 		expect(canonicalFolderPath(link)).toBe(realpathSync(a));
+	});
+
+	it.skipIf(!undoGitAvailable())("keeps user skip pattern folders out of the next snapshot", () => {
+		writeFileSync(join(work, "a.txt"), "before\n");
+		const shadows = new ShadowSnapshots(repo, work);
+		const first = shadows.snapshot("before");
+
+		setUndoSkipPatterns(["ignoredir/"]);
+		mkdirSync(join(work, "ignoredir"), { recursive: true });
+		writeFileSync(join(work, "ignoredir", "x.txt"), "skip me\n");
+		writeFileSync(join(work, "a.txt"), "after\n");
+		const second = shadows.snapshot("after");
+		expect(shadows.changedPaths(first.commit, second.commit)).toEqual(["a.txt"]);
+
+		setUndoSkipPatterns([]);
+		writeFileSync(join(work, "ignoredir", "x.txt"), "now included\n");
+		const third = shadows.snapshot("again");
+		expect(shadows.changedPaths(second.commit, third.commit)).toEqual(["ignoredir/x.txt"]);
 	});
 
 	it.skipIf(!undoGitAvailable())("never copies files over 2 MB or Python-environment folders", () => {

@@ -260,6 +260,28 @@ describe("snapshot validation", () => {
 		}
 	});
 
+	it("accepts a minimal undo-only snapshot and validates the undo fields", () => {
+		const minimal = validateSafetySnapshot({ undoLimitBytes: 100, undoSkipPatterns: ["build/", "*.tmp"] });
+		expect(minimal.ok).toBe(true);
+		if (minimal.ok) {
+			expect(minimal.snapshot.undoLimitBytes).toBe(100);
+			expect(minimal.snapshot.undoSkipPatterns).toEqual(["build/", "*.tmp"]);
+			expect(minimal.snapshot.mode).toBeUndefined();
+		}
+		for (const bad of [
+			{ undoLimitBytes: -1 },
+			{ undoLimitBytes: "100" },
+			{ undoSkipPatterns: [""] },
+			{ undoSkipPatterns: ["  "] },
+			{ undoSkipPatterns: ["!keep"] },
+			{ undoSkipPatterns: Array(201).fill("x") },
+			{ undoSkipPatterns: ["x".repeat(201)] },
+			{ undoSkipPatterns: "x/" },
+		]) {
+			expect(validateSafetySnapshot(bad).ok, JSON.stringify(bad)).toBe(false);
+		}
+	});
+
 	it("rejects malformed snapshots with a reason", () => {
 		for (const bad of [
 			{ mode: "sometimes", switches: Array(16).fill("free"), offline: false, alwaysAllow: [] },

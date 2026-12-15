@@ -27,7 +27,7 @@ import type {
 } from "../../core/extensions/index.ts";
 import type { ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
-import { projectRootsFor, validateSafetySnapshot } from "../../core/jobs/safety-policy.ts";
+import { projectRootsFor, type SafetySnapshot, validateSafetySnapshot } from "../../core/jobs/safety-policy.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import {
 	flushRawStdout,
@@ -50,6 +50,7 @@ import {
 import {
 	canonicalFolderPath,
 	ShadowSnapshots,
+	setUndoSkipPatterns,
 	snapshotRepoName,
 	undoGitAvailable,
 	undoTrackedFolders,
@@ -814,6 +815,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			current = placeEntry;
 		}
 		return undefined;
+	};
+
+	/**
+	 * The user entry of the turn [id] belongs to: the id itself for a user message, else its
+	 * reply's user message. Undo RPCs accept either, so a version flip can name the flipped
+	 * reply's entry directly.
+	 */
+	const turnEntryIdOf = (id: string): string => {
+		const entry = session.sessionManager.getEntry(id);
+		if (!entry) return id;
+		if (entry.type === "message" && entry.message.role === "user") return id;
+		return userPlaceOf(entry) ?? id;
 	};
 
 	const readChatMetaData = (): ChatMetaData => chatMetaFromEntries(session.sessionManager.getEntries());
@@ -1632,14 +1645,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return error(id, "snapshot_changes", `Entry not found: ${command.at}`);
 				}
 				try {
+					const at = turnEntryIdOf(command.at);
 					const changes: RpcFileChange[] = [];
 					const recs = snapshotRecs();
 					for (const folder of snapshotFolders()) {
 						const repo = repoForFolder(folder);
 						const range =
 							command.step !== undefined
-								? stepCommits(recs, folder, command.at, command.step)
-								: turnCommits(recs, folder, command.at);
+								? stepCommits(recs, folder, at, command.step)
+								: turnCommits(recs, folder, at);
 						if (!range?.before || !range.after) continue;
 						if (!repo.hasCommit(range.before) || !repo.hasCommit(range.after)) continue;
 						for (const change of repo.diffEntries(range.before, range.after)) {
@@ -1657,7 +1671,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						const jobs = jobTurnById();
 						const seenOutside = new Set<string>();
 						for (const line of readManifest(backupDir)) {
-							if (jobs.get(line.jobId) !== command.at || seenOutside.has(line.path)) continue;
+							if (jobs.get(line.jobId) !== at || seenOutside.has(line.path)) continue;
 							seenOutside.add(line.path);
 							const diff =
 								line.existed && line.backup
@@ -1694,7 +1708,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					if (folder) {
 						const rel = relative(folder, target).split(sep).join("/");
 						const repo = repoForFolder(folder);
-						const range = stepCommits(snapshotRecs(), folder, command.at, command.step);
+						const range = stepCommits(snapshotRecs(), folder, turnEntryIdOf(command.at), command.step);
 						if (!range.before || !repo.hasCommit(range.before)) {
 							return error(id, "undo_file", "no snapshot for this step (it may have been pruned)");
 						}
@@ -1716,7 +1730,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					const jobs = jobTurnById();
 					const line = backupDir
 						? readManifest(backupDir).find(
-								(l) => jobs.get(l.jobId) === command.at && canonicalFilePath(l.path) === target,
+								(l) => jobs.get(l.jobId) === turnEntryIdOf(command.at) && canonicalFilePath(l.path) === target,
 							)
 						: undefined;
 					if (!line || !backupDir) {
@@ -1747,7 +1761,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return error(id, "restore_to", `Entry not found: ${command.at}`);
 				}
 				const turns = userTurnIds();
-				const atIdx = turns.indexOf(command.at);
+				const atIdx = turns.indexOf(turnEntryIdOf(command.at));
 				if (atIdx < 0) {
 					return error(id, "restore_to", "restore_to at must be a user message");
 				}
@@ -1756,7 +1770,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					const recsBefore = snapshotRecs();
 					const targets = new Map<string, string | undefined>();
 					for (const folder of snapshotFolders()) {
-						const range = turnCommits(recsBefore, folder, command.at);
+						const range = turnCommits(recsBefore, folder, turnEntryIdOf(command.at));
 						targets.set(folder, command.phase === "before-turn" ? range?.before : range?.after);
 					}
 					if (command.phase === "after-turn") {
@@ -1817,12 +1831,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				try {
 					const entries = session.sessionManager.getEntries();
-					const atIndex = entries.findIndex((e) => e.id === command.at);
+					const atIndex = entries.findIndex((e) => e.id === turnEntryIdOf(command.at));
 					let changed = snapshotRecs().some((r) => r.index > atIndex);
 					const backupDir = chatBackupsDir();
 					if (!changed && backupDir) {
 						const turns = userTurnIds();
-						const atIdx = turns.indexOf(command.at);
+						const atIdx = turns.indexOf(turnEntryIdOf(command.at));
 						if (atIdx >= 0) {
 							const jobs = jobTurnById();
 							changed = readManifest(backupDir).some((l) => {
@@ -2201,7 +2215,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					.getAvailableSnapshot()
 					.filter((m) => m.provider === "tokenwing")
 					.map((m) => m.id);
-				return success(id, "set_engine", { conversationId, models });
+				return success(id, "set_engine", { conversationId, models, undoAvailable: undoGitAvailable() });
 			}
 
 			// =================================================================
@@ -2298,15 +2312,39 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (!validated.ok) return error(id, "set_safety", validated.error);
 				// No session named: this bind's chat (the app re-sends on every bind).
 				const sessionId = command.sessionId ?? session.sessionId;
-				jobRegistry.setSafety(validated.snapshot, sessionId);
+				// A push may carry any subset of fields (a minimal push with only
+				// the undo fields is fine): absent fields keep their last values,
+				// merged over the snapshot now in force for this session.
+				const base = jobRegistry.safetySnapshotFor(sessionId);
+				const merged: SafetySnapshot = {
+					mode: validated.snapshot.mode ?? base.mode,
+					switches: validated.snapshot.switches ?? base.switches,
+					offline: validated.snapshot.offline ?? base.offline,
+					alwaysAllow: validated.snapshot.alwaysAllow ?? base.alwaysAllow,
+					...(validated.snapshot.undoLimitBytes !== undefined
+						? { undoLimitBytes: validated.snapshot.undoLimitBytes }
+						: base.undoLimitBytes !== undefined
+							? { undoLimitBytes: base.undoLimitBytes }
+							: {}),
+					...(validated.snapshot.undoSkipPatterns !== undefined
+						? { undoSkipPatterns: validated.snapshot.undoSkipPatterns }
+						: base.undoSkipPatterns !== undefined
+							? { undoSkipPatterns: base.undoSkipPatterns }
+							: {}),
+				};
+				jobRegistry.setSafety(merged, sessionId);
 				// The undo limit rides this snapshot: a value resets it (null →
-				// the 2 GB default), absent keeps the last one. Pruning runs on
+				// the 2 GB default), absent keeps the last one. The skip patterns
+				// likewise replace the user's list when carried. Pruning runs on
 				// every push, with whichever limit now stands.
 				if (command.undoLimitBytes !== undefined) {
 					undoLimitBytes = command.undoLimitBytes ?? 2_000_000_000;
 				}
+				if (validated.snapshot.undoSkipPatterns !== undefined) {
+					setUndoSkipPatterns(validated.snapshot.undoSkipPatterns);
+				}
 				pruneUndoNow();
-				return success(id, "set_safety", { sessionId, mode: validated.snapshot.mode });
+				return success(id, "set_safety", { sessionId, mode: merged.mode });
 			}
 
 			case "extract_text_response": {

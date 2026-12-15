@@ -104,7 +104,12 @@ export interface SafetySnapshot {
 	alwaysAllow: SafetyAlwaysAllow[];
 	/** The undo store limit in bytes, when the app carries it on this push. */
 	undoLimitBytes?: number;
+	/** The user's extra undo skip patterns (gitignore-style), when carried on this push. */
+	undoSkipPatterns?: string[];
 }
+
+/** A safety push may carry any subset of fields; absent fields keep their last values. */
+export type PartialSafetySnapshot = Partial<SafetySnapshot>;
 
 /** Switch defaults: 1–5 free, 6–16 ask. */
 export const DEFAULT_SAFETY_SNAPSHOT: SafetySnapshot = {
@@ -138,6 +143,7 @@ export function cloneSafetySnapshot(snapshot: SafetySnapshot): SafetySnapshot {
 		offline: snapshot.offline,
 		alwaysAllow: snapshot.alwaysAllow.map((a) => ({ ...a })),
 		...(snapshot.undoLimitBytes !== undefined ? { undoLimitBytes: snapshot.undoLimitBytes } : {}),
+		...(snapshot.undoSkipPatterns !== undefined ? { undoSkipPatterns: [...snapshot.undoSkipPatterns] } : {}),
 	};
 }
 
@@ -400,21 +406,27 @@ export function secretsDenyPaths(agentDir: string): string[] {
 const SWITCH_VALUES = new Set(["free", "asks"]);
 const MODES = new Set(["ask_every_time", "ask_when_needed", "full"]);
 
-/** Validate an untrusted snapshot (the set_safety wire input). */
+/**
+ * Validate an untrusted snapshot (the set_safety wire input). Any field
+ * may be absent (a minimal push carrying only the undo fields is fine);
+ * absent fields keep their last values when the caller merges.
+ */
 export function validateSafetySnapshot(
 	input: unknown,
-): { ok: true; snapshot: SafetySnapshot } | { ok: false; error: string } {
+): { ok: true; snapshot: PartialSafetySnapshot } | { ok: false; error: string } {
 	if (!input || typeof input !== "object") return { ok: false, error: "set_safety requires an object" };
 	const raw = input as Record<string, unknown>;
-	if (typeof raw.mode !== "string" || !MODES.has(raw.mode)) {
+	if (raw.mode !== undefined && (typeof raw.mode !== "string" || !MODES.has(raw.mode))) {
 		return { ok: false, error: "set_safety mode must be ask_every_time, ask_when_needed or full" };
 	}
-	if (!Array.isArray(raw.switches) || raw.switches.length !== 16) {
-		return { ok: false, error: "set_safety switches must hold 16 values" };
-	}
-	for (const value of raw.switches) {
-		if (typeof value !== "string" || !SWITCH_VALUES.has(value)) {
-			return { ok: false, error: "set_safety switches must be free or asks" };
+	if (raw.switches !== undefined) {
+		if (!Array.isArray(raw.switches) || raw.switches.length !== 16) {
+			return { ok: false, error: "set_safety switches must hold 16 values" };
+		}
+		for (const value of raw.switches) {
+			if (typeof value !== "string" || !SWITCH_VALUES.has(value)) {
+				return { ok: false, error: "set_safety switches must be free or asks" };
+			}
 		}
 	}
 	if (raw.offline !== undefined && typeof raw.offline !== "boolean") {
@@ -426,6 +438,24 @@ export function validateSafetySnapshot(
 		(typeof raw.undoLimitBytes !== "number" || !Number.isFinite(raw.undoLimitBytes) || raw.undoLimitBytes < 0)
 	) {
 		return { ok: false, error: "set_safety undoLimitBytes must be a non-negative number" };
+	}
+	if (raw.undoSkipPatterns !== undefined && raw.undoSkipPatterns !== null) {
+		if (!Array.isArray(raw.undoSkipPatterns) || raw.undoSkipPatterns.length > 200) {
+			return { ok: false, error: "set_safety undoSkipPatterns must be a list of at most 200 patterns" };
+		}
+		for (const pattern of raw.undoSkipPatterns) {
+			if (
+				typeof pattern !== "string" ||
+				pattern.trim().length === 0 ||
+				pattern.length > 200 ||
+				pattern.startsWith("!")
+			) {
+				return {
+					ok: false,
+					error: "set_safety undoSkipPatterns entries must be non-empty patterns of at most 200 chars, without '!'",
+				};
+			}
+		}
 	}
 	const alwaysAllow: SafetyAlwaysAllow[] = [];
 	if (raw.alwaysAllow !== undefined) {
@@ -445,14 +475,13 @@ export function validateSafetySnapshot(
 			alwaysAllow.push({ kind: entry.kind, value: entry.value });
 		}
 	}
-	return {
-		ok: true,
-		snapshot: {
-			mode: raw.mode as SafetyMode,
-			switches: [...(raw.switches as SafetySwitchValue[])],
-			offline: raw.offline ?? false,
-			alwaysAllow,
-			...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
-		},
+	const snapshot: PartialSafetySnapshot = {
+		...(raw.mode !== undefined ? { mode: raw.mode as SafetyMode } : {}),
+		...(raw.switches !== undefined ? { switches: [...(raw.switches as SafetySwitchValue[])] } : {}),
+		...(raw.offline !== undefined ? { offline: raw.offline as boolean } : {}),
+		...(raw.alwaysAllow !== undefined ? { alwaysAllow } : {}),
+		...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
+		...(Array.isArray(raw.undoSkipPatterns) ? { undoSkipPatterns: [...(raw.undoSkipPatterns as string[])] } : {}),
 	};
+	return { ok: true, snapshot };
 }

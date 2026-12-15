@@ -1342,7 +1342,8 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			conversationId: "chat-1",
 			extractText: true,
 		});
-		await waitResponse("se1");
+		const engineRes = await waitResponse("se1");
+		expect(engineRes.data.undoAvailable).toBe(true);
 		toolCallPlan = { name: "read", args: JSON.stringify({ path: "doc.pdf" }) };
 		const before = settledCount();
 		send({ id: "p1", type: "prompt", message: "read it" });
@@ -1407,7 +1408,8 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			conversationId: "chat-1",
 			extractText: true,
 		});
-		await waitResponse("se1");
+		const engineRes = await waitResponse("se1");
+		expect(engineRes.data.undoAvailable).toBe(true);
 		toolCallPlan = { name: "read", args: JSON.stringify({ path: "doc.pdf" }) };
 		const before = settledCount();
 		send({ id: "p1", type: "prompt", message: "read it" });

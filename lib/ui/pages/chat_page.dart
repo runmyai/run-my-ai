@@ -455,7 +455,25 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                   ? () => ref.read(chatsProvider.notifier).beginEdit(index, model?.file)
                   : null,
               onRegenerate: _answers(messages, index) != null
-                  ? () => unawaited(ref.read(chatsProvider.notifier).regenerate(index, model!.file))
+                  ? () async {
+                      final notifier = ref.read(chatsProvider.notifier);
+                      GoBackChoice? choice;
+                      final started = await notifier.regenerate(
+                        index,
+                        model!.file,
+                        askGoBackFiles: () async {
+                          choice = await showGoBackFilesDialog(context);
+                          return choice;
+                        },
+                      );
+                      if (!started && choice == GoBackChoice.putBack && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(putFilesBackFailedText),
+                          ),
+                        );
+                      }
+                    }
                   : null,
               child: _Message(
                 message,
@@ -1603,6 +1621,36 @@ class _FolderChooserDialog extends StatelessWidget {
   }
 }
 
+/// Going back to an earlier message whose files changed since: put the files back too, or keep them
+/// as they are. Dismissing (or tapping outside) sends nothing.
+Future<GoBackChoice?> showGoBackFilesDialog(BuildContext context) => showDialog<GoBackChoice>(
+      context: context,
+      builder: (_) => AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 400),
+        title: const Text('Go back to this message?'),
+        content: const Text(
+          'Files this chat changed after it can be put back the way they were. Your own edits stay with the newer version.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('go-back-keep'),
+            onPressed: () => Navigator.pop(context, GoBackChoice.keepFiles),
+            child: const Text('Keep files as they are'),
+          ),
+          TextButton(
+            key: const Key('go-back-put'),
+            onPressed: () => Navigator.pop(context, GoBackChoice.putBack),
+            child: const Text('Put files back'),
+          ),
+        ],
+      ),
+    );
+
+/// If putting files back fails (either case): the approved wording, used for both the edit and the
+/// regenerate refusal (harness texts, section 3).
+const putFilesBackFailedText =
+    "Couldn't put the files back, so nothing was sent. Try again, or keep the files as they are.";
+
 enum _MissingFolderChoice { findIt, newFolder }
 
 /// The project folder was moved or deleted: find it in a picker, or use a new folder.
@@ -2098,7 +2146,23 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (!await _folderChosenForSend()) return;
     if (chats.editing != null && chats.editing!.chatId == chats.openId) {
       // The new version of the message being edited (the box returns to its draft once it is sent).
-      if (text.trim().isNotEmpty) unawaited(ref.read(chatsProvider.notifier).sendEdit(text, model.file));
+      if (text.trim().isNotEmpty) {
+        final notifier = ref.read(chatsProvider.notifier);
+        GoBackChoice? choice;
+        final sent = await notifier.sendEdit(
+          text,
+          model.file,
+          askGoBackFiles: () async {
+            choice = await showGoBackFilesDialog(context);
+            return choice;
+          },
+        );
+        if (!mounted) return;
+        // Dismissed: nothing was sent and the text stays. Refused restore: say so, text still stays.
+        if (!sent && choice == GoBackChoice.putBack) {
+          setState(() => _attachError = putFilesBackFailedText);
+        }
+      }
       _focus.requestFocus();
       return;
     }
