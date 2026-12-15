@@ -106,6 +106,8 @@ export interface SafetySnapshot {
 	undoLimitBytes?: number;
 	/** The user's extra undo skip patterns (gitignore-style), when carried on this push. */
 	undoSkipPatterns?: string[];
+	/** Skill names switched off for this chat (the app's effective list), when carried on this push. */
+	skillsDisabled?: string[];
 }
 
 /** A safety push may carry any subset of fields; absent fields keep their last values. */
@@ -144,6 +146,7 @@ export function cloneSafetySnapshot(snapshot: SafetySnapshot): SafetySnapshot {
 		alwaysAllow: snapshot.alwaysAllow.map((a) => ({ ...a })),
 		...(snapshot.undoLimitBytes !== undefined ? { undoLimitBytes: snapshot.undoLimitBytes } : {}),
 		...(snapshot.undoSkipPatterns !== undefined ? { undoSkipPatterns: [...snapshot.undoSkipPatterns] } : {}),
+		...(snapshot.skillsDisabled !== undefined ? { skillsDisabled: [...snapshot.skillsDisabled] } : {}),
 	};
 }
 
@@ -439,6 +442,16 @@ export function validateSafetySnapshot(
 	) {
 		return { ok: false, error: "set_safety undoLimitBytes must be a non-negative number" };
 	}
+	if (raw.skillsDisabled !== undefined && raw.skillsDisabled !== null) {
+		if (!Array.isArray(raw.skillsDisabled) || raw.skillsDisabled.length > 512) {
+			return { ok: false, error: "set_safety skillsDisabled must be a list of at most 512 names" };
+		}
+		for (const name of raw.skillsDisabled) {
+			if (typeof name !== "string" || name.trim().length === 0 || name.length > 200) {
+				return { ok: false, error: "set_safety skillsDisabled entries must be non-empty names" };
+			}
+		}
+	}
 	if (raw.undoSkipPatterns !== undefined && raw.undoSkipPatterns !== null) {
 		if (!Array.isArray(raw.undoSkipPatterns) || raw.undoSkipPatterns.length > 200) {
 			return { ok: false, error: "set_safety undoSkipPatterns must be a list of at most 200 patterns" };
@@ -482,6 +495,7 @@ export function validateSafetySnapshot(
 		...(raw.alwaysAllow !== undefined ? { alwaysAllow } : {}),
 		...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
 		...(Array.isArray(raw.undoSkipPatterns) ? { undoSkipPatterns: [...(raw.undoSkipPatterns as string[])] } : {}),
+		...(Array.isArray(raw.skillsDisabled) ? { skillsDisabled: [...(raw.skillsDisabled as string[])] } : {}),
 	};
 	return { ok: true, snapshot };
 }

@@ -152,6 +152,8 @@ export type RpcCommand =
 			undoLimitBytes?: number | null;
 			/** The user's extra undo skip patterns (one gitignore-style pattern each); absent keeps the last value. */
 			undoSkipPatterns?: string[];
+			/** Skill names switched off for this chat (the app's effective list); absent keeps the last value. */
+			skillsDisabled?: string[];
 	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
@@ -217,6 +219,14 @@ export interface RpcSlashCommand {
 	source: "extension" | "prompt" | "skill";
 	/** Source metadata for the owning resource */
 	sourceInfo: SourceInfo;
+	/** Skills only: which source directory supplied it (".agents" | ".pi" | ".claude" | "ours"). */
+	skillSource?: string;
+	/** Skills only: the SKILL.md path. */
+	skillPath?: string;
+	/** Skills only: an enabled-on-this-machine shadowed duplicate exists (a higher-precedence same-name skill wins). */
+	shadowed?: boolean;
+	/** Skills only: declared needs (programs and python libraries). */
+	skillNeeds?: { programs: string[]; python: Array<{ module: string; package: string }> };
 }
 
 // ============================================================================
