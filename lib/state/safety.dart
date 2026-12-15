@@ -241,7 +241,7 @@ String _deviceName(String place) {
   return 'USB device';
 }
 
-/// <name or "port N"> for a this-PC place ("127.0.0.1:11434 (this PC)").
+/// The name-or-port target for a this-PC place ("127.0.0.1:11434 (this PC)").
 String _thisPcTarget(String place) {
   final target = _stripSuffix(place, ' (this PC)');
   final match = RegExp(r'^(.+):(\d+)$').firstMatch(target);

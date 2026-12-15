@@ -15,6 +15,7 @@ import '../benchmark/fold.dart';
 import '../buttons.dart';
 import '../context_settings.dart';
 import '../settings/privacy_section.dart';
+import '../settings/safety_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
 import '../settings/setting_name.dart';
@@ -240,6 +241,10 @@ class _SettingsList extends ConsumerWidget {
         ),
         const SizedBox(height: 40),
         const PrivacySection(),
+        const SizedBox(height: 28),
+        Fold(title: 'Safety', titleStyle: settingsFoldTitle(c), child: const SafetySection()),
+        const SizedBox(height: 12),
+        Fold(title: 'Always allowed', titleStyle: settingsFoldTitle(c), child: const AlwaysAllowedSection()),
       ],
     );
   }

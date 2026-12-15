@@ -48,6 +48,8 @@ import '../markdown/md_view.dart';
 import '../menu_panel.dart';
 import '../community_links.dart';
 import '../reply_card.dart';
+import '../../state/safety.dart';
+import '../safety_card.dart';
 import '../thinking_block.dart';
 import '../thinking_toggle.dart';
 
@@ -2057,6 +2059,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
     if (_sending || model == null || ref.read(benchmarkProvider).running) return;
     if (ref.read(serveProvider).busy) return;
+    // While a permission card waits in this chat the box is disabled: the
+    // card's buttons answer it first (Stop still works).
+    if (chats.openId != null && ref.read(safetyProvider).waitingForChat(chats.openId!)) return;
     // (In the chat being replied to, Enter steers it; a reply elsewhere does not block: the message waits
     // in this chat's queue. A legacy chat takes no sends.)
     if (chats.replyingId != null && chats.replyingId == chats.openId) {
@@ -2266,6 +2271,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final canThink = model != null && model.model.thinking != ModelThinking.none;
     final showFolder = chats.openId != null && chats.byId(chats.openId)?.kind == ChatKind.code;
     final queue = ref.watch(queueProvider)[chats.openId];
+    // The permission card waiting in this chat (the head of its queue): while
+    // one waits the box is disabled and the card sits above it.
+    final safety = ref.watch(safetyProvider);
+    final headCard = chats.openId == null ? null : safety.headForChat(chats.openId!);
+    final mode = chats.openId == null ? SafetyMode.askWhenNeeded : safety.prefs.modeFor(chats.openId!);
+    final cardModelName = chats.openId == null
+        ? 'The model'
+        : shortModelName(ref.watch(catalogFilesProvider)[chats.byId(chats.openId!)?.modelId]?.model.name);
     final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
     final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 
@@ -2286,6 +2299,13 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             canSend: model != null && chats.replyingId == null && !benchmarking && !hosting,
             onSendNext: () => ref.read(chatsProvider.notifier).sendQueued(model!.file),
             onEdit: (message) => _editQueued(chats.openId!, message),
+          ),
+        if (headCard != null)
+          PermissionCardWidget(
+            card: headCard,
+            mode: mode,
+            modelName: cardModelName,
+            onDecision: (decision) => ref.read(safetyProvider.notifier).answer(headCard.id, decision),
           ),
         if (canThink || showFolder)
           Padding(
@@ -2426,6 +2446,8 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                             key: const Key('message-box'),
                             controller: _text,
                             focusNode: _focus,
+                            // A waiting permission card disables the box (Stop stays usable).
+                            enabled: headCard == null,
                             autofocus: true,
                             minLines: 1,
                             maxLines: 8,
@@ -2470,6 +2492,34 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             ),
           ],
         ),
+        // The mode picker, under the message box (per chat): switching it
+        // pushes the new snapshot at once; to Full access it also answers
+        // any card waiting here.
+        if (chats.openId != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8, left: _attachRoom),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final (exitMode, label) in const [
+                    (SafetyMode.askEveryTime, 'Ask every time'),
+                    (SafetyMode.askWhenNeeded, 'Ask when needed'),
+                    (SafetyMode.full, 'Full access'),
+                  ])
+                    OptionPill(
+                      key: Key('mode-picker-${exitMode.wire}'),
+                      label: label,
+                      chosen: mode == exitMode,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                      onTap: () => ref.read(safetyProvider.notifier).setMode(chats.openId!, exitMode),
+                    ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }
