@@ -4,7 +4,89 @@
 // functions over plain data — the wire (helper events in, app answers out)
 // lives in registry.ts, the texts are the app's settled wording.
 
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The shared sensitive-place list ships beside this module in every
+// layout: in source and in the unbundled dist (tsc copies the JSON
+// next to the JS), and at the bundle root (the package build copies
+// it there). An import attribute would be rejected by the package
+// build's module settings, and a bare require is left unbundled, so
+// read the file through fs where each layout keeps it.
+function loadSensitivePlaces(): string[] {
+	for (const rel of ["./sensitive-places.json", "../sensitive-places.json"]) {
+		try {
+			const raw: unknown = JSON.parse(readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"));
+			if (Array.isArray(raw)) return raw.filter((v): v is string => typeof v === "string");
+		} catch {
+			// Try the next layout.
+		}
+	}
+	return [];
+}
+
+const sensitivePlacesJson: string[] = loadSensitivePlaces();
+
+/**
+ * Home-relative places a boxed command may only enter after a card
+ * (password stores, browser profiles, cloud credentials). One shared
+ * JSON list: the helper embeds the same file, so the box judge and the
+ * tool gate always agree.
+ */
+export const SENSITIVE_PLACE_DIMS: readonly string[] = sensitivePlacesJson;
+
+/** Whether a canonical path sits at or under any of the given entries. */
+export function isPathAllowed(path: string, allowedPaths: string[]): boolean {
+	return allowedPaths.some((entry) => {
+		const base = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
+		return path === base || path.startsWith(`${base}/`);
+	});
+}
+
+/** Whether a canonical path sits at or under any deny-list entry. */
+export function isDeniedPath(path: string, denyPaths: string[]): boolean {
+	return isPathAllowed(path, denyPaths);
+}
+
+/** Whether a canonical path is at or under a sensitive place under [homeDir]. */
+export function isSensitivePath(path: string, homeDir: string): boolean {
+	return SENSITIVE_PLACE_DIMS.some((dim) => isDeniedPath(path, [join(homeDir, dim)]));
+}
+
+/** Whether [target] is at or under any of the project roots. */
+export function isInsideRoots(target: string, projectRoots: string[]): boolean {
+	return insideRoots(target, projectRoots);
+}
+
+export interface ClassifiedToolPath {
+	kind: string;
+	place: string;
+	path: string;
+}
+
+/**
+ * Classify one canonical tool target the way the box judge phrases it:
+ * a sensitive place is `private`; anything else is `read` or `write`
+ * with the containing folder as the place (or the target itself for
+ * directory targets like ls/grep/find).
+ */
+export function classifyToolPath(input: {
+	canonical: string;
+	homeDir: string;
+	isWrite: boolean;
+	targetIsDirectory?: boolean;
+}): ClassifiedToolPath {
+	const { canonical, homeDir, isWrite } = input;
+	if (isSensitivePath(canonical, homeDir)) {
+		return { kind: "private", place: canonical, path: canonical };
+	}
+	return {
+		kind: isWrite ? "write" : "read",
+		place: input.targetIsDirectory ? canonical : dirname(canonical),
+		path: canonical,
+	};
+}
 
 export type SafetyMode = "ask_every_time" | "ask_when_needed" | "full";
 export type SafetySwitchValue = "free" | "asks";
@@ -22,7 +104,12 @@ export interface SafetySnapshot {
 	alwaysAllow: SafetyAlwaysAllow[];
 	/** The undo store limit in bytes, when the app carries it on this push. */
 	undoLimitBytes?: number;
+	/** The user's extra undo skip patterns (gitignore-style), when carried on this push. */
+	undoSkipPatterns?: string[];
 }
+
+/** A safety push may carry any subset of fields; absent fields keep their last values. */
+export type PartialSafetySnapshot = Partial<SafetySnapshot>;
 
 /** Switch defaults: 1–5 free, 6–16 ask. */
 export const DEFAULT_SAFETY_SNAPSHOT: SafetySnapshot = {
@@ -56,6 +143,7 @@ export function cloneSafetySnapshot(snapshot: SafetySnapshot): SafetySnapshot {
 		offline: snapshot.offline,
 		alwaysAllow: snapshot.alwaysAllow.map((a) => ({ ...a })),
 		...(snapshot.undoLimitBytes !== undefined ? { undoLimitBytes: snapshot.undoLimitBytes } : {}),
+		...(snapshot.undoSkipPatterns !== undefined ? { undoSkipPatterns: [...snapshot.undoSkipPatterns] } : {}),
 	};
 }
 
@@ -198,7 +286,8 @@ export function decidePermission(
 	const kind = effectivePermissionKind(ask);
 	if (kind === "read" && insideRoots(ask.place || ask.path || "", projectRoots)) return { action: "allow" };
 	if (snapshot.mode === "full") return { action: "allow" };
-	if (alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
+	// Admin has no Always button: every admin run cards in the ask modes.
+	if (kind !== "admin" && alwaysMatches(snapshot, kind, ask)) return { action: "allow" };
 	const switchNo = permissionSwitch(kind, ask, projectRoots);
 	if (snapshot.mode === "ask_every_time") {
 		return switchNo === 2 ? { action: "allow" } : { action: "card", kind, switch: switchNo };
@@ -317,21 +406,27 @@ export function secretsDenyPaths(agentDir: string): string[] {
 const SWITCH_VALUES = new Set(["free", "asks"]);
 const MODES = new Set(["ask_every_time", "ask_when_needed", "full"]);
 
-/** Validate an untrusted snapshot (the set_safety wire input). */
+/**
+ * Validate an untrusted snapshot (the set_safety wire input). Any field
+ * may be absent (a minimal push carrying only the undo fields is fine);
+ * absent fields keep their last values when the caller merges.
+ */
 export function validateSafetySnapshot(
 	input: unknown,
-): { ok: true; snapshot: SafetySnapshot } | { ok: false; error: string } {
+): { ok: true; snapshot: PartialSafetySnapshot } | { ok: false; error: string } {
 	if (!input || typeof input !== "object") return { ok: false, error: "set_safety requires an object" };
 	const raw = input as Record<string, unknown>;
-	if (typeof raw.mode !== "string" || !MODES.has(raw.mode)) {
+	if (raw.mode !== undefined && (typeof raw.mode !== "string" || !MODES.has(raw.mode))) {
 		return { ok: false, error: "set_safety mode must be ask_every_time, ask_when_needed or full" };
 	}
-	if (!Array.isArray(raw.switches) || raw.switches.length !== 16) {
-		return { ok: false, error: "set_safety switches must hold 16 values" };
-	}
-	for (const value of raw.switches) {
-		if (typeof value !== "string" || !SWITCH_VALUES.has(value)) {
-			return { ok: false, error: "set_safety switches must be free or asks" };
+	if (raw.switches !== undefined) {
+		if (!Array.isArray(raw.switches) || raw.switches.length !== 16) {
+			return { ok: false, error: "set_safety switches must hold 16 values" };
+		}
+		for (const value of raw.switches) {
+			if (typeof value !== "string" || !SWITCH_VALUES.has(value)) {
+				return { ok: false, error: "set_safety switches must be free or asks" };
+			}
 		}
 	}
 	if (raw.offline !== undefined && typeof raw.offline !== "boolean") {
@@ -343,6 +438,24 @@ export function validateSafetySnapshot(
 		(typeof raw.undoLimitBytes !== "number" || !Number.isFinite(raw.undoLimitBytes) || raw.undoLimitBytes < 0)
 	) {
 		return { ok: false, error: "set_safety undoLimitBytes must be a non-negative number" };
+	}
+	if (raw.undoSkipPatterns !== undefined && raw.undoSkipPatterns !== null) {
+		if (!Array.isArray(raw.undoSkipPatterns) || raw.undoSkipPatterns.length > 200) {
+			return { ok: false, error: "set_safety undoSkipPatterns must be a list of at most 200 patterns" };
+		}
+		for (const pattern of raw.undoSkipPatterns) {
+			if (
+				typeof pattern !== "string" ||
+				pattern.trim().length === 0 ||
+				pattern.length > 200 ||
+				pattern.startsWith("!")
+			) {
+				return {
+					ok: false,
+					error: "set_safety undoSkipPatterns entries must be non-empty patterns of at most 200 chars, without '!'",
+				};
+			}
+		}
 	}
 	const alwaysAllow: SafetyAlwaysAllow[] = [];
 	if (raw.alwaysAllow !== undefined) {
@@ -362,14 +475,13 @@ export function validateSafetySnapshot(
 			alwaysAllow.push({ kind: entry.kind, value: entry.value });
 		}
 	}
-	return {
-		ok: true,
-		snapshot: {
-			mode: raw.mode as SafetyMode,
-			switches: [...(raw.switches as SafetySwitchValue[])],
-			offline: raw.offline ?? false,
-			alwaysAllow,
-			...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
-		},
+	const snapshot: PartialSafetySnapshot = {
+		...(raw.mode !== undefined ? { mode: raw.mode as SafetyMode } : {}),
+		...(raw.switches !== undefined ? { switches: [...(raw.switches as SafetySwitchValue[])] } : {}),
+		...(raw.offline !== undefined ? { offline: raw.offline as boolean } : {}),
+		...(raw.alwaysAllow !== undefined ? { alwaysAllow } : {}),
+		...(typeof raw.undoLimitBytes === "number" ? { undoLimitBytes: raw.undoLimitBytes } : {}),
+		...(Array.isArray(raw.undoSkipPatterns) ? { undoSkipPatterns: [...(raw.undoSkipPatterns as string[])] } : {}),
 	};
+	return { ok: true, snapshot };
 }

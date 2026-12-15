@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachments/file_extractor.dart';
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
 import '../data/attachments.dart';
@@ -224,6 +225,34 @@ class ChatsState {
       );
 }
 
+/// What going back does with the files: put them back too, or keep the files as they are. (The page's
+/// ask returning null means dismissed: nothing is sent and the edit stays.)
+enum GoBackChoice { putBack, keepFiles }
+
+/// Deletes one chat's undo stores directly (when the harness is not up to do it): its shadow repos under
+/// the main folder's undo/, and its backups folder under whichever chats section holds it.
+Future<void> deleteChatUndoFiles({
+  required String mainFolder,
+  required String chatsFolder,
+  required String chatId,
+}) async {
+  if (chatId.isEmpty || chatId.contains('/') || chatId.contains(r'\') || chatId == '.' || chatId == '..') return;
+  final sep = Platform.pathSeparator;
+  try {
+    await Directory('$mainFolder${sep}undo$sep$chatId').delete(recursive: true);
+  } catch (_) {
+    // Already gone (or never there): deleting a chat's stores is best effort.
+  }
+  try {
+    await for (final kind in Directory(chatsFolder).list()) {
+      if (kind is! Directory) continue;
+      try {
+        await Directory('${kind.path}$sep$chatId${sep}backups').delete(recursive: true);
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
 /// The chat list, the open chat and the reply being written; every change is saved to the chats database.
 /// Only the open chat's messages (and those of the chat being replied to) are kept in memory.
 /// Chat and Code each have their own chats, and each keeps its open chat while the user is in the other.
@@ -279,6 +308,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// The chat the harness session is open on (its chat.jsonl), once one has been opened there.
   String? _harnessChatId;
+
+  /// Whether the harness has git for undo (as `set_engine` answered at the last bind): false hides
+  /// every undo affordance (no going-back ask, flips switch the chat only).
+  bool _undoAvailable = false;
 
   /// Each chat's message entry ids by node number, as the harness file holds them (refreshed on demand).
   final _entryIds = <String, List<String>>{};
@@ -903,18 +936,64 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (backend is BranchControl) unawaited((backend as BranchControl).cancelReadAhead(edit.branch));
   }
 
+  /// Whether the files changed after the message at [node] of [chatId] (the going-back ask), best effort:
+  /// false when undo is unavailable or anything fails.
+  Future<bool> filesChangedSinceNode(String chatId, int node) async {
+    if (!_undoAvailable) return false;
+    final client = _harness;
+    if (client == null || _harnessChatId != chatId) return false;
+    final entryId = await _entryIdOf(chatId, node);
+    if (entryId == null) return false;
+    try {
+      return await client.filesChangedSince(entryId);
+    } catch (e) {
+      debugPrint('Run My AI: whether the files changed could not be asked: $e');
+      return false;
+    }
+  }
+
+  /// Puts the files back to before the turn of the message at [node]; false when the harness refuses
+  /// (nothing was sent then, and the caller keeps the user's message unsent).
+  Future<bool> _restoreFilesBeforeTurn(String chatId, int node) async {
+    final client = _harness;
+    if (client == null || _harnessChatId != chatId) return false;
+    final entryId = await _entryIdOf(chatId, node);
+    if (entryId == null) return false;
+    try {
+      await client.restoreTo(at: entryId, phase: 'before-turn');
+      return true;
+    } catch (e) {
+      debugPrint('Run My AI: the files could not be put back: $e');
+      return false;
+    }
+  }
+
   /// Sends [text] as the new version of the message being edited, with a reply to it in the branch made for it. What
-  /// came after the old version stays with it.
-  Future<void> sendEdit(String text, ModelFile model) async {
+  /// came after the old version stays with it. When the files changed after the edited message and
+  /// [askGoBackFiles] is given (the page's dialog), the choice decides: dismissed or a refused restore
+  /// sends nothing and the edit stays; true once the turn is taken.
+  Future<bool> sendEdit(
+    String text,
+    ModelFile model, {
+    Future<GoBackChoice?> Function()? askGoBackFiles,
+  }) async {
     text = text.trim();
     final edit = state.editing;
     final chat = state.open;
-    if (edit == null || chat == null || chat.id != edit.chatId) return;
-    if (state.replyingId != null || _benchmarking || _isLegacy(chat.id)) return;
+    if (edit == null || chat == null || chat.id != edit.chatId) return false;
+    if (state.replyingId != null || _benchmarking || _isLegacy(chat.id)) return false;
     final index = chat.messages.indexWhere((m) => m.node == edit.node);
-    if (index < 0) return cancelEdit();
+    if (index < 0) {
+      cancelEdit();
+      return false;
+    }
     final keptAttachments = chat.messages[index].attachments;
-    if (text.isEmpty && keptAttachments.isEmpty) return;
+    if (text.isEmpty && keptAttachments.isEmpty) return false;
+    if (_undoAvailable && askGoBackFiles != null && await filesChangedSinceNode(chat.id, edit.node)) {
+      final choice = await askGoBackFiles();
+      if (choice == null) return false;
+      if (choice == GoBackChoice.putBack && !await _restoreFilesBeforeTurn(chat.id, edit.node)) return false;
+    }
     // The entry id lookup runs while the new version is already on screen (the turn awaits it in _startTurn).
     final atEntryId = _entryIdOf(chat.id, edit.node);
     editText = null;
@@ -926,19 +1005,35 @@ class ChatsNotifier extends Notifier<ChatsState> {
         forkFrom: chat.conversationId,
         versions: chat.messages[index].versions,
         atEntryId: atEntryId);
+    return true;
   }
 
   /// Writes the reply at [index] of the open chat again, from the same messages before it, as a new version of it
   /// in a branch of its own (on an older reply too: the messages after the old version stay with it).
-  Future<void> regenerate(int index, ModelFile model) async {
+  /// Going back with files works as in [sendEdit]; false when nothing was started (dismissed or refused).
+  Future<bool> regenerate(
+    int index,
+    ModelFile model, {
+    Future<GoBackChoice?> Function()? askGoBackFiles,
+  }) async {
     final chat = state.open;
-    if (chat == null || state.replyingId != null || _benchmarking || index < 1 || index >= chat.messages.length) return;
-    if (_isLegacy(chat.id)) return;
+    if (chat == null || state.replyingId != null || _benchmarking || index < 1 || index >= chat.messages.length) {
+      return false;
+    }
+    if (_isLegacy(chat.id)) return false;
     final old = chat.messages[index];
-    if (old.role != Role.assistant || chat.messages[index - 1].role != Role.user || old.node == null) return;
+    if (old.role != Role.assistant || chat.messages[index - 1].role != Role.user || old.node == null) return false;
+    if (_undoAvailable && askGoBackFiles != null) {
+      final userNode = chat.messages[index - 1].node;
+      if (userNode != null && await filesChangedSinceNode(chat.id, userNode)) {
+        final choice = await askGoBackFiles();
+        if (choice == null) return false;
+        if (choice == GoBackChoice.putBack && !await _restoreFilesBeforeTurn(chat.id, userNode)) return false;
+      }
+    }
     // The entry id lookup runs while the new version is already on screen (the turn awaits it in _startTurn).
     final entryId = _entryIdOf(chat.id, old.node!);
-    if (!ref.mounted || state.open?.id != chat.id || state.replyingId != null) return;
+    if (!ref.mounted || state.open?.id != chat.id || state.replyingId != null) return false;
     cancelEdit();
     final now = DateTime.now();
     final branch = _newBranch(chat.id);
@@ -947,6 +1042,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final next = chat.copyWith(
         updatedAt: now, messages: [...chat.messages.sublist(0, index), reply], nextNode: chat.nextNode + 1);
     _begin(next, model, isNew: false, now: now, forkFrom: chat.conversationId, regenerateEntryId: entryId);
+    return true;
   }
 
   /// Writes [chat]'s last reply through the harness: the engine is loaded and bound to it, the harness is
@@ -1003,6 +1099,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
     _clientEventsSub?.cancel();
     _clientEventsSub = client.events.listen((msg) {
+      if (msg['type'] == 'extract_text_request') unawaited(_answerExtractRequest(msg));
       if (msg['type'] == 'queue_update') _onQueueUpdate(msg);
       if (msg['type'] == 'runmyai_stuck') _onStuckStop(msg);
       if (msg['type'] == 'job_password_wait') {
@@ -1028,6 +1125,65 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _rawSteering = textsOf(msg['steering']);
     _rawFollowUps = textsOf(msg['followUp']);
     _publishPending();
+  }
+
+  /// Conversions in flight for extract requests (at most 4, like the harness side): a queue of
+  /// waiters hands its slot straight to the next request.
+  int _extractRunning = 0;
+  final _extractWaiters = <Completer<void>>[];
+
+  Future<void> _acquireExtractSlot() async {
+    if (_extractRunning < 4) {
+      _extractRunning++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _extractWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseExtractSlot() {
+    if (_extractWaiters.isNotEmpty) {
+      _extractWaiters.removeAt(0).complete();
+      return;
+    }
+    _extractRunning--;
+  }
+
+  /// Answers one harness `extract_text_request`: the file's whole extracted text, from the extract
+  /// cache when the file is unchanged, else converted now. Any failure answers with the error.
+  Future<void> _answerExtractRequest(Map<String, Object?> msg) async {
+    final id = msg['id'] as String?;
+    final path = msg['path'] as String?;
+    final client = _harness;
+    if (client == null || id == null || path == null) return;
+    await _acquireExtractSlot();
+    try {
+      final text = await _extractTextCached(path);
+      client.respondExtractText(id: id, text: text);
+    } catch (e) {
+      client.respondExtractText(id: id, error: '$e');
+    } finally {
+      _releaseExtractSlot();
+    }
+  }
+
+  /// The whole text of the PDF/Word file at [path], cached under the main folder's extract cache
+  /// by path + mtime + size (temp file + rename, so a reader never sees half a conversion).
+  Future<String> _extractTextCached(String path) async {
+    final file = File(path);
+    final stat = await file.stat();
+    final cacheDir = FileAttachmentExtractor.extractCacheDirIn(ref.read(foldersProvider).main);
+    final key = FileAttachmentExtractor.extractCacheKey(path, stat.modified.millisecondsSinceEpoch, stat.size);
+    final cached = File('${cacheDir.path}/$key.txt');
+    if (await cached.exists()) return cached.readAsString();
+    final text = await FileAttachmentExtractor.extractWholeText(file);
+    await cacheDir.create(recursive: true);
+    final tmp = File('${cacheDir.path}/$key.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    await tmp.writeAsString(text, flush: true);
+    await tmp.rename(cached.path);
+    unawaited(FileAttachmentExtractor.pruneExtractCache(cacheDir).catchError((Object _) {}));
+    return text;
   }
 
   void _publishPending() {
@@ -1127,7 +1283,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
       thinking: thinking,
       effort: effort,
       vision: vision,
+      extractText: true,
     );
+    _undoAvailable = bound.undoAvailable;
+    // The undo settings ride a minimal set_safety (only those fields) until the safety settings
+    // payload lands; the harness keeps the other fields' last values.
+    final undo = undoSafetyFields(ref.read(prefsProvider));
+    try {
+      await client.setSafetyUndo(undoLimitBytes: undo.undoLimitBytes, undoSkipPatterns: undo.undoSkipPatterns);
+    } catch (e) {
+      debugPrint('Run My AI: the undo settings were not sent to the harness: $e');
+    }
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
     if (bound.models.isNotEmpty) await client.setModel(bound.models.first);
     // Both queue modes pinned to "all" at every bind (the design): without them Pi delivers one queued
@@ -1414,6 +1580,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
       _pendingFlip.remove(chatId);
     } catch (e) {
       debugPrint('Run My AI: the version choice of chat $chatId was not saved to the harness: $e');
+      return;
+    }
+    // The flip switches the files with the version (no ask): the harness snapshots the current
+    // tree as the current version's turn-end first, so the user's own edits stay with it.
+    if (_undoAvailable) {
+      try {
+        await client.restoreTo(at: entryId, phase: 'after-turn');
+      } catch (e) {
+        debugPrint('Run My AI: the files of chat $chatId were not put back with the version flip: $e');
+      }
     }
   }
 
@@ -1739,6 +1915,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (client != null) unawaited(client.newSession().catchError((_) => true));
     }
     ref.read(chatStoreProvider).delete(id);
+    unawaited(_deleteUndoFiles(id));
     ref.read(thinkingProvider.notifier).forgetFrom(id);
     ref.read(queueProvider.notifier).forget(id);
     _eraseState(id);
@@ -1755,6 +1932,21 @@ class ChatsNotifier extends Notifier<ChatsState> {
       loadingModel: state.replyingId == id ? () => null : null,
       speed: state.speed?.chatId == id ? () => null : null,
     );
+  }
+
+  /// Removes a deleted chat's undo stores: through the harness when it is up (it refuses the open
+  /// chat, and [delete] has already moved the harness off this chat's file), else directly.
+  Future<void> _deleteUndoFiles(String id) async {
+    final folders = ref.read(foldersProvider);
+    final client = _harness;
+    if (client != null) {
+      try {
+        await client.deleteChatFiles(id);
+      } catch (_) {
+        // The harness is down or refused: delete the same folders directly below.
+      }
+    }
+    await deleteChatUndoFiles(mainFolder: folders.main, chatsFolder: folders.chats, chatId: id);
   }
 
   void _setPins(List<String> pins) {

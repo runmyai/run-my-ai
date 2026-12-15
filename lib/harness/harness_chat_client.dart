@@ -235,6 +235,18 @@ class HarnessChatClient {
   /// id-matched loop instead of running a second one over the manager).
   Future<Map<String, Object?>> request(String type, Map<String, Object?> fields) => _command(type, fields);
 
+  /// Answers one `extract_text_request` (the harness sends no reply for it): the converted [text], or
+  /// the [error] when conversion failed. [id] is the request's own id.
+  void respondExtractText({required String id, String? text, String? error}) {
+    if (_disposed || !_manager.running) return;
+    _manager.send({
+      'type': 'extract_text_response',
+      'id': id,
+      'text': ?text,
+      'error': ?error,
+    });
+  }
+
   Map<String, Object?> _dataOf(Map<String, Object?> response) =>
       response['data'] is Map
       ? (response['data'] as Map).cast<String, Object?>()
@@ -373,14 +385,16 @@ class HarnessChatClient {
   }
 
   /// Binds the open session to the app's engine: where it answers, under which conversation id, thinking on or
-  /// off (with its effort), the reply-length cap and whether it takes images.
-  Future<({String conversationId, List<String> models})> setEngine({
+  /// off (with its effort), the reply-length cap and whether it takes images. [undoAvailable] as the harness
+  /// answers it: false when git is missing there, hiding every undo affordance here.
+  Future<({String conversationId, List<String> models, bool undoAvailable})> setEngine({
     required String baseUrl,
     required String conversationId,
     bool? thinking,
     String? effort,
     int? maxOutputTokens,
     bool? vision,
+    bool? extractText,
   }) async {
     final data = _dataOf(
       await _command('set_engine', {
@@ -390,6 +404,7 @@ class HarnessChatClient {
           'thinking': {'enabled': thinking, 'effort': ?effort},
         'maxOutputTokens': ?maxOutputTokens,
         'vision': ?vision,
+        'extractText': ?extractText,
       }),
     );
     return (
@@ -400,7 +415,56 @@ class HarnessChatClient {
         for (final m in data['models'] as List? ?? const [])
           if (m is String) m,
       ],
+      undoAvailable: data['undoAvailable'] == true,
     );
+  }
+
+  /// The files one step of one turn changed (see the harness's `snapshot_changes`): each with its kind
+  /// (`added`, `modified` or `deleted`) and its text diff when it has one.
+  Future<List<({String path, String kind, String? diff})>> snapshotChanges(String at, {int? step}) async {
+    final data = _dataOf(await _command('snapshot_changes', {'at': at, 'step': ?step}));
+    return [
+      for (final c in data['changes'] as List? ?? const [])
+        if (c is Map && c['path'] is String)
+          (
+            path: c['path'] as String,
+            kind: c['kind'] is String ? c['kind'] as String : 'modified',
+            diff: c['diff'] is String ? c['diff'] as String : null,
+          ),
+    ];
+  }
+
+  /// Puts one file back to how it was before step [step] of the turn at [at] (deleting it when the step
+  /// created it). Throws [HarnessCommandException] when the harness refuses (a reply in progress, over the
+  /// size limit, no snapshot).
+  Future<void> undoFile({required String at, required int step, required String path}) async {
+    _dataOf(await _command('undo_file', {'at': at, 'step': step, 'path': path}));
+  }
+
+  /// Puts the chat's files back to one point of the turn at [at]: `before-turn` (going back) or
+  /// `after-turn` (a version flip). Throws [HarnessCommandException] when refused.
+  Future<void> restoreTo({required String at, required String phase}) async {
+    _dataOf(await _command('restore_to', {'at': at, 'phase': phase}));
+  }
+
+  /// Whether any snapshot or outside backup changed after the message at [at] (the going-back ask).
+  Future<bool> filesChangedSince(String at) async {
+    final data = _dataOf(await _command('files_changed_since', {'at': at}));
+    return data['changed'] == true;
+  }
+
+  /// Deletes one (closed) chat's undo stores in the harness (its shadow repos and backups).
+  Future<void> deleteChatFiles(String chatId) async {
+    _dataOf(await _command('delete_chat_files', {'chatId': chatId}));
+  }
+
+  /// Pushes only the undo fields on `set_safety` (until the safety settings payload lands, this is how
+  /// the undo limit and skip patterns reach the harness; absent safety fields keep their last values).
+  Future<void> setSafetyUndo({required int undoLimitBytes, required List<String> undoSkipPatterns}) async {
+    _dataOf(await _command('set_safety', {
+      'undoLimitBytes': undoLimitBytes,
+      'undoSkipPatterns': undoSkipPatterns,
+    }));
   }
 
   /// Selects the engine's model ([modelId], as `set_engine` listed it) for the session; the harness skips it when that

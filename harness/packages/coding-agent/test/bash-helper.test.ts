@@ -21,6 +21,12 @@ interface SentNotice {
 	opts: { deliverAs?: string; triggerTurn?: boolean; noticeIds: string[] };
 }
 
+// Condition waits with a generous bound: under heavy machine load the
+// bare vi.waitFor default (1 s) is not enough for events that are merely
+// slow, which made these suites flaky while passing alone.
+const waitFor = (cond: () => void, opts?: { timeout?: number; interval?: number }) =>
+	vi.waitFor(cond, { timeout: Math.max(opts?.timeout ?? 0, 60000), interval: opts?.interval ?? 25 });
+
 describe("bash tool on the helper", () => {
 	let tmp: string;
 	let fake: FakeHelper;
@@ -59,6 +65,12 @@ describe("bash tool on the helper", () => {
 	afterEach(async () => {
 		setJobRegistryForTest(undefined);
 		realHelper?.kill();
+		if (realHelper && realHelper.exitCode === null && realHelper.signalCode === null) {
+			await Promise.race([
+				new Promise((r) => realHelper!.once("exit", r)),
+				new Promise((r) => setTimeout(r, 60_000)),
+			]);
+		}
 		if (e2eSockDir) rmSync(e2eSockDir, { recursive: true, force: true });
 		e2eSockDir = undefined;
 		await fake.close();
@@ -78,7 +90,7 @@ describe("bash tool on the helper", () => {
 	}
 
 	async function waitForFakeJob(): Promise<string> {
-		await vi.waitFor(() => expect(fake.jobs.size).toBe(1));
+		await waitFor(() => expect(fake.jobs.size).toBe(1));
 		return [...fake.jobs.keys()][0]!;
 	}
 
@@ -93,7 +105,7 @@ describe("bash tool on the helper", () => {
 		expect(result.details).toMatchObject({ background: true, backgroundJobId: jobId });
 		fake.emitOutput(jobId, "all done\n");
 		fake.emitExit(jobId, 0);
-		await vi.waitFor(() => expect(sent.length).toBe(1));
+		await waitFor(() => expect(sent.length).toBe(1));
 		expect(sent[0]!.content).toContain("Background job finished: sleep 30");
 		expect(sent[0]!.content).toContain("all done");
 	});
@@ -142,14 +154,22 @@ describe("bash tool on the helper", () => {
 
 	it("a password prompt during the wait backgrounds it and notices", async () => {
 		const tool = createBashToolDefinition(tmp);
+		// A sudo command now cards as admin before it spawns; allow it through.
+		const rpcEvents: Array<Record<string, unknown>> = [];
+		registry.setRpcEventSink((e) => rpcEvents.push(e));
 		const running = tool.execute("c5", { command: "sudo true", wait_seconds: 600 }, undefined, undefined, ctx());
+		await waitFor(() =>
+			expect(rpcEvents.some((e) => e.type === "permission_request" && e.kind === "admin")).toBe(true),
+		);
+		const card = rpcEvents.find((e) => e.type === "permission_request" && e.kind === "admin")!;
+		expect(registry.answerPermission(String(card.id), "allow_once")).toBe(true);
 		const jobId = await waitForFakeJob();
 		fake.emitEchoOff(jobId, "[sudo] password for user: ");
 		const result = await running;
 		const text = (result.content[0] as { text: string }).text;
 		expect(text).toContain("waiting for the user to type a password");
 		expect(text).toContain(`background job ${jobId}`);
-		await vi.waitFor(() => expect(sent.length).toBe(1));
+		await waitFor(() => expect(sent.length).toBe(1));
 		expect(sent[0]!.content).toContain("is waiting for the user to type a password");
 	});
 
@@ -195,7 +215,7 @@ describe("bash tool on the helper", () => {
 		});
 		// Wait for the helper to bind its socket before anyone connects.
 		{
-			const deadline = Date.now() + 10_000;
+			const deadline = Date.now() + 120_000;
 			while (!existsSync(sock)) {
 				if (Date.now() > deadline) throw new Error("helper socket never appeared");
 				await new Promise((r) => setTimeout(r, 25));
@@ -231,7 +251,7 @@ describe("bash tool on the helper", () => {
 		);
 		const text = (result.content[0] as { text: string }).text;
 		expect(text).toContain("Still running after 1 seconds");
-		await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 20000, interval: 100 });
+		await waitFor(() => expect(sent.length).toBe(1), { timeout: 20000, interval: 100 });
 		expect(sent[0]!.content).toContain("Background job finished");
 		expect(sent[0]!.content).toContain("e2e-done");
 		realRegistry.dispose();
@@ -289,7 +309,7 @@ describe("bash tool on the helper", () => {
 			});
 		// The app is told (job_password_wait) — and nothing else happens:
 		// no model notice, the foreground wait does not settle.
-		await vi.waitFor(
+		await waitFor(
 			() => expect(rpcEvents.some((e) => e.type === "job_password_wait" && e.jobId === record.jobId)).toBe(true),
 			{ timeout: 15000, interval: 50 },
 		);

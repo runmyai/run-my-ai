@@ -103,6 +103,16 @@ export function undoTrackedFolders(input: {
 	return folders;
 }
 
+/** The app user's extra skip patterns (Settings), added to the shipped patterns at the next snapshot. */
+let userSkipPatterns: string[] = [];
+let userSkipVersion = 0;
+
+/** Replace the user's undo skip patterns (validated by the caller); takes effect at the next snapshot. */
+export function setUndoSkipPatterns(patterns: readonly string[]): void {
+	userSkipPatterns = [...patterns];
+	userSkipVersion++;
+}
+
 let gitAvailableCache: boolean | undefined;
 
 /** Whether a `git` is on PATH (the harness runs with the user's PATH). Cached: it does not change mid-session. */
@@ -132,6 +142,7 @@ export class ShadowSnapshots {
 	readonly repoDir: string;
 	readonly workTree: string;
 	private excludeReady = false;
+	private skipVersionApplied = -1;
 
 	constructor(repoDir: string, workTree: string) {
 		this.repoDir = repoDir;
@@ -193,7 +204,7 @@ export class ShadowSnapshots {
 	 * grow later, before anything is hashed into the object store.
 	 */
 	regenerateExclude(): void {
-		const patterns = [...SKIP_PATTERNS];
+		const patterns = [...SKIP_PATTERNS, ...userSkipPatterns];
 		const walk = (dir: string, depth: number): void => {
 			if (depth > 14) return;
 			let entries: string[];
@@ -224,6 +235,7 @@ export class ShadowSnapshots {
 		if (existsSync(this.workTree)) walk(this.workTree, 0);
 		writeFileSync(join(this.repoDir, "info", "exclude"), `${[...new Set(patterns)].join("\n")}\n`);
 		this.excludeReady = true;
+		this.skipVersionApplied = userSkipVersion;
 	}
 
 	/** The latest snapshot commit, or undefined before the first. */
@@ -322,7 +334,7 @@ export class ShadowSnapshots {
 	 */
 	snapshot(label: string): SnapshotResult {
 		this.init();
-		if (!this.excludeReady) this.regenerateExclude();
+		if (!this.excludeReady || this.skipVersionApplied !== userSkipVersion) this.regenerateExclude();
 		// Decide what stays out BEFORE git hashes anything: a plain
 		// `add -A` followed by dropping paths from the index would already
 		// have copied an oversized file's blob into the object store (a

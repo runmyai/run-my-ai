@@ -117,7 +117,11 @@ export type RpcCommand =
 			maxOutputTokens?: number;
 			/** Whether the engine takes images; absent leaves the decision to the engine's reported capabilities. */
 			vision?: boolean;
+			/** Whether the app answers `extract_text_request`s (PDF/Word conversion); absent/false means the tools fall back at once. */
+			extractText?: boolean;
 	  }
+	// The app's answer to one `extract_text_request` (its `id` is the request's, not a command correlation id). No response comes back for it.
+	| { id: string; type: "extract_text_response"; text?: string; error?: string }
 
 	// Background jobs (the terminal helper): list/stop jobs, deliver their
 	// notices, tell the harness which chat is on screen, drive the Terminal tab.
@@ -139,12 +143,15 @@ export type RpcCommand =
 			id?: string;
 			type: "set_safety";
 			sessionId?: string;
-			mode: SafetyMode;
-			switches: SafetySwitchValue[];
+			/** Any field may be absent (a minimal push carrying only the undo fields); absent keeps its last value. */
+			mode?: SafetyMode;
+			switches?: SafetySwitchValue[];
 			offline?: boolean;
 			alwaysAllow?: SafetyAlwaysAllow[];
 			/** Undo store limit in bytes; absent keeps the last value, null resets to the 2 GB default. */
 			undoLimitBytes?: number | null;
+			/** The user's extra undo skip patterns (one gitignore-style pattern each); absent keeps the last value. */
+			undoSkipPatterns?: string[];
 	  };
 
 /** One user-content part of a verbatim prompt (order preserved). */
@@ -180,6 +187,13 @@ export interface RpcChatMetaPatch {
 	extraFolders?: string[];
 	allowedReads?: string[];
 	bookmark?: { entryId: string; value: boolean };
+}
+
+/** A harness request for the app to convert one PDF/Word file to text (see `extract_text_response`). */
+export interface RpcExtractTextRequest {
+	type: "extract_text_request";
+	id: string;
+	path: string;
 }
 
 /** One file a step changed, with its text diff when it has one. */
@@ -404,7 +418,7 @@ export type RpcResponse =
 			type: "response";
 			command: "set_engine";
 			success: true;
-			data: { conversationId: string; models: string[] };
+			data: { conversationId: string; models: string[]; undoAvailable: boolean };
 	  }
 
 	// Safety policy (the safe workspace)
@@ -633,6 +647,17 @@ export interface RpcPermissionRequestEvent {
 	commandLabel: string;
 	/** Card line for the unboxed prompt (kind `unboxed` only). */
 	text?: string;
+}
+
+/**
+ * A permission card is gone without an answer: the turn was stopped,
+ * the job ended or was stopped, or the session closed or switched.
+ * The app removes the card by id; a late answer for it is ignored.
+ */
+export interface RpcPermissionWithdrawnEvent {
+	type: "permission_withdrawn";
+	id: string;
+	sessionId: string;
 }
 
 /** Informational: a judged access was refused (the model also gets the line). */

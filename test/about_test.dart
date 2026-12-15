@@ -53,6 +53,58 @@ void main() {
         'assets/licenses/LICENSE-tokenwing': '../llama.cpp/LICENSE',
         'assets/licenses/LICENSE-ik_llama.cpp': '../llama.cpp/licenses/LICENSE-ik_llama.cpp',
         'assets/licenses/LICENSE-pdfium': '../pdfium/LICENSE',
+        'assets/licenses/LICENSE-aes': 'native/term-helper/vendor/aes/LICENSE',
+        'assets/licenses/LICENSE-anyhow': 'native/term-helper/vendor/anyhow/LICENSE',
+        'assets/licenses/LICENSE-bitflags': 'native/term-helper/vendor/bitflags/LICENSE',
+        'assets/licenses/LICENSE-block-buffer': 'native/term-helper/vendor/block-buffer/LICENSE',
+        'assets/licenses/LICENSE-block-padding': 'native/term-helper/vendor/block-padding/LICENSE',
+        'assets/licenses/LICENSE-cbc': 'native/term-helper/vendor/cbc/LICENSE',
+        'assets/licenses/LICENSE-cfg-if': 'native/term-helper/vendor/cfg-if/LICENSE',
+        'assets/licenses/LICENSE-cipher': 'native/term-helper/vendor/cipher/LICENSE',
+        'assets/licenses/LICENSE-cpufeatures': 'native/term-helper/vendor/cpufeatures/LICENSE',
+        'assets/licenses/LICENSE-crypto-common': 'native/term-helper/vendor/crypto-common/LICENSE',
+        'assets/licenses/LICENSE-digest': 'native/term-helper/vendor/digest/LICENSE',
+        'assets/licenses/LICENSE-downcast-rs': 'native/term-helper/vendor/downcast-rs/LICENSE',
+        'assets/licenses/LICENSE-endi': 'native/term-helper/vendor/endi/LICENSE',
+        'assets/licenses/LICENSE-filedescriptor': 'native/term-helper/vendor/filedescriptor/LICENSE',
+        'assets/licenses/LICENSE-generic-array': 'native/term-helper/vendor/generic-array/LICENSE',
+        'assets/licenses/LICENSE-hex': 'native/term-helper/vendor/hex/LICENSE',
+        'assets/licenses/LICENSE-inout': 'native/term-helper/vendor/inout/LICENSE',
+        'assets/licenses/LICENSE-lazy_static': 'native/term-helper/vendor/lazy_static/LICENSE',
+        'assets/licenses/LICENSE-libc': 'native/term-helper/vendor/libc/LICENSE',
+        'assets/licenses/LICENSE-linux-raw-sys': 'native/term-helper/vendor/linux-raw-sys/LICENSE',
+        'assets/licenses/LICENSE-log': 'native/term-helper/vendor/log/LICENSE',
+        'assets/licenses/LICENSE-nix': 'native/term-helper/vendor/nix/LICENSE',
+        'assets/licenses/LICENSE-num-bigint': 'native/term-helper/vendor/num-bigint/LICENSE',
+        'assets/licenses/LICENSE-num-integer': 'native/term-helper/vendor/num-integer/LICENSE',
+        'assets/licenses/LICENSE-num-traits': 'native/term-helper/vendor/num-traits/LICENSE',
+        'assets/licenses/LICENSE-portable-pty': 'native/term-helper/vendor/portable-pty/LICENSE',
+        'assets/licenses/LICENSE-proc-macro2': 'native/term-helper/vendor/proc-macro2/LICENSE',
+        'assets/licenses/LICENSE-quote': 'native/term-helper/vendor/quote/LICENSE',
+        'assets/licenses/LICENSE-rustix': 'native/term-helper/vendor/rustix/LICENSE',
+        'assets/licenses/LICENSE-serde_core': 'native/term-helper/vendor/serde_core/LICENSE',
+        'assets/licenses/LICENSE-serde_derive': 'native/term-helper/vendor/serde_derive/LICENSE',
+        'assets/licenses/LICENSE-serde_repr': 'native/term-helper/vendor/serde_repr/LICENSE',
+        'assets/licenses/LICENSE-serde': 'native/term-helper/vendor/serde/LICENSE',
+        'assets/licenses/LICENSE-serial2': 'native/term-helper/vendor/serial2/LICENSE',
+        'assets/licenses/LICENSE-sha2': 'native/term-helper/vendor/sha2/LICENSE',
+        'assets/licenses/LICENSE-shared_library': 'native/term-helper/vendor/shared_library/LICENSE',
+        'assets/licenses/LICENSE-shell-words': 'native/term-helper/vendor/shell-words/LICENSE',
+        'assets/licenses/LICENSE-syn': 'native/term-helper/vendor/syn/LICENSE',
+        'assets/licenses/LICENSE-thiserror-impl': 'native/term-helper/vendor/thiserror-impl/LICENSE',
+        'assets/licenses/LICENSE-thiserror': 'native/term-helper/vendor/thiserror/LICENSE',
+        'assets/licenses/LICENSE-typenum': 'native/term-helper/vendor/typenum/LICENSE',
+        'assets/licenses/LICENSE-unicode-ident': 'native/term-helper/vendor/unicode-ident/LICENSE',
+        'assets/licenses/LICENSE-uuid': 'native/term-helper/vendor/uuid/LICENSE',
+        'assets/licenses/LICENSE-winapi': 'native/term-helper/vendor/winapi/LICENSE',
+        'assets/licenses/LICENSE-windows-link': 'native/term-helper/vendor/windows-link/LICENSE',
+        'assets/licenses/LICENSE-windows-sys': 'native/term-helper/vendor/windows-sys/LICENSE',
+        'assets/licenses/LICENSE-winnow': 'native/term-helper/vendor/winnow/LICENSE',
+        'assets/licenses/LICENSE-winreg': 'native/term-helper/vendor/winreg/LICENSE',
+        'assets/licenses/LICENSE-zbus_macros': 'native/term-helper/vendor/zbus_macros/LICENSE',
+        'assets/licenses/LICENSE-zbus_utils': 'native/term-helper/vendor/zbus_utils/LICENSE',
+        'assets/licenses/LICENSE-zbus': 'native/term-helper/vendor/zbus/LICENSE',
+        'assets/licenses/LICENSE-zcheapstr': 'native/term-helper/vendor/zcheapstr/LICENSE',
       };
       expect([for (final (_, asset) in bundledLicenses) asset], sources.keys);
       for (final MapEntry(key: asset, value: source) in sources.entries) {
@@ -165,6 +217,12 @@ void main() {
       expect(find.textContaining('Harin Mani Karri', findRichText: true), findsWidgets);
 
       expect(find.byKey(const Key('licence-a_test_package')), findsNothing, reason: 'the packages\' licences start closed');
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('fold-Flutter and its packages')),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
       await tester.tap(find.byKey(const Key('fold-Flutter and its packages')));
       await tester.pump();
       await tester.pump();
@@ -174,9 +232,19 @@ void main() {
 
       // The thanks sentence leaves out the user name of the co-founder, who has his own card.
       final thanks = find.textContaining('whose designs and code it started from');
+      for (var i = 0; i < 40 && thanks.evaluate().isEmpty; i++) {
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
+        await tester.pump();
+      }
+      await tester.ensureVisible(thanks);
       expect(tester.widget<Text>(thanks).data, isNot(contains('grawnchtoader')));
       expect(tester.widget<Text>(thanks).data, contains('freedomljc, leloch and hikarioyama'));
 
+      for (var i = 0; i < 40 && find.byKey(const Key('about-back')).evaluate().isEmpty; i++) {
+        await tester.drag(find.byType(Scrollable).first, const Offset(0, 500));
+        await tester.pump();
+      }
+      await tester.ensureVisible(find.byKey(const Key('about-back')));
       await tester.tap(find.byKey(const Key('about-back')));
       await tester.pump();
       expect(find.byKey(const Key('about-page')), findsNothing);

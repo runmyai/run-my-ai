@@ -33,6 +33,8 @@ class Prefs {
     this.keepAwake = true,
     this.backgroundNotifications = true,
     this.jobsPanelWidth = 300,
+    this.undoLimitBytes = PrefsData.defaultUndoLimitBytes,
+    this.undoSkipPatterns = const [],
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -119,6 +121,12 @@ class Prefs {
   /// The remembered width of the right (jobs) panel.
   final double jobsPanelWidth;
 
+  /// The most all chats' undo stores may take together (Settings: Undo storage).
+  final int undoLimitBytes;
+
+  /// The user's own extra folders undo skips (Settings: Folders undo skips).
+  final List<String> undoSkipPatterns;
+
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
       VramHeadroom(byCard: vramHeadroom, others: vramHeadroomGiB ?? defaultVramHeadroomGiB);
@@ -147,6 +155,8 @@ class Prefs {
     bool? keepAwake,
     bool? backgroundNotifications,
     double? jobsPanelWidth,
+    int? undoLimitBytes,
+    List<String>? undoSkipPatterns,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -170,8 +180,17 @@ class Prefs {
     keepAwake: keepAwake ?? this.keepAwake,
     backgroundNotifications: backgroundNotifications ?? this.backgroundNotifications,
     jobsPanelWidth: jobsPanelWidth ?? this.jobsPanelWidth,
+    undoLimitBytes: undoLimitBytes ?? this.undoLimitBytes,
+    undoSkipPatterns: undoSkipPatterns ?? this.undoSkipPatterns,
   );
 }
+
+/// The undo fields the safety payload carries, read from [prefs] in one place (the safety settings
+/// payload and today's minimal undo-only push both take them from here).
+({int undoLimitBytes, List<String> undoSkipPatterns}) undoSafetyFields(Prefs prefs) => (
+  undoLimitBytes: prefs.undoLimitBytes,
+  undoSkipPatterns: prefs.undoSkipPatterns,
+);
 
 /// The theme, the sidebar's shown / hidden state, the text size and the bell. Saved to settings.json on every change.
 class PrefsNotifier extends Notifier<Prefs> {
@@ -213,6 +232,8 @@ class PrefsNotifier extends Notifier<Prefs> {
       keepAwake: saved.keepAwake,
       backgroundNotifications: saved.backgroundNotifications,
       jobsPanelWidth: saved.jobsPanelWidth,
+      undoLimitBytes: saved.undoLimitBytes,
+      undoSkipPatterns: saved.undoSkipPatterns,
     );
   }
 
@@ -237,6 +258,10 @@ class PrefsNotifier extends Notifier<Prefs> {
   void setBackgroundNotifications(bool on) => _save(state.copyWith(backgroundNotifications: on));
 
   void setStateLimit(double gib) => _save(state.copyWith(stateLimitGiB: gib));
+
+  void setUndoLimitBytes(int bytes) => _save(state.copyWith(undoLimitBytes: bytes));
+
+  void setUndoSkipPatterns(List<String> patterns) => _save(state.copyWith(undoSkipPatterns: patterns));
 
   void setSpeedHighlighted(bool on) => _save(state.copyWith(speedHighlighted: on));
 
@@ -312,6 +337,8 @@ class PrefsNotifier extends Notifier<Prefs> {
             keepAwake: prefs.keepAwake,
             backgroundNotifications: prefs.backgroundNotifications,
             jobsPanelWidth: prefs.jobsPanelWidth,
+            undoLimitBytes: prefs.undoLimitBytes,
+            undoSkipPatterns: prefs.undoSkipPatterns,
           ),
         );
   }

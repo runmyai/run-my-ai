@@ -94,10 +94,29 @@ impl MaskRegistry {
     }
 
     pub fn register(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.values.iter().any(|v| v == bytes) {
+        if bytes.is_empty() {
             return;
         }
-        self.values.push(bytes.to_vec());
+        let mut variants: Vec<Vec<u8>> = vec![bytes.to_vec()];
+        // A value printed to a terminal arrives with \n translated to \r\n
+        // (and the printing tool may add its own newline), so the exact
+        // stored bytes may never appear verbatim in the output. Also
+        // register the value without a trailing CRLF/LF/CR.
+        let stripped = if bytes.ends_with(b"\r\n") {
+            &bytes[..bytes.len() - 2]
+        } else if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
+            &bytes[..bytes.len() - 1]
+        } else {
+            bytes
+        };
+        if !stripped.is_empty() && stripped != bytes {
+            variants.push(stripped.to_vec());
+        }
+        for v in variants {
+            if !self.values.iter().any(|x| *x == v) {
+                self.values.push(v);
+            }
+        }
         self.values.sort_by(|a, b| b.len().cmp(&a.len()));
     }
 
@@ -406,15 +425,23 @@ impl Registry {
         // fork; the pre-exec hook applies them inside the child, after the
         // cgroup move and before exec.
         let shared_early = Arc::new(JobShared::new());
+        let masks_early = Arc::new(Mutex::new(MaskRegistry::new()));
         #[cfg(unix)]
         let mut box_prep: Option<BoxPrep> = None;
         #[cfg(unix)]
         let mut box_unavailable = false;
         #[cfg(unix)]
+        let mut admin_profile = false;
+        #[cfg(unix)]
         let mut svc_proxies: Option<Arc<crate::svc::Proxies>> = None;
         #[cfg(unix)]
         if let Some(bs) = &spec.box_spec {
-            if bs.profile != "none" {
+            // The admin profile (design §10.4): no Landlock, no seccomp —
+            // the command needs the whole machine — but cgroup, PTY,
+            // detectors and masking apply exactly as for every other job.
+            if bs.profile == "admin" || bs.admin {
+                admin_profile = true;
+            } else if bs.profile != "none" {
                 match prepare_box(self, &shared_early, bs, &spec.env)? {
                     Some(prep) => {
                         if let Some(tmp) = &prep.eff.tmp_dir {
@@ -583,6 +610,7 @@ impl Registry {
                             Arc::clone(&sup),
                             Arc::clone(&state),
                             matches!(bp.eff.profile, crate::sandbox::Profile::Full),
+                            Arc::clone(&masks_early),
                         );
                     }
                     unsafe {
@@ -637,7 +665,7 @@ impl Registry {
             spool: Arc::new(Mutex::new(spool)),
             seq: AtomicU64::new(0),
             shared: Arc::clone(&shared_early),
-            masks: Arc::new(Mutex::new(MaskRegistry::new())),
+            masks: masks_early,
             #[cfg(unix)]
             svc: svc_proxies,
             cgroup_path,
@@ -871,6 +899,10 @@ impl Registry {
             fields.push(("boxed".to_string(), Value::Bool(false)));
             fields.push(("boxUnavailable".to_string(), Value::Bool(true)));
             fields.push(("landlockAbi".to_string(), Value::Num(0.0)));
+        }
+        #[cfg(unix)]
+        if admin_profile {
+            fields.push(("adminProfile".to_string(), Value::Bool(true)));
         }
         Ok(Value::Obj(fields))
     }
