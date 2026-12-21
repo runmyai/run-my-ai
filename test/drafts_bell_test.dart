@@ -89,6 +89,27 @@ void main() {
     expect(container.read(draftsProvider), {'b': 'two', 'new:chat': 'three'});
   });
 
+  test('each version of a chat has its own draft; a draft saved before that is the shown version\'s', () {
+    expect(draftKey('a', ChatKind.chat, branch: 4), 'a@4');
+    expect(draftKey(null, ChatKind.chat, branch: 4), 'new:chat', reason: 'a new chat has no versions yet');
+    expect(chatOfDraftKey('a@4'), 'a');
+    expect(chatOfDraftKey('a@edit4'), 'a');
+    expect(chatOfDraftKey('a'), 'a');
+    final drafts = container.read(draftsProvider.notifier);
+    drafts.set('a', 'saved long ago');
+    drafts.adopt('a@4');
+    expect(container.read(draftsProvider), {'a@4': 'saved long ago'});
+    drafts.set('a', 'something else');
+    drafts.adopt('a@7');
+    expect(container.read(draftsProvider), {'a@4': 'saved long ago', 'a@7': 'something else'});
+    drafts.set('a', 'late');
+    drafts.set('a@9', 'its own');
+    drafts.adopt('a@9');
+    expect(container.read(draftsProvider)['a@9'], 'its own', reason: 'a version with a draft of its own keeps it');
+    (container.read(chatsProvider.notifier) as _Chats).remove('a');
+    expect(container.read(draftsProvider), isEmpty, reason: 'a deleted chat takes the drafts of all its versions');
+  });
+
   test('the bell rings for a finished reply while on, not while off; the choice is saved', () {
     final chime = container.read(chimeProvider) as _Chime;
     expect(container.read(prefsProvider).bell, isTrue, reason: 'on at first');

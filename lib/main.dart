@@ -13,8 +13,13 @@ import 'cli/lock.dart';
 import 'cli/terminal_command.dart';
 import 'data/chat_store.dart';
 import 'data/storage.dart';
+import 'dev/event_log.dart';
+import 'dev/event_note.dart';
 import 'dev/screenshot.dart';
+import 'harness/harness_process.dart';
+import 'harness/harness_setup.dart';
 import 'state/app_stats.dart';
+import 'state/chats.dart';
 import 'state/prefs.dart';
 import 'state/providers.dart';
 import 'state/section.dart';
@@ -22,6 +27,7 @@ import 'system/app_menu.dart';
 import 'system/appearance.dart';
 import 'system/chime.dart';
 import 'system/folders.dart';
+import 'system/keep_awake.dart';
 import 'theme.dart';
 import 'ui/cli_running.dart';
 import 'ui/close_guard.dart';
@@ -47,9 +53,11 @@ Future<void> main() async {
     DataLock.app = await free.future;
   }
   final ChatStore chatStore;
+  final String chatsFolder;
   if (FolderSet.savedIn(storage.dir)) {
+    chatsFolder = FolderSet.load(storage.dir).chats;
     (chatStore, _) = await (
-      ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir).chats)),
+      ChatStore.open(storage.dir, folder: Directory(chatsFolder)),
       windowReady ? Future<void>.value() : setUpWindow(storage),
     ).wait;
   } else {
@@ -58,7 +66,15 @@ Future<void> main() async {
     if (!windowReady) await setUpWindow(storage);
     runApp(const _Starting());
     final main = await Isolate.run(defaultMainFolder);
-    chatStore = await ChatStore.open(storage.dir, folder: Directory(FolderSet.load(storage.dir, chooseMain: () => main).chats));
+    chatsFolder = FolderSet.load(storage.dir, chooseMain: () => main).chats;
+    chatStore = await ChatStore.open(storage.dir, folder: Directory(chatsFolder));
+  }
+  // Folders of new chats never sent in an earlier run (a terminal opened before a first message) go, in the
+  // background; only folders made before this start are looked at.
+  {
+    final known = {for (final c in chatStore.chats) c.id};
+    final before = DateTime.now().microsecondsSinceEpoch;
+    unawaited(Isolate.run(() => removeUnsentChatFolders(chatsFolder, known, before: before)).catchError((Object _) {}));
   }
   final section = Section.values.where((s) => s.name == forcedSection).firstOrNull;
   final themeMode = switch (forcedTheme) {
@@ -66,6 +82,9 @@ Future<void> main() async {
     'dark' || 'dark2' || 'dark3' => ThemeMode.dark,
     _ => null,
   };
+  // The harness starts with the app (its runtime installs in the background on
+  // first setup) and stops with it; screens do not use it yet.
+  final harnessManager = startHarnessSetup(storage);
   runApp(
     appWith(
       storage: storage,
@@ -73,9 +92,11 @@ Future<void> main() async {
       backend: EngineBackend(storage),
       section: section,
       themeMode: themeMode,
+      harnessManager: harnessManager,
     ),
   );
   scheduleScreenshot();
+  startEventLog();
   // In the background: the Linux app menu entry and icon (the dock shows the app's icon through it).
   if (Platform.isLinux) unawaited(addToAppMenu());
   linkTerminalCommand();
@@ -102,12 +123,19 @@ Widget appWith({
   Section? section,
   ThemeMode? themeMode,
   Chime Function(Ref ref)? chime,
+  HarnessManager? harnessManager,
 }) {
+  // Background jobs keep the PC awake while they run (the gate is the
+  // process-wide one hosting also acquires through).
+  if (harnessManager != null && harnessManager.termHelper != null) {
+    attachJobsToKeepAwake(harnessManager, KeepAwakeGate.instance);
+  }
   return ProviderScope(
     overrides: [
       storageProvider.overrideWithValue(storage),
       chatStoreProvider.overrideWithValue(chatStore),
       backendProvider.overrideWithValue(backend),
+      if (harnessManager != null) harnessManagerProvider.overrideWithValue(harnessManager),
       if (section != null) sectionProvider.overrideWith(() => SectionNotifier(section)),
       if (chime != null) chimeProvider.overrideWith(chime),
     ],
@@ -123,6 +151,12 @@ class RunMyAiApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(appStatsProvider);
+    if (eventLogOn) {
+      ref.listen(
+        chatsProvider.select((s) => (open: s.openId, replying: s.replyingId, loading: s.loadingModel)),
+        (_, now) => eventNote('chat: open ${now.open}, replying ${now.replying}, loading ${now.loading}'),
+      );
+    }
     return RepaintBoundary(
       key: screenshotKey,
       child: MaterialApp(

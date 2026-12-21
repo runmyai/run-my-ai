@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import '../data/models.dart' show SamplingSets;
 import 'gate.dart';
 import 'media_links.dart';
 import 'router_doors.dart' show Network, inNetwork, isPublicAddress, ownNetworksV4;
@@ -246,6 +247,9 @@ class FrontDoor {
   /// What the hosted model can do with its thinking: a caller's choice of thinking is passed on the way it
   /// understands it ([fitThinking]). Null: passed on as sent.
   ThinkingSupport? thinking;
+
+  /// The hosted model's own sampling settings by thinking state, put into a request that sets none ([fitSampling]).
+  SamplingSets? sampling;
 
   /// Reads this PC's own networks again (it may have joined another one): devices on the same network may have
   /// addresses that look public - IPv6 ones share this PC's block, and some Wi-Fi (hostels, campuses, some providers)
@@ -698,6 +702,7 @@ class FrontDoor {
         final fitted = fitThinking(asked, model);
         if (fitted.refusal case final refusal?) return await fail(refusal);
         if (fitted.changed) body.changed = true;
+        if (sampling case final sets? when fitSampling(asked, sets, off: fitted.off)) body.changed = true;
       }
       if (post && !_quick.contains(page)) {
         final t = ticket = gate.enter(key, who);

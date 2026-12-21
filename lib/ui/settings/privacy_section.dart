@@ -18,7 +18,7 @@ class PrivacySection extends ConsumerWidget {
     final c = context.colors;
     final share = ref.watch(prefsProvider.select((p) => p.shareBenchmarks));
     final notifier = ref.read(prefsProvider.notifier);
-    final label = Text(shareBenchmarksLabel, style: TextStyle(fontSize: 12, color: c.textMuted));
+    final label = Text(shareBenchmarksLabel, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted));
     // (Aligned so the line is only as wide as its text, also in a list that stretches its rows.)
     return Align(
       alignment: Alignment.centerLeft,
@@ -54,7 +54,7 @@ class PrivacySection extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           label,
-                          Text(shareBenchmarksNote, style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+                          Text(shareBenchmarksNote, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
                         ],
                       )
                     : Tooltip(message: shareBenchmarksNote, waitDuration: descriptionTooltipWait, child: label),

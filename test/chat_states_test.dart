@@ -24,6 +24,18 @@ void main() {
     expect(dir.listSync().map((e) => e.uri.pathSegments.last).toSet(), keep.toSet());
   });
 
+  test("a saved state's pieces folder goes with it; another chat's stays", () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-states-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    File('${dir.path}/chat-$hash.state').writeAsStringSync('x');
+    File('${dir.path}/chat-$hash.state.kvs/piece-1').createSync(recursive: true);
+    File('${dir.path}/chat-0000000000000000.state.kvs/piece-1').createSync(recursive: true);
+    Directory('${dir.path}/kv').createSync();
+    deleteChatStates(dir.path, id);
+    final left = dir.listSync().map((e) => e.path.split('/').last).toSet();
+    expect(left, {'chat-0000000000000000.state.kvs', 'kv'});
+  });
+
   test('a folder that is not there is fine', () => deleteChatStates('/nonexistent/folder', id));
 
   test('a command cannot set where states are kept', () {

@@ -14,6 +14,7 @@ import '../../theme.dart';
 import '../benchmark/fold.dart';
 import '../buttons.dart';
 import '../context_settings.dart';
+import '../settings/passwords_section.dart';
 import '../settings/privacy_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
@@ -64,7 +65,7 @@ class _SettingsList extends ConsumerWidget {
       children: [
         Text(
           'Settings',
-          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
+          style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 24),
         const SettingName('Theme'),
@@ -183,12 +184,52 @@ class _SettingsList extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 28),
+        const SettingName('Notifications'),
+        const SizedBox(height: 12),
         const _Sound(),
         const SizedBox(height: 28),
+        const SettingName(
+          'A dot on the chat',
+          description: 'A dot on the chat in the list when a reply finishes or needs you, while you are not looking at it.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(
+              id: 'background-notifications-off',
+              label: 'Off',
+              chosen: !prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(false),
+            ),
+            _Choice(
+              id: 'background-notifications-on',
+              label: 'On',
+              chosen: prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(true),
+            ),
+          ],
+        ),
+        const SizedBox(height: 28),
+        const UndoStorageSection(),
         const _VramHeadroom(),
         Fold(title: 'Folders', titleStyle: settingsFoldTitle(c), tooltip: foldersAbout, child: const FoldersSection()),
         const SizedBox(height: 28),
         const _Context(),
+        const SizedBox(height: 28),
+        const SettingName(
+          'Keep the PC awake while the model works',
+          description:
+              'The screen may still turn off; closing the laptop lid still sleeps on most systems.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(id: 'keep-awake-off', label: 'Off', chosen: !prefs.keepAwake, onTap: () => notifier.setKeepAwake(false)),
+            _Choice(id: 'keep-awake-on', label: 'On', chosen: prefs.keepAwake, onTap: () => notifier.setKeepAwake(true)),
+          ],
+        ),
         const SizedBox(height: 28),
         const SettingName('Credits'),
         const SizedBox(height: 12),
@@ -203,6 +244,8 @@ class _SettingsList extends ConsumerWidget {
         ),
         const SizedBox(height: 40),
         const PrivacySection(),
+        const SizedBox(height: 28),
+        Fold(title: 'Passwords & sign-ins', titleStyle: settingsFoldTitle(c), child: const PasswordsSection()),
       ],
     );
   }
@@ -252,7 +295,7 @@ class _VramHeadroom extends ConsumerWidget {
                 _gb(card.mib),
               ].join(', '),
               key: Key('vram-card-${card.key}'),
-              style: TextStyle(fontSize: 13, color: c.text),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.text),
             ),
             const SizedBox(height: 6),
             VramHeadroomInput(card: card.key),
@@ -280,7 +323,7 @@ class _Context extends ConsumerWidget {
         ),
         const SizedBox(height: 12),
         if (entry == null)
-          Text('Download a model from the Store first.', style: TextStyle(fontSize: 13, color: c.textMuted))
+          Text('Download a model from the Store first.', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted))
         else
           ContextSettings(entry: entry),
       ],
@@ -321,7 +364,7 @@ class _SoundState extends ConsumerState<_Sound> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SettingName('Notification Sound', description: 'Plays a sound when a reply is finished.'),
+        const SettingName('Sound', description: 'Plays a sound when a reply is finished.'),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -352,7 +395,7 @@ class _SoundState extends ConsumerState<_Sound> {
                   ],
                 ),
                 key: const Key('sound-name'),
-                style: const TextStyle(fontSize: 13.5),
+                style: const TextStyle(fontSize: FontSizes.body),
               ),
             ),
             _Choice(id: 'sound-play', label: '▶  Play', chosen: false, onTap: chime.play),
@@ -375,7 +418,7 @@ class _SoundState extends ConsumerState<_Sound> {
             child: Text(
               _error!,
               key: const Key('sound-error'),
-              style: TextStyle(fontSize: 13, color: c.danger),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
             ),
           ),
       ],
@@ -421,7 +464,7 @@ class _Menu extends StatelessWidget {
                 trailingIcon: item.chosen ? Icon(Icons.check, size: 16, color: c.text) : null,
                 child: SizedBox(
                   width: 110,
-                  child: Text(item.label, style: TextStyle(fontSize: 13, color: c.text)),
+                  child: Text(item.label, style: TextStyle(fontSize: FontSizes.ui, color: c.text)),
                 ),
               ),
           ],

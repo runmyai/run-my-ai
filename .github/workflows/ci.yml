@@ -17,6 +17,38 @@ env:
   FLUTTER_VERSION: '3.50.1'
 
 jobs:
+  harness:
+    name: harness checks and tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install the search programs the tools use (ripgrep, fd)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep fd-find
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$(command -v fdfind)" "$HOME/.local/bin/fd"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install the harness's dependencies
+        working-directory: harness
+        run: npm ci
+
+      - name: Check (format, imports, types)
+        working-directory: harness
+        run: npm run check
+
+      - name: Test (coding agent)
+        working-directory: harness/packages/coding-agent
+        run: npx vitest --run
+
   build-and-test:
     name: ${{ matrix.id }}
     runs-on: ${{ matrix.os }}

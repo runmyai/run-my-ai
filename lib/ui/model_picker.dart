@@ -37,7 +37,7 @@ class ModelPicker extends ConsumerWidget {
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.storefront_outlined, size: 18, color: c.text),
           const SizedBox(width: 8),
-          Text('Get a model from the Store', style: TextStyle(fontSize: 14, color: c.text)),
+          Text('Get a model from the Store', style: TextStyle(fontSize: FontSizes.body, color: c.text)),
         ]),
       );
     }
@@ -62,7 +62,7 @@ class ModelPicker extends ConsumerWidget {
             const Divider(height: 1),
             MenuItemButton(
               onPressed: toStore,
-              child: Text('Get more in the Store', style: TextStyle(fontSize: 14, color: c.textSecondary)),
+              child: Text('Get more in the Store', style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
             ),
           ],
         ),
@@ -142,7 +142,7 @@ class _ContextPicker extends ConsumerWidget {
                 trailingIcon: length == shown.value ? Icon(Icons.check, size: 16, color: c.text) : null,
                 child: SizedBox(
                   width: 56,
-                  child: Text(contextLabel(length), style: TextStyle(fontSize: 14, color: c.text)),
+                  child: Text(contextLabel(length), style: TextStyle(fontSize: FontSizes.body, color: c.text)),
                 ),
               ),
           ],
@@ -153,7 +153,7 @@ class _ContextPicker extends ConsumerWidget {
         raised: menu.isOpen,
         onTap: () => menu.isOpen ? menu.close() : menu.open(),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Text(contextLabel(shown.value), style: TextStyle(fontSize: 14, color: c.textSecondary)),
+          Text(contextLabel(shown.value), style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
           const SizedBox(width: 4),
           Icon(Icons.keyboard_arrow_down, size: 18, color: c.textMuted),
         ]),
@@ -211,9 +211,9 @@ class _Label extends StatelessWidget {
     return Text.rich(TextSpan(children: [
       TextSpan(
         text: name,
-        style: TextStyle(fontSize: 14, color: c.text, fontWeight: bold ? FontWeight.w500 : FontWeight.w400),
+        style: TextStyle(fontSize: FontSizes.body, color: c.text, fontWeight: bold ? FontWeight.w500 : FontWeight.w400),
       ),
-      TextSpan(text: '  $quantization', style: TextStyle(fontSize: 13, color: c.textMuted)),
+      TextSpan(text: '  $quantization', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
     ]));
   }
 }

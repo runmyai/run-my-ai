@@ -10,6 +10,7 @@ struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   GtkWindow* window;
+  GtkWidget* view;
   FlMethodChannel* instance_channel;
   // Set by the app once its window is closed and it is cleaning up before it ends.
   gboolean closing;
@@ -47,6 +48,18 @@ static void instance_method_cb(FlMethodChannel* channel, FlMethodCall* call,
   if (strcmp(name, "closing") == 0) {
     self->closing = TRUE;
     fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(name, "minSize") == 0) {
+    // The window's smallest size, as GTK's own size request of the app's view: GTK keeps it (a hint set straight on
+    // the GdkWindow is overwritten by GTK's own at the next maximize or resize) and widens a window that is smaller.
+    FlValue* args = fl_method_call_get_args(call);
+    FlValue* w = args == nullptr ? nullptr : fl_value_lookup_string(args, "width");
+    FlValue* h = args == nullptr ? nullptr : fl_value_lookup_string(args, "height");
+    if (self->view != nullptr && w != nullptr && h != nullptr && fl_value_get_type(w) == FL_VALUE_TYPE_FLOAT &&
+        fl_value_get_type(h) == FL_VALUE_TYPE_FLOAT) {
+      gtk_widget_set_size_request(self->view, static_cast<gint>(fl_value_get_float(w)),
+                                  static_cast<gint>(fl_value_get_float(h)));
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
   } else if (strcmp(name, "release") == 0) {
     self->closing = TRUE;
     release_name(G_APPLICATION(self));
@@ -59,6 +72,7 @@ static void instance_method_cb(FlMethodChannel* channel, FlMethodCall* call,
 // The window is going, so the app is ending. The channel goes first, while the engine it talks through still runs.
 static void window_destroy_cb(MyApplication* self) {
   self->window = nullptr;
+  self->view = nullptr;
   self->closing = TRUE;
   g_clear_object(&self->instance_channel);
 }
@@ -117,6 +131,7 @@ static void my_application_activate(GApplication* application) {
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  self->view = GTK_WIDGET(view);
 
   // Show the window when Flutter renders.
   // Requires the view to be realized so we can start rendering.

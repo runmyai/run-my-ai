@@ -115,7 +115,7 @@ class _Backend implements Backend, EngineControl {
   @override
   Changes get logChanged => Signal();
   @override
-  Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --auto', 65536: '-c 65536 --auto'};
+  Map<int, String> autoCommands(ModelFile file) => const {32768: '-c 32768 --auto', 65536: '-c 65536 --auto'};
   @override
   int maxContext(ModelFile file) => 262144;
   @override
@@ -175,7 +175,7 @@ class _TunedBackend extends _Backend implements TuneControl {
 /// An engine whose automatic preset already sets the timing flag.
 class _TimedPresetBackend extends _InsightBackend {
   @override
-  Map<int, String> autoCommands(ModelFile file) => const {4096: '-c 4096 --auto --moe-stream-timing 0'};
+  Map<int, String> autoCommands(ModelFile file) => const {32768: '-c 32768 --auto --moe-stream-timing 0'};
 }
 
 /// An engine that answers a request to erase a conversation only once it has stopped (a running one would be reading
@@ -292,30 +292,39 @@ void main() {
   group('context options', () {
     const m = 1000000;
     test('the standard lengths up to the model\'s longest', () {
-      expect(contextOptions(262144).map(contextLabel), ['4k', '8k', '16k', '32k', '65k', '100k', '131k', '200k', '262k']);
+      expect(contextOptions(262144).map(contextLabel), ['32k', '65k', '100k', '131k', '200k', '262k']);
       expect(contextOptions(300000).last, 262144);
+    });
+
+    test('the top standard lengths read as their labels', () {
+      expect([for (final n in [350000, 524288, 750000, 1048576]) contextLabel(n)], ['350k', '524k', '750k', '1M']);
+      expect(storedContextLength(500000), 524288);
     });
 
     test('at the top of the list', () {
       expect(contextOptions(10485760).map(contextLabel).last, '10M');
-      expect(contextOptions(2097152).map(contextLabel).toList().sublist(9), ['524k', '1M', '2M']);
+      expect(contextOptions(2097152).map(contextLabel).toList().sublist(9), ['1M', '2M']);
     });
 
-    test('a 15M model: after 10M, 15M', () {
-      expect(contextOptions(15000000).map(contextLabel).toList().sublist(12), ['5M', '10M', '15M']);
+    test('a 15M model: after 1M, 15M', () {
+      expect(contextOptions(15000000).map(contextLabel).toList().sublist(9), ['1M', '15M']);
     });
 
-    test('above 10M the only further option is the model\'s own longest', () {
+    test('above 1M the only further option is the model\'s own longest', () {
       final options = contextOptions(20 * m);
-      expect(options.map(contextLabel).toList().sublist(13), ['10M', '20M']);
+      expect(options.map(contextLabel).toList().sublist(9), ['1M', '20M']);
       expect(options.last, 20 * m);
     });
 
     test('a longest that shows as a standard label is that one option, in full', () {
-      final options = contextOptions(10723232);
-      expect(options.where((n) => contextLabel(n) == '10M'), [10723232]);
-      expect(options.last, 10723232);
-      expect(contextOptions(524000).last, 524000);
+      final options = contextOptions(1100000);
+      expect(options.where((n) => contextLabel(n) == '1M'), [1100000]);
+      expect(options.last, 1100000);
+      expect(contextOptions(10723232).last, 10723232);
+    });
+
+    test('a longest below the smallest standard length is the only option', () {
+      expect(contextOptions(4096), [4096]);
     });
 
     test('a command gets a new length', () {
@@ -382,6 +391,7 @@ void main() {
       expect(contextChoice(autoContextLengths, 100000), 100000, reason: '100k is an Auto length');
       expect(contextChoice(autoContextLengths, 200000), 200000, reason: '200k is an Auto length');
       expect(contextChoice(presets, 12345), 65536);
+      expect(contextChoice(const [32768, 65536], 4096), 32768, reason: 'below every preset: the smallest');
       expect(contextChoice(const [4096, 8192], 65536), 8192, reason: 'the closest the preset has below the default');
     });
   });
@@ -463,7 +473,7 @@ void main() {
       await open(_Backend());
       final notifier = container.read(benchmarkProvider.notifier);
       await notifier.start(_file, 'M', 4096);
-      expect(backend.calls, ['stop', 'start:-c 4096 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'stop', 'erase']);
+      expect(backend.calls, ['stop', 'start:-c 32768 --auto', 'reply:He:2000', 'reply:Te:2000', 'reply:wr:2000', 'stop', 'erase']);
       expect(backend.prompts, [1, 3, 5], reason: 'one conversation');
       expect(backend.runs.every((r) => !r.keepState && r.reportProgress), isTrue, reason: 'nothing is saved for a run');
       final state = container.read(benchmarkProvider);
@@ -530,7 +540,7 @@ void main() {
       final notifier = container.read(benchmarkProvider.notifier);
       await notifier.start(_file, 'M', 4096);
       final r = container.read(benchmarkProvider).result!;
-      expect(insight.calls[1], 'start:-c 4096 --auto --moe-stream-timing 1');
+      expect(insight.calls[1], 'start:-c 32768 --auto --moe-stream-timing 1');
       expect(r.flags, endsWith('--moe-stream-timing 1'));
       expect(r.environment.addedFlags, ['--moe-stream-timing 1']);
       expect(r.environment.modelFileBytes, 1234567);
@@ -545,7 +555,7 @@ void main() {
       await open(insight);
       final notifier = container.read(benchmarkProvider.notifier);
       await notifier.start(_file, 'M', 4096);
-      expect(insight.calls[1], 'start:-c 4096 --auto');
+      expect(insight.calls[1], 'start:-c 32768 --auto');
       expect(container.read(benchmarkProvider).result!.environment.addedFlags, isEmpty);
 
       final preset = _TimedPresetBackend();
@@ -554,7 +564,7 @@ void main() {
       dir.deleteSync(recursive: true);
       await open(preset);
       await container.read(benchmarkProvider.notifier).start(_file, 'M', 4096);
-      expect(preset.calls[1], allOf(startsWith('start:-c 4096 --auto --moe-stream-timing 0'), isNot(contains('timing 1'))));
+      expect(preset.calls[1], allOf(startsWith('start:-c 32768 --auto --moe-stream-timing 0'), isNot(contains('timing 1'))));
       expect(container.read(benchmarkProvider).result!.environment.addedFlags, isEmpty);
     });
 
@@ -699,7 +709,7 @@ void main() {
       final setup = container.read(benchmarkProvider).setup;
       expect((setup.contextLength, setup.kvCache, setup.tests), (32768, KvCache.q8, BenchmarkSetup.defaultTests));
       await notifier.start(_file, 'M', setup.contextLength);
-      // (The stand-in's presets are 4k and 64k: the run uses what it is given.) Its tests are the default ones.
+      // (The stand-in's presets are 32k and 64k: the run uses what it is given.) Its tests are the default ones.
       expect(backend.texts.take(3), [...warmupMessages, replySpeedRequest]);
       expect(backend.texts, hasLength(4));
       expect(backend.texts.last, endsWith(promptReviewRequest));

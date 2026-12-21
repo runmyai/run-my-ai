@@ -69,12 +69,12 @@ class _FoldState extends State<Fold> {
                           children: [
                             TextSpan(
                               text: widget.title,
-                              style: widget.titleStyle ?? TextStyle(fontSize: 13, color: c.textSecondary),
+                              style: widget.titleStyle ?? TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
                             ),
                             if (!_open && widget.hint != null)
                               TextSpan(
                                 text: '    ${widget.hint}',
-                                style: TextStyle(fontSize: 12, color: c.textMuted),
+                                style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
                               ),
                           ],
                         ),

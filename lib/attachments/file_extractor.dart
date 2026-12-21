@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:pdfrx_engine/pdfrx_engine.dart';
 
 import '../data/attachments.dart';
@@ -441,6 +442,95 @@ class FileAttachmentExtractor {
       truncated: truncated,
       sourcePath: sourcePath,
     );
+  }
+
+  /// The cache of whole-text conversions for the read tool and run-command searches, under the
+  /// app's main folder.
+  static Directory extractCacheDirIn(String mainFolder) =>
+      Directory('$mainFolder${Platform.pathSeparator}extract-cache');
+
+  /// One cached conversion's file name: the hash of the file's bytes, so identical bytes always
+  /// hit the cache and changed bytes never do (the request carries bytes, never a path).
+  static String extractCacheKeyForBytes(Uint8List bytes) => sha256.convert(bytes).toString();
+
+  /// Caps the extract cache at [maxBytes] (500 MB by default), deleting the oldest files first.
+  static Future<void> pruneExtractCache(Directory dir, {int maxBytes = 500 * 1024 * 1024}) async {
+    if (!await dir.exists()) return;
+    final files = <(File, int, DateTime)>[];
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final stat = await entity.stat();
+      files.add((entity, stat.size, stat.modified));
+      total += stat.size;
+    }
+    files.sort((a, b) => a.$3.compareTo(b.$3));
+    for (final (file, size, _) in files) {
+      if (total <= maxBytes) break;
+      try {
+        await file.delete();
+        total -= size;
+      } catch (_) {
+        // A file going away under us (or unremovable) just stays.
+      }
+    }
+  }
+
+  /// The whole extracted text of a PDF or Word (.docx) [file] for the read tool and run-command
+  /// searches: no head/tail cut (they page and search afterwards), only the safety limits
+  /// ([maxFileBytes] for the file, [maxUnpackedBytes] while unpacking). Throws [FormatException]
+  /// over a limit or when the file holds no readable text. Never prompts for a PDF password: a
+  /// protected PDF is an error here.
+  static Future<String> extractWholeText(File file) async {
+    final name = SupportedFormats.baseNameOf(file.path);
+    _checkSize(name, await file.length());
+    return _extractWholeText(name, await file.readAsBytes(), file.path);
+  }
+
+  /// The whole extracted text of a PDF or Word (.docx) file given its [bytes] (the harness sends
+  /// bytes, never a path).
+  /// Same limits and errors as [extractWholeText].
+  static Future<String> extractWholeTextBytes(String name, Uint8List bytes) async {
+    _checkSize(name, bytes.length);
+    return _extractWholeText(name, bytes, null);
+  }
+
+  static Future<String> _extractWholeText(String name, Uint8List bytes, String? pdfiumPath) async {
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.pdf')) {
+      PdfTextExtraction? viaPdfium;
+      try {
+        viaPdfium = await _extractPdfTextViaPdfium(
+          sourcePath: pdfiumPath,
+          read: () => bytes,
+          passwordProvider: () async => null,
+          maxChars: 1 << 30,
+        );
+      } catch (_) {
+        viaPdfium = null;
+      }
+      if (viaPdfium != null && (viaPdfium.text.trim().isNotEmpty || viaPdfium.isEncrypted)) {
+        if (viaPdfium.text.trim().isEmpty) {
+          throw FormatException('"$name" is password-protected and cannot be read here.');
+        }
+        return viaPdfium.text;
+      }
+      final own = await Isolate.run(() => extractPdfText(bytes, maxChars: 1 << 30));
+      if (own.text.trim().isEmpty) {
+        throw FormatException(
+          own.isEncrypted
+              ? '"$name" is password-protected and cannot be read here.'
+              : '"$name" contains no readable text.',
+        );
+      }
+      return own.text;
+    }
+    if (lower.endsWith('.docx')) {
+      final text = await Isolate.run(() => extractDocxText(bytes));
+      if (text.trim().isEmpty) throw FormatException('"$name" contains no readable text.');
+      return text;
+    }
+    throw FormatException('"$name" is not a PDF or Word (.docx) file.');
   }
 
   /// Re-processes a PDF attachment when the user clicks the `Text <-> Images` mode toggle on its chip.

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../data/models.dart' show ModelThinking;
+import '../data/models.dart' show ModelThinking, SamplingSets;
 import '../system/keep_awake.dart';
 import '../system/serve_ports.dart';
 import 'acme.dart';
@@ -35,7 +35,7 @@ class ServeNet {
   const ServeNet({
     this.doors = RouterDoors.new,
     this.fetch = fetchCertificate,
-    this.keepAwake = keepPcAwake,
+    this.keepAwake = KeepAwakeGate.acquireForHosting,
     this.readNetwork = readHomeNetwork,
     this.localAddresses = homeAddresses,
     this.vpnOnly = onlyVpnConnected,
@@ -704,6 +704,14 @@ class NetworkHosting {
 
   ThinkingSupport? _thinking;
 
+  /// The hosted model's own sampling settings by thinking state; every front door started meanwhile takes them over.
+  set modelSampling(SamplingSets? sampling) {
+    _sampling = sampling;
+    _door?.sampling = sampling;
+  }
+
+  SamplingSets? _sampling;
+
   /// The engine moved to [port] (its first port was taken).
   set enginePort(int port) {
     _enginePort = port;
@@ -1300,6 +1308,7 @@ class NetworkHosting {
         _door!
           ..loading = _loading
           ..thinking = _thinking
+          ..sampling = _sampling
           ..notFetchable = [?_address];
         break;
       } on SocketException catch (e) {
@@ -1363,7 +1372,8 @@ class NetworkHosting {
       );
       _door!
         ..loading = _loading
-        ..thinking = _thinking;
+        ..thinking = _thinking
+        ..sampling = _sampling;
     } on SocketException catch (e) {
       if (_inUse(e) || _denied(e) || listen.length == 1) throw _listenFailure(e, port);
       return _startDoor(listen.take(1).toList(), local: local, privateOnly: privateOnly);

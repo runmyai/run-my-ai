@@ -32,9 +32,21 @@ class PrefsData {
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.harnessBundlePath,
+    this.keepAwake = true,
+    this.backgroundNotifications = true,
+    this.jobsPanelWidth = 300,
+    this.undoLimitBytes = defaultUndoLimitBytes,
+    this.undoSkipPatterns = const [],
+    this.disabledSkills = const [],
+    this.disabledSkillsByProject = const {},
+    this.slashRecents = const [],
   });
 
   static const defaultStateLimitGiB = 10.0;
+
+  /// The most all chats' undo stores may take together, unless Settings picks another.
+  static const defaultUndoLimitBytes = 2000000000;
 
   /// 'system', 'light' or 'dark'.
   final String theme;
@@ -84,6 +96,34 @@ class PrefsData {
   final int starReplies;
   final bool starCardClosed;
 
+  /// Development setting: the folder holding the built harness bundle (`cli.js`) to run; null: the
+  /// `RUNMYAI_HARNESS_BUNDLE` environment variable, else the `harness/` folder next to the app's executable
+  /// (see harnessBundleFolder in lib/harness/harness_setup.dart). Release packaging replaces it.
+  final String? harnessBundlePath;
+
+  /// Keep the PC awake while the model works or any background job runs.
+  final bool keepAwake;
+
+  /// Show sidebar dots for finished/needs-you moments while the app is in the background.
+  final bool backgroundNotifications;
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
+
+  /// The most all chats' undo stores (shadow repos and outside backups) may take together.
+  final int undoLimitBytes;
+
+  /// The user's own extra folders undo skips (one gitignore-style pattern each).
+  final List<String> undoSkipPatterns;
+
+  /// Our own skills the user has turned off everywhere (Settings -> Skills).
+  final List<String> disabledSkills;
+
+  /// Per-project turned-off skills, by the project's canonical folder.
+  final Map<String, List<String>> disabledSkillsByProject;
+
+  /// The `/` list's recent picks (keys like `skill:name`), newest first, at most 5.
+  final List<String> slashRecents;
+
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
@@ -107,6 +147,15 @@ class PrefsData {
     thinkingChoices: thinkingChoices,
     starReplies: starReplies,
     starCardClosed: starCardClosed,
+    harnessBundlePath: harnessBundlePath,
+    keepAwake: keepAwake,
+    backgroundNotifications: backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth,
+    undoLimitBytes: undoLimitBytes,
+    undoSkipPatterns: undoSkipPatterns,
+    disabledSkills: disabledSkills,
+    disabledSkillsByProject: disabledSkillsByProject,
+    slashRecents: slashRecents,
   );
 }
 
@@ -203,6 +252,21 @@ class Storage {
       },
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
+      harnessBundlePath: json['harnessBundlePath'] as String?,
+      keepAwake: json['keepAwake'] as bool? ?? true,
+      backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
+      jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
+      undoLimitBytes: (json['undoLimitBytes'] as num?)?.toInt() ?? PrefsData.defaultUndoLimitBytes,
+      undoSkipPatterns: [
+        for (final p in json['undoSkipPatterns'] as List? ?? const [])
+          if (p is String) p,
+      ],
+      disabledSkills: [for (final n in json['disabledSkills'] as List? ?? const []) if (n is String) n],
+      disabledSkillsByProject: {
+        for (final MapEntry(:key, :value) in (json['disabledSkillsByProject'] as Map? ?? const {}).entries)
+          if (value is List) '$key': [for (final n in value) if (n is String) n],
+      },
+      slashRecents: [for (final n in json['slashRecents'] as List? ?? const []) if (n is String) n],
     );
   }
 
@@ -224,6 +288,15 @@ class Storage {
     if (data.thinkingChoices.isNotEmpty) 'thinkingChoices': data.thinkingChoices,
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
+    if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
+    if (!data.keepAwake) 'keepAwake': false,
+    if (!data.backgroundNotifications) 'backgroundNotifications': false,
+    'jobsPanelWidth': data.jobsPanelWidth,
+    'undoLimitBytes': data.undoLimitBytes,
+    if (data.undoSkipPatterns.isNotEmpty) 'undoSkipPatterns': data.undoSkipPatterns,
+    if (data.disabledSkills.isNotEmpty) 'disabledSkills': data.disabledSkills,
+    if (data.disabledSkillsByProject.isNotEmpty) 'disabledSkillsByProject': data.disabledSkillsByProject,
+    if (data.slashRecents.isNotEmpty) 'slashRecents': data.slashRecents,
   });
 
   WindowData? readWindow() {

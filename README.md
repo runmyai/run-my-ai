@@ -35,6 +35,9 @@
 ## What's in the app
 
 - **A simple desktop app.** No command line, no setup files: it sets up the engine for your PC, then you download a model and start chatting.
+- **An AI that works on your PC.** It reads and edits files, runs commands and keeps long tasks going in the background. Project chats work in the folder you pick. When a command needs your password, it asks you, and it can save it for next time. One click takes back what it changed.
+- **Skills.** Add skills from [skills.sh](https://skills.sh) in the Store, or from a link. The app installs what a skill needs with it, and saves the keys a skill asks for with your passwords.
+- **Images.** Attach pictures and PDFs to your messages for models that can see them.
 - **A model store.** Every supported model in one place, ready to download. A dropped connection picks up where it stopped.
 - **Tuned to your PC.** After a model downloads, the autotuner measures your processor, graphics card and SSD, and picks the settings that run it fastest on your machine.
 - **Your PC stays smooth.** The engine auto-adjusts to your free RAM: it gives memory back when your other apps need it and takes it again when they're done. Whatever doesn't fit is read from your SSD.
@@ -52,11 +55,13 @@ Download the file for your system from [Releases](https://github.com/runmyai/run
 | [Flint 40B](https://huggingface.co/runmyai/Flint-40B-TokenWing) | Coding model by Recursive. 40B total, about 2.5B active per token. | UD-Q4_K_XL, about 25 GB |
 | [Ling 3.0 Flash](https://huggingface.co/runmyai/Ling-3.0-Flash-TokenWing) | 124B total, 5.1B active per token, 262k context, by Ant Group | MXFP4, about 70 GB |
 | [Qwen 3.8 Flash Next](https://huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing) | 180B total, 6B active per token, 262k context, by Alibaba | 3.5 bpw by Grawnch, about 84 GB with its n-gram table |
+| [Qwen4 35B A3B](https://huggingface.co/runmyai/Qwen4-35B-A3B-TokenWing) | 35B total, 3B active per token, up to 1M context, sees images, by Alibaba. Most of a long chat's memory can live on your SSD. | UD-Q4_K_XL by Unsloth, about 37 GB with its n-gram table |
 
 ## Roadmap
 
 - **macOS on Apple Silicon.**
-- **Image and video input**, starting with Qwen 3.8 Flash Next.
+- **Connectors** to the services you use, and **packages** that add features such as web search, plan mode and a fully offline mode.
+- **Video input.**
 - **More models.** Next: Inkling 2 Mini.
 
 ## FAQ
@@ -77,7 +82,7 @@ Yes. Run My AI has a serve mode with an OpenAI-compatible API. Hermes Agent, Pi,
 Yes. No usage caps, no subscription, and the code is open source under the MIT licence.
 
 **Does it send anything?**<br>
-Your chats never leave your PC. If you leave "Share benchmark results and app stats" on (you can turn it off at first start or in Settings), the app and its engine each send a small anonymous record once a day: a random install id, the app and engine versions, the system, the processor and graphics cards, and the names of the models you downloaded. It also sends a note when a model or engine download finishes, and your Benchmark results when you run one. Once a day it asks runmyai.org whether a new version is out, sending only the app's version and system.
+Your chats never leave your PC. The Store's lists of models and skills come from runmyai.org, and skills download from their own GitHub pages. If you leave "Share benchmark results and app stats" on (you can turn it off at first start or in Settings), the app and its engine each send a small anonymous record once a day: a random install id, the app and engine versions, the system, the processor and graphics cards, and the names of the models you downloaded. It also sends a note when a model or engine download finishes, and your Benchmark results when you run one. Once a day it asks runmyai.org whether a new version is out, sending only the app's version and system.
 
 ## Help with anything
 

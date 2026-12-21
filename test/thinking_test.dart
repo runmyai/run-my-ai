@@ -1,12 +1,12 @@
-// The thinking block (lib/ui/thinking_block.dart) and what it remembers per message (lib/state/thinking.dart).
+// The step block's thinking parts (lib/ui/step_block.dart) and what the thinking state remembers per message (lib/state/thinking.dart).
 // Run: flutter test test/thinking_test.dart
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/state/thinking.dart';
 import 'package:runmyai/theme.dart';
-import 'package:runmyai/ui/thinking_block.dart';
+import 'package:runmyai/data/models.dart';
+import 'package:runmyai/ui/step_block.dart';
 
 typedef _Shown = ({bool show, bool thinking, String text, int? millis});
 
@@ -81,6 +81,16 @@ void main() {
       expect(notifier.elapsedMillis(a), 0);
     });
 
+    test('a later round of the same reply restarts the clock but keeps an opened block open', () {
+      final notifier = container.read(thinkingProvider.notifier);
+      notifier.begin(a);
+      notifier.toggle(a);
+      now = const Duration(seconds: 4);
+      notifier.begin(a, keepOpen: true);
+      expect(container.read(thinkingProvider)[a]!.open, isTrue);
+      expect(notifier.elapsedMillis(a), 0);
+    });
+
     test('forgetFrom drops the blocks of a chat from a place on', () {
       final notifier = container.read(thinkingProvider.notifier);
       notifier.begin((chatId: 'a', index: 1));
@@ -93,17 +103,19 @@ void main() {
     });
   });
 
-  group('ThinkingBlock', () {
+  group('StepBlock (thinking)', () {
     late ValueNotifier<_Shown> shown;
-    late Duration now;
+    late DateTime base;
+    late DateTime fakeNow;
 
     Future<ProviderContainer> start(WidgetTester tester, {String text = 'First line', bool thinking = true, int? millis}) async {
-      now = Duration.zero;
+      base = DateTime.utc(2026, 1, 1, 10);
+      fakeNow = base;
       shown = ValueNotifier((show: true, thinking: thinking, text: text, millis: millis));
       addTearDown(shown.dispose);
       await tester.pumpWidget(
         ProviderScope(
-          overrides: [thinkingClockProvider.overrideWithValue(() => now)],
+          overrides: [stepClockProvider.overrideWithValue(() => fakeNow)],
           child: MaterialApp(
             theme: buildTheme(Brightness.dark),
             home: Scaffold(
@@ -113,9 +125,25 @@ void main() {
                   width: 400,
                   child: ValueListenableBuilder<_Shown>(
                     valueListenable: shown,
-                    builder: (context, s, _) => s.show
-                        ? ThinkingBlock(chatId: 'chat', index: 1, text: s.text, thinking: s.thinking, millis: s.millis)
-                        : const SizedBox(),
+                    builder: (context, s, _) {
+                      if (!s.show) return const SizedBox();
+                      return StepBlock(
+                        chatId: 'chat',
+                        index: 1,
+                        steps: [
+                          StepData(
+                            callId: '',
+                            name: 'thinking',
+                            label: 'Thinking',
+                            resultText: s.text,
+                            startedAt: base,
+                            endedAt: s.thinking ? null : base.add(Duration(milliseconds: s.millis ?? 0)),
+                          ),
+                        ],
+                        live: s.thinking,
+                        startedAt: base,
+                      );
+                    },
                   ),
                 ),
               ),
@@ -123,12 +151,7 @@ void main() {
           ),
         ),
       );
-      final container = ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
-      if (thinking) {
-        container.read(thinkingProvider.notifier).begin((chatId: 'chat', index: 1));
-        await tester.pump();
-      }
-      return container;
+      return ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
     }
 
     void update({bool? show, bool? thinking, String? text, int? millis}) {
@@ -153,28 +176,29 @@ void main() {
       await tester.pump();
     }
 
-    final title = find.byKey(const Key('thinking-title'));
-    final preview = find.byKey(const Key('thinking-preview'));
+    final title = find.byKey(const Key('step-title'));
+    final preview = find.byKey(const Key('step-detail'));
+    final window = find.byKey(const Key('step-open-window'));
 
     String titleText(WidgetTester tester) =>
         tester.widget<Text>(find.descendant(of: title, matching: find.byType(Text))).data!;
 
-    testWidgets('counts while it thinks, and says the same number once it has thought', (tester) async {
+    testWidgets('counts while it thinks, and says how long it worked once done', (tester) async {
       await start(tester);
       expect(titleText(tester), 'Thinking… 1 s');
-      now = const Duration(milliseconds: 11400);
+      fakeNow = fakeNow.add(const Duration(milliseconds: 11400));
       await tester.pump(const Duration(seconds: 2));
       expect(titleText(tester), 'Thinking… 11 s');
 
       update(thinking: false, millis: 11400);
       await tester.pump();
-      expect(titleText(tester), 'Thought for 11 s');
+      expect(titleText(tester), 'Worked for 11 s');
       await end(tester);
     });
 
     testWidgets('the header is the same row before and after the thinking ends', (tester) async {
       await start(tester);
-      now = const Duration(milliseconds: 12000);
+      fakeNow = fakeNow.add(const Duration(seconds: 12));
       await tester.pump(const Duration(seconds: 2));
       final topLeft = tester.getTopLeft(title);
       final height = tester.getSize(title).height;
@@ -190,40 +214,38 @@ void main() {
 
     Text lineText(WidgetTester tester) => tester.widget<Text>(find.descendant(of: preview, matching: find.byType(Text)).last);
 
-    testWidgets('shows no line before the first sentence ends, then that sentence at once', (tester) async {
+    testWidgets('shows no line before the first sentence ends, then that sentence after its reading time', (tester) async {
       await start(tester, text: 'Let me think about');
       expect(preview, findsNothing);
       expect(find.byType(SelectionArea), findsNothing);
 
-      now = const Duration(milliseconds: 300);
       update(text: 'Let me think about this. Then');
+      fakeNow = fakeNow.add(const Duration(seconds: 1));
       await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
       expect(lineText(tester).data, 'Let me think about this.');
       await end(tester);
     });
 
-    testWidgets('a newer sentence within 1.5 s waits until 1.5 s, and nothing changes without one', (tester) async {
+    testWidgets('a newer sentence waits for the reading time, and nothing changes without one', (tester) async {
       await start(tester, text: 'One. ');
       expect(lineText(tester).data, 'One.');
 
-      now = const Duration(milliseconds: 500);
+      fakeNow = fakeNow.add(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
       update(text: 'One. Two? Thr');
       await tester.pump();
       expect(lineText(tester).data, 'One.');
 
-      now = const Duration(milliseconds: 1200);
-      await tester.pump(const Duration(milliseconds: 700));
-      expect(lineText(tester).data, 'One.', reason: 'not yet at 1.2 s');
-
-      now = const Duration(milliseconds: 1500);
-      await tester.pump(const Duration(milliseconds: 300));
+      fakeNow = fakeNow.add(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 400));
       await settle(tester);
       expect(lineText(tester).data, 'Two?');
       expect(find.descendant(of: preview, matching: find.text('One.')), findsNothing);
 
       // No newer finished sentence: the line stays as it is.
-      now = const Duration(milliseconds: 4000);
       update(text: 'One. Two? Three more words');
+      fakeNow = fakeNow.add(const Duration(seconds: 3));
       await tester.pump(const Duration(seconds: 3));
       expect(find.descendant(of: preview, matching: find.byType(Text)), findsOneWidget);
       expect(lineText(tester).data, 'Two?');
@@ -234,10 +256,12 @@ void main() {
       await start(tester, text: 'First line\n\nSecond');
       expect(lineText(tester).data, 'First line');
 
-      now = const Duration(seconds: 2);
+      fakeNow = fakeNow.add(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 2));
       final long = 'word ' * 100;
       update(text: 'First line\n$long!\n');
       await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
       final line = lineText(tester);
       expect(line.data, '${long.trim()}!');
       expect(line.maxLines, 1);
@@ -250,6 +274,10 @@ void main() {
       expect(latestFinishedSentence(''), isNull);
       expect(latestFinishedSentence('no end yet'), isNull);
       expect(latestFinishedSentence('Done. ...\n\n  and more'), 'Done.');
+      // markdown marks are left out; a list number alone is not a sentence
+      expect(latestFinishedSentence('Plan:\n- Cover **what** to cache.\n2'), 'Cover what to cache.');
+      expect(latestFinishedSentence('Give a `Map` example.\n2. Mention'), 'Give a Map example.');
+      expect(latestFinishedSentence('## Caching\nmore'), 'Caching');
       expect(latestFinishedSentence('A! B?'), 'B?');
     });
 
@@ -259,8 +287,8 @@ void main() {
       update(thinking: false, millis: 3000);
       await settle(tester);
       expect(preview, findsNothing);
-      expect(titleText(tester), 'Thought for 3 s');
-      expect(find.byType(SelectionArea), findsNothing);
+      expect(titleText(tester), 'Worked for 3 s');
+      expect(window, findsNothing);
       await end(tester);
     });
 
@@ -268,51 +296,35 @@ void main() {
       await start(tester, text: 'One\nTwo');
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectionArea), findsOneWidget);
+      expect(window, findsOneWidget);
       expect(preview, findsNothing);
 
       update(thinking: false, millis: 3000);
       await settle(tester);
       // It stays open as the user left it.
-      expect(find.byType(SelectionArea), findsOneWidget);
+      expect(window, findsOneWidget);
 
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectionArea), findsNothing);
+      expect(window, findsNothing);
       await tester.tap(title);
       await settle(tester);
-      expect(find.byType(SelectionArea), findsOneWidget);
+      expect(window, findsOneWidget);
       await end(tester);
     });
 
-    testWidgets('opened, a long thought is in groups of lines, the finished ones kept; copied whole, it is the thought', (
-      tester,
-    ) async {
-      String? copied;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
-        return null;
-      });
-      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    testWidgets('opened, a long thought streams in the window and grows with it', (tester) async {
       final text = List.generate(20, (i) => i.isEven ? 'Line $i of the thought.' : '').join('\n');
       await start(tester, text: text);
       await tester.tap(title);
       await settle(tester);
-      final groups = find.descendant(of: find.byType(SelectionArea), matching: find.byType(Text));
-      expect(groups, findsNWidgets(3));
-      final first = tester.widget<Text>(groups.first).data;
+      expect(find.textContaining('Line 0 of the thought.'), findsWidgets);
 
       final grown = '$text\nMore at the end.';
       update(text: grown);
       await tester.pump();
-      expect(tester.widget<Text>(groups.first).data, first, reason: 'a finished group stays as it was');
-
-      final region = tester.state<SelectableRegionState>(find.byType(SelectableRegion));
-      region.selectAll(SelectionChangedCause.keyboard);
       await tester.pump();
-      region.copySelection(SelectionChangedCause.keyboard);
-      await tester.pump();
-      expect(copied, grown, reason: 'with the line breaks between the groups');
+      expect(find.textContaining('More at the end.'), findsWidgets);
       await end(tester);
     });
 
@@ -320,16 +332,16 @@ void main() {
       await start(tester, text: 'One\nTwo');
       await tester.tap(title);
       await settle(tester);
-      now = const Duration(seconds: 7);
 
-      // Scrolled away: the widget is gone. Back: the same count, still open.
+      // Scrolled away for 7 s: the widget is gone. Back: the same count, still open.
       update(show: false);
-      await tester.pump();
+      fakeNow = fakeNow.add(const Duration(seconds: 7));
+      await tester.pump(const Duration(seconds: 7));
       expect(title, findsNothing);
       update(show: true);
       await settle(tester);
       expect(titleText(tester), 'Thinking… 7 s');
-      expect(find.byType(SelectionArea), findsOneWidget);
+      expect(window, findsOneWidget);
       await end(tester);
     });
 
@@ -341,7 +353,7 @@ void main() {
       update(thinking: false, millis: 3000);
       await settle(tester);
       expect(mask, findsNothing);
-      expect(titleText(tester), 'Thought for 3 s');
+      expect(titleText(tester), 'Worked for 3 s');
       await end(tester);
     });
 
@@ -372,12 +384,5 @@ void main() {
       expect(position().pixels, 0);
       await end(tester);
     });
-  });
-
-  test('a thought in groups of lines, joined with line breaks, is the thought', () {
-    for (final text in ['', 'one line', 'a\nb', List.generate(17, (i) => 'line $i').join('\n'), 'ends with a break\n', '\n\n\n']) {
-      expect(thoughtGroups(text).join('\n'), text);
-    }
-    expect(thoughtGroups(List.generate(17, (i) => 'l$i').join('\n')), hasLength(3));
   });
 }

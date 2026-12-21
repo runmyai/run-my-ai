@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../engine/engine_download.dart';
+import '../harness/setup_progress.dart';
 import '../state/download_events.dart';
 import '../state/first_run.dart';
 import '../state/prefs.dart';
@@ -29,7 +30,7 @@ Future<void> showEngineSetup(BuildContext context, {bool firstStart = false}) =>
   builder: (_) => EngineSetup(firstStart: firstStart),
 );
 
-enum _Phase { looking, unavailable, choose, downloading, paused, checking, failed }
+enum _Phase { looking, unavailable, choose, downloading, paused, checking, failed, installed }
 
 /// "Download the TokenWing engine": the build picked for this PC chosen (with a list to change it) and its size; one
 /// click on Download starts it. Then its progress with Pause / Resume / Cancel and "Checking...", after which the
@@ -61,16 +62,48 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
   /// The Folders list is open.
   var _folders = false;
 
+  /// At the first start (and whenever something the app needs is missing), what the harness needs besides the
+  /// engine: listed below it, and the step closes only when the engine and all of it are there. Null elsewhere.
+  SetupProgress? _setup;
+
   @override
   void initState() {
     super.initState();
-    _look();
+    _setup = widget.firstStart ? ref.read(harnessManagerProvider)?.setup : null;
+    _setup?.addListener(_setupChanged);
+    if (_setup != null && !engineMissing(ref)) {
+      _phase = _Phase.installed;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _closeWhenDone());
+    } else {
+      _look();
+    }
   }
 
   @override
   void dispose() {
+    _setup?.removeListener(_setupChanged);
     _download?.stop();
     super.dispose();
+  }
+
+  void _setupChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _closeWhenDone();
+  }
+
+  /// The engine is there: the step closes once everything else is there too.
+  void _engineReady() {
+    if (_setup == null) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() => _phase = _Phase.installed);
+    _closeWhenDone();
+  }
+
+  void _closeWhenDone() {
+    if (mounted && _phase == _Phase.installed && (_setup?.value.complete ?? true)) Navigator.pop(context);
   }
 
   /// Finds the build for this PC and the latest release.
@@ -144,7 +177,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       }
       // a download from Settings replaces the user's own engine folder: the downloaded engine is the one used
       if (own != null) ref.read(prefsProvider.notifier).setEngineFolder('');
-      Navigator.pop(context);
+      _engineReady();
     } on DownloadFailure catch (e) {
       if (!mounted) return;
       setState(() {
@@ -160,11 +193,11 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
     final release = _release;
     final progress = _progress;
     final own = ref.watch(prefsProvider.select((p) => p.engineFolder));
-    final small = TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary);
+    final small = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary);
     final first = widget.firstStart;
     // At the first start, a folder with the user's own engine chosen under Folders ends the step.
     ref.listen(prefsProvider.select((p) => p.engineFolder), (_, folder) {
-      if (first && folder != null) Navigator.pop(context);
+      if (first && folder != null && _phase != _Phase.installed) _engineReady();
     });
 
     String size(String build) {
@@ -172,8 +205,12 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       return bytes == null ? '' : '${(bytes / 1e9).toStringAsFixed(1)} GB';
     }
 
+    final setup = _setup?.value;
     final body = <Widget>[
-      if (_phase == _Phase.looking)
+      if (setup != null) _partTitle('TokenWing engine', c),
+      if (_phase == _Phase.installed)
+        Text('Installed', key: const Key('engine-installed'), style: small)
+      else if (_phase == _Phase.looking)
         Text('Looking for the engine for this PC...', style: small)
       else if (_phase == _Phase.unavailable) ...[
         Text(
@@ -236,14 +273,16 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
           Text(
             _message!,
             key: const Key('engine-failure'),
-            style: TextStyle(fontSize: 13, color: c.danger),
+            style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
           ),
         ],
       ],
     ];
 
+    if (setup != null) body.addAll(_setupParts(setup, c, small));
+
     final buttons = switch (_phase) {
-      _Phase.looking || _Phase.checking => <Widget>[],
+      _Phase.looking || _Phase.checking || _Phase.installed => <Widget>[],
       _Phase.unavailable => [
         if (!first) AppButton(key: const Key('engine-later'), label: 'Close', onTap: () => Navigator.pop(context)),
         MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _look),
@@ -295,11 +334,17 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Download the TokenWing engine',
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: c.text),
+                setup != null ? 'Set up Run My AI' : 'Download the TokenWing engine',
+                style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w600, color: c.text),
               ),
               const SizedBox(height: 6),
-              Text('The engine runs the models on your PC. It is downloaded once; updates replace it.', style: small),
+              Text(
+                setup != null
+                    ? 'The engine runs the models on your PC; the assistant\'s tools let it work with your files and '
+                          'commands. They are downloaded once; updates replace them.'
+                    : 'The engine runs the models on your PC. It is downloaded once; updates replace it.',
+                style: small,
+              ),
               const SizedBox(height: 14),
               ...body,
               // Before anything is downloaded, the folders it goes to can still be changed.
@@ -316,7 +361,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
                       children: [
                         Text(
                           'Folders',
-                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: c.text),
+                          style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w500, color: c.text),
                         ),
                         Icon(_folders ? Icons.expand_less : Icons.expand_more, size: 18, color: c.textSecondary),
                       ],
@@ -336,6 +381,97 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
     );
     // Escape cannot close the first start's step either.
     return PopScope(canPop: !first, child: dialog);
+  }
+
+  Widget _partTitle(String title, AppColors c, {double top = 0}) => Padding(
+    padding: EdgeInsets.only(top: top, bottom: 6),
+    child: Text(title, style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w500, color: c.text)),
+  );
+
+  Widget _bar(double? fraction, AppColors c) => Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: LinearProgressIndicator(
+      value: fraction,
+      minHeight: 5,
+      borderRadius: BorderRadius.circular(3),
+      color: c.text,
+      backgroundColor: c.switchTrack,
+    ),
+  );
+
+  /// The assistant's tools, Python and Git below the engine, each with how far it is and what can be done.
+  List<Widget> _setupParts(SetupStatus s, AppColors c, TextStyle small) {
+    final setup = _setup!;
+    final danger = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.danger);
+    Widget again(String key) => Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: AppButton(key: Key(key), label: 'Try again', onTap: () => setup.retry?.call()),
+    );
+    final percent = s.tools.fraction == null ? '' : ' · ${(s.tools.fraction! * 100).floor()} %';
+    return [
+      _partTitle('Assistant\'s tools (Node, ripgrep, uv)', c, top: 18),
+      ...switch (s.tools.phase) {
+        PartPhase.waiting => [Text('Waiting...', key: const Key('setup-tools'), style: small)],
+        PartPhase.working => [
+          _bar(s.tools.fraction, c),
+          Text('Downloading$percent', key: const Key('setup-tools'), style: small),
+        ],
+        PartPhase.done => [Text('Installed', key: const Key('setup-tools'), style: small)],
+        PartPhase.failed => [
+          Text(s.tools.message ?? 'The download failed.', key: const Key('setup-tools'), style: danger),
+          again('setup-tools-retry'),
+        ],
+      },
+      _partTitle('Python 3.14', c, top: 14),
+      ...switch (s.python.phase) {
+        PartPhase.waiting => [Text('Waiting for the tools...', key: const Key('setup-python'), style: small)],
+        PartPhase.working => [_bar(null, c), Text('Setting up...', key: const Key('setup-python'), style: small)],
+        PartPhase.done => [Text('Installed', key: const Key('setup-python'), style: small)],
+        PartPhase.failed => [
+          Text(s.python.message ?? 'Python could not be set up.', key: const Key('setup-python'), style: danger),
+          again('setup-python-retry'),
+        ],
+      },
+      _partTitle('Git', c, top: 14),
+      ...switch (s.git) {
+        GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
+        GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
+        GitPhase.installing => [
+          _bar(null, c),
+          Text(
+            'Installing... If your system asks for your password, enter it in its window.',
+            key: const Key('setup-git'),
+            style: small,
+          ),
+        ],
+        GitPhase.missing || GitPhase.failed => [
+          Text(
+            s.git == GitPhase.failed && s.gitMessage != null
+                ? s.gitMessage!
+                : s.canInstallGit
+                ? 'Not installed. Git keeps track of changes to your files.'
+                : 'Not installed. Install Git with your system\'s software installer, then check again.',
+            key: const Key('setup-git'),
+            style: s.git == GitPhase.failed ? danger : small,
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Row(
+              spacing: 8,
+              children: [
+                if (s.canInstallGit)
+                  MainButton(
+                    key: const Key('setup-git-install'),
+                    label: 'Install Git',
+                    onTap: () => setup.installGit?.call(),
+                  ),
+                AppButton(key: const Key('setup-git-check'), label: 'Check again', onTap: () => setup.checkGit?.call()),
+              ],
+            ),
+          ),
+        ],
+      },
+    ];
   }
 }
 

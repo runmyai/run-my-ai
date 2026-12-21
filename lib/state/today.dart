@@ -14,6 +14,15 @@ String dayLabel(DateTime time, DateTime today) {
   return day.year == today.year ? date : '$date ${day.year}';
 }
 
+/// A moment as a short stamp: the time alone today ("13:40"), with the date on another day ("18 Dec 13:40"), and
+/// with the year in another year ("18 Dec 2025 13:40").
+String stampLabel(DateTime time, DateTime today) {
+  final clock = '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+  if (time.year == today.year && time.month == today.month && time.day == today.day) return clock;
+  final date = '${time.day} ${_months[time.month - 1]}';
+  return time.year == today.year ? '$date $clock' : '$date ${time.year} $clock';
+}
+
 /// Today's date (midnight, local time). Checked once a minute, so the headings move on after midnight, and soon
 /// after the computer wakes up on another day.
 class TodayNotifier extends Notifier<DateTime> {

@@ -317,7 +317,9 @@ class ServeSession {
       certificateFolder: certificateFolder,
       saveDoors: storage.writeServeDoors,
       onChange: () => _netChanged(hosting),
-    )..modelThinking = (kind: model.thinking, levels: model.thinkingLevels);
+    )
+      ..modelThinking = (kind: model.thinking, levels: model.thinkingLevels)
+      ..modelSampling = model.sampling;
     try {
       await hosting.start((step) {
         if (identical(_hosting, hosting) && _progress.phase == ServePhase.starting) {

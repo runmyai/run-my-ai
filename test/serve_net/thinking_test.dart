@@ -114,6 +114,20 @@ void main() {
     expect(out['pad'], big);
   });
 
+  test('the model\'s own sampling for the thinking state fills a request that sets none', () {
+    final sets = (thinking: <String, num>{'temperature': 1.0}, off: <String, num>{'temperature': 0.7, 'presence_penalty': 1.5});
+    final off = <String, dynamic>{'messages': [], 'reasoning_effort': 'none'};
+    expect(fitSampling(off, sets, off: fitThinking(off, qwen).off), isTrue);
+    expect(off['temperature'], 0.7);
+    expect(off['presence_penalty'], 1.5);
+    final on = <String, dynamic>{'messages': []};
+    expect(fitSampling(on, sets, off: fitThinking(on, qwen).off), isTrue);
+    expect(on['temperature'], 1.0);
+    final own = <String, dynamic>{'messages': [], 'top_p': 0.5};
+    expect(fitSampling(own, sets, off: false), isFalse, reason: "the caller's own sampling is kept as sent");
+    expect(own.containsKey('temperature'), isFalse);
+  });
+
   test('the hosted screen says how callers pick it', () {
     expect(
       thinkingNote(qwen),

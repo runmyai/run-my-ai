@@ -115,10 +115,10 @@ class _SelectBoxState<T> extends State<SelectBox<T>> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(entries[i].label, style: TextStyle(fontSize: 13, color: entries[i].enabled ? c.text : c.disabledText)),
+                        Text(entries[i].label, style: TextStyle(fontSize: FontSizes.ui, color: entries[i].enabled ? c.text : c.disabledText)),
                         if (entries[i].reason != null) ...[
                           const SizedBox(width: 12),
-                          Text(entries[i].reason!, style: TextStyle(fontSize: 12, color: c.disabledText)),
+                          Text(entries[i].reason!, style: TextStyle(fontSize: FontSizes.small, color: c.disabledText)),
                         ],
                       ],
                     ),
@@ -153,7 +153,7 @@ class _SelectBoxState<T> extends State<SelectBox<T>> {
                         chosen?.label ?? '',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 13, color: s.enabled ? c.text : c.disabledText),
+                        style: TextStyle(fontSize: FontSizes.ui, color: s.enabled ? c.text : c.disabledText),
                       ),
                     ),
                     Icon(Icons.keyboard_arrow_down, size: 18, color: s.enabled ? c.textMuted : c.disabledText),

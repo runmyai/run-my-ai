@@ -27,6 +27,7 @@ import 'package:runmyai/engine/context_fit.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
+import 'store_models.dart';
 
 Uint8List _makeSyntheticTextImage(int w, int h) {
   // White background with crisp black horizontal/vertical glyph strokes -> textbook text screenshot.
@@ -82,6 +83,7 @@ Uint8List _zipOf(Map<String, String> entries) {
 }
 
 void main() {
+  setUp(useTestStoreModels);
   group('SupportedFormats', () {
     test('classifies images, PDF, office docs, code, and blocks binaries', () {
       expect(SupportedFormats.classify('shot.png'), SupportedFileCategory.image);
@@ -234,6 +236,61 @@ void main() {
       final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(scannedPdf)));
       expect(res.likelyScanned, isTrue);
     });
+
+    test('extractWholeText returns a .docx whole text from a file', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final docx = _zipOf({
+        'word/document.xml':
+            '<w:document><w:body><w:p><w:r><w:t>Alpha docx text</w:t></w:r></w:p></w:body></w:document>',
+      });
+      final file = File('${dir.path}/doc.docx')..writeAsBytesSync(docx);
+      expect(await FileAttachmentExtractor.extractWholeText(file), contains('Alpha docx text'));
+    });
+
+    test('extractWholeText does not head/tail-cut a long PDF', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-pdf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lines = [for (var i = 1; i <= 4000; i++) '(line $i padding padding padding) Tj'];
+      final pdfStr =
+          '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n'
+          '2 0 obj << /Length ${lines.join('\n').length} >>\nstream\nBT /F1 12 Tf\n${lines.join('\n')}\nET\nendstream\nendobj\n';
+      final file = File('${dir.path}/big.pdf')..writeAsStringSync(pdfStr);
+      final text = await FileAttachmentExtractor.extractWholeText(file);
+      expect(text.length, greaterThan(120000));
+      expect(text, contains('line 4000 padding'));
+      expect(text, isNot(contains('[Truncated:')));
+    });
+
+    test('extractWholeText rejects files over the size limit and non-docx .doc', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-big-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final big = File('${dir.path}/big.pdf');
+      await big.writeAsString(List.filled(51 * 1024 * 1024, 'x').join());
+      await expectLater(FileAttachmentExtractor.extractWholeText(big), throwsFormatException);
+      final doc = File('${dir.path}/old.doc')..writeAsStringSync('not a real doc');
+      await expectLater(FileAttachmentExtractor.extractWholeText(doc), throwsFormatException);
+    });
+
+    test('extract cache key is a content hash; pruning caps oldest-first', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
+      expect(cacheDir.path, '${dir.path}/extract-cache');
+      final k1 = FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3]));
+      expect(k1, FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3])));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 4]))));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3, 4]))));
+
+      await cacheDir.create(recursive: true);
+      for (var i = 0; i < 3; i++) {
+        final f = File('${cacheDir.path}/f$i.txt')..writeAsStringSync('x' * 100);
+        await f.setLastModified(DateTime(2026, 1, 1).add(Duration(days: i)));
+      }
+      await FileAttachmentExtractor.pruneExtractCache(cacheDir, maxBytes: 150);
+      expect(File('${cacheDir.path}/f0.txt').existsSync(), isFalse);
+      expect(File('${cacheDir.path}/f2.txt').existsSync(), isTrue);
+    });
   });
 
   group('OpenAI payload, mmproj discovery, persistence, and DIB wrapping', () {
@@ -303,7 +360,7 @@ void main() {
       Future<Directory> engine(String name, {required bool onDemand}) async {
         final folder = Directory('${dir.path}/$name')..createSync();
         final program = File('${folder.path}/llama-server')
-          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand' : ''}"; exit 0; fi\n'
+          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand --kv-store-dir DIR' : ''}"; exit 0; fi\n'
               'echo "\$@" > "${dir.path}/args"\nexec sleep 300\n');
         await Process.run('chmod', ['+x', program.path]);
         return folder;
@@ -339,6 +396,10 @@ void main() {
 
       expect(await startedWith('ling-3.0-flash'), isNot(contains('mmproj')));
       expect(await startedWith(qwen.id), contains('--mmproj ${models.path}/${qwen.visionFile} --mmproj-on-demand'));
+      // A model whose KV cache can live partly on the drive gets its folder (with the saved chat states) and 20 % on the
+      // card; other models get neither.
+      expect(await startedWith(qwen.id), contains('--kv-store-dir ${dir.path}/cache/kv --kv-card-share 20'));
+      expect(await startedWith('ling-3.0-flash'), isNot(contains('--kv-store-dir')));
     }, timeout: const Timeout(Duration(minutes: 1)));
 
     test('images a model does not see are neither sent nor counted; a PDF sent as pages falls back to its text', () {
@@ -790,7 +851,7 @@ void main() {
       String name() => tester.widget<Text>(find.byKey(const Key('preview-name'))).data!;
       expect(name(), 'main.py');
       expect(find.text('2 of 2'), findsOneWidget);
-      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, 'monospace');
+      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, codeFont);
 
       await tester.tap(find.byKey(const Key('preview-next')));
       await tester.pump();

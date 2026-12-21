@@ -17,7 +17,7 @@ const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 
 class _Backend implements Backend {
   @override
-  Map<int, String> autoCommands(ModelFile file) => const {65536: 'A=1 -c 65536 --x', 4096: '-c 4096 --moe-stream model --moe-stream-ram-free 0.5GiB'};
+  Map<int, String> autoCommands(ModelFile file) => const {65536: 'A=1 -c 65536 --x', 32768: '-c 32768 --moe-stream model --moe-stream-ram-free 0.5GiB'};
   @override
   int maxContext(ModelFile file) => 262144;
   @override
@@ -136,7 +136,7 @@ void main() {
     test('Auto is there from the start, smallest length first', () {
       final auto = profiles().active(_file);
       expect(auto.isAuto, isTrue);
-      expect(auto.lengths, [4096, 65536]);
+      expect(auto.lengths, [32768, 65536]);
       final run = profiles().runFor(_file, 65536);
       expect((run.flags, run.memoryCapGiB), ('A=1 -c 65536 --x', null));
     });
@@ -173,7 +173,8 @@ void main() {
     });
 
     test('Auto\'s streaming command leaves the engine its own RAM headroom', () {
-      expect(profiles().runFor(_file, 4096).flags, '-c 4096 --moe-stream model');
+      // (Asked for below the smallest offered length, it runs at that smallest.)
+      expect(profiles().runFor(_file, 4096).flags, '-c 32768 --moe-stream model');
       expect(profiles().runFor(_file, 4096).memoryCapGiB, isNull);
     });
   });

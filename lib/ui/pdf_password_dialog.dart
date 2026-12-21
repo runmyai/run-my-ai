@@ -56,12 +56,12 @@ class _PdfPasswordBoxState extends State<PdfPasswordBox> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (widget.wrongPassword) ...[
-            Text("That password didn't work.", style: TextStyle(fontSize: 13.5, height: 1.4, color: c.danger)),
+            Text("That password didn't work.", style: TextStyle(fontSize: FontSizes.body, height: 1.4, color: c.danger)),
             const SizedBox(height: 8),
           ],
           Text(
             '"${widget.fileName}" is locked. Enter its password.',
-            style: TextStyle(fontSize: 15, height: 1.5, color: c.text),
+            style: TextStyle(fontSize: FontSizes.title, height: 1.5, color: c.text),
           ),
           const SizedBox(height: 14),
           TextField(

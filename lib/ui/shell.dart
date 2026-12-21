@@ -6,7 +6,9 @@ import '../state/section.dart';
 import '../state/serve.dart';
 import '../theme.dart';
 import '../window/app_window.dart';
+import '../window/min_width.dart';
 import 'buttons.dart';
+import 'jobs_panel.dart';
 import '../dev/dev_build.dart';
 import 'dev_speed_control.dart';
 import 'model_picker.dart';
@@ -14,7 +16,6 @@ import 'pages/chat_page.dart';
 import 'pages/community_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/engine_page.dart';
-import 'pages/simple_pages.dart';
 import 'pages/store_page.dart';
 import 'serve_panel.dart';
 import 'settings/feedback_section.dart';
@@ -37,7 +38,7 @@ class Shell extends ConsumerWidget {
     final section = ref.watch(sectionProvider);
     final page = switch (section) {
       Section.chat => const ChatPage(),
-      Section.code => const CodePage(),
+      Section.code => const ChatPage(),
       Section.store => const StorePage(),
       Section.engine => const EnginePage(),
       Section.community => const CommunityPage(),
@@ -82,13 +83,20 @@ class Shell extends ConsumerWidget {
                       },
                       boxShadow: [BoxShadow(color: c.shadow.withValues(alpha: c.shadow.a * 0.5), blurRadius: 10)],
                     ),
-                    child: Stack(
+                    // The top row across the whole width (the window buttons in its corner); below it the page and,
+                    // beside a chat, the right panel.
+                    child: Column(
                       children: [
-                        Column(
-                          children: [
-                            _PageTopRow(showPicker: section == Section.chat),
-                            Expanded(child: page),
-                          ],
+                        _PageTopRow(showPicker: section == Section.chat || section == Section.code),
+                        // A straight line under the top row; the right panel's left line meets it.
+                        Divider(height: 1, thickness: 1, color: c.border),
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Expanded(child: page),
+                              if (section == Section.chat || section == Section.code) const JobsPanelFrame(),
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -104,7 +112,7 @@ class Shell extends ConsumerWidget {
   }
 }
 
-/// The page's part of the window's top row: the model picker and the search matches bar (in Chat), the feedback button,
+/// The page's part of the window's top row: the model picker and the search matches bar (in Chat and Projects), the feedback button,
 /// the bell and the window buttons.
 class _PageTopRow extends StatelessWidget {
   const _PageTopRow({required this.showPicker});
@@ -117,8 +125,11 @@ class _PageTopRow extends StatelessWidget {
       child: SizedBox(
         height: titleBarHeight,
         child: TitleRowFade(
-          child: Row(
-            children: [
+          // (the window is never narrower than this row with all of its parts)
+          child: NeedsFullWidth(
+            id: showPicker ? 'top-row-chat' : 'top-row',
+            child: Row(
+              children: [
               if (showPicker) const Padding(padding: EdgeInsets.only(left: 16), child: ModelPicker()),
               // The stand-in backend's reply speed (a test control; not there with a real engine), in the free room.
               if (showPicker && devBuild)
@@ -136,7 +147,8 @@ class _PageTopRow extends StatelessWidget {
               const Padding(padding: EdgeInsets.only(right: 8), child: ServeButton()),
               const Padding(padding: EdgeInsets.only(right: 8), child: _Bell()),
               if (!isMacLook) const WindowButtons() else const SizedBox(width: 8),
-            ],
+              ],
+            ),
           ),
         ),
       ),

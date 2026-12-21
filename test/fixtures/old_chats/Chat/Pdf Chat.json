@@ -1,0 +1,63 @@
+{
+ "format": 1,
+ "id": "1003",
+ "title": "Pdf chat",
+ "kind": "chat",
+ "created": "2026-01-01T12:00:00.000Z",
+ "updated": "2026-01-01T12:05:00.000Z",
+ "messages": [
+  {
+   "node": 0,
+   "role": "user",
+   "text": "read this",
+   "attachments": [
+    {
+     "id": "pdf1",
+     "name": "doc.pdf",
+     "kind": "pdf",
+     "mimeType": "application/pdf",
+     "sizeBytes": 20,
+     "formatLabel": "PDF",
+     "estimatedTokens": 2000,
+     "pdfAsImages": true,
+     "pdfPageCount": 2,
+     "imageParts": [
+      {
+       "mimeType": "image/png",
+       "width": 100,
+       "height": 120,
+       "estimatedTokens": 1000,
+       "storagePath": "1003/p0.png",
+       "detail": "auto"
+      },
+      {
+       "mimeType": "image/png",
+       "width": 100,
+       "height": 120,
+       "estimatedTokens": 1000,
+       "storagePath": "1003/p1.png",
+       "detail": "auto"
+      }
+     ]
+    },
+    {
+     "id": "pdf2",
+     "name": "notes.pdf",
+     "kind": "pdf",
+     "mimeType": "application/pdf",
+     "sizeBytes": 9,
+     "formatLabel": "PDF",
+     "estimatedTokens": 4,
+     "extractedText": "pdf text",
+     "pdfPageCount": 1
+    }
+   ]
+  },
+  {
+   "node": 1,
+   "parent": 0,
+   "role": "assistant",
+   "text": "summarised"
+  }
+ ]
+}

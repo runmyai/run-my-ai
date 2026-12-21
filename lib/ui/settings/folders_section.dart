@@ -268,7 +268,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: first
           ? [
-              Text(foldersAbout, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+              Text(foldersAbout, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
               mainRow,
               modelsRow,
               chatsRow,
@@ -299,6 +299,83 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
   }
 }
 
+/// The undo store's size cap and the user's extra skip patterns: Settings' own
+/// Undo storage section.
+class UndoStorageSection extends ConsumerStatefulWidget {
+  const UndoStorageSection({super.key});
+
+  @override
+  ConsumerState<UndoStorageSection> createState() => _UndoStorageSectionState();
+}
+
+class _UndoStorageSectionState extends ConsumerState<UndoStorageSection> {
+  late final _patterns = TextEditingController(text: ref.read(prefsProvider).undoSkipPatterns.join('\n'));
+
+  static const _sizes = [(0.5, '0.5 GB'), (1.0, '1 GB'), (2.0, '2 GB'), (5.0, '5 GB'), (10.0, '10 GB')];
+
+  @override
+  void dispose() {
+    _patterns.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final prefs = ref.watch(prefsProvider);
+    final notifier = ref.read(prefsProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SettingName('Undo storage', size: FontSizes.body),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final (gib, label) in _sizes)
+                OptionPill(
+                  key: Key('undo-storage-$label'),
+                  label: label,
+                  chosen: prefs.undoLimitBytes == (gib * 1024 * 1024 * 1024).round(),
+                  onTap: () => notifier.setUndoLimitBytes((gib * 1024 * 1024 * 1024).round()),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          const SettingName('Folders undo skips', size: FontSizes.body),
+          const SizedBox(height: 6),
+          SizedBox(
+            width: 400,
+            child: TextField(
+              key: const Key('undo-skip-patterns'),
+              controller: _patterns,
+              minLines: 3,
+              maxLines: null,
+              onChanged: (text) => notifier.setUndoSkipPatterns([
+                for (final line in text.split('\n'))
+                  if (line.trim().isNotEmpty) line.trim(),
+              ]),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.text),
+              cursorColor: c.text,
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(color: c.inputBorder),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(color: c.text.withValues(alpha: 0.35)),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 /// The most the saved chat states may take on the disk, as a small field in their folder's row. A change applies the
 /// next time the engine starts.
 class _StateLimit extends ConsumerStatefulWidget {
@@ -322,7 +399,7 @@ class _StateLimitState extends ConsumerState<_StateLimit> {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final label = TextStyle(fontSize: 13, color: c.textMuted);
+    final label = TextStyle(fontSize: FontSizes.ui, color: c.textMuted);
     return Row(
       mainAxisSize: MainAxisSize.min,
       spacing: 6,
@@ -337,7 +414,7 @@ class _StateLimitState extends ConsumerState<_StateLimit> {
               final gib = double.tryParse(text.trim());
               if (gib != null && gib > 0) ref.read(prefsProvider.notifier).setStateLimit(gib);
             },
-            style: TextStyle(fontSize: 13, color: c.text),
+            style: TextStyle(fontSize: FontSizes.ui, color: c.text),
             cursorColor: c.text,
             decoration: InputDecoration(
               isDense: true,
@@ -393,13 +470,13 @@ class _FolderRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SettingName(title, size: 14, description: aboutAsTooltip ? about : null),
-                    if (!aboutAsTooltip) Text(about, style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                    SettingName(title, size: FontSizes.body, description: aboutAsTooltip ? about : null),
+                    if (!aboutAsTooltip) Text(about, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                     const SizedBox(height: 2),
                     SelectableText(
                       path,
                       key: Key('folder-path-$id'),
-                      style: TextStyle(fontSize: 13, color: c.textSecondary),
+                      style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
                     ),
                   ],
                 ),
@@ -420,7 +497,7 @@ class _FolderRow extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               'Moving... ${(progress.$1 / 1e9).toStringAsFixed(1)} of ${(progress.$2 / 1e9).toStringAsFixed(1)} GB',
-              style: TextStyle(fontSize: 12, color: c.textSecondary),
+              style: TextStyle(fontSize: FontSizes.small, color: c.textSecondary),
             ),
           ],
           if (failure != null) ...[
@@ -428,7 +505,7 @@ class _FolderRow extends StatelessWidget {
             Text(
               failure!,
               key: Key('folder-failure-$id'),
-              style: TextStyle(fontSize: 12.5, color: c.danger),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
             ),
           ],
         ],
@@ -465,7 +542,7 @@ class _ReadFolders extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(
-                    child: SelectableText(dir, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+                    child: SelectableText(dir, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
                   ),
                   AppButton(label: 'Remove', dense: true, onTap: enabled ? () => onRemove(dir) : null),
                 ],

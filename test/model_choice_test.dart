@@ -4,7 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
@@ -12,6 +12,9 @@ import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/watch.dart';
+
+import 'fake_harness_client.dart';
 
 const _big = ModelFile(id: 'big/f', quantization: 'q', sizeBytes: 1);
 const _small = ModelFile(id: 'small/f', quantization: 'q', sizeBytes: 1);
@@ -19,7 +22,9 @@ const _small = ModelFile(id: 'small/f', quantization: 'q', sizeBytes: 1);
 CatalogModel _model(String id, ModelFile file) =>
     CatalogModel(id: id, name: id, lab: 'L', madeBy: '', country: '', released: '', type: '', input: '', output: '', maxContext: '', parameters: '1B', activeParameters: '1B', files: [file]);
 
-class _Backend implements Backend {
+class _Backend implements Backend, EngineControl {
+  /// Each engine start asked for: its model file and context length (replies go through the fake harness
+  /// client in these tests now).
   final asked = <(String, int)>[];
 
   @override
@@ -31,10 +36,26 @@ class _Backend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    asked.add((model.id, run.contextLength));
-    return Stream.value(const ReplyText('ok'));
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
+
+  @override
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
+  @override
+  List<String> get logLines => const [];
+  @override
+  Changes get logChanged => Signal();
+  @override
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async =>
+      asked.add((file.id, run.contextLength));
+  @override
+  Future<void> stopEngine() async {}
+  @override
+  Future<void> eraseChatState(String chatId) async {}
+  @override
+  Future<void> setPinnedChats(List<String> chatIds) async {}
+  @override
+  Future<String?> reportedVersion() async => null;
 
   @override
   Map<int, String> autoCommands(ModelFile file) => {
@@ -73,6 +94,8 @@ void main() {
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(FakeHarnessClient()..autoComplete = true),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
       ],
     );
     container.listen(shownContextProvider, (_, _) {});

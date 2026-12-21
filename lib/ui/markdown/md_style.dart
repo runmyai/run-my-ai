@@ -63,7 +63,7 @@ class MdLook {
 
   /// Code: monospace, a little smaller.
   late final TextStyle code = base.copyWith(
-    fontFamily: 'monospace',
+    fontFamily: codeFont,
     fontFamilyFallback: _mono,
     fontSize: fontSize * 0.9,
     height: 1.5,
@@ -103,7 +103,7 @@ class MdLook {
     var s = of;
     if (bits & MdRun.code != 0) {
       s = s.copyWith(
-        fontFamily: 'monospace',
+        fontFamily: codeFont,
         fontFamilyFallback: _mono,
         fontSize: (of.fontSize ?? fontSize) * 0.9,
         backgroundColor: inlineCodeFill,

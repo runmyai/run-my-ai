@@ -338,6 +338,31 @@ void main() {
     expect(PartRecord.read(file), isNull);
   });
 
+  test('a model of many files: several come at once, each checked; one that fails stops the download', () async {
+    final names = [for (var i = 0; i < 6; i++) 'part$i.bin'];
+    hub.repos['many/files'] = {for (final (i, n) in names.indexed) n: List<int>.generate(3000 + i, (b) => (b * 7 + i) & 255)};
+    hub.delay = const Duration(milliseconds: 300);
+    ModelDownload many() => ModelDownload(
+      ModelFile(id: 'many/files', quantization: '', sizeBytes: 0, repo: 'many/files', parts: names),
+      '${dir.path}/many',
+      server: hub.uri,
+      free: (_) async => 1 << 40,
+      retryDelay: Duration.zero,
+    );
+    final watch = Stopwatch()..start();
+    expect(await many().run(), isTrue);
+    for (final (i, n) in names.indexed) {
+      expect(File('${dir.path}/many/$n').lengthSync(), 3000 + i);
+    }
+    expect(hub.maxActive, greaterThan(1), reason: 'files at the same time, not one after another');
+    expect(watch.elapsed, lessThan(const Duration(milliseconds: 6 * 300)), reason: 'faster than one after another');
+
+    // one file damaged on the way: the download stops with its failure
+    Directory('${dir.path}/many').deleteSync(recursive: true);
+    hub.wrongChecksum.add('part3.bin');
+    await expectLater(many().run(), throwsA(isA<DownloadFailure>()));
+  });
+
   test('every file comes with one request, is checked, and only then gets its name', () async {
     var checked = false;
     expect(await download(onProgress: (p) => checked |= p.checking).run(), isTrue);
@@ -739,7 +764,7 @@ void main() {
       expect(done(), isTrue);
     }
 
-    test('one download at a time, the next waiting in line; each done one rings', () async {
+    test('one download at a time, the next waiting in line; a finished one does not ring', () async {
       container = open();
       addTearDown(container.dispose);
       await container.read(catalogProvider.future);
@@ -754,7 +779,7 @@ void main() {
       // All of the first came before any of the second.
       final firstOfSecond = hub.asked.indexWhere((a) => a.startsWith('n.gguf'));
       expect(hub.asked.skip(firstOfSecond).where((a) => a.startsWith('m.')), isEmpty);
-      expect(chime.rings, 2);
+      expect(chime.rings, 0, reason: 'a finished download is silent');
       expect(File('${dir.path}/models/n.gguf').readAsBytesSync(), secondBytes);
     });
 
