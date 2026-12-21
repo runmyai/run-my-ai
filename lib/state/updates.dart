@@ -26,12 +26,7 @@ import 'serve.dart';
 import 'store.dart' show StoreEntry;
 import 'tuning_runs.dart';
 
-
-/// Whether this app ([app], its version) or its engine ([engine], the installed release; null when unknown, e.g. the
-/// user's own engine folder) is older than [model] needs: the Store then offers an update instead of Download.
-bool modelNeedsUpdate(CatalogModel model, {required String app, String? engine}) =>
-    (model.minApp.isNotEmpty && compareVersions(app, model.minApp) < 0) ||
-    (model.minEngine.isNotEmpty && engine != null && compareVersions(engine, model.minEngine) < 0);
+export '../system/updater.dart' show modelNeedsUpdate;
 
 /// A newer version of the app: its releases newest first, and why it is not put in place by the app, if it is not
 /// (then the user downloads it from the website).

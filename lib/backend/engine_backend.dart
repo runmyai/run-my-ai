@@ -19,6 +19,7 @@ import '../engine/chat_states.dart';
 import '../engine/chat_stream.dart';
 import '../engine/context_fit.dart';
 import '../engine/engine_download.dart';
+import '../system/app_version.dart';
 import '../engine/engine_flags.dart';
 import '../engine/engine_process.dart';
 import '../engine/gguf.dart';
@@ -30,6 +31,7 @@ import '../system/folders.dart';
 import '../system/install_id.dart';
 import '../system/signature.dart';
 import '../system/store_api.dart';
+import '../system/updater.dart' show modelNeedsUpdate;
 import '../system/watch.dart';
 import 'backend.dart';
 
@@ -976,6 +978,11 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     final program = '$folder/llama-server${Platform.isWindows ? '.exe' : ''}';
     if (!File(program).existsSync()) throw EngineFailure('The engine is not in this folder: $folder');
     if (!File(_modelPath(local)).existsSync()) throw EngineFailure('The model file is not on this computer: ${_modelPath(local)}');
+    // A model that needs a newer app or engine than this one (a downloaded model the Store later raised, or files
+    // moved in by hand) does not start: the engine could not read it.
+    if (modelNeedsUpdate(local.model, app: appVersion, engine: installedEngine(folder)?.version)) {
+      throw EngineFailure('${local.model.name} needs a newer Run My AI. Update it from the download arrow at the top.');
+    }
     final stops = _stops;
     final tuned = await _tuned(local);
     if (stops != _stops) throw const EngineStopped();
