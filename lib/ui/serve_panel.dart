@@ -89,14 +89,14 @@ class ServePage extends ConsumerWidget {
   }
 }
 
-TextStyle _titleStyle(AppColors c) => TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text);
+TextStyle _titleStyle(AppColors c) => TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text);
 
 /// A device as the page shows it: its address; an IPv6 device is known by its block of addresses, shown without the
 /// "/64" and said in words.
 String deviceLabel(String address) =>
     address.endsWith('/64') ? '${address.substring(0, address.length - 3)} (and the addresses next to it)' : address;
 
-TextStyle _bodyStyle(AppColors c) => TextStyle(fontSize: 14, height: 1.5, color: c.textSecondary);
+TextStyle _bodyStyle(AppColors c) => TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary);
 
 /// A key as dots with its last 4 signs, so keys can be told apart and New key visibly changes it (the rest is only
 /// copied, never shown).
@@ -212,7 +212,7 @@ class _SetupState extends ConsumerState<_Setup> {
         children: [
           SizedBox(
             width: 130,
-            child: Text(label, style: TextStyle(fontSize: 14, color: c.textSecondary)),
+            child: Text(label, style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
           ),
           Expanded(
             child: Align(alignment: Alignment.centerLeft, child: field),
@@ -245,7 +245,7 @@ class _SetupState extends ConsumerState<_Setup> {
           SelectableText(
             notice,
             key: const Key('serve-notice'),
-            style: TextStyle(fontSize: 14, height: 1.5, color: c.danger),
+            style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.danger),
           ),
           const SizedBox(height: 16),
         ],
@@ -253,7 +253,7 @@ class _SetupState extends ConsumerState<_Setup> {
           SelectableText(
             error,
             key: const Key('serve-error'),
-            style: TextStyle(fontSize: 14, height: 1.5, color: c.danger),
+            style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.danger),
           ),
           const SizedBox(height: 16),
         ],
@@ -261,7 +261,7 @@ class _SetupState extends ConsumerState<_Setup> {
           Text(
             'Download a model from the Store first.',
             key: const Key('serve-no-model'),
-            style: TextStyle(fontSize: 14, color: c.textMuted),
+            style: TextStyle(fontSize: FontSizes.body, color: c.textMuted),
           )
         else ...[
           row(
@@ -291,11 +291,12 @@ class _SetupState extends ConsumerState<_Setup> {
           ),
           row(
             'Who can connect',
-            _choices('serve-reach', reach, const {
-              ServeReach.thisPc: 'This PC',
-              ServeReach.network: 'Your network',
-              ServeReach.internet: 'Internet',
-            }, ref.read(serveProvider.notifier).setReach),
+            _choices(
+              'serve-reach',
+              reach,
+              const {ServeReach.thisPc: 'This PC', ServeReach.network: 'Your network', ServeReach.internet: 'Internet'},
+              ref.read(serveProvider.notifier).setReach,
+            ),
           ),
           if (reach != ServeReach.thisPc)
             Padding(
@@ -304,7 +305,7 @@ class _SetupState extends ConsumerState<_Setup> {
                   ? Text(
                       networkNote,
                       key: const Key('serve-note'),
-                      style: TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary),
+                      style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textSecondary),
                     )
                   : Column(
                       key: const Key('serve-note'),
@@ -315,9 +316,9 @@ class _SetupState extends ConsumerState<_Setup> {
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('•  ', style: TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary)),
+                              Text('•  ', style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textSecondary)),
                               Expanded(
-                                child: Text(line, style: TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary)),
+                                child: Text(line, style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textSecondary)),
                               ),
                             ],
                           ),
@@ -359,7 +360,7 @@ class _SetupState extends ConsumerState<_Setup> {
                   if (validPort(n)) reach == ServeReach.internet ? serve.setInternetPort(n!) : serve.setPort(n!);
                   setState(() {});
                 },
-                style: TextStyle(fontSize: 14, color: c.text),
+                style: TextStyle(fontSize: FontSizes.body, color: c.text),
                 cursorColor: c.text,
                 decoration: decoration(),
               ),
@@ -371,7 +372,7 @@ class _SetupState extends ConsumerState<_Setup> {
               child: Text(
                 portProblem,
                 key: const Key('serve-port-error'),
-                style: TextStyle(fontSize: 13, color: c.danger),
+                style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
               ),
             ),
           // How the chosen connection works, with this port and this PC's address in it.
@@ -383,7 +384,7 @@ class _SetupState extends ConsumerState<_Setup> {
                 // Shown at once; Manual names this PC's home address as soon as it has been read.
                 builder: (context, home) {
                   final note = connectionNote(connection, port!, home.data ?? const []);
-                  final style = TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary);
+                  final style = TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textSecondary);
                   return Column(
                     key: Key('serve-connection-note-${connection.name}'),
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -404,7 +405,7 @@ class _SetupState extends ConsumerState<_Setup> {
               ),
             ),
           const SizedBox(height: 8),
-          Text('Keys', style: TextStyle(fontSize: 14, color: c.textSecondary)),
+          Text('Keys', style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
           const SizedBox(height: 8),
           const _Keys(),
         ],
@@ -455,7 +456,7 @@ class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
     final key =
         keys.where((k) => k.id == _keyId).firstOrNull ?? keys.where((k) => k.on).firstOrNull ?? keys.firstOrNull;
     const labelWidth = 170.0;
-    final note = TextStyle(fontSize: 13, height: 1.5, color: c.textMuted);
+    final note = TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted);
 
     Widget row(String id, String label, Widget value, {String? copy}) => Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
@@ -463,7 +464,7 @@ class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
         children: [
           SizedBox(
             width: labelWidth,
-            child: Text(label, style: TextStyle(fontSize: 14, color: c.textSecondary)),
+            child: Text(label, style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
           ),
           Expanded(child: value),
           if (copy != null) _copyButton('hosting-copy-$id', copy),
@@ -473,7 +474,7 @@ class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
     Widget text(String id, String value) => SelectableText(
       value,
       key: Key('hosting-show-$id'),
-      style: TextStyle(fontSize: 14, color: c.text),
+      style: TextStyle(fontSize: FontSizes.body, color: c.text),
     );
     Widget under(String value, {Key? key}) => Padding(
       padding: const EdgeInsets.only(left: labelWidth, bottom: 4),
@@ -499,7 +500,7 @@ class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
           'key',
           'API key',
           key == null
-              ? Text('No key: add one under Keys.', style: TextStyle(fontSize: 14, color: c.danger))
+              ? Text('No key: add one under Keys.', style: TextStyle(fontSize: FontSizes.body, color: c.danger))
               : Row(
                   children: [
                     if (keys.length > 1) ...[
@@ -518,7 +519,7 @@ class _ConnectDetailsState extends ConsumerState<_ConnectDetails> {
                         '${_dots(key.key)}${key.on ? '' : '  (switched off)'}',
                         key: const Key('hosting-show-key'),
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 14, color: key.on ? c.text : c.textMuted),
+                        style: TextStyle(fontSize: FontSizes.body, color: key.on ? c.text : c.textMuted),
                       ),
                     ),
                   ],
@@ -598,7 +599,7 @@ class _Status extends ConsumerWidget {
         children: [
           Text(
             title,
-            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textSecondary),
+            style: TextStyle(fontSize: FontSizes.ui, fontWeight: FontWeight.w600, color: c.textSecondary),
           ),
           const SizedBox(height: 12),
           child,
@@ -613,10 +614,10 @@ class _Status extends ConsumerWidget {
           Text(
             formatNumber(value.toDouble(), 0),
             key: Key('hosting-total-$id'),
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: c.text),
+            style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w600, color: c.text),
           ),
           const SizedBox(height: 2),
-          Text(label, style: TextStyle(fontSize: 13, color: c.textMuted)),
+          Text(label, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
         ],
       ),
     );
@@ -675,7 +676,7 @@ class _Status extends ConsumerWidget {
                 Text(
                   status,
                   key: const Key('hosting-status'),
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w500, color: c.text),
+                  style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text),
                 ),
                 const Spacer(),
                 if (active)
@@ -685,15 +686,15 @@ class _Status extends ConsumerWidget {
                       Text(
                         stats.speed == null ? '–' : '${formatNumber(stats.speed!, 1)} tokens/s',
                         key: const Key('hosting-speed'),
-                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: c.text),
+                        style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w600, color: c.text),
                       ),
-                      Text(speedLabel, style: TextStyle(fontSize: 13, color: c.textMuted)),
+                      Text(speedLabel, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                     ],
                   )
                 else
                   Padding(
                     padding: const EdgeInsets.only(bottom: 2),
-                    child: Text(speedLabel, style: TextStyle(fontSize: 13, color: c.textMuted)),
+                    child: Text(speedLabel, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                   ),
               ],
             ),
@@ -719,7 +720,7 @@ class _Status extends ConsumerWidget {
                     serve.netStatus!.text,
                     key: const Key('hosting-net-status'),
                     style: TextStyle(
-                      fontSize: 14,
+                      fontSize: FontSizes.body,
                       height: 1.5,
                       color: serve.netStatus!.fine ? c.textSecondary : c.danger,
                     ),
@@ -733,7 +734,7 @@ class _Status extends ConsumerWidget {
           Text(
             'Every key is switched off, so nobody can connect.',
             key: const Key('hosting-no-key'),
-            style: TextStyle(fontSize: 14, color: c.danger),
+            style: TextStyle(fontSize: FontSizes.body, color: c.danger),
           ),
           const SizedBox(height: 12),
         ],
@@ -782,7 +783,7 @@ class _Keys extends ConsumerWidget {
         Text(
           'Give each person their own key: you can then switch one off, limit it or replace it without bothering the '
           'others. New key makes the old one stop working at once.',
-          style: TextStyle(fontSize: 13, height: 1.5, color: c.textSecondary),
+          style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textSecondary),
         ),
         const SizedBox(height: 12),
         for (final id in ids)
@@ -846,7 +847,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
     InputDecoration decoration([String? hint]) => InputDecoration(
       isDense: true,
       hintText: hint,
-      hintStyle: TextStyle(fontSize: 14, color: c.textMuted),
+      hintStyle: TextStyle(fontSize: FontSizes.body, color: c.textMuted),
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
@@ -859,7 +860,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
     );
 
     Widget row(String label, Widget field, {String? tip}) {
-      final name = Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary));
+      final name = Text(label, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary));
       return Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Row(
@@ -892,7 +893,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
           TextInputFormatter.withFunction((before, after) => after.text.startsWith('0') ? before : after),
         ],
         onChanged: (value) => edit((k) => change(k, int.tryParse(value))),
-        style: TextStyle(fontSize: 14, color: c.text),
+        style: TextStyle(fontSize: FontSizes.body, color: c.text),
         cursorColor: c.text,
         decoration: decoration('No limit'),
       ),
@@ -923,7 +924,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                   key: Key('serve-key-name-$id'),
                   controller: _name,
                   onChanged: (name) => edit((k) => k.copyWith(name: name)),
-                  style: TextStyle(fontSize: 14, color: c.text),
+                  style: TextStyle(fontSize: FontSizes.body, color: c.text),
                   cursorColor: c.text,
                   decoration: decoration('Name'),
                 ),
@@ -952,7 +953,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                 child: Text(
                   _dots(key.key),
                   key: Key('serve-key-dots-$id'),
-                  style: TextStyle(fontSize: 14, color: key.on ? c.text : c.textMuted),
+                  style: TextStyle(fontSize: FontSizes.body, color: key.on ? c.text : c.textMuted),
                 ),
               ),
               _copyButton('serve-copy-key-$id', key.key),
@@ -964,7 +965,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
               padding: const EdgeInsets.only(top: 4),
               child: Text(
                 'Switched off: programs using this key are turned away.',
-                style: TextStyle(fontSize: 13, color: c.textMuted),
+                style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
               ),
             ),
           Fold(
@@ -985,7 +986,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                   child: Text(
                     'The model answers one request at a time. Waiting requests of a High key go first, then Normal, '
                     'then Low; keys of the same priority take turns.',
-                    style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
+                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
                   ),
                 ),
                 row(
@@ -1000,7 +1001,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                   child: Text(
                     'A device is told by its address (devices sharing one home or office connection count as one). '
                     'With Ask me, the first request from a new device waits up to 2 minutes for your answer here.',
-                    style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
+                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
                   ),
                 ),
                 if (key.allowed.isNotEmpty)
@@ -1035,7 +1036,7 @@ class _KeyCardState extends ConsumerState<_KeyCard> {
                     'Empty means no limit. Tokens per day counts prompt and reply tokens. A request over a limit is '
                     'turned away with a note saying when to try again. Max output tokens is per reply and counts the '
                     "model's thinking too: a request that asks for more, or for no limit, gets this many.",
-                    style: TextStyle(fontSize: 13, height: 1.5, color: c.textMuted),
+                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
                   ),
                 ),
               ],
@@ -1075,13 +1076,13 @@ class _Approvals extends ConsumerWidget {
               children: [
                 Text(
                   'A new device wants to use your model',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+                  style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
                 ),
                 const SizedBox(height: 6),
                 Text(
                   'Address ${deviceLabel(device.address)}, with the key "${keys.where((k) => k.id == device.keyId).firstOrNull?.shownName ?? ''}". '
                   "It waits up to 2 minutes for your answer, then it's turned away.",
-                  style: TextStyle(fontSize: 14, height: 1.5, color: c.textSecondary),
+                  style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary),
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -1106,7 +1107,7 @@ class _Approvals extends ConsumerWidget {
                 const SizedBox(height: 8),
                 Text(
                   "Allow remembers it for this key; you can remove it again in the key's settings.",
-                  style: TextStyle(fontSize: 13, color: c.textMuted),
+                  style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
                 ),
               ],
             ),
@@ -1132,7 +1133,7 @@ class _Guests extends ConsumerWidget {
       return Text(
         'No one has connected yet.',
         key: const Key('serve-guests-none'),
-        style: TextStyle(fontSize: 14, color: c.textMuted),
+        style: TextStyle(fontSize: FontSizes.body, color: c.textMuted),
       );
     }
     final asking = {for (final a in guests.approvals) '${a.keyId}|${a.address}'};
@@ -1151,7 +1152,7 @@ class _Guests extends ConsumerWidget {
                     child: Text(
                       text,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: head ? 12 : 14, color: head ? c.textMuted : c.text),
+                      style: TextStyle(fontSize: head ? FontSizes.small : FontSizes.body, color: head ? c.textMuted : c.text),
                     ),
                   ),
                   if (action != null && i == cells.length - 1) ...[const SizedBox(width: 8), action],
@@ -1194,7 +1195,7 @@ class _Guests extends ConsumerWidget {
         Text(
           'Today counts the requests that asked for the model since hosting started today. A device is shown by its '
           'address; devices sharing one home or office connection show as one.',
-          style: TextStyle(fontSize: 12, height: 1.5, color: c.textMuted),
+          style: TextStyle(fontSize: FontSizes.small, height: 1.5, color: c.textMuted),
         ),
       ],
     );

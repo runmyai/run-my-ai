@@ -20,8 +20,10 @@ import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/profiles.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/folders.dart';
+import 'package:runmyai/system/keyring.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
+import 'package:runmyai/state/jobs.dart';
 import 'package:runmyai/ui/pages/settings_page.dart';
 import 'package:runmyai/ui/settings/folders_section.dart';
 import 'package:runmyai/ui/settings/setting_name.dart';
@@ -33,6 +35,16 @@ const CatalogEntry _entry = (
   model: CatalogModel(id: 'm', name: 'M', lab: 'L', madeBy: '', country: '', released: '', type: '', input: '', output: '', maxContext: '', parameters: '1B', activeParameters: '1B', files: [_file]),
   file: _file,
 );
+
+class _FakeKeyring implements KeyringStore {
+  String? stored;
+  @override
+  Future<({String? value, String? error})> lookupStoreKey() async => (value: stored, error: null);
+  @override
+  Future<void> storeStoreKey(String value) async => stored = value;
+  @override
+  Future<void> clearStoreKey() async => stored = null;
+}
 
 class _Folders extends FoldersNotifier {
   _Folders(this.main);
@@ -56,6 +68,7 @@ void main() {
         shownModelProvider.overrideWithValue(null),
         backendProvider.overrideWithValue(DummyBackend()),
         foldersProvider.overrideWith(() => _Folders('${dir.path}/main')),
+        keyringStoreProvider.overrideWithValue(_FakeKeyring()),
       ],
     );
   });
@@ -79,6 +92,35 @@ void main() {
       ),
     );
   }
+
+  testWidgets('the Passwords & sign-ins fold is always there with its Add key flow', (tester) async {
+    await show(tester);
+    expect(find.text('Passwords & sign-ins'), findsOneWidget);
+    await tester.tap(find.text('Passwords & sign-ins'));
+    await tester.pump();
+    expect(find.byKey(const Key('pw-add-key')), findsOneWidget);
+  });
+
+  testWidgets('the Passwords & sign-ins fold appears when a store file exists', (tester) async {
+    Directory('${dir.path}/secrets').createSync(recursive: true);
+    File('${dir.path}/secrets/secrets.enc.json').writeAsStringSync('{}');
+    await show(tester);
+    expect(find.text('Passwords & sign-ins'), findsOneWidget);
+  });
+
+  testWidgets('sections stand in order: notifications grouped, no undo storage', (tester) async {
+    await show(tester);
+    double topOf(String text) => tester.getTopLeft(find.text(text)).dy;
+    expect(find.text('Safety'), findsNothing);
+    expect(topOf('Show live reply speed'), lessThan(topOf('Notifications')));
+    expect(topOf('Notifications'), lessThan(topOf('Folders')));
+    expect(find.text('Notification Sound'), findsNothing, reason: 'the sound row is relabelled under Notifications');
+    expect(topOf('Sound'), lessThan(topOf('A dot on the chat')));
+    expect(topOf('A dot on the chat'), lessThan(topOf('Folders')));
+    expect(find.text('Undo storage'), findsNothing);
+    expect(find.text('Folders undo skips'), findsNothing);
+    expect(find.text('Passwords & sign-ins'), findsOneWidget);
+  });
 
   testWidgets('there is no Send feedback section (it is in the top bar)', (tester) async {
     await show(tester);
@@ -172,6 +214,19 @@ void main() {
     for (final id in ids) {
       expect(enabled(id), isTrue, reason: '$id: the reply ended');
     }
+
+    // The chats' move starts the app again: not while a background task runs.
+    final jobs = container.read(jobsProvider.notifier);
+    JobRow task(String kind) => JobRow(jobId: 'j', kind: kind, command: 'x', sessionId: 'c1', state: 'running', startedAt: 0, spoolPath: '', backgrounded: true);
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    jobs.state = jobs.state.copyWith(jobs: {'j': task('command')});
+    await tester.pump();
+    expect([for (final id in ids) enabled(id)], [true, false, true, true]);
+    expect(find.byTooltip('A background task is running. Stop it first.'), findsOneWidget);
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    jobs.state = jobs.state.copyWith(jobs: {'j': task('terminal')});
+    await tester.pump();
+    expect(enabled('chats'), isTrue, reason: 'an open terminal does not hold it');
   });
 
   testWidgets('descriptions are tooltips on the names, never text on the page', (tester) async {
@@ -205,7 +260,7 @@ void main() {
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     addTearDown(mouse.removePointer);
     await mouse.addPointer(location: Offset.zero);
-    await mouse.moveTo(tester.getCenter(find.text('Notification Sound')));
+    await mouse.moveTo(tester.getCenter(find.text('Sound')));
     await tester.pump(const Duration(milliseconds: 1100));
     expect(find.text(description), findsNothing, reason: 'not yet');
     await tester.pump(const Duration(milliseconds: 200));
@@ -233,6 +288,7 @@ void main() {
         shownModelProvider.overrideWithValue(_entry),
         backendProvider.overrideWithValue(DummyBackend()),
         foldersProvider.overrideWith(() => _Folders('${dir.path}/main')),
+        keyringStoreProvider.overrideWithValue(_FakeKeyring()),
       ],
     );
     await show(tester);
@@ -241,20 +297,60 @@ void main() {
     final before = container.read(libraryProvider).contextLength;
 
     // A length's name is plain text: a click on it picks nothing.
-    await tester.tap(find.text('8k'));
+    await tester.tap(find.text('32k'));
     await tester.pump();
     expect(container.read(libraryProvider).contextLength, before);
 
-    // Every length has its cache type, with the memory it takes.
-    for (final tokens in [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144]) {
+    // Every length up to the longest context of the models present has its cache type (the stand-in runs to 65k).
+    for (final tokens in [32768, 65536]) {
       expect(find.byKey(Key('kv-$tokens')), findsOneWidget);
     }
-    await tester.tap(find.byKey(const Key('kv-100000')));
+    expect(find.byKey(const Key('kv-131072')), findsNothing, reason: 'beyond the longest present model');
+    await tester.tap(find.byKey(const Key('kv-65536')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Full Quality (F16)'));
     await tester.pumpAndSettle();
-    expect(container.read(profilesProvider)[_file.id]!.kv[100000], 'f16');
+    expect(container.read(profilesProvider)[_file.id]!.kv[65536], 'f16');
     expect(container.read(libraryProvider).contextLength, before, reason: 'the chat\'s length is chosen in its picker');
+  });
+
+  testWidgets('the KV cache share slider shows only for a model with a drive-backed cache, and saves its steps', (
+    tester,
+  ) async {
+    Widget slider() => tester.widget(find.byKey(const Key('kv-card-share')));
+    for (final kvStore in [false, true]) {
+      container.dispose();
+      final model = CatalogModel(
+        id: 'm', name: 'M', lab: 'L', madeBy: '', country: '', released: '', type: '', input: '', output: '',
+        maxContext: '', parameters: '1B', activeParameters: '1B', files: const [_file], kvStore: kvStore,
+      );
+      container = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir)),
+          chatStoreProvider.overrideWithValue(store),
+          shownModelProvider.overrideWithValue((model: model, file: _file)),
+          backendProvider.overrideWithValue(DummyBackend()),
+          foldersProvider.overrideWith(() => _Folders('${dir.path}/main')),
+          keyringStoreProvider.overrideWithValue(_FakeKeyring()),
+        ],
+      );
+      await tester.pumpWidget(const SizedBox());
+      await show(tester);
+      expect(find.byKey(const Key('kv-card-share')), kvStore ? findsOneWidget : findsNothing);
+    }
+    final s = slider() as Slider;
+    expect((s.min, s.max, s.divisions, s.value), (10, 100, 18, 20));
+    expect(find.text('20%'), findsOneWidget);
+    s.onChanged!(65);
+    await tester.pump();
+    expect(find.text('65%'), findsOneWidget);
+    expect(Storage(dir).readPrefs().kvCardShare, 65);
+  });
+
+  test('a damaged or out-of-range saved KV cache share is the nearest allowed one', () {
+    for (final (saved, share) in [(3, 10), (250, 100), (37, 35), (38, 40), ('x', 20), (null, 20), (double.infinity, 20)]) {
+      expect(PrefsData.kvCardShareOf(saved), share, reason: '$saved');
+    }
   });
 
   testWidgets('the sharing choice is one small muted line at the end, its note a tooltip, and it still switches', (

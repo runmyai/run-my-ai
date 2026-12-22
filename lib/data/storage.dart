@@ -26,15 +26,26 @@ class PrefsData {
     this.speedHighlighted = false,
     this.showSpeed = false,
     this.stateLimitGiB = defaultStateLimitGiB,
+    this.kvCardShare = defaultKvCardShare,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.harnessBundlePath,
+    this.keepAwake = true,
+    this.backgroundNotifications = true,
+    this.jobsPanelWidth = 300,
+    this.disabledSkills = const [],
+    this.disabledSkillsByProject = const {},
+    this.slashRecents = const [],
   });
 
   static const defaultStateLimitGiB = 10.0;
+
+  /// The most all chats' undo stores may take together.
+  static const defaultUndoLimitBytes = 2000000000;
 
   /// 'system', 'light' or 'dark'.
   final String theme;
@@ -67,6 +78,16 @@ class PrefsData {
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
+  /// The percent of a drive-backed KV cache kept on the graphics card (10 to 100 in steps of 5); the engine reads
+  /// the rest from the drive when a step needs it.
+  final int kvCardShare;
+
+  static const defaultKvCardShare = 20;
+
+  /// The allowed share nearest to [saved]; the default for anything that is not a number.
+  static int kvCardShareOf(Object? saved) =>
+      saved is num && saved.isFinite ? (saved.clamp(10, 100) / 5).round() * 5 : defaultKvCardShare;
+
   /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
   final bool shareBenchmarks;
 
@@ -83,6 +104,28 @@ class PrefsData {
   /// Finished replies counted toward the star card (up to the count it shows after), and whether it was closed for good.
   final int starReplies;
   final bool starCardClosed;
+
+  /// Development setting: the folder holding the built harness bundle (`cli.js`) to run; null: the
+  /// `RUNMYAI_HARNESS_BUNDLE` environment variable, else the `harness/` folder next to the app's executable
+  /// (see harnessBundleFolder in lib/harness/harness_setup.dart). Release packaging replaces it.
+  final String? harnessBundlePath;
+
+  /// Keep the PC awake while the model works or any background job runs.
+  final bool keepAwake;
+
+  /// Show sidebar dots for finished/needs-you moments while the app is in the background.
+  final bool backgroundNotifications;
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
+
+  /// Our own skills the user has turned off everywhere (Settings -> Skills).
+  final List<String> disabledSkills;
+
+  /// Per-project turned-off skills, by the project's canonical folder.
+  final Map<String, List<String>> disabledSkillsByProject;
+
+  /// The `/` list's recent picks (keys like `skill:name`), newest first, at most 5.
+  final List<String> slashRecents;
 
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
@@ -101,12 +144,20 @@ class PrefsData {
     speedHighlighted: speedHighlighted,
     showSpeed: showSpeed,
     stateLimitGiB: stateLimitGiB,
+    kvCardShare: kvCardShare,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
     thinkingChoices: thinkingChoices,
     starReplies: starReplies,
     starCardClosed: starCardClosed,
+    harnessBundlePath: harnessBundlePath,
+    keepAwake: keepAwake,
+    backgroundNotifications: backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth,
+    disabledSkills: disabledSkills,
+    disabledSkillsByProject: disabledSkillsByProject,
+    slashRecents: slashRecents,
   );
 }
 
@@ -191,6 +242,7 @@ class Storage {
       speedHighlighted: json['speedHighlighted'] as bool? ?? false,
       showSpeed: json['showSpeed'] as bool? ?? false,
       stateLimitGiB: (json['stateLimitGiB'] as num?)?.toDouble() ?? PrefsData.defaultStateLimitGiB,
+      kvCardShare: PrefsData.kvCardShareOf(json['kvCardShare']),
       shareBenchmarks: json['shareBenchmarks'] as bool? ?? true,
       vramHeadroomGiB: (json['vramHeadroomGiB'] as num?)?.toDouble(),
       vramHeadroom: {
@@ -203,6 +255,16 @@ class Storage {
       },
       starReplies: json['starReplies'] as int? ?? 0,
       starCardClosed: json['starCardClosed'] as bool? ?? false,
+      harnessBundlePath: json['harnessBundlePath'] as String?,
+      keepAwake: json['keepAwake'] as bool? ?? true,
+      backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
+      jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
+      disabledSkills: [for (final n in json['disabledSkills'] as List? ?? const []) if (n is String) n],
+      disabledSkillsByProject: {
+        for (final MapEntry(:key, :value) in (json['disabledSkillsByProject'] as Map? ?? const {}).entries)
+          if (value is List) '$key': [for (final n in value) if (n is String) n],
+      },
+      slashRecents: [for (final n in json['slashRecents'] as List? ?? const []) if (n is String) n],
     );
   }
 
@@ -218,12 +280,20 @@ class Storage {
     'speedHighlighted': data.speedHighlighted,
     'showSpeed': data.showSpeed,
     'stateLimitGiB': data.stateLimitGiB,
+    if (data.kvCardShare != PrefsData.defaultKvCardShare) 'kvCardShare': data.kvCardShare,
     'shareBenchmarks': data.shareBenchmarks,
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,
     if (data.vramHeadroom.isNotEmpty) 'vramHeadroom': data.vramHeadroom,
     if (data.thinkingChoices.isNotEmpty) 'thinkingChoices': data.thinkingChoices,
     if (data.starReplies != 0) 'starReplies': data.starReplies,
     if (data.starCardClosed) 'starCardClosed': true,
+    if (data.harnessBundlePath != null) 'harnessBundlePath': data.harnessBundlePath,
+    if (!data.keepAwake) 'keepAwake': false,
+    if (!data.backgroundNotifications) 'backgroundNotifications': false,
+    'jobsPanelWidth': data.jobsPanelWidth,
+    if (data.disabledSkills.isNotEmpty) 'disabledSkills': data.disabledSkills,
+    if (data.disabledSkillsByProject.isNotEmpty) 'disabledSkillsByProject': data.disabledSkillsByProject,
+    if (data.slashRecents.isNotEmpty) 'slashRecents': data.slashRecents,
   });
 
   WindowData? readWindow() {

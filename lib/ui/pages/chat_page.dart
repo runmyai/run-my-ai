@@ -1,4 +1,7 @@
 import 'dart:async';
+import '../../state/notifications.dart';
+import '../../window/app_window.dart';
+import '../../dev/event_note.dart';
 import 'dart:io';
 import 'dart:math';
 
@@ -19,34 +22,45 @@ import '../../attachments/supported_formats.dart';
 import '../../backend/backend.dart';
 import '../../data/attachments.dart';
 import '../../data/models.dart';
-import '../../data/reply_stats.dart';
+import '../../data/quote_row.dart';
 import '../../search/chat_search.dart';
+import '../../system/open_target.dart';
 import '../../state/benchmark.dart';
 import '../../state/chats.dart';
 import '../../state/drafts.dart';
 import '../../state/first_run.dart';
+import '../jobs_panel.dart';
 import '../../state/library.dart';
 import '../../state/motion.dart';
 import '../../state/prefs.dart';
 import '../../state/providers.dart';
 import '../../state/queue.dart';
 import '../../state/search.dart';
+import '../../state/secrets.dart';
 import '../../state/section.dart';
 import '../../state/serve.dart';
 import '../../theme.dart';
+import '../../harness/harness_chat_client.dart';
+import '../../state/chat_lines.dart';
+import '../at_completion.dart';
 import '../attachment_widgets.dart';
 import '../buttons.dart';
 import '../chat_lines.dart';
 import '../folded_text.dart';
+import '../folder_button.dart';
 import '../follow.dart';
 import '../live_reply.dart';
 import '../look.dart';
 import '../marked_text.dart';
 import '../markdown/md_view.dart';
-import '../menu_panel.dart';
 import '../community_links.dart';
-import '../reply_card.dart';
-import '../thinking_block.dart';
+import '../password_box.dart';
+import '../quote_rows.dart';
+import '../command_output.dart';
+import '../context_ring.dart';
+import '../diff_view.dart';
+import '../slash_completion.dart';
+import '../step_block.dart';
 import '../thinking_toggle.dart';
 
 /// The Chat section: the conversation and the message box (the model picker sits in the window's top row).
@@ -269,6 +283,17 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     _bookmarkHere.value = reached == null ? null : bookmarks.where((c) => c <= reached!).lastOrNull;
   }
 
+  /// The place of a quoted row in its reply, as the hover provider has it; null when the row does not know it.
+  static ({int node, int from, int to})? _placeOf(QuoteRow? row) =>
+      row?.node == null || row?.from == null || row?.to == null ? null : (node: row!.node!, from: row.from!, to: row.to!);
+
+  /// Slides to the quoted passage of [row] in its reply (when that reply is shown).
+  void _toQuote(QuoteRow row) {
+    final messages = ref.read(chatsProvider).open?.messages ?? const <ChatMessage>[];
+    final index = messages.indexWhere((m) => m.node != null && m.node == row.node);
+    if (index >= 0) unawaited(_skid(index, SearchQuery.parse(''), at: row.from));
+  }
+
   /// Slides to bookmark [index], and lights it up for a moment.
   Future<void> _toBookmark(int index) async {
     await _skid(index, SearchQuery.parse(''));
@@ -363,19 +388,35 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     // The reply is on screen when the chat shows its version; the user may have flipped to another meanwhile.
     final writingShown = replyingPath.isNotEmpty && messages.lastOrNull?.node == replyingPath.last.node;
     final loadingModel = ref.watch(chatsProvider.select((s) => s.loadingModel));
+    // The live block's own values: they change while no word arrives (the reading percent, a step running, a question,
+    // compacting, a try again), so the page is drawn again for them too.
+    ref.watch(chatsProvider.select((s) => (
+          s.turnSteps,
+          s.toolDraft,
+          s.readPercent,
+          s.waitingQuestion,
+          s.compacting,
+          s.retrying,
+          s.replyStartedAt,
+          s.loadingSince,
+        )));
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
     // Why Edit and Regenerate cannot be pressed now, in the words of the Send button's tooltip.
     final benchmarking = ref.watch(benchmarkProvider.select((s) => s.running));
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
     final blocked = ref.watch(chatsProvider.select((s) => _sendBlock(s, benchmarking, hosting: hosting))) ??
-        (model == null ? noModelText : null);
-    final editedNode = ref.watch(chatsProvider.select((s) => s.editing?.chatId == s.openId ? s.editing?.node : null));
+        (model == null ? noModelText : null) ??
+        (chat != null && ref.watch(chatStoreProvider).legacyChats.contains(chat.id)
+            ? 'This chat is read-only until it can be converted.'
+            : null);
     final latestReply = messages.lastIndexWhere((m) => m.role == Role.assistant);
     final motion = ref.watch(motionProvider);
     final found = ref.watch(findProvider);
     final find = found != null && found.chatId == chat?.id ? found : null;
     final matches = find == null ? const <int>[] : matchingMessages(chat!, find.query);
+    // The passage of a reply that a row of the message box (or of a sent message) is pointed at.
+    final hovered = ref.watch(quoteHoverProvider);
 
     if (chat?.id != _keysChat) {
       _keys.clear();
@@ -394,6 +435,11 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
       }
     }
 
+    // Back in the window with this chat on screen: its dot (a reply that ended while the window was away) is seen.
+    ref.listen(windowFocusedProvider, (_, focused) {
+      final openId = ref.read(chatsProvider).openId;
+      if (focused && openId != null) ref.read(notificationsProvider.notifier).clearFor(openId);
+    });
     // Jump to the match each time one is chosen (a result clicked, even the same one again, or the bar's arrows).
     ref.listen(findProvider, (before, now) {
       // Stepping to the next or previous match in the same chat skids in; a chat just opened jumps.
@@ -422,11 +468,92 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     final mark = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.12));
     final markHere = TextStyle(fontWeight: FontWeight.w600, backgroundColor: c.text.withValues(alpha: 0.28));
 
+    final chatsNow = ref.read(chatsProvider);
+    // Steering messages sent into the reply being written here and not read yet: shown in the chat after it, faded
+    // until the model reads them (then they are messages of the chat like any other).
+    final steeringHere = ref.watch(
+      chatsProvider.select((s) => s.replyingId != null && s.replyingId == s.openId ? s.pendingSteering : const <String>[]),
+    );
+    // (the first ones the model has taken already: no longer faded)
+    final steeringTaken = ref.watch(chatsProvider.select((s) => s.takenSteering));
+
+    // Earlier segments of a finished turn that has steps sit above its done block, softer.
+    final mutedNodes = <int>{};
+    if (chat != null) {
+      var groupStart = 0;
+      for (var i = 0; i <= messages.length; i++) {
+        if (i == messages.length || messages[i].role == Role.user) {
+          final group = [
+            for (final m in messages.sublist(groupStart, i))
+              if (m.role == Role.assistant && m.node != null) m,
+          ];
+          if (group.isNotEmpty && chat.turnSteps.containsKey(group.last.node)) {
+            for (final m in group.sublist(0, group.length - 1)) {
+              mutedNodes.add(m.node!);
+            }
+          }
+          groupStart = i;
+        }
+      }
+    }
+    // The step block's open window caps at 40% of the list height (at most 240, at least 80).
+    final stepCap = (MediaQuery.of(context).size.height * 0.4).clamp(80.0, 240.0);
+
+    // Where each `!` run's plain row goes: after the message it follows (before the first when
+    // it follows none; after the shown message at or past its place otherwise).
+    final bashRowsAt = <int, List<BashRun>>{};
+    for (final run in chat?.bashRuns ?? const <BashRun>[]) {
+      final at = run.placeNode == null
+          ? -1
+          : messages.indexWhere((m) => m.node != null && m.node! >= run.placeNode!);
+      (bashRowsAt[at < 0 && run.placeNode != null ? messages.length - 1 : at] ??= []).add(run);
+    }
+    // Where each note line goes: after the message it follows (before the first when it
+    // follows none), like the `!` rows.
+    final notesAt = <int, List<ChatFileNote>>{};
+    for (final note in chat?.notes ?? const <ChatFileNote>[]) {
+      final at = note.afterNode == null
+          ? -1
+          : messages.indexWhere((m) => m.node != null && m.node! >= note.afterNode!);
+      (notesAt[at < 0 && note.afterNode != null ? messages.length - 1 : at] ??= []).add(note);
+    }
+
     Widget message(int index) {
       final message = messages[index];
+      if (mutedNodes.contains(message.node) && isBlankSegment(message)) return const SizedBox.shrink();
+      // An earlier round of a reply with no text: its thinking and steps are in the reply's one block below.
+      if (message.text.isEmpty && midReply(messages, index)) return const SizedBox.shrink();
+      final place = replyPlaceOf(messages, index);
       final last = index == messages.length - 1;
       final live = last && writingShown;
-      return Center(
+      // The turn's own user message (the snapshot/undo anchor) and the step-detail builder:
+      // changes are addressed by each step's tool call id, never by order.
+      int? turnUserNode;
+      if (message.role == Role.assistant) {
+        for (var j = index - 1; j >= 0; j--) {
+          if (messages[j].role == Role.user) {
+            turnUserNode = messages[j].node;
+            break;
+          }
+        }
+      }
+      final turnList = live ? chatsNow.turnSteps : chat?.turnSteps[message.node];
+      Widget Function(StepData)? stepDetailBuilder;
+      if (chat != null && turnUserNode != null && turnList != null) {
+        final userNode = turnUserNode;
+        final chatIdOfTurn = chat.id;
+        stepDetailBuilder = (s) {
+          final notifier = ref.read(chatsProvider.notifier);
+          return StepChangesView(
+            key: ValueKey('step-changes-${s.callId}'),
+            step: s,
+            fetchChanges: s.running ? null : () => notifier.stepChanges(chatIdOfTurn, userNode, s.callId),
+            onUndo: (path) => notifier.undoStepFile(chatIdOfTurn, userNode, s.callId, path),
+            loadSpilled: notifier.readSpilledOutput,
+          );
+        };
+      }
+      final bubble = Center(
         key: _keys.putIfAbsent(index, GlobalKey.new),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -441,23 +568,29 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
               always: index == latestReply,
               // A reply's bookmark button bookmarks the message it answers (the one jumped to).
               bookmarked: _answers(messages, index)?.bookmark,
-              onBookmark: () => ref.read(chatsProvider.notifier).toggleBookmark(index - 1),
+              onBookmark: () => ref.read(chatsProvider.notifier).toggleBookmark((place ?? index) - 1),
               blocked: blocked,
-              // The arrows work while a reply is written too; the version being written is marked on them.
-              writing: writingLabel(messages, replyingPath, index),
-              onFlip: (step) => ref.read(chatsProvider.notifier).flip(index, step),
-              onEdit: message.role == Role.user && message.node != null
-                  ? () => ref.read(chatsProvider.notifier).beginEdit(index, model?.file)
-                  : null,
-              onRegenerate: _answers(messages, index) != null
-                  ? () => ref.read(chatsProvider.notifier).regenerate(index, model!.file)
+              onRewind: message.role == Role.user && message.node != null ? () => unawaited(_rewind(index)) : null,
+              onSavePrompt: message.role == Role.user
+                  ? () async {
+                      final name = await ref.read(chatsProvider.notifier).saveAsPrompt(message.text);
+                      if (name != null && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('Saved as prompt: /skill:$name')),
+                        );
+                      }
+                    }
                   : null,
               child: _Message(
                 message,
                 chatId: chat!.id,
                 index: index,
                 dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
-                marks: find != null && matches.contains(index) ? highlightsIn(message, find.query) : const [],
+                marks: find != null && matches.contains(index)
+                    ? highlightsIn(message, find.query)
+                    : hovered != null && hovered.node == message.node
+                    ? [(start: hovered.from, end: hovered.to)]
+                    : const [],
                 markStyle: find?.messageIndex == index ? markHere : mark,
                 lastReply: last && message.role == Role.assistant,
                 live: live,
@@ -468,11 +601,115 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 onToggle: () => _toggle(index),
                 arrowKey: _arrows.putIfAbsent(index, GlobalKey.new),
                 flash: _flashing == index,
-                editing: message.node != null && message.node == editedNode,
+                // An earlier round of a reply (the model went on after a step) has no block of its own: the reply's
+                // one block, with all its thinking and steps, sits above its final answer.
+                midReply: !live && midReply(messages, index),
+                blockNode: blockKeyOf(messages, index, chat.turnSteps),
+                firstBlock: blockOrdinalOf(messages, index, chat.turnSteps) == 0,
+                // A reply breaks only where the model wrote an answer: each answer has the block of the work before it.
+                steps: live
+                    ? null
+                    : (chat.turnSteps[message.node] ??
+                        (message.role == Role.assistant && message.thinking.isNotEmpty
+                            ? _thinkingOnlySteps(message)
+                            : null)),
+                liveSteps: live ? chatsNow.turnSteps : null,
+                mutedUpdate: mutedNodes.contains(message.node),
+                waitingQuestion: live ? chatsNow.waitingQuestion : null,
+                toolDraft: live ? chatsNow.toolDraft : null,
+                promptPercent: live && chatsNow.promptProgress != null ? chatsNow.readPercent : null,
+                compacting: live && chatsNow.compacting,
+                retrying: live ? chatsNow.retrying : null,
+                startedAt: live ? chatsNow.replyStartedAt : null,
+                heldAt: live ? chatsNow.loadingSince : null,
+                stepMaxHeight: stepCap,
+                stepDetailBuilder: stepDetailBuilder,
+                linkBasePath: ref.read(chatsProvider.notifier).cwdOf(chat.id),
+                onRowHover: (row) => ref.read(quoteHoverProvider.notifier).set(_placeOf(row)),
+                onRowTap: _toQuote,
+                onQuote: (selected, from, to) {
+                  final key = shownDraftKey(ref.read(chatsProvider));
+                  ref.read(chatLinesProvider.notifier).used('quote');
+                  ref.read(draftRowsProvider.notifier).add(
+                    key,
+                    QuoteRow(
+                      quote: selected.trimRight(),
+                      source: quoteSource(
+                        selected,
+                        message.text,
+                        index > 0 && messages[index - 1].role == Role.user ? messages[index - 1].text : null,
+                        from: from,
+                        to: to,
+                      ),
+                      node: message.node,
+                      from: from,
+                      to: to,
+                    ),
+                  );
+                },
               ),
             ),
           ),
         ),
+      );
+      final rows = [
+        if (index == 0) ...?bashRowsAt[-1],
+        ...?bashRowsAt[index],
+      ];
+      final noteRows = [
+        if (index == 0) ...?notesAt[-1],
+        ...?notesAt[index],
+      ];
+      final unread = index == messages.length - 1 ? steeringHere : const <String>[];
+      if (rows.isEmpty && noteRows.isEmpty && unread.isEmpty) return bubble;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          bubble,
+          for (var i = 0; i < unread.length; i++)
+            Center(
+              key: Key('unread-steering-$i'),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: Opacity(
+                    opacity: i < steeringTaken ? 1 : 0.5,
+                    child: _Message(
+                      ChatMessage(Role.user, unread[i]),
+                      chatId: chat.id,
+                      index: -1,
+                      dataDir: attachmentsDirIn(ref.read(foldersProvider).chats),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          for (final run in rows)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: _BashRunRow(run: run),
+                ),
+              ),
+            ),
+          for (final note in noteRows)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: Text(
+                    note.text,
+                    key: const Key('chat-note'),
+                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
+                  ),
+                ),
+              ),
+            ),
+        ],
       );
     }
 
@@ -507,7 +744,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                               ),
                             Text(
                               model == null ? noModelText : (firstMessage ? sendToLoad(model) : 'Start a new chat'),
-                              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w500, color: c.text),
+                              style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
                             ),
                           ],
                         )
@@ -658,7 +895,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
               // The lines take the room under the box that was empty, so the box stays where it was.
-              child: const Column(mainAxisSize: MainAxisSize.min, children: [_MessageBox(), ChatLineStrip()]),
+              child: const Column(mainAxisSize: MainAxisSize.min, children: [JobsNoticeBar(), _MessageBox(), ChatLineStrip()]),
             ),
           ),
         ),
@@ -670,6 +907,35 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
 
   /// Opens a long sent message, or folds it. Folding a message whose top is above the view keeps its arrow where it
   /// was clicked (the page moves with the folding), so the reader stays at the same place.
+  /// The open chat's Rewind on its sent message at [index]: asked first (with the files' checkbox when files changed
+  /// after it), then the message goes back into the message box.
+  Future<void> _rewind(int index) async {
+    final notifier = ref.read(chatsProvider.notifier);
+    final chat = ref.read(chatsProvider).open;
+    final node = chat == null || index >= chat.messages.length ? null : chat.messages[index].node;
+    if (chat == null || node == null) return;
+    final changed = await notifier.filesChangedSinceNode(chat.id, node);
+    if (!mounted) return;
+    // (no files changed since: nothing to ask, the rewind happens at once)
+    final undoFiles = changed ? await showRewindDialog(context) : false;
+    if (undoFiles == null || !mounted) return;
+    final outcome = await notifier.rewind(index, undoFiles: undoFiles, filesKept: changed && !undoFiles);
+    if (!mounted) return;
+    if (outcome.putBackFailed) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(putFilesBackFailedText)));
+      return;
+    }
+    if (outcome.left.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(leftInFolderText(outcome.left)),
+        duration: const Duration(seconds: 8),
+      ));
+    }
+    final message = outcome.message;
+    // (after the frame: the box has switched to the rewound chat's draft by then)
+    if (message != null) WidgetsBinding.instance.addPostFrameCallback((_) => putIntoMessageBox(message));
+  }
+
   void _toggle(int index) {
     if (!_open.contains(index)) return setState(() => _open.add(index));
     double? arrowY() {
@@ -722,31 +988,31 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
 
   /// Skids to the line with match [index] (the bar's arrows), see [_slide]; a match nearby slides in from where
   /// the list is.
-  Future<void> _skid(int index, SearchQuery query) async {
+  Future<void> _skid(int index, SearchQuery query, {int? at}) async {
     final jump = ++_jump;
     _slider?.stop();
     _follow.stop();
     if (!_scroll.hasClients) return;
     final from = _scroll.position.pixels;
     // Its exact place, once the message is built: until then, jump to where it probably is and look again.
-    var exact = _exactOffset(index, query);
+    var exact = _exactOffset(index, query, at: at);
     for (var tries = 0; exact == null && tries < 40; tries++) {
       final guess = _guessOffset(index);
       if (guess == null || guess == _scroll.position.pixels) return;
       _jumpTo(guess);
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted || jump != _jump || !_scroll.hasClients) return;
-      exact = _exactOffset(index, query);
+      exact = _exactOffset(index, query, at: at);
     }
     if (exact == null) return;
     if (await _openFor(index, query)) {
       if (!mounted || jump != _jump || !_scroll.hasClients) return;
-      exact = _exactOffset(index, query) ?? exact;
+      exact = _exactOffset(index, query, at: at) ?? exact;
     }
     // The slide starts from where the list was, not from the guesses on the way.
     _jumpTo(from);
     final last = exact;
-    _slide(jump, () => _exactOffset(index, query) ?? last);
+    _slide(jump, () => _exactOffset(index, query, at: at) ?? last);
   }
 
   /// A match in the folded part of a long sent message: opens it, and waits until it has grown, so the match's
@@ -776,9 +1042,9 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     return true;
   }
 
-  /// Where the list must be scrolled to put message [index]'s match a third of the way down; null while that
-  /// message is not built.
-  double? _exactOffset(int index, SearchQuery query) {
+  /// Where the list must be scrolled to put message [index]'s match a third of the way down (the place [at] of its
+  /// text when that is given, instead of the match); null while that message is not built.
+  double? _exactOffset(int index, SearchQuery query, {int? at}) {
     final item = _box(index);
     final chat = ref.read(chatsProvider).open;
     if (item == null || chat == null || index >= chat.messages.length) return null;
@@ -798,9 +1064,10 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     final view = _view();
     if (view == null) return null;
     // Where the matching line is on screen now, and how far the page must move to put it a third of the way down.
-    final line = (match == null ? null : markdownOffsetTop(item, match.start)) ??
-        (text != null && match != null
-            ? text!.localToGlobal(text!.getLocalRectForCaret(TextPosition(offset: match.start)).topLeft).dy
+    final start = at ?? match?.start;
+    final line = (start == null ? null : markdownOffsetTop(item, start)) ??
+        (text != null && start != null
+            ? text!.localToGlobal(text!.getLocalRectForCaret(TextPosition(offset: start)).topLeft).dy
             : item.localToGlobal(Offset.zero).dy);
     final want = view.localToGlobal(Offset.zero).dy + view.size.height * 0.35;
     final position = _scroll.position;
@@ -913,7 +1180,7 @@ class FindBar extends ConsumerWidget {
             Text(
               '$at of $of',
               key: const Key('find-count'),
-              style: TextStyle(fontSize: 13, color: c.textSecondary),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
             ),
             const SizedBox(width: 8),
             button('find-previous', Icons.keyboard_arrow_up, 'Previous match', () => find.move(-1)),
@@ -943,7 +1210,25 @@ class _Message extends StatelessWidget {
     this.onToggle,
     this.arrowKey,
     this.flash = false,
-    this.editing = false,
+    this.steps,
+    this.liveSteps,
+    this.mutedUpdate = false,
+    this.waitingQuestion,
+    this.toolDraft,
+    this.promptPercent,
+    this.startedAt,
+    this.heldAt,
+    this.compacting = false,
+    this.retrying,
+    this.midReply = false,
+    this.blockNode,
+    this.firstBlock = true,
+    this.stepMaxHeight = 240,
+    this.stepDetailBuilder,
+    this.linkBasePath,
+    this.onQuote,
+    this.onRowHover,
+    this.onRowTap,
   });
 
   final ChatMessage message;
@@ -955,9 +1240,6 @@ class _Message extends StatelessWidget {
 
   /// A bookmark just jumped to: its bubble lights up.
   final bool flash;
-
-  /// A sent message being edited in the message box: its bubble is outlined.
-  final bool editing;
 
   /// A long sent message: opened to its full length, the arrow's action and key (lib/ui/folded_text.dart).
   final bool open;
@@ -983,51 +1265,198 @@ class _Message extends StatelessWidget {
   final List<Span> marks;
   final TextStyle? markStyle;
 
+  /// This finished turn's steps (its done block), when the chat file grouped any.
+  final List<StepData>? steps;
+
+  /// The live turn's accumulated steps, when this is the bubble being written.
+  final List<StepData>? liveSteps;
+
+  /// An earlier segment of a finished turn: shown above its block (it cannot be quoted).
+  final bool mutedUpdate;
+
+  /// What a waiting moment is asking right now; null when nothing waits.
+  final String? waitingQuestion;
+
+  /// The step the model is writing now, before it runs (the live block shows it).
+  final ({String name, String argsJson})? toolDraft;
+
+  /// Prompt-reading percent (0-100) while the prompt is being read.
+  final double? promptPercent;
+
+  /// When the reply being written started counting (see ChatsState.replyStartedAt).
+  final DateTime? startedAt;
+
+  /// While the model loads: since when (the time shown stands still).
+  final DateTime? heldAt;
+
+  /// A compaction is running for this reply.
+  final bool compacting;
+
+  /// The reply is being tried again by itself (which try of how many).
+  final ({int attempt, int max})? retrying;
+
+  /// An earlier round of a reply: no block of its own (see [midReply]).
+  final bool midReply;
+
+  /// The number the reply's block is kept under: its first message's (see [replyFirstNode]).
+  final int? blockNode;
+
+  /// No earlier part of this reply has a block: the reply's time is this block's (one block for the whole reply).
+  final bool firstBlock;
+
+  /// The step block open window's height cap (40% of the list height, at most 240).
+  final double stepMaxHeight;
+
+  /// A step's expanded file changes, mounted in the step block's detail slot.
+  final Widget Function(StepData step)? stepDetailBuilder;
+
+  /// The chat's folder: relative links in this message resolve against it.
+  final String? linkBasePath;
+
+  /// Quotes a selection of this final answer ("Ask about this"); null: no quoting.
+  final void Function(String selected, int? from, int? to)? onQuote;
+
+  /// The pointer is over a quoted row of this sent message (the row), or left it (null); a row is clicked.
+  final void Function(QuoteRow? row)? onRowHover;
+  final void Function(QuoteRow row)? onRowTap;
+
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final style = TextStyle(fontSize: 15, height: 1.6, color: c.text);
+    // A display-only line recorded in the chat file (a password fill):
+    // muted, no bubble.
+    if (message.note) {
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Text(
+          message.text,
+          key: Key('password-entered-line-$index'),
+          style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
+        ),
+      );
+    }
+    // (A reply's earlier rounds read like its answer: same colour.)
+    final style = TextStyle(fontSize: FontSizes.chat, height: 1.6, color: c.text);
     // The AI's replies are drawn from their markdown; the user's own messages stay plain text.
+    // Only a finished, non-muted reply can be quoted (never thinking, steps or the live segments).
+    final quoteEligible = message.role == Role.assistant && !live && !mutedUpdate && onQuote != null;
     final text = message.role == Role.assistant
-        ? MarkdownView(text: message.text, style: style, marks: marks, markStyle: markStyle)
+        ? MarkdownView(
+            onQuoteSelection: quoteEligible ? onQuote : null,
+            text: message.text,
+            style: style,
+            marks: marks,
+            markStyle: markStyle,
+            linkBasePath: linkBasePath,
+          )
         : marks.isEmpty
-        ? SelectableText(message.text, style: style)
-        : SelectableText.rich(TextSpan(style: style, children: markedSpans(message.text, marks, markStyle!)));
+        ? SelectableText(message.text, style: style, contextMenuBuilder: _noMenu)
+        : SelectableText.rich(
+            TextSpan(style: style, children: markedSpans(message.text, marks, markStyle!)),
+            contextMenuBuilder: _noMenu,
+          );
     if (message.role == Role.assistant) {
+      // A reply breaks only where the model wrote an answer: while it is written, each answer so far sits under
+      // the closed block of the work before it, and the newest work is the live block (the answer being written
+      // under it); finished, each answer is its own message with its block (see the chat file's steps).
+      final liveList = liveSteps;
+      final showLiveBlock = live && liveList != null;
+      final closed = <({List<StepData> steps, String text})>[];
+      var liveGroup = <StepData>[];
+      var segAt = 0;
+      if (showLiveBlock) {
+        for (final s in liveList) {
+          final at = s.textBefore.clamp(0, message.text.length);
+          if (at > segAt) {
+            closed.add((steps: liveGroup, text: message.text.substring(segAt, at)));
+            liveGroup = [];
+            segAt = at;
+          }
+          liveGroup.add(s);
+        }
+      }
+      final currentSegment = message.text.substring(showLiveBlock ? segAt : 0);
+      final firstKey = blockNode ?? message.node ?? index;
+      final closedBlocks = closed.where((p) => p.steps.isNotEmpty).length;
+      // The reply being written has its block (Loading, Reading, Thinking, steps...) until it answers after its
+      // last work: then the answer goes on under the closed block above it.
+      final liveBlockShown = showLiveBlock && (liveGroup.isNotEmpty || closedBlocks == 0 || currentSegment.isEmpty);
       return Align(
         alignment: Alignment.centerLeft,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (loading != null)
-              Text('Loading $loading…', key: const Key('model-loading'), style: TextStyle(fontSize: 13, color: c.textMuted))
-            // Until the first token: the image is read (and the vision file loaded with the first image).
-            else if (readingImage && message.text.isEmpty && message.thinking.isEmpty)
-              Text('Reading the image…', key: const Key('reading-image'), style: TextStyle(fontSize: 13, color: c.textMuted)),
-            if (message.thinking.isNotEmpty)
-              ThinkingBlock(
+            if (showLiveBlock) ...[
+              for (final (k, part) in closed.indexed) ...[
+                if (part.steps.isNotEmpty)
+                  StepBlock(
+                    chatId: chatId,
+                    index: blockKey(firstKey, closed.sublist(0, k).where((p) => p.steps.isNotEmpty).length)!,
+                    steps: part.steps,
+                    live: false,
+                    maxOpenHeight: stepMaxHeight,
+                    detailBuilder: stepDetailBuilder,
+                  ),
+                if (part.text.isNotEmpty) MarkdownView(text: part.text, style: style, linkBasePath: linkBasePath),
+              ],
+              if (liveBlockShown) StepBlock(
                 chatId: chatId,
                 // (By the message's number, so each version of a reply has its own block.)
-                index: message.node ?? index,
-                text: message.thinking,
-                thinking: live && message.text.isEmpty,
-                millis: message.thinkingMillis,
+                index: blockKey(firstKey, closedBlocks)!,
+                steps: liveGroup,
+                live: true,
+                waitingQuestion: waitingQuestion,
+                promptPercent: promptPercent,
+                // (the reply's first block counts from Enter; a later one from its own first step)
+                startedAt: closedBlocks == 0 ? startedAt : null,
+                heldAt: heldAt,
+                compacting: compacting,
+                writing: currentSegment.isNotEmpty,
+                drafting: toolDraft,
+                loadingModel: loading,
+                // (until the first token: the image is read, the vision file loaded with the first image)
+                readingImage: readingImage && message.text.isEmpty && message.thinking.isEmpty,
+                retrying: retrying,
+                maxOpenHeight: stepMaxHeight,
+                detailBuilder: stepDetailBuilder,
               ),
-            // A reply that was stopped while it thought has no answer to show.
+            ] else if ((steps != null && steps!.isNotEmpty) ||
+                (!midReply && firstBlock && message.stats?.workedMillis != null))
+              // A done line for the work before each answer ("Worked for 3 s", or "Paused after" for a paused
+              // reply): the whole reply's time when it is the reply's one block, else its own steps' time.
+              StepBlock(
+                chatId: chatId,
+                index: blockNode ?? message.node ?? index,
+                steps: steps ?? const [],
+                live: false,
+                paused: message.stopped && !midReply,
+                workedMillis: !midReply && firstBlock ? message.stats?.workedMillis : null,
+                maxOpenHeight: stepMaxHeight,
+                detailBuilder: stepDetailBuilder,
+              ),
+            // A reply paused before its answer (while the chat was read, or while it thought) has none to show.
             if (message.stopped && message.text.isEmpty && !live)
-              Text('Stopped', key: const Key('reply-stopped'), style: TextStyle(fontSize: 13, color: c.textMuted))
+              Text('Paused', key: const Key('reply-stopped'), style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted))
             else if (lastReply)
               // (By the message's number: another version of the reply is another view, not a continuation.)
               LiveReply(
                   key: ValueKey(message.node),
-                  text: message.text,
+                  text: showLiveBlock ? currentSegment : message.text,
                   live: live,
                   style: style,
-                  done: text,
+                  done: showLiveBlock
+                      ? MarkdownView(text: currentSegment, style: style, linkBasePath: linkBasePath)
+                      : text,
                   motion: motion)
-            else
+            // (The inner `if` is spread in its own list: a bare nested `if` would take the `else` below and
+            // draw nothing for every finished reply but the newest.)
+            else if (showLiveBlock) ...[
+              if (currentSegment.isNotEmpty) MarkdownView(text: currentSegment, style: style, linkBasePath: linkBasePath),
+            ] else
               text,
+            if (message.interrupted && !live)
+              Text('Interrupted', key: Key('reply-interrupted-${message.node}'), style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
             if (lastReply) _ReplySpeedLine(node: message.node),
           ],
         ),
@@ -1038,12 +1467,10 @@ class _Message extends StatelessWidget {
       // A bookmark just jumped to lights up for a moment.
       child: TweenAnimationBuilder<Color?>(
         tween: ColorTween(
-            end: flash || editing ? Color.alphaBlend(c.text.withValues(alpha: 0.10), c.selected) : c.selected),
+            end: flash ? Color.alphaBlend(c.text.withValues(alpha: 0.10), c.selected) : c.selected),
         duration: const Duration(milliseconds: 250),
         builder: (context, fill, child) => LookBox(
-          key: editing ? const Key('editing-bubble') : null,
           fill: fill!,
-          edge: editing ? c.text.withValues(alpha: 0.55) : null,
           radius: 16,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           child: child!,
@@ -1052,12 +1479,19 @@ class _Message extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            for (var i = 0; i < message.rows.length; i++)
+              QuoteRowLine(
+                key: Key('sent-quote-$i'),
+                row: message.rows[i],
+                onHover: (inside) => onRowHover?.call(inside ? message.rows[i] : null),
+                onTap: () => onRowTap?.call(message.rows[i]),
+              ),
             if (message.attachments.isNotEmpty)
               Padding(
                 padding: EdgeInsets.only(bottom: message.text.isNotEmpty ? 8 : 0),
                 child: MessageAttachmentsView(attachments: message.attachments, dataDir: dataDir),
               ),
-            if (message.text.isNotEmpty || message.attachments.isEmpty)
+            if (message.text.isNotEmpty || (message.attachments.isEmpty && message.rows.isEmpty))
               FoldedText(
                 text: text,
                 plain: message.text,
@@ -1123,7 +1557,7 @@ class _ReplySpeedLine extends ConsumerWidget {
           speed.done ? 'Avg ${value.toStringAsFixed(1)} tokens/s' : '${value.round()} tokens/s',
           key: const Key('reply-speed'),
           style: TextStyle(
-            fontSize: 13,
+            fontSize: FontSizes.ui,
             fontWeight: highlighted ? FontWeight.w700 : FontWeight.w400,
             color: color,
             fontFeatures: const [FontFeature.tabularFigures()],
@@ -1134,11 +1568,27 @@ class _ReplySpeedLine extends ConsumerWidget {
   }
 }
 
-/// The sent message that the reply at [index] answers (the one before it); null when [index] is not such a reply.
-ChatMessage? _answers(List<ChatMessage> messages, int index) =>
-    messages[index].role == Role.assistant && index > 0 && messages[index - 1].role == Role.user
-    ? messages[index - 1]
-    : null;
+/// For the last assistant message of a turn (a reply whose next message is not another assistant one), the index of
+/// the turn's first assistant message: the reply place that Bookmark acts on, since
+/// the segments before the last one are tool calls on the same reply. Null for any other message.
+int? replyPlaceOf(List<ChatMessage> messages, int index) {
+  if (messages[index].role != Role.assistant) return null;
+  if (index + 1 < messages.length && messages[index + 1].role == Role.assistant) return null;
+  var first = index;
+  while (first > 0 && messages[first - 1].role == Role.assistant) {
+    first--;
+  }
+  return first > 0 && messages[first - 1].role == Role.user ? first : null;
+}
+
+/// The sent message that the reply ending at [index] answers; null when [index] is not the last message of a reply.
+ChatMessage? _answers(List<ChatMessage> messages, int index) {
+  final place = replyPlaceOf(messages, index);
+  return place == null ? null : messages[place - 1];
+}
+
+/// An assistant message that holds nothing to show (a bare tool-call message): its steps are in the turn's step block.
+bool isBlankSegment(ChatMessage m) => m.role == Role.assistant && m.text.isEmpty && m.thinking.isEmpty;
 
 /// Moves to the next bookmark of the open chat ([step] 1) or back (-1), when a chat page is on screen.
 void stepBookmark(int step) => _ChatPageState._shown?._stepBookmark(step);
@@ -1163,10 +1613,9 @@ String? _sendBlock(ChatsState chats, bool benchmarking, {bool hereToo = true, bo
 }
 
 /// A message with the room under it (the gap before the next one) where its buttons show: Copy (the icon turns into
-/// a tick for a moment), Edit on a sent message, Regenerate on a reply, and for a reply Bookmark (bookmarks the
-/// message it answers, or takes the bookmark off). They show while the pointer is on the message, and always under
-/// the latest reply ([always]). A message with more than one version also shows `‹ 1/2 ›`, always, which flips
-/// between the versions.
+/// a tick for a moment), Rewind on a sent message, and for a reply Bookmark (bookmarks the message it answers, or
+/// takes the bookmark off). They show while the pointer is on the message, and always under the latest reply
+/// ([always]).
 class _MessageWithActions extends StatefulWidget {
   const _MessageWithActions({
     required this.message,
@@ -1177,10 +1626,8 @@ class _MessageWithActions extends StatefulWidget {
     required this.child,
     this.always = false,
     this.blocked,
-    this.writing,
-    this.onFlip,
-    this.onEdit,
-    this.onRegenerate,
+    this.onRewind,
+    this.onSavePrompt,
   });
 
   final ChatMessage message;
@@ -1192,18 +1639,14 @@ class _MessageWithActions extends StatefulWidget {
   final bool? bookmarked;
   final VoidCallback onBookmark;
 
-  /// Why Edit and Regenerate cannot be pressed now (shown as their tooltip); null when they can.
+  /// Why Rewind cannot be pressed now (shown as its tooltip); null when it can.
   final String? blocked;
 
-  /// What the arrows say about the reply being written (see [writingLabel]); null: nothing.
-  final String? writing;
+  /// Rewind, for a sent message; null: no such button.
+  final VoidCallback? onRewind;
 
-  /// Shows the version [step] places on (-1: the one before).
-  final void Function(int step)? onFlip;
-
-  /// Edit, for a sent message; Regenerate, for a reply that answers one; null: no such button.
-  final VoidCallback? onEdit;
-  final VoidCallback? onRegenerate;
+  /// Save as prompt, for a sent message; null: no such button.
+  final VoidCallback? onSavePrompt;
   final Widget child;
 
   /// The room under each message.
@@ -1213,12 +1656,13 @@ class _MessageWithActions extends StatefulWidget {
   State<_MessageWithActions> createState() => _MessageWithActionsState();
 }
 
+/// No right-click menu on messages.
+Widget _noMenu(BuildContext context, EditableTextState state) => const SizedBox.shrink();
+
 class _MessageWithActionsState extends State<_MessageWithActions> {
   bool _hovered = false;
   bool _copied = false;
 
-  /// The reply's card is open: the buttons stay, or the card would go with them.
-  bool _cardOpen = false;
   Timer? _copiedOff;
 
   @override
@@ -1258,92 +1702,12 @@ class _MessageWithActionsState extends State<_MessageWithActions> {
     );
   }
 
-  /// The "⋯" button of a reply: a small card with how the reply went and what wrote it.
-  Widget _statsButton(BuildContext context, ReplyStats stats) {
-    final c = context.colors;
-    return MenuAnchor(
-      style: bareMenuStyle,
-      clipBehavior: Clip.none,
-      onOpen: () => setState(() => _cardOpen = true),
-      onClose: () {
-        if (mounted) setState(() => _cardOpen = false);
-      },
-      builder: (context, controller, _) => _button(
-        context,
-        key: Key('more-${widget.index}'),
-        icon: Icons.more_horiz_rounded,
-        tooltip: 'Details of this reply',
-        onTap: () => controller.isOpen ? controller.close() : controller.open(),
-      ),
-      menuChildren: [
-        MenuPanel(
-          color: c.inputFill,
-          border: c.inputBorder,
-          elevation: 2,
-          shadowColor: Theme.of(context).shadowColor,
-          padding: EdgeInsets.zero,
-          children: [ReplyStatsCard(stats: stats)],
-        ),
-      ],
-    );
-  }
-
-  /// `‹ 1/2 ›`, with "writing" (or "2 writing") beside it while a reply is being written under one of the versions
-  /// (on the side away from the edge the row is at, so the arrows do not move when it comes and goes).
-  Widget _versions(BuildContext context, {required bool mine}) {
-    final m = widget.message;
-    final i = widget.index;
-    final flip = widget.onFlip;
-    final writing = widget.writing == null
-        ? null
-        : Padding(
-            padding: EdgeInsets.only(left: mine ? 0 : 6, right: mine ? 6 : 0),
-            child: Text(
-              widget.writing!,
-              key: Key('version-writing-$i'),
-              style: TextStyle(fontSize: 12, color: context.colors.textMuted),
-            ),
-          );
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (mine && writing != null) writing,
-        _button(
-          context,
-          key: Key('version-prev-$i'),
-          icon: Icons.chevron_left_rounded,
-          tooltip: 'Previous version',
-          onTap: flip == null || m.version == 0 ? null : () => flip(-1),
-          size: 22,
-        ),
-        Text(
-          '${m.version + 1}/${m.versions}',
-          key: Key('version-$i'),
-          style: TextStyle(fontSize: 12, color: context.colors.textMuted, fontFeatures: const [FontFeature.tabularFigures()]),
-        ),
-        _button(
-          context,
-          key: Key('version-next-$i'),
-          icon: Icons.chevron_right_rounded,
-          tooltip: 'Next version',
-          onTap: flip == null || m.version >= m.versions - 1 ? null : () => flip(1),
-          size: 22,
-        ),
-        if (!mine && writing != null) writing,
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final mine = widget.message.role == Role.user;
-    final shown = widget.actions && (_hovered || _copied || _cardOpen || widget.always);
-    // (Also on the reply being written, whose other buttons wait until it is done.)
-    final versions = widget.message.versions > 1;
+    final shown = widget.actions && (_hovered || _copied || widget.always);
     final i = widget.index;
     final blocked = widget.blocked;
-    // (A sent message is at the right edge, so its versions go at the right end of the row and the buttons grow to
-    // their left: the arrows stay where they are when the pointer arrives.)
     final buttons = [
       _button(
         context,
@@ -1352,21 +1716,21 @@ class _MessageWithActionsState extends State<_MessageWithActions> {
         tooltip: _copied ? 'Copied' : 'Copy',
         onTap: _copy,
       ),
-      if (widget.onEdit != null)
+      if (widget.onSavePrompt != null)
         _button(
           context,
-          key: Key('edit-$i'),
-          icon: Icons.edit_outlined,
-          tooltip: blocked ?? 'Edit',
-          onTap: blocked == null ? widget.onEdit : null,
+          key: Key('save-prompt-$i'),
+          icon: Icons.bookmark_add_outlined,
+          tooltip: saveAsPromptLabel,
+          onTap: widget.onSavePrompt,
         ),
-      if (widget.onRegenerate != null)
+      if (widget.onRewind != null)
         _button(
           context,
-          key: Key('regenerate-$i'),
-          icon: Icons.refresh_rounded,
-          tooltip: blocked ?? 'Regenerate',
-          onTap: blocked == null ? widget.onRegenerate : null,
+          key: Key('rewind-$i'),
+          icon: Icons.history_rounded,
+          tooltip: blocked ?? rewindLabel,
+          onTap: blocked == null ? widget.onRewind : null,
         ),
       if (widget.bookmarked case final on?)
         _button(
@@ -1376,7 +1740,6 @@ class _MessageWithActionsState extends State<_MessageWithActions> {
           tooltip: on ? 'Remove bookmark' : 'Bookmark',
           onTap: widget.onBookmark,
         ),
-      if (widget.message.stats case final stats? when !stats.isEmpty) _statsButton(context, stats),
     ];
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -1387,16 +1750,7 @@ class _MessageWithActionsState extends State<_MessageWithActions> {
           widget.child,
           SizedBox(
             height: _MessageWithActions.room,
-            child: shown || versions
-                ? Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (versions && !mine) _versions(context, mine: false),
-                      if (shown) ...buttons,
-                      if (versions && mine) _versions(context, mine: true),
-                    ],
-                  )
-                : null,
+            child: shown ? Row(mainAxisSize: MainAxisSize.min, children: buttons) : null,
           ),
         ],
       ),
@@ -1511,7 +1865,7 @@ class _BookmarkRailState extends State<_BookmarkRail> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 13.5,
+                              fontSize: FontSizes.body,
                               color: ch.index == widget.here ? c.text : c.textSecondary,
                               fontWeight: ch.index == widget.here ? FontWeight.w600 : FontWeight.normal,
                             ),
@@ -1542,7 +1896,7 @@ class _MessageBox extends ConsumerStatefulWidget {
 }
 
 /// Puts the cursor in the message box (if it is on screen).
-void focusMessageBox() => _MessageBoxState._shown?._focus.requestFocus();
+void focusMessageBox() => _MessageBoxState._shown?._focusBox();
 
 /// Attaches the files at [paths] (dropped on the window) to the message in the box (if it is on screen).
 void attachToMessageBox(List<String> paths) {
@@ -1550,37 +1904,245 @@ void attachToMessageBox(List<String> paths) {
   if (box != null && box.mounted && paths.isNotEmpty) unawaited(box._attachPaths(paths));
 }
 
+/// Puts a rewound [message] back into the message box: its text (after anything typed there), its attachments and
+/// its quoted rows; false when the box is not on screen.
+bool putIntoMessageBox(ChatMessage message) {
+  final box = _MessageBoxState._shown;
+  if (box == null || !box.mounted) return false;
+  box._putBack(message);
+  return true;
+}
+
 /// Types [text] into the message box where its cursor is (replacing any chosen text) and puts the cursor there;
 /// false when the box is not on screen.
 bool typeIntoMessageBox(String text) {
   final box = _MessageBoxState._shown;
-  if (box == null || !box.mounted) return false;
+  // (not into a box a waiting card or password ask has disabled: Flutter takes the focus off a disabled field)
+  if (box == null || !box.mounted || !box._focus.canRequestFocus) return false;
   final value = box._text.value;
   final at = value.selection.isValid ? value.selection : TextSelection.collapsed(offset: value.text.length);
   box._text.value = TextEditingValue(
     text: value.text.replaceRange(at.start, at.end, text),
     selection: TextSelection.collapsed(offset: at.start + text.length),
   );
-  box._focus.requestFocus();
+  box._focusBox();
   return true;
 }
 
+/// A finished turn's only step, for chats whose file holds no grouped steps (legacy chats):
+/// its thinking as one segment, so the block still shows the thought.
+List<StepData> _thinkingOnlySteps(ChatMessage m) => [
+      StepData(
+        callId: '',
+        name: 'thinking',
+        label: 'Thinking',
+        resultText: m.thinking,
+        startedAt: DateTime.fromMillisecondsSinceEpoch(0),
+        endedAt: DateTime.fromMillisecondsSinceEpoch(m.thinkingMillis ?? 0),
+      ),
+    ];
+
+/// One `!` run as a plain row (its command and what it printed); the step-block rendering is
+/// a later chunk's.
+class _BashRunRow extends StatelessWidget {
+  const _BashRunRow({required this.run});
+
+  final BashRun run;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: c.inputFill,
+        border: Border.all(color: c.inputBorder),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SelectableText(
+            '!${run.command}',
+            style: TextStyle(fontSize: FontSizes.ui, fontWeight: FontWeight.w700, color: c.text),
+          ),
+          if (run.output.trim().isNotEmpty) ...[
+            const SizedBox(height: 4),
+            // The same colours-C classifier as tool output (decided: one classifier).
+            CommandOutput(text: run.output.trimRight()),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Which one is the project folder, when several folders were dropped on a chat with none yet:
+/// one button per folder (its name); the picked folder's path, or null when dismissed.
+class _FolderChooserDialog extends StatelessWidget {
+  const _FolderChooserDialog({required this.folders});
+
+  final List<String> folders;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      constraints: const BoxConstraints(maxWidth: 400),
+      title: const Text('Which one is the project folder?'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < folders.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: AppButton(
+                key: Key('folder-choice-$i'),
+                label: folderNameOf(folders[i]),
+                onTap: () => Navigator.pop(context, folders[i]),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Going back to an earlier message whose files changed since: put the files back too, or keep them
+/// as they are. Dismissing (or tapping outside) sends nothing.
+/// Asks before a rewind; [filesChanged]: files were added, changed or deleted after the message, so the box offers
+/// to undo them too (ticked at first). Answers whether to undo the files, or null when not rewinding.
+Future<bool?> showRewindDialog(BuildContext context) {
+  var undoFiles = true;
+  return showDialog<bool>(
+    context: context,
+    builder: (_) => StatefulBuilder(
+      builder: (context, setState) => AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 400),
+        title: const Text('Rewind to here?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('This message and everything after it leave the chat. Your message goes back into the message box.'),
+            const SizedBox(height: 12),
+            CheckboxListTile(
+              key: const Key('rewind-undo-files'),
+              value: undoFiles,
+              onChanged: (v) => setState(() => undoFiles = v ?? false),
+              title: const Text('Also undo the file changes'),
+              controlAffinity: ListTileControlAffinity.leading,
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(key: const Key('rewind-cancel'), onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          TextButton(
+            key: const Key('rewind-confirm'),
+            onPressed: () => Navigator.pop(context, undoFiles),
+            child: const Text('Rewind'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// The save-as-prompt button's label.
+const saveAsPromptLabel = 'Save as prompt';
+
+/// The rewind button's tooltip.
+const rewindLabel = 'Rewind to here';
+
+/// Said after a Rewind that left something the AI made: [left], as paths in the folder.
+String leftInFolderText(List<String> left) =>
+    'Still in the folder, as Rewind has no copy of it or you changed it since: '
+    '${left.take(3).join(', ')}${left.length > 3 ? ' and ${left.length - 3} more' : ''}';
+
+/// A rewind whose file put-back failed: nothing was rewound.
+const putFilesBackFailedText = "Couldn't put the files back, so nothing was rewound. Try again, or keep the files as they are.";
+
+
+/// The folder picker the missing-folder dialog opens (tests give their own).
+@visibleForTesting
+Future<String?> Function() pickMissingFolder = getDirectoryPath;
+
+/// The project folder was moved or deleted: pick a folder for the chat to work in.
+class _MissingFolderDialog extends StatelessWidget {
+  const _MissingFolderDialog({required this.path});
+
+  final String path;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      constraints: const BoxConstraints(maxWidth: 400),
+      title: const Text("Can't find the project folder"),
+      content: Text('$path was moved or deleted.'),
+      actions: [
+        TextButton(
+          key: const Key('missing-folder-pick'),
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Pick a new folder'),
+        ),
+      ],
+    );
+  }
+}
+
 class _MessageBoxState extends ConsumerState<_MessageBox> {
-  final _text = TextEditingController();
+  final _text = AtTokenController();
   final _focus = FocusNode(debugLabel: 'message box');
+
+  /// Puts the cursor in the box the way a click does: focused AND linked to the keyboard's text input. Asking only
+  /// for focus does nothing when the box already has it, so a box that kept the focus but lost its keyboard link (the
+  /// window went inactive meanwhile) would show no cursor and take no letters.
+  void _focusBox() {
+    final field = _focus.context?.findAncestorStateOfType<EditableTextState>();
+    if (field != null && field.mounted) {
+      field.requestKeyboard();
+    } else {
+      _focus.requestFocus();
+    }
+  }
 
   /// The message box on screen (one at most).
   static _MessageBoxState? _shown;
+
+  /// The chats notifier as first read (for the gate registration's bookkeeping in [dispose],
+  /// where ref is no longer usable).
+  late final ChatsNotifier _chatsNotifier;
 
   /// Whose draft the box holds (see [draftKey]), and where the cursor was in each draft (while the app runs).
   late String _draft;
   static final _cursors = <String, TextSelection>{};
 
-  /// The box holds the text of the message being edited, not a draft: what is typed is not kept as the draft, which
-  /// is still there when the editing ends.
-  var _editing = false;
   var _attaching = false;
   String? _attachError;
+
+  /// The `@` completion: the streamed file list for the open chat's folders, the token being
+  /// typed and whether its list is open (dismissed with Esc for that token's start).
+  final _atFiles = <String>[];
+  StreamSubscription<String>? _atSub;
+  String _atListKey = '';
+  ({int start, String query})? _atToken;
+  var _atOpen = false;
+  var _atIndex = 0;
+  var _atDismissedStart = -1;
+  var _atSinceNotify = 0;
+
+  /// The `/` completion: the items for the open chat, the token being typed and
+  /// whether its list is open (dismissed with Esc for that token's start).
+  List<SlashItem> _slashItems = const [];
+  ({int start, String query, bool skillOnly})? _slashToken;
+  var _slashOpen = false;
+  var _slashIndex = 0;
+  var _slashDismissedStart = -1;
+  String _slashLoadKey = '';
+  var _slashLoading = false;
 
   static const _largePasteThreshold = 20000;
   // The attach button, left of the box: level with Send (the box's bottom padding). Its room stays while a message is
@@ -1590,19 +2152,58 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   static const _attachLift = 6.0;
   static const _attachRoom = _attachSize + _attachGap;
 
+  /// The box's inner padding at its right and its Send button's size: the context ring above the box sits centred
+  /// over the Send button.
+  static const _boxPadRight = 8.0, _sendSize = 34.0;
+  static const _ringRight = _boxPadRight + (_sendSize - ContextRing.size) / 2;
+
+  /// The password ask whose box is already on screen (so it opens once).
+  String? _shownPasswordAsk;
+  DialogRoute<void>? _passwordRoute;
+
   @override
   void initState() {
     super.initState();
     _shown = this;
+    // Queued sends gate on a missing main folder through this page's dialog (see the notifier).
+    _chatsNotifier = ref.read(chatsProvider.notifier);
+    _chatsNotifier.missingFolderGate = _askMissingFolder;
+    // The master-password dialog (the no-keyring fallback) is shown from
+    // this page, which owns a context.
+    ref.read(secretsProvider.notifier).masterPrompt = (setting, wrong) async {
+      if (!mounted) return null;
+      return showMasterPasswordDialog(context, setting: setting, wrong: wrong);
+    };
+    // The save-secret pop-up: the toggle reads the open chat's last
+    // message (the value itself is never shown unmasked).
+    ref.read(secretsProvider.notifier).saveSecretPrompt = (description) async {
+      if (!mounted) return null;
+      final messages = ref.read(chatsProvider).open?.messages ?? const <ChatMessage>[];
+      String? lastUser;
+      for (var i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role == Role.user && !messages[i].note) {
+          lastUser = messages[i].text;
+          break;
+        }
+      }
+      return showSaveSecretDialog(context, description: description, lastUserText: lastUser);
+    };
     final chats = ref.read(chatsProvider);
-    _load(draftKey(chats.openId, chats.kind));
-    if (chats.editing != null && chats.editing!.chatId == chats.openId) _loadEdit();
+    _load(shownDraftKey(chats));
     _text.addListener(_typed);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _restartAtListing();
+        unawaited(_loadSlash());
+      }
+    });
   }
 
   @override
   void dispose() {
     if (_shown == this) _shown = null;
+    if (_chatsNotifier.missingFolderGate == _askMissingFolder) _chatsNotifier.missingFolderGate = null;
+    _atSub?.cancel();
     _text.removeListener(_typed);
     _text.dispose();
     _focus.dispose();
@@ -1633,7 +2234,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 
   /// While a message is edited the box holds its text, not the draft: nothing is added to the draft out of sight.
-  static const _noFilesWhileEditing = 'Files cannot be added while a message is edited.';
 
   /// Asks for a locked PDF's password in a small box; null (cancel) attaches nothing.
   Future<String?> _askPdfPassword(bool wrongPassword, String fileName) {
@@ -1669,9 +2269,31 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     );
   }
 
+  /// Folders dropped on the page, in a new Projects chat (before its first message): one becomes its folder; several
+  /// ask which one. Once a chat has started its folder is fixed, so drops there (and in Chat chats) set nothing.
+  Future<void> _handleDroppedFolders(List<String> folders) async {
+    final chats = ref.read(chatsProvider);
+    if (chats.openId != null || chats.kind != ChatKind.code || folders.isEmpty) return;
+    final notifier = ref.read(chatsProvider.notifier);
+    if (folders.length == 1) return notifier.addNewChatFolders(folders);
+    if (!mounted) return;
+    final picked = await showDialog<String>(context: context, builder: (_) => _FolderChooserDialog(folders: folders));
+    if (picked == null || !mounted) return;
+    notifier.addNewChatFolders([picked]);
+  }
+
   Future<void> _attachPaths(List<String> paths) async {
     if (paths.isEmpty || !mounted) return;
-    if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
+    // Folders dropped on a Projects chat are its folders, not attachments (files dropped with
+    // them still attach, as before; elsewhere a dropped folder attaches nothing, as before).
+    final folderPaths = <String>[];
+    final filePaths = <String>[];
+    for (final p in paths) {
+      (Directory(p).existsSync() ? folderPaths : filePaths).add(p);
+    }
+    if (folderPaths.isNotEmpty) await _handleDroppedFolders(folderPaths);
+    if (filePaths.isEmpty) return;
+    paths = filePaths;
     final model = ref.read(shownModelProvider);
     final key = _draft;
     setState(() {
@@ -1727,16 +2349,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     if (leftOut.isNotEmpty) errors.insert(0, '${imageNote(vision.support, model)} Not attached: ${leftOut.join(', ')}.');
     if (!mounted) return;
-    if (_editing && added.isNotEmpty) {
-      errors.insert(0, _noFilesWhileEditing);
-    } else if (added.isNotEmpty) {
+    if (added.isNotEmpty) {
       ref.read(draftAttachmentsProvider.notifier).addAll(key, added);
     }
     setState(() {
       _attaching = false;
       _attachError = errors.isEmpty ? null : errors.join('\n');
     });
-    _focus.requestFocus();
+    _focusBox();
   }
 
   Future<void> _handlePaste() async {
@@ -1758,7 +2378,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         return;
       }
       if (media?.imageBytes case final image? when image.isNotEmpty) {
-        if (_editing) return setState(() => _attachError = _noFilesWhileEditing);
         final model = ref.read(shownModelProvider);
         final key = _draft;
         setState(() {
@@ -1783,7 +2402,6 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             maxTextTokens: budget.maxTextTokens,
             passwordAsker: _askPdfPassword,
           );
-          if (_editing) throw const FormatException(_noFilesWhileEditing);
           if (mounted) {
             final drafts = ref.read(draftAttachmentsProvider.notifier);
             drafts.rememberRawBytes(att.id, image);
@@ -1796,14 +2414,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         } finally {
           if (mounted) setState(() => _attaching = false);
         }
-        _focus.requestFocus();
+        _focusBox();
         return;
       }
     }
 
     // Text: a huge paste (>= 20k chars) becomes an attached text chip, head+tail capped to the active context budget.
     if (pasted == null || pasted.isEmpty) return;
-    if (!_editing && pasted.length >= _largePasteThreshold) {
+    if (pasted.length >= _largePasteThreshold) {
       final key = _draft;
       final budget = _attachmentBudget();
       final (body, truncated) = FileAttachmentExtractor.truncateHeadTailByTokens(pasted, budget.maxTextTokens);
@@ -1897,35 +2515,287 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
   }
 
-  /// Every change of the text (or the cursor) is kept as the draft (while a message is edited, as the text of the
-  /// edit).
+  /// Every change of the text (or the cursor) is kept as the draft.
   void _typed() {
-    if (_editing) {
-      ref.read(chatsProvider.notifier).editText = _text.text;
-      return;
-    }
     ref.read(draftsProvider.notifier).set(_draft, _text.text);
     _cursors[_draft] = _text.selection;
+    _refreshAt();
+    _refreshSlash();
   }
 
-  /// Puts the text of the message being edited in the box, the cursor at its end.
-  void _loadEdit() {
-    _editing = true;
-    final text = ref.read(chatsProvider.notifier).editText ?? '';
-    _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
-  }
-
-  /// The editing is over (sent or cancelled): the draft that was in the box comes back.
-  void _endEdit() {
-    _editing = false;
+  /// The folders `@` completion lists for the open chat: a Projects chat's main folder and its
+  /// extras, or without a main folder the shared Default `files/` it works in (a new Projects chat:
+  /// the folders picked for it); a Chat chat's own `files/` (none yet for a new one).
+  List<String> _atFolders() {
     final chats = ref.read(chatsProvider);
-    _load(draftKey(chats.openId, chats.kind));
+    final sep = Platform.pathSeparator;
+    if (chats.openId == null) {
+      if (chats.kind != ChatKind.code) return const [];
+      // (a new Default chat has no folder of its own yet)
+      final f = chats.newChatFolders;
+      return [?f.main, ...f.extras];
+    }
+    final info = chats.byId(chats.openId);
+    if (info == null) return const [];
+    if (info.kind == ChatKind.chat) return ['${ref.read(foldersProvider).chats}${sep}Chat$sep${info.id}${sep}files'];
+    final ownFiles = '${ref.read(foldersProvider).chats}${sep}Projects${sep}Default$sep${info.id}${sep}files';
+    return [info.mainFolder ?? ownFiles, ...info.extraFolders];
+  }
+
+  /// (Re)starts the streamed `@` listing when the open chat's folders change, or ([fresh]) each time
+  /// the list opens: files the model or the user made since then are listed too. Arrivals beyond the
+  /// cap stop the stream (the lister stops at 20,000 itself).
+  void _restartAtListing({bool fresh = false}) {
+    final folders = _atFolders();
+    final key = folders.join('|');
+    if (key == _atListKey && !fresh) return;
+    _atListKey = key;
+    _atSub?.cancel();
+    _atFiles.clear();
+    _atSinceNotify = 0;
+    if (folders.isEmpty) return;
+    _atSub = ref.read(atFileListerProvider)(folders).listen(
+      (path) {
+        if (_atFiles.length >= 20000) {
+          _atSub?.cancel();
+          return;
+        }
+        _atFiles.add(path);
+        if (_atOpen && mounted) {
+          // Repaint at once for the first arrival after opening, then batched.
+          if (++_atSinceNotify == 1 || _atSinceNotify >= 200) {
+            _atSinceNotify = 0;
+            setState(() {});
+          }
+        }
+      },
+      onError: (Object _) {},
+      onDone: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
+  /// Recomputes the `@` token at the caret (open unless Esc dismissed that token's start).
+  void _refreshAt() {
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.baseOffset.clamp(0, _text.text.length) : _text.text.length;
+    final token = atTokenAt(_text.text, caret);
+    final open = token != null && token.start != _atDismissedStart;
+    if (open == _atOpen && token?.query == _atToken?.query && token?.start == _atToken?.start) return;
+    if (!mounted) return;
+    // A typed absolute path is checked off the build path (see _atItems); when the answer
+    // lands true the list rebuilds and offers it.
+    final abs = token == null ? null : _typedAbsolute(token.query);
+    if (abs != null && openPathCache.peek(abs) == null) {
+      unawaited(
+        openPathCache.resolve(abs).then((ok) {
+          if (ok && mounted) setState(() {});
+        }),
+      );
+    }
+    // (A list that opens now lists the folders again: a file made a moment ago is offered.)
+    if (open && !_atOpen) _restartAtListing(fresh: true);
+    setState(() {
+      _atToken = token;
+      _atOpen = open;
+      _atIndex = 0;
+    });
+  }
+
+  /// The completion items for the token being typed: a typed absolute path that is there comes
+  /// first (as typed), then the listed files containing the query (case-insensitive), at most 8.
+  List<String> get _atItems {
+    final token = _atToken;
+    if (token == null) return const [];
+    final q = token.query.toLowerCase();
+    final out = <String>[];
+    final abs = _typedAbsolute(token.query);
+    // Build only peeks the cache (no sync disk call in build); the check itself
+    // is kicked off from _refreshAt and lands here once finished.
+    if (abs != null && openPathCache.peek(abs) == true) out.add(token.query);
+    for (final f in _atFiles) {
+      if (out.length >= 8) break;
+      if (!out.contains(f) && f.toLowerCase().contains(q)) out.add(f);
+    }
+    return out;
+  }
+
+  String? _atSelected() {
+    final items = _atItems;
+    return items.isEmpty ? null : items[_atIndex.clamp(0, items.length - 1)];
+  }
+
+  String? _typedAbsolute(String query) {
+    var q = query;
+    if (q == '~' || q.startsWith('~/') || q.startsWith('~\\')) {
+      final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+      if (home == null) return null;
+      q = '$home${q.substring(1)}';
+    }
+    final absolute =
+        q.startsWith('/') || q.startsWith('\\') || (q.length > 2 && q[1] == ':' && (q[2] == '/' || q[2] == '\\'));
+    return absolute ? q : null;
+  }
+
+  /// Accepts [path] for the token being typed: the inserted token (relative under the chat's
+  /// folder, absolute elsewhere, quoted for spaces — see [atInsertText]) plus a space
+  /// replaces it, cursor behind the space.
+  void _acceptAt(String path) {
+    ref.read(chatLinesProvider.notifier).used('at');
+    final token = _atToken;
+    if (token == null) return;
+    final text = _text.text;
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.end.clamp(0, text.length) : text.length;
+    final openId = ref.read(chatsProvider).openId;
+    final insert = atInsertText(path, openId == null ? null : ref.read(chatsProvider.notifier).cwdOf(openId));
+    _text.value = TextEditingValue(
+      text: text.substring(0, token.start) + insert + text.substring(caret),
+      selection: TextSelection.collapsed(offset: token.start + insert.length),
+    );
+    _focusBox();
+  }
+
+  void _moveAt(int delta) {
+    final items = _atItems;
+    if (items.isEmpty) return;
+    setState(() => _atIndex = (_atIndex + delta).clamp(0, items.length - 1));
+  }
+
+  void _dismissAt() {
+    setState(() {
+      _atDismissedStart = _atToken?.start ?? -1;
+      _atOpen = false;
+    });
+  }
+
+  /// The key the loaded `/` items were built for (open chat + its folder).
+  String _slashKey() {
+    final chats = ref.read(chatsProvider);
+    final info = chats.openId == null ? null : chats.byId(chats.openId);
+    final folder = info?.kind == ChatKind.code ? info?.mainFolder : null;
+    return '${chats.openId}|$folder';
+  }
+
+  /// (Re)loads the `/` list's items for the open chat from the harness catalog.
+  Future<void> _loadSlash() async {
+    if (_slashLoading) return;
+    final client = ref.read(harnessChatClientProvider);
+    if (client == null) return;
+    _slashLoading = true;
+    final key = _slashKey();
+    var stale = false;
+    try {
+      final chats = ref.read(chatsProvider);
+      final info = chats.openId == null ? null : chats.byId(chats.openId);
+      final folder = info?.kind == ChatKind.code ? info?.mainFolder : null;
+      final commands = await client.getCommands(folder: folder);
+      if (!mounted) return;
+      // The open chat (or recents) changed while the read was in flight:
+      // publishing would show the other chat's catalog here. Discard; the
+      // finally below reloads for the current chat.
+      if (_slashKey() != key) {
+        stale = true;
+        return;
+      }
+      setState(() {
+        _slashLoadKey = key;
+        _slashItems = buildSlashItems(
+          skills: [for (final c in commands) if (c['source'] == 'skill') SkillCommand.fromMap(c)],
+          commands: commands,
+          projectName: folder == null ? null : folderNameOf(folder),
+        );
+      });
+    } catch (_) {
+      // No catalog (engine down): the list simply stays empty.
+    } finally {
+      _slashLoading = false;
+      // A load requested (by switching chats) while this one was in flight
+      // was dropped by the guard above; run it for the current key now.
+      if (stale && mounted) unawaited(_loadSlash());
+    }
+  }
+
+  /// Recomputes the `/` token at the caret (open unless Esc dismissed that token's start).
+  void _refreshSlash() {
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.baseOffset.clamp(0, _text.text.length) : _text.text.length;
+    final token = slashTokenAt(_text.text, caret);
+    final open = token != null && token.start != _slashDismissedStart;
+    if (open == _slashOpen && token?.query == _slashToken?.query && token?.start == _slashToken?.start && token?.skillOnly == _slashToken?.skillOnly) return;
+    if (!mounted) return;
+    final wasOpen = _slashOpen;
+    setState(() {
+      _slashToken = token;
+      _slashOpen = open;
+      _slashIndex = 0;
+    });
+    // Load on first open for this chat/key, and retry on a fresh open when the
+    // last load came back empty (the engine may not have been up yet).
+    if (open && (!_slashLoading) && (_slashKey() != _slashLoadKey || (_slashItems.isEmpty && !wasOpen))) {
+      unawaited(_loadSlash());
+    }
+  }
+
+  /// The `/` rows to show for the token being typed (grouped, filtered, capped).
+  List<SlashItem> get _slashShown {
+    final token = _slashToken;
+    if (!_slashOpen || token == null) return const [];
+    return filterSlashItems(_slashItems, token.query, skillOnly: token.skillOnly);
+  }
+
+  SlashItem? _slashSelected() {
+    final items = _slashShown;
+    return items.isEmpty ? null : items[_slashIndex.clamp(0, items.length - 1)];
+  }
+
+  /// Accepts [item] for the token being typed: its label/command text replaces the
+  /// token, the pick is recorded as a recent, and the `/` tip is spent.
+  void _acceptSlash(SlashItem item) {
+    final token = _slashToken;
+    if (token == null) return;
+    final text = _text.text;
+    final sel = _text.selection;
+    final caret = sel.isValid ? sel.end.clamp(0, text.length) : text.length;
+    _text.value = TextEditingValue(
+      text: text.substring(0, token.start) + item.insertText + text.substring(caret),
+      selection: TextSelection.collapsed(offset: token.start + item.insertText.length),
+    );
+    ref.read(prefsProvider.notifier).recordSlashPick(item.key);
+    ref.read(chatLinesProvider.notifier).used('slash');
+    _focusBox();
+  }
+
+  void _moveSlash(int delta) {
+    final items = _slashShown;
+    if (items.isEmpty) return;
+    setState(() => _slashIndex = (_slashIndex + delta).clamp(0, items.length - 1));
+  }
+
+  void _dismissSlash() {
+    setState(() {
+      _slashDismissedStart = _slashToken?.start ?? -1;
+      _slashOpen = false;
+    });
   }
 
   /// Puts draft [key] in the box, the cursor where it was left (else at the end).
   void _load(String key) {
     _draft = key;
-    final text = ref.read(draftsProvider)[key] ?? '';
+    // (A draft saved before drafts were kept per version is this version's: it moves to its key, a moment later,
+    // since a box that is just being built may not change a provider.)
+    final drafts = ref.read(draftsProvider);
+    final text = drafts[key] ?? drafts[chatOfDraftKey(key)] ?? '';
+    Future.microtask(() {
+      if (mounted) ref.read(draftsProvider.notifier).adopt(key);
+    });
+    // The same text already in the box (it went along to the version's new key, as when the reply being written
+    // ends while the user types): the box stays as it is, the cursor where the user has it.
+    if (text == _text.text) {
+      _cursors[key] = _text.selection;
+      return;
+    }
     final cursor = _cursors[key];
     _text.value = TextEditingValue(
       text: text,
@@ -1937,20 +2807,82 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   var _sending = false;
 
   Future<void> _send() async {
+    eventNote('message box: send');
+    // Enter accepts an open `/` pick instead of sending.
+    if (_slashOpen) {
+      final picked = _slashSelected();
+      if (picked != null) {
+        _acceptSlash(picked);
+        return;
+      }
+    }
+    // Enter accepts an open `@` completion instead of sending.
+    if (_atOpen) {
+      final selected = _atSelected();
+      if (selected != null) {
+        _acceptAt(selected);
+        return;
+      }
+    }
     final model = ref.read(shownModelProvider);
     final chats = ref.read(chatsProvider);
     final text = _text.text;
     final key = _draft;
-    final attachments = _editing ? const <ChatAttachment>[] : ref.read(draftAttachmentsProvider.notifier).of(key);
-    if (_sending || model == null || chats.replyingId != null || ref.read(benchmarkProvider).running) return;
-    if (ref.read(serveProvider).busy) return;
-    if (chats.editing != null && chats.editing!.chatId == chats.openId) {
-      // The new version of the message being edited (the box returns to its draft once it is sent).
-      if (text.trim().isNotEmpty) ref.read(chatsProvider.notifier).sendEdit(text, model.file);
-      _focus.requestFocus();
+    final attachments = ref.read(draftAttachmentsProvider.notifier).of(key);
+    final rows = ref.read(draftRowsProvider.notifier).of(_draft);
+    if (_sending || model == null || ref.read(benchmarkProvider).running) return;
+    // Every quote needs its comment (the main box may be empty).
+    if (rows.any((r) => r.comment.trim().isEmpty)) {
+      setState(() => _attachError = quoteNeedsCommentText);
       return;
     }
-    if (text.trim().isEmpty && attachments.isEmpty) {
+    if (ref.read(serveProvider).busy) return;
+    // While a password ask waits here its box answers first (Stop still works).
+    if (chats.openId != null && ref.read(secretsProvider).askForChat(chats.openId!) != null) return;
+    // (In the chat being replied to, Enter steers it; a reply elsewhere does not block: the message waits
+    // in this chat's queue. A legacy chat takes no sends.)
+    if (chats.replyingId != null && chats.replyingId == chats.openId) {
+      {
+        if (text.trim().isEmpty && attachments.isEmpty && rows.isEmpty) {
+          if (ref.read(queueProvider)[chats.openId]?.hold != null) {
+            ref.read(chatsProvider.notifier).sendQueued(model.file);
+          }
+          return;
+        }
+        if (chats.open == null) return;
+        // Another version is shown than the one being written: the message waits for this version's turn.
+        if (!replyShown(chats)) return _sendOrQueue();
+        _text.clear();
+        setState(() => _attachError = null);
+        _sending = true;
+        var savedSteer = attachments;
+        var steerTaken = false;
+        try {
+          if (savedSteer.any((a) => a.imageParts.any((p) => p.data != null))) {
+            savedSteer = await saveAttachmentImages(
+              savedSteer,
+              attachmentsDirIn(ref.read(foldersProvider).chats),
+              chats.openId!,
+            );
+          }
+          steerTaken = await ref.read(chatsProvider.notifier).steer(text.trim(), attachments: savedSteer, rows: rows);
+        } on FileSystemException catch (e) {
+          if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
+        } finally {
+          _sending = false;
+        }
+        if (!mounted) return;
+        if (!steerTaken) return _restoreDraft(key, text);
+        if (savedSteer.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
+        // The rows went with it.
+        ref.read(draftRowsProvider.notifier).clear(key);
+        _focusBox();
+      }
+      return;
+    }
+    if (chats.openId != null && ref.read(chatStoreProvider).legacyChats.contains(chats.openId)) return;
+    if (!await _folderChosenForSend()) return;
+    if (text.trim().isEmpty && attachments.isEmpty && rows.isEmpty) {
       // An empty box and a queue on hold: Enter starts the queue again.
       if (ref.read(queueProvider)[chats.openId]?.hold != null) ref.read(chatsProvider.notifier).sendQueued(model.file);
       return;
@@ -1964,7 +2896,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     _sending = true;
     var taken = false;
     try {
-      taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments);
+      taken = await ref.read(chatsProvider.notifier).send(text, model.file, attachments: attachments, rows: rows);
     } on FileSystemException catch (e) {
       if (mounted) setState(() => _attachError = 'Could not save the attached images: ${e.message}');
     } finally {
@@ -1972,15 +2904,54 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     if (!mounted) return;
     if (!taken) return _restoreDraft(key, text);
-    if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(key);
+    // (Sending moved the version's key on, and what the box held with it: cleared under both.)
+    final sentKey = shownDraftKey(ref.read(chatsProvider));
+    for (final k in {key, sentKey}) {
+      if (attachments.isNotEmpty) ref.read(draftAttachmentsProvider.notifier).clear(k);
+      if (rows.isNotEmpty) ref.read(draftRowsProvider.notifier).clear(k);
+    }
     ref.read(firstRunProvider.notifier).firstMessageDone();
-    _focus.requestFocus();
+    _focusBox();
+  }
+
+  /// Whether the open Projects chat can be sent in: extras that are gone were just dropped
+  /// silently; a gone main folder asks (find it, or use a new folder beside the chat's files —
+  /// the next message then carries the folder-moved line). Until chosen, the send does not go
+  /// and the text stays in the box. Chat chats and chats with no main folder pass at once.
+  Future<bool> _folderChosenForSend() async {
+    final chats = ref.read(chatsProvider);
+    final info = chats.openId == null ? null : chats.byId(chats.openId);
+    if (info == null || info.kind != ChatKind.code) return true;
+    final notifier = ref.read(chatsProvider.notifier);
+    notifier.pruneMissingExtras(info.id);
+    final main = ref.read(chatsProvider).byId(info.id)?.mainFolder;
+    if (main == null || Directory(main).existsSync()) return true;
+    return _askMissingFolder(info.id, main);
+  }
+
+  /// The missing-folder dialog itself (shared by the box's gate above and the notifier's gate for
+  /// queued sends): the user picks a folder for the chat (the model is then told files of the old
+  /// one may be missing). True only when the chat has a main folder afterwards.
+  Future<bool> _askMissingFolder(String chatId, String main) async {
+    if (!mounted) return false;
+    final notifier = ref.read(chatsProvider.notifier);
+    final pick = await showDialog<bool>(context: context, builder: (_) => _MissingFolderDialog(path: main));
+    if (pick != true) return false;
+    String? picked;
+    try {
+      picked = await pickMissingFolder();
+    } catch (e) {
+      debugPrint('Run My AI: picking the project folder failed: $e');
+    }
+    if (picked == null || !mounted) return false;
+    await notifier.useOtherMainFolder(chatId, picked);
+    return ref.read(chatsProvider).byId(chatId)?.mainFolder == picked;
   }
 
   /// A message that was not taken: its text is the draft of [key] again (and in the box, if the box still shows it).
   void _restoreDraft(String key, String text) {
     ref.read(draftsProvider.notifier).set(key, text);
-    if (_draft == key && !_editing && _text.text.isEmpty) {
+    if (_draft == key && _text.text.isEmpty) {
       _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
     }
   }
@@ -1989,11 +2960,16 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   Future<void> _sendOrQueue() async {
     final chats = ref.read(chatsProvider);
     final id = chats.openId;
-    if (id == null || chats.replyingId != id || chats.editing != null) return _send();
+    if (id == null || chats.replyingId != id) return _send();
     final text = _text.text.trim();
     final key = _draft;
     final attachments = ref.read(draftAttachmentsProvider.notifier).of(key);
-    if ((text.isEmpty && attachments.isEmpty) || _sending) return;
+    final rows = ref.read(draftRowsProvider.notifier).of(key);
+    if ((text.isEmpty && attachments.isEmpty && rows.isEmpty) || _sending) return;
+    if (rows.any((r) => r.comment.trim().isEmpty)) {
+      setState(() => _attachError = quoteNeedsCommentText);
+      return;
+    }
     _text.clear();
     // Its images are saved now (the chat's folder), so it keeps them while it waits, also over a restart.
     var saved = attachments;
@@ -2013,39 +2989,131 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       if (!mounted) return;
       ref.read(draftAttachmentsProvider.notifier).clear(key);
     }
-    ref.read(queueProvider.notifier).add(id, text, attachments: saved);
-    _focus.requestFocus();
+    ref.read(draftRowsProvider.notifier).clear(key);
+    // Ctrl+Enter during this chat's reply follows it up in the harness; only if that is refused
+    // (no harness) does the message wait in the app queue as before.
+    final taken = await ref.read(chatsProvider.notifier).followUp(text, attachments: saved, rows: rows);
+    // Not taken (the reply being written is on another version than the one shown, or no harness): it waits in the
+    // app's queue, on the branch shown now.
+    if (!taken) {
+      ref
+          .read(queueProvider.notifier)
+          .add(id, text,
+              attachments: saved, rows: rows, after: lastShownNode(ref.read(chatsProvider).open?.messages ?? const []));
+    }
+    _focusBox();
+  }
+
+  /// Shows the empty password box for the open chat's waiting ask, once.
+  /// Called when the asks change and when the open chat changes, so the
+  /// box follows the open chat (an ask for another chat gets no box).
+  void _showPasswordBoxForOpenChat() {
+    if (!mounted) return;
+    // The shown box's command ended or stopped (no answer in time, or the job ended): the box goes with it.
+    final shownRoute = _passwordRoute;
+    final shown = _shownPasswordAsk;
+    if (shownRoute != null && shown != null && !ref.read(secretsProvider).asksByJob.containsKey(shown)) {
+      if (shownRoute.isActive) shownRoute.navigator?.removeRoute(shownRoute);
+      _passwordRoute = null;
+      _shownPasswordAsk = null;
+    }
+    final openId = ref.read(chatsProvider).openId;
+    final ask = openId == null ? null : ref.read(secretsProvider).askForChat(openId);
+    if (ask == null) {
+      _shownPasswordAsk = null;
+      return;
+    }
+    if (ask.jobId == _shownPasswordAsk) return;
+    _shownPasswordAsk = ask.jobId;
+    final notifier = ref.read(secretsProvider.notifier);
+    final route = _passwordRoute = showPasswordBox(
+      context,
+      ask,
+      onContinue: (value, save) => unawaited(notifier.continueTyped(ask.jobId, value, save: save)),
+      onCancel: () => unawaited(notifier.cancelAsk(ask.jobId)),
+    );
+    unawaited(route.popped.whenComplete(() {
+      if (_shownPasswordAsk == ask.jobId) _shownPasswordAsk = null;
+      if (identical(_passwordRoute, route)) _passwordRoute = null;
+    }));
   }
 
   /// A waiting message clicked: it comes back to the box to be changed (after anything already typed there).
   void _editQueued(String chatId, QueuedMessage message) {
     ref.read(queueProvider.notifier).remove(chatId, message.id);
     ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
+    final rowsNotifier = ref.read(draftRowsProvider.notifier);
+    rowsNotifier.set(_draft, [...rowsNotifier.of(_draft), for (final r in message.rows) r.copyWith(saved: true)]);
     final typed = _text.text;
     _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
     _text.selection = TextSelection.collapsed(offset: _text.text.length);
-    _focus.requestFocus();
+    _focusBox();
+  }
+
+  /// A rewound message comes back into the box, as a waiting message clicked does.
+  void _putBack(ChatMessage message) {
+    ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
+    final rowsNotifier = ref.read(draftRowsProvider.notifier);
+    rowsNotifier.set(_draft, [...rowsNotifier.of(_draft), for (final r in message.rows) r.copyWith(saved: true)]);
+    final typed = _text.text;
+    _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
+    _text.selection = TextSelection.collapsed(offset: _text.text.length);
+    _focusBox();
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    // Opening another chat (or a new one) puts the cursor back in the box, with that chat's draft.
-    ref.listen(chatsProvider.select((s) => s.openId), (_, _) => _focus.requestFocus());
-    ref.listen(chatsProvider.select((s) => draftKey(s.openId, s.kind)), (_, key) => _load(key));
-    // A message to edit comes into the box; when the editing ends, the draft comes back.
-    ref.listen(chatsProvider.select((s) => s.editing), (before, now) {
-      if (now != null && (before == null || before.node != now.node || before.chatId != now.chatId)) {
-        _loadEdit();
-        _focus.requestFocus();
-      } else if (now == null && before != null && _editing) {
-        _endEdit();
+    // Opening another chat (or a new one) puts the cursor back in the box, with that chat's draft;
+    // a password ask waiting in the newly open chat gets its box, and the `/` list reloads for it.
+    ref.listen(chatsProvider.select((s) => s.openId), (_, _) {
+      _focusBox();
+      _showPasswordBoxForOpenChat();
+      unawaited(_loadSlash());
+    });
+    // A password ask wanting the empty box in this chat opens it (once).
+    ref.listen(secretsProvider.select((s) => s.asksByJob), (_, _) => _showPasswordBoxForOpenChat());
+    // (setState: the box's rows are drawn for the version now shown at once, not at its next rebuild)
+    ref.listen(chatsProvider.select(shownDraftKey), (_, key) {
+      _load(key);
+      if (!mounted) return;
+      // (not while a frame is being built: then right after it)
+      if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() {});
+        });
+      } else {
+        setState(() {});
       }
     });
+    ref.listen(
+      chatsProvider.select((s) {
+        final info = s.openId == null ? null : s.byId(s.openId);
+        // (a new chat: its section and the folders picked for it)
+        return (s.openId, info?.kind, info?.mainFolder, info?.extraFolders, s.kind, s.newChatFolders);
+      }),
+      (_, _) => _restartAtListing(),
+    );
     final model = ref.watch(shownModelProvider);
     final firstMessage = !ref.watch(firstRunProvider.select((f) => f.firstMessageSent));
     // Only what the box shows: not the open chat's messages, which change with every piece of a reply.
-    ref.watch(chatsProvider.select((s) => (s.chats, s.openId, s.replyingId, s.failure, s.editing)));
+    ref.watch(
+      chatsProvider.select(
+        (s) => (
+          s.chats,
+          s.openId,
+          shownDraftKey(s),
+          s.replyingId,
+          s.failure,
+          s.pendingSteering,
+          s.pendingFollowUps,
+          s.turnSteps,
+          s.promptProgress,
+          s.waitingQuestion,
+          s.compacting,
+        ),
+      ),
+    );
     final chats = ref.read(chatsProvider);
     final replyingHere = chats.replyingId != null && chats.replyingId == chats.openId;
     final replyingElsewhere = chats.replyingId != null && !replyingHere;
@@ -2054,26 +3122,49 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     // Why Send cannot be pressed now: the engine is busy with something else.
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
     final String? busy = _sendBlock(chats, benchmarking, hereToo: false, hosting: hosting);
+    final legacyOpen = chats.openId != null && ref.watch(chatStoreProvider).legacyChats.contains(chats.openId);
     final String? hint = model == null
         ? noModelText
         : hosting
         ? _hostingHint
         : benchmarking
         ? 'A benchmark is running.'
+        : legacyOpen
+        ? 'This chat is read-only until it can be converted.'
         : replyingElsewhere
-        ? 'Wait for the reply in "${chats.byId(chats.replyingId)?.title}" to finish.'
+        ? 'A message sent here waits until the reply in "${chats.byId(chats.replyingId)?.title}" finishes.'
         : null;
 
     final failure = chats.replyingId == null && chats.failure?.chatId == chats.openId ? chats.failure : null;
+    // The open chat's reply was paused: Resume continues it.
+    final paused = ref.watch(chatsProvider.select((s) => s.openPaused));
     final canThink = model != null && model.model.thinking != ModelThinking.none;
-    final queue = ref.watch(queueProvider)[chats.openId];
-    final attachments = _editing ? const <ChatAttachment>[] : (ref.watch(draftAttachmentsProvider)[_draft] ?? const []);
+    // (A new Projects chat has its folder button too: its folders are picked before the first message.)
+    final showFolder = chats.openId == null && chats.kind == ChatKind.code;
+    // The waiting messages of the branch shown (one queued on another version shows there).
+    final queued = ref.watch(queueProvider)[chats.openId];
+    final shownSent = shownNodes(chats.open?.messages ?? const []);
+    final shownQueue = queued?.messages.where((m) => m.belongsTo(shownSent)).toList() ?? const <QueuedMessage>[];
+    final queue = shownQueue.isEmpty ? null : ChatQueue(shownQueue, hold: queued!.hold);
+    // The password ask waiting in this chat (its box is a dialog, opened by the listen above).
+    final pwAsk = chats.openId == null ? null : ref.watch(secretsProvider.select((s) => s.askForChat(chats.openId!)));
+    final attachments = ref.watch(draftAttachmentsProvider)[_draft] ?? const <ChatAttachment>[];
+    final rows = ref.watch(draftRowsProvider)[_draft] ?? const <QuoteRow>[];
+    final rowWithoutComment = rows.any((r) => r.comment.trim().isEmpty);
+    final atShown = _atOpen ? _atItems : const <String>[];
     final images = model == null ? ImageSupport.none : ref.watch(imageSupportProvider(model.file.id)).value ?? ImageSupport.none;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (failure != null) _EngineFailureCard(failure),
+        // (Unread steering shows in the chat, faded; only messages waiting for the reply's end stay here.)
+        if (chats.pendingFollowUps.isNotEmpty)
+          _PendingSteeringRows(
+            steering: const [],
+            followUps: chats.pendingFollowUps,
+            onDismiss: (text) => ref.read(chatsProvider.notifier).dismissPending(text),
+          ),
         if (chats.openId != null && queue != null)
           _QueueRows(
             chatId: chats.openId!,
@@ -2082,15 +3173,22 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             onSendNext: () => ref.read(chatsProvider.notifier).sendQueued(model!.file),
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
-        if (canThink)
-          Padding(
-            // Above the box's left edge, not above the attach button.
-            padding: const EdgeInsets.only(left: _attachRoom),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: ThinkingToggle(model: model.model),
-            ),
+        Padding(
+          // Above the box's left edge, not above the attach button: the folder button (Projects
+          // chats only, it hides itself elsewhere), then the thinking toggle; at the right, over
+          // the Send button, the context ring.
+          padding: const EdgeInsets.only(left: _attachRoom),
+          child: Row(
+            children: [
+              const FolderButton(),
+              if (canThink && showFolder) const SizedBox(width: 6),
+              if (canThink) ThinkingToggle(model: model.model),
+              const Spacer(),
+              // (its card's right edge on the box's)
+              const Padding(padding: EdgeInsets.only(right: _ringRight), child: ContextRing(cardShift: _ringRight)),
+            ],
           ),
+        ),
         Padding(
           padding: const EdgeInsets.only(left: _attachRoom),
           child: DraftAttachmentsStrip(
@@ -2112,10 +3210,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  hint,
-                  key: const Key('box-hint'),
-                  style: TextStyle(fontSize: 13, color: c.textMuted),
+                Flexible(
+                  child: Text(
+                    hint,
+                    key: const Key('box-hint'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
+                  ),
                 ),
                 if (benchmarking) ...[
                   const SizedBox(width: 6),
@@ -2132,29 +3234,71 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
               ],
             ),
           ),
-        if (chats.editing != null && chats.editing!.chatId == chats.openId)
+        if (atShown.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text('Editing message · ', key: const Key('editing-note'), style: TextStyle(fontSize: 13, color: c.textMuted)),
-                AppButton(
-                  key: const Key('edit-cancel'),
-                  label: 'Cancel',
-                  dense: true,
-                  onTap: () => ref.read(chatsProvider.notifier).cancelEdit(),
+            padding: const EdgeInsets.only(left: _attachRoom, bottom: 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 520),
+                child: LookBox(
+                  padding: const EdgeInsets.all(4),
+                  fill: c.inputFill,
+                  edge: c.inputBorder,
+                  radius: 12,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < atShown.length; i++)
+                        InkWell(
+                          key: Key('at-item-$i'),
+                          onTap: () => _acceptAt(atShown[i]),
+                          child: Container(
+                            color: i == _atIndex.clamp(0, atShown.length - 1)
+                                ? c.inputBorder.withValues(alpha: 0.5)
+                                : null,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            child: Text(
+                              atShown[i],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: FontSizes.ui, color: c.text),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-              ],
+              ),
+            ),
+          ),
+        if (_slashShown.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: _attachRoom, bottom: 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: LookBox(
+                padding: const EdgeInsets.all(4),
+                fill: c.inputFill,
+                edge: c.inputBorder,
+                radius: 12,
+                child: SlashListView(
+                  items: _slashShown,
+                  selectedIndex: _slashIndex,
+                  onPick: _acceptSlash,
+                ),
+              ),
             ),
           ),
         Row(
+          // (keyed: the cards and lists above come and go with the open chat; unkeyed, Flutter would build the text
+          // field again each time, and a new field holding the old focus is never linked to the system's text input)
+          key: const ValueKey('message-box-row'),
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             // Attach sits outside the box, on its left; it stays level with the box's last line as the box grows.
-            if (_editing)
-              const SizedBox(width: _attachRoom)
-            else ...[
+            ...[
               Padding(
                 padding: const EdgeInsets.only(bottom: _attachLift),
                 child: AppIconButton(
@@ -2188,64 +3332,151 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                     offset: const Offset(0, 1),
                   ),
                 ],
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const SizedBox(width: 8),
-                    Expanded(
-                      // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if
-                      // present.
-                      child: Actions(
-                        actions: <Type, Action<Intent>>{
-                          PasteTextIntent: CallbackAction<PasteTextIntent>(
-                            onInvoke: (_) {
-                              unawaited(_handlePaste());
-                              return null;
-                            },
-                          ),
+                    // The passages of replies quoted in this message, above its text.
+                    for (var i = 0; i < rows.length; i++)
+                      QuoteRowLine(
+                        key: Key('quote-row-$i'),
+                        row: rows[i],
+                        focus: identical(rows[i], ref.read(draftRowsProvider.notifier).fresh),
+                        onHover: (inside) => ref.read(quoteHoverProvider.notifier).set(inside ? _ChatPageState._placeOf(rows[i]) : null),
+                        onTap: () => _ChatPageState._shown?._toQuote(rows[i]),
+                        onComment: (comment) {
+                          ref.read(draftRowsProvider.notifier).change(_draft, i, (r) => r.copyWith(comment: comment));
+                          if (_attachError == quoteNeedsCommentText) setState(() => _attachError = null);
                         },
-                        child: CallbackShortcuts(
-                          bindings: {
-                            const SingleActivator(LogicalKeyboardKey.enter): _send,
-                            const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
-                          },
-                          child: TextField(
-                            controller: _text,
-                            focusNode: _focus,
-                            autofocus: true,
-                            minLines: 1,
-                            maxLines: 8,
-                            style: TextStyle(fontSize: 15, color: c.text),
-                            cursorColor: c.text,
-                            decoration: InputDecoration(
-                              hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
-                              hintStyle: TextStyle(color: c.textMuted),
-                              border: InputBorder.none,
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                        onSave: () {
+                          ref.read(draftRowsProvider.notifier).change(_draft, i, (r) => r.copyWith(saved: true));
+                          _focusBox();
+                        },
+                        onEdit: () => ref.read(draftRowsProvider.notifier).change(_draft, i, (r) => r.copyWith(saved: false)),
+                        onRemove: () {
+                          ref.read(quoteHoverProvider.notifier).set(null);
+                          ref.read(draftRowsProvider.notifier).removeAt(_draft, i);
+                        },
+                      ),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        const SizedBox(width: 8),
+                        Expanded(
+                          // Enter sends; Shift+Enter starts a new line; Ctrl/Cmd+V attaches clipboard images/files if
+                          // present.
+                          child: Actions(
+                            actions: <Type, Action<Intent>>{
+                              PasteTextIntent: CallbackAction<PasteTextIntent>(
+                                onInvoke: (_) {
+                                  unawaited(_handlePaste());
+                                  return null;
+                                },
+                              ),
+                            },
+                            child: CallbackShortcuts(
+                              bindings: {
+                                const SingleActivator(LogicalKeyboardKey.enter): _send,
+                                const SingleActivator(LogicalKeyboardKey.enter, control: true): _sendOrQueue,
+                                if (_atOpen) ...{
+                                  const SingleActivator(LogicalKeyboardKey.arrowDown): () => _moveAt(1),
+                                  const SingleActivator(LogicalKeyboardKey.arrowUp): () => _moveAt(-1),
+                                  const SingleActivator(LogicalKeyboardKey.tab): () {
+                                    final selected = _atSelected();
+                                    if (selected != null) _acceptAt(selected);
+                                  },
+                                  const SingleActivator(LogicalKeyboardKey.escape): _dismissAt,
+                                },
+                                if (_slashOpen) ...{
+                                  const SingleActivator(LogicalKeyboardKey.arrowDown): () => _moveSlash(1),
+                                  const SingleActivator(LogicalKeyboardKey.arrowUp): () => _moveSlash(-1),
+                                  const SingleActivator(LogicalKeyboardKey.tab): () {
+                                    final selected = _slashSelected();
+                                    if (selected != null) _acceptSlash(selected);
+                                  },
+                                  const SingleActivator(LogicalKeyboardKey.escape): _dismissSlash,
+                                },
+                              },
+                              child: TextField(
+                                key: const Key('message-box'),
+                                controller: _text,
+                                focusNode: _focus,
+                                // A waiting password ask disables the box (Stop stays usable) — only while its
+                                // dialog is actually shown, never without a visible box.
+                                enabled: pwAsk == null || _shownPasswordAsk != pwAsk.jobId,
+                                autofocus: true,
+                                // A click elsewhere (a chat in the sidebar, New chat, the chat area) leaves the cursor
+                                // here; Flutter's desktop default drops it, and the drop + the take-back a moment later
+                                // can leave the box unlinked from the system's text input (Linux / Wayland: typing goes
+                                // nowhere until clicked). Whatever takes the keyboard itself (another text field, a
+                                // reply being selected, a dialog) still takes the cursor.
+                                onTapOutside: (_) {},
+                                minLines: 1,
+                                maxLines: 8,
+                                style: TextStyle(fontSize: FontSizes.chat, color: c.text),
+                                cursorColor: c.text,
+                                decoration: InputDecoration(
+                                  hintText: model != null && firstMessage ? sendToLoad(model) : 'Type a message',
+                                  hintStyle: TextStyle(color: c.textMuted),
+                                  border: InputBorder.none,
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    replyingHere
-                        ? AppIconButton(
-                            key: const Key('stop'),
-                            tooltip: 'Stop',
-                            icon: Icons.stop_rounded,
+                        const SizedBox(width: 8),
+                        if (replyingHere)
+                          AppIconButton(
+                            key: const Key('pause'),
+                            tooltip: 'Pause',
+                            icon: Icons.pause_rounded,
                             look: IconButtonLook.outlined,
                             round: true,
-                            onTap: () => ref.read(chatsProvider.notifier).stop(),
+                            onTap: () => ref.read(chatsProvider.notifier).pause(),
                           )
-                        : AppIconButton(
-                            key: const Key('send'),
-                            tooltip: busy ?? 'Send',
-                            icon: Icons.arrow_upward,
-                            look: IconButtonLook.main,
-                            round: true,
-                            onTap: busy == null && hint == null ? _send : null,
+                        else
+                          // Resume stands in for Send while the open chat's reply is paused and the box is empty;
+                          // typing turns it back into Send (a new message goes as usual).
+                          ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: _text,
+                            builder: (context, value, _) {
+                              final resumeHere =
+                                  paused && value.text.isEmpty && attachments.isEmpty && rows.isEmpty;
+                              if (resumeHere) {
+                                return AppIconButton(
+                                  key: const Key('resume'),
+                                  tooltip: busy ?? 'Resume',
+                                  icon: Icons.play_arrow_rounded,
+                                  look: IconButtonLook.main,
+                                  round: true,
+                                  onTap: !legacyOpen && busy == null && hint == null
+                                      ? () => ref.read(chatsProvider.notifier).resume(model!.file)
+                                      : null,
+                                );
+                              }
+                              return AppIconButton(
+                                key: const Key('send'),
+                                tooltip: rowWithoutComment
+                                    ? quoteNeedsCommentText
+                                    : replyingElsewhere && !legacyOpen && !benchmarking && !hosting
+                                    ? 'Send (waits for the other reply)'
+                                    : busy ?? 'Send',
+                                icon: Icons.arrow_upward,
+                                look: IconButtonLook.main,
+                                round: true,
+                                onTap:
+                                    !legacyOpen &&
+                                        !rowWithoutComment &&
+                                        (busy == null && hint == null || replyingElsewhere && !benchmarking && !hosting)
+                                    ? _send
+                                    : null,
+                              );
+                            },
                           ),
+                      ],
+                    ),
                   ],
                 ),
               ),
@@ -2253,6 +3484,51 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// Steering/follow-up messages sent during the reply and not yet read by the model, one line each above
+/// the box. X hides one from this list (it still delivers); delivery itself removes the line.
+class _PendingSteeringRows extends StatelessWidget {
+  const _PendingSteeringRows({required this.steering, required this.followUps, required this.onDismiss});
+
+  final List<String> steering;
+  final List<String> followUps;
+  final ValueChanged<String> onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    Widget row(String text, bool isFollowUp, int index) => Padding(
+      key: Key(isFollowUp ? 'pending-followup-$index' : 'pending-steering-$index'),
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
+            ),
+          ),
+          IconButton(
+            key: Key(isFollowUp ? 'pending-followup-dismiss-$index' : 'pending-steering-dismiss-$index'),
+            icon: const Icon(Icons.close, size: 14),
+            color: c.textMuted,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+            onPressed: () => onDismiss(text),
+          ),
+        ],
+      ),
+    );
+    return Column(
+      key: const Key('pending-steering'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [for (var i = 0; i < steering.length; i++) row(steering[i], false, i), for (var i = 0; i < followUps.length; i++) row(followUps[i], true, i)],
     );
   }
 }
@@ -2279,18 +3555,29 @@ class _QueueRows extends ConsumerWidget {
     final c = context.colors;
     final notifier = ref.read(queueProvider.notifier);
     final messages = queue.messages;
+    final replyingId = ref.watch(chatsProvider.select((s) => s.replyingId));
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
+          // (another chat is replying: these go once its reply ends)
+          if (queue.hold == null && replyingId != null && replyingId != chatId)
+            Padding(
+              key: const Key('queue-waits-other'),
+              padding: const EdgeInsets.only(left: 4, bottom: 2),
+              child: Text(
+                "Waiting for the other chat's reply",
+                style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
+              ),
+            ),
           if (queue.hold != null)
             Row(
               children: [
                 Padding(
                   padding: const EdgeInsets.only(left: 4),
-                  child: Text('On hold', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                  child: Text('On hold', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                 ),
                 const Spacer(),
                 AppButton(
@@ -2306,7 +3593,7 @@ class _QueueRows extends ConsumerWidget {
             child: ReorderableList(
               shrinkWrap: true,
               itemCount: messages.length,
-              onReorderItem: (from, to) => notifier.move(chatId, from, to),
+              onReorderItem: (from, to) => notifier.move(chatId, [for (final m in messages) m.id], from, to),
               proxyDecorator: (child, _, _) => Material(type: MaterialType.transparency, child: child),
               itemBuilder: (context, i) => ReorderableDragStartListener(
                 key: ValueKey(messages[i].id),
@@ -2355,13 +3642,15 @@ class _QueueRow extends StatelessWidget {
               Expanded(
                 child: Text(
                   [
+                    if (message.rows.isNotEmpty)
+                      message.rows.length == 1 ? '“${quoteLabel(message.rows.single)}”' : '${message.rows.length} quotes',
                     if (message.text.isNotEmpty) message.text.replaceAll('\n', ' '),
                     if (message.attachments.isNotEmpty)
                       message.attachments.length == 1 ? message.attachments.single.name : '${message.attachments.length} files',
                   ].join(' · '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13.5, color: c.textSecondary),
+                  style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary),
                 ),
               ),
               const SizedBox(width: 6),
@@ -2412,12 +3701,14 @@ class _EngineFailureCard extends ConsumerWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(child: SelectableText(failure.message, style: TextStyle(fontSize: 14, height: 1.4, color: c.text))),
-              AppButton(
-                key: const Key('engine-try-again'),
-                label: 'Try again',
-                onTap: benchmarking ? null : () => ref.read(chatsProvider.notifier).retry(),
-              ),
+              Expanded(child: SelectableText(failure.message, style: TextStyle(fontSize: FontSizes.body, height: 1.4, color: c.text))),
+              // (A paused reply goes on with the message box's own Resume.)
+              if (!failure.paused)
+                AppButton(
+                  key: const Key('engine-try-again'),
+                  label: 'Try again',
+                  onTap: benchmarking ? null : () => unawaited(ref.read(chatsProvider.notifier).retry()),
+                ),
             ],
           ),
           if (failure.log.isNotEmpty)
@@ -2427,7 +3718,7 @@ class _EngineFailureCard extends ConsumerWidget {
                 reverse: true,
                 child: SelectableText(
                   failure.log.join('\n'),
-                  style: TextStyle(fontSize: 12, height: 1.4, color: c.textMuted, fontFamily: 'monospace'),
+                  style: TextStyle(fontSize: FontSizes.small, height: 1.4, color: c.textMuted, fontFamily: codeFont),
                 ),
               ),
             ),
@@ -2436,3 +3727,6 @@ class _EngineFailureCard extends ConsumerWidget {
     );
   }
 }
+
+/// Why a message with a quote that has no comment does not go out.
+const quoteNeedsCommentText = 'Each quote needs your comment';

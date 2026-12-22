@@ -4,10 +4,11 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/model_records.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../backend/backend.dart';
-import '../system/chime.dart';
+import '../engine/commands.dart';
 import '../system/downloads.dart';
 import 'chats.dart';
 import 'download_events.dart';
@@ -108,7 +109,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
     return LibraryState(
       downloaded: saved.downloaded,
       picked: saved.picked,
-      contextLength: saved.contextLength ?? defaultContextLength,
+      // (A length saved below the smallest offered one, by an older version, reads as that smallest.)
+      contextLength: saved.contextLength == null ? defaultContextLength : storedContextLength(saved.contextLength!),
     );
   }
 
@@ -156,10 +158,15 @@ class LibraryNotifier extends Notifier<LibraryState> {
         _queue.any((f) => f.id == file.id)) {
       return;
     }
+    // the model's details go next to its files from the start, so it starts offline once downloaded
+    if (ref.read(catalogFilesProvider)[file.id]?.model case final model?) {
+      writeModelRecord(ref.read(foldersProvider).models, model);
+    }
     _queue.add(file);
     _setStatus(
       file.id,
-      (state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.queued)).as(DownloadPhase.queued),
+      (state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.queued))
+          .as(DownloadPhase.queued),
     );
     _next();
   }
@@ -312,8 +319,6 @@ class LibraryNotifier extends Notifier<LibraryState> {
       // The first downloaded model is picked, so the chat can start right away.
       picked: state.picked ?? file.id,
     );
-    // The notification sound, when the bell is on (as for a finished reply).
-    ref.read(chimeProvider).replyDone();
     unawaited(ref.read(downloadEventsProvider).model(file.id));
     // The PC is measured for it right away, so its first load does not wait for that.
     ref.read(tuningRunsProvider.notifier).afterDownload(file);

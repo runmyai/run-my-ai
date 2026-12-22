@@ -1,4 +1,4 @@
-import '../data/models.dart' show ModelThinking;
+import '../data/models.dart' show ModelThinking, SamplingSets, samplingKeys;
 import 'gate.dart' show Refusal;
 
 /// What the hosted model can do with its thinking: never think, always think, or be switched off; and its levels of
@@ -32,8 +32,8 @@ String? effortLevel(String asked, List<String> levels) {
 ///
 /// The result goes to the engine as `chat_template_kwargs` (read the same way on every API path), the caller's own
 /// fields taken out. [json] is changed in place; `changed` is false when there was nothing about thinking in it.
-({bool changed, Refusal? refusal}) fitThinking(Map<String, dynamic> json, ThinkingSupport model) {
-  const unchanged = (changed: false, refusal: null);
+({bool changed, Refusal? refusal, bool off}) fitThinking(Map<String, dynamic> json, ThinkingSupport model) {
+  const unchanged = (changed: false, refusal: null, off: false);
   final kwargs = json['chat_template_kwargs'] is Map ? Map<String, dynamic>.of(json['chat_template_kwargs']) : null;
   final reasoning = json['reasoning'] is Map ? Map<String, dynamic>.of(json['reasoning']) : null;
   final thinking = json['thinking'] is Map ? json['thinking'] as Map : null;
@@ -54,6 +54,7 @@ String? effortLevel(String asked, List<String> levels) {
       final names = ['none', ...model.levels, ..._knownEfforts.where((n) => !model.levels.contains(n))];
       return (
         changed: false,
+        off: false,
         refusal: (
           status: 400,
           message: 'Unknown reasoning effort "$effort". Use one of: ${names.join(', ')}.',
@@ -77,5 +78,15 @@ String? effortLevel(String asked, List<String> levels) {
   if (off && model.kind == ModelThinking.optional) out['enable_thinking'] = false;
   if (level != null) out['reasoning_effort'] = level;
   out.isEmpty ? json.remove('chat_template_kwargs') : json['chat_template_kwargs'] = out;
-  return (changed: true, refusal: null);
+  return (changed: true, refusal: null, off: off && model.kind == ModelThinking.optional);
+}
+
+/// The hosted model's own sampling settings for the reply's thinking state ([off]: thinking switched off) put into
+/// [json], only when the caller set none of [samplingKeys] itself. Answers whether [json] changed.
+bool fitSampling(Map<String, dynamic> json, SamplingSets sets, {required bool off}) {
+  if (samplingKeys.any(json.containsKey)) return false;
+  final set = off ? sets.off : sets.thinking;
+  if (set.isEmpty) return false;
+  json.addAll(set);
+  return true;
 }

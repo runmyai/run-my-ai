@@ -28,6 +28,23 @@ class UpdateButton extends ConsumerWidget {
   }
 }
 
+/// Formats a YYYY-MM-DD commit date as a readable short date (e.g. `Dec 18, 2026`); returns '' when empty/invalid.
+String formatSkillDate(String? raw) {
+  if (raw == null || raw.isEmpty) return '';
+  final dt = DateTime.tryParse(raw);
+  if (dt == null) return RegExp(r'^[0-9a-f]{40}$').hasMatch(raw) ? '' : raw;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return '${months[dt.month - 1]} ${dt.day}, ${dt.year}';
+}
+
+String _skillLine(String name, String fromRaw, String toRaw) {
+  final from = formatSkillDate(fromRaw);
+  final to = formatSkillDate(toRaw);
+  if (from.isNotEmpty && to.isNotEmpty && from != to) return '$name: $from → $to';
+  if (to.isNotEmpty) return '$name ($to)';
+  return name;
+}
+
 String _size(int? bytes) => bytes == null
     ? ''
     : bytes >= 1e9
@@ -43,14 +60,14 @@ class UpdatePage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final s = ref.watch(updatesProvider);
-    final small = TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary);
-    final notesStyle = TextStyle(fontSize: 14, height: 1.5, color: c.text);
+    final small = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary);
+    final notesStyle = TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.text);
 
     Widget heading(String title, String size) => Padding(
       padding: const EdgeInsets.only(top: 14, bottom: 4),
       child: Text(
         [title, size].where((t) => t.isNotEmpty).join(' · '),
-        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.text),
+        style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w600, color: c.text),
       ),
     );
 
@@ -90,6 +107,18 @@ class UpdatePage extends ConsumerWidget {
         heading(m.name, _size(m.size)),
         for (final v in m.versions) version(v.version, v.notes),
       ],
+      if (s.tools.isNotEmpty) ...[
+        heading('Skills', ''),
+        for (final t in s.tools)
+          Padding(
+            key: Key('update-tool-${t.thing.key}'),
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              _skillLine(t.thing.name, t.thing.date, t.entry.version),
+              style: small,
+            ),
+          ),
+      ],
     ];
 
     final progress = s.progress;
@@ -127,7 +156,7 @@ class UpdatePage extends ConsumerWidget {
               Text(
                 s.message!,
                 key: const Key('update-message'),
-                style: TextStyle(fontSize: 13, color: s.failed ? c.danger : c.textSecondary),
+                style: TextStyle(fontSize: FontSizes.ui, color: s.failed ? c.danger : c.textSecondary),
               ),
             ],
           ];
@@ -144,7 +173,7 @@ class UpdatePage extends ConsumerWidget {
             children: [
               Text(
                 s.updating ? 'Updating...' : 'Updates',
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: c.text),
+                style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w600, color: c.text),
               ),
               const SizedBox(height: 10),
               ...body,

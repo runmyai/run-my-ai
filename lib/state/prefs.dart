@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -24,12 +25,19 @@ class Prefs {
     this.speedHighlighted = false,
     this.showSpeed = false,
     this.stateLimitGiB = PrefsData.defaultStateLimitGiB,
+    this.kvCardShare = PrefsData.defaultKvCardShare,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
     this.thinkingChoices = const {},
     this.starReplies = 0,
     this.starCardClosed = false,
+    this.keepAwake = true,
+    this.backgroundNotifications = true,
+    this.jobsPanelWidth = 300,
+    this.disabledSkills = const [],
+    this.disabledSkillsByProject = const {},
+    this.slashRecents = const [],
   });
 
   /// System until the user picks one in Settings: then Run My AI Dark, unless the computer is set to light (see
@@ -95,6 +103,9 @@ class Prefs {
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
+  /// The percent of a drive-backed KV cache kept on the graphics card (see [PrefsData.kvCardShare]).
+  final int kvCardShare;
+
   /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
   final bool shareBenchmarks;
 
@@ -107,6 +118,41 @@ class Prefs {
   /// Finished replies counted toward the star card (see [starCardAfter]), and whether it was closed for good.
   final int starReplies;
   final bool starCardClosed;
+
+  /// Keep the PC awake while the model works or any background job runs.
+  final bool keepAwake;
+
+  /// Show sidebar dots for finished/needs-you moments while the app is in the background.
+  final bool backgroundNotifications;
+  /// The remembered width of the right (jobs) panel.
+  final double jobsPanelWidth;
+
+  /// Our own skills turned off everywhere (Settings -> Skills).
+  final List<String> disabledSkills;
+
+  /// Turned-off skills per project folder (canonical keys, see [canonicalSkillFolder]).
+  final Map<String, List<String>> disabledSkillsByProject;
+
+  /// The `/` list's recent picks (keys like `skill:name`), newest first, at most 5.
+  final List<String> slashRecents;
+
+  /// Whether skill [name] is off globally or in [projectFolder]'s list.
+  bool skillDisabled(String name, {String? projectFolder}) =>
+      disabledSkills.contains(name) ||
+      (projectFolder != null &&
+          (disabledSkillsByProject[canonicalSkillFolder(projectFolder)]?.contains(name) ?? false));
+
+  /// The effective switched-off names for a chat in [projectFolder]: the global
+  /// offs plus that project's (deduplicated, global order first).
+  List<String> effectiveDisabledSkills({String? projectFolder}) {
+    final out = List<String>.of(disabledSkills);
+    if (projectFolder != null) {
+      for (final name in disabledSkillsByProject[canonicalSkillFolder(projectFolder)] ?? const <String>[]) {
+        if (!out.contains(name)) out.add(name);
+      }
+    }
+    return out;
+  }
 
   /// What the engine is started with.
   VramHeadroom get vramHeadroomSetting =>
@@ -128,11 +174,18 @@ class Prefs {
     bool? speedHighlighted,
     bool? showSpeed,
     double? stateLimitGiB,
+    int? kvCardShare,
     bool? shareBenchmarks,
     Map<String, double>? vramHeadroom,
     Map<String, String>? thinkingChoices,
     int? starReplies,
     bool? starCardClosed,
+    bool? keepAwake,
+    bool? backgroundNotifications,
+    double? jobsPanelWidth,
+    List<String>? disabledSkills,
+    Map<String, List<String>>? disabledSkillsByProject,
+    List<String>? slashRecents,
   }) => Prefs(
     theme: theme ?? this.theme,
     darkStyle: darkStyle ?? this.darkStyle,
@@ -147,14 +200,39 @@ class Prefs {
     speedHighlighted: speedHighlighted ?? this.speedHighlighted,
     showSpeed: showSpeed ?? this.showSpeed,
     stateLimitGiB: stateLimitGiB ?? this.stateLimitGiB,
+    kvCardShare: kvCardShare ?? this.kvCardShare,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
     thinkingChoices: thinkingChoices ?? this.thinkingChoices,
     starReplies: starReplies ?? this.starReplies,
     starCardClosed: starCardClosed ?? this.starCardClosed,
+    keepAwake: keepAwake ?? this.keepAwake,
+    backgroundNotifications: backgroundNotifications ?? this.backgroundNotifications,
+    jobsPanelWidth: jobsPanelWidth ?? this.jobsPanelWidth,
+    disabledSkills: disabledSkills ?? this.disabledSkills,
+    disabledSkillsByProject: disabledSkillsByProject ?? this.disabledSkillsByProject,
+    slashRecents: slashRecents ?? this.slashRecents,
   );
 }
+
+/// The canonical key a project folder's skill switches are stored under: its
+/// real folder (symlinks resolved), so the same folder reached by two
+/// spellings shares one list.
+String canonicalSkillFolder(String folder) {
+  final trimmed = folder.replaceAll(RegExp(r'/+$'), '');
+  if (trimmed.isEmpty) return folder;
+  try {
+    return Directory(trimmed).resolveSymbolicLinksSync();
+  } catch (_) {
+    return trimmed;
+  }
+}
+
+/// The effective switched-off skill names [prefs] sends for a chat in
+/// [projectFolder] (the chat settings push's `skillsDisabled`).
+List<String> skillsDisabledField(Prefs prefs, String? projectFolder) =>
+    prefs.effectiveDisabledSkills(projectFolder: projectFolder);
 
 /// The theme, the sidebar's shown / hidden state, the text size and the bell. Saved to settings.json on every change.
 class PrefsNotifier extends Notifier<Prefs> {
@@ -187,12 +265,19 @@ class PrefsNotifier extends Notifier<Prefs> {
       speedHighlighted: saved.speedHighlighted,
       showSpeed: saved.showSpeed,
       stateLimitGiB: saved.stateLimitGiB,
+      kvCardShare: saved.kvCardShare,
       shareBenchmarks: saved.shareBenchmarks,
       vramHeadroomGiB: saved.vramHeadroomGiB,
       vramHeadroom: saved.vramHeadroom,
       thinkingChoices: saved.thinkingChoices,
       starReplies: saved.starReplies,
       starCardClosed: saved.starCardClosed,
+      keepAwake: saved.keepAwake,
+      backgroundNotifications: saved.backgroundNotifications,
+      jobsPanelWidth: saved.jobsPanelWidth,
+      disabledSkills: saved.disabledSkills,
+      disabledSkillsByProject: saved.disabledSkillsByProject,
+      slashRecents: saved.slashRecents,
     );
   }
 
@@ -212,9 +297,56 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void setBell(bool on) => _save(state.copyWith(bell: on));
 
+  void setKeepAwake(bool on) => _save(state.copyWith(keepAwake: on));
+
+  void setBackgroundNotifications(bool on) => _save(state.copyWith(backgroundNotifications: on));
+
   void setStateLimit(double gib) => _save(state.copyWith(stateLimitGiB: gib));
 
+  /// Applies the next time the model loads.
+  void setKvCardShare(int percent) {
+    final share = PrefsData.kvCardShareOf(percent);
+    if (share != state.kvCardShare) _save(state.copyWith(kvCardShare: share));
+  }
+
+  /// Turns skill [name] off or on: everywhere ([projectFolder] null, our own
+  /// skills) or in one project folder only. Saved at once; the caller pushes
+  /// the new effective list (the chat settings notifier's pushAllNow).
+  void setSkillDisabled(String name, {required bool disabled, String? projectFolder}) {
+    if (projectFolder == null) {
+      final list = List<String>.of(state.disabledSkills);
+      if (disabled) {
+        if (!list.contains(name)) list.add(name);
+      } else {
+        list.remove(name);
+      }
+      _save(state.copyWith(disabledSkills: list));
+      return;
+    }
+    final key = canonicalSkillFolder(projectFolder);
+    final byProject = {for (final e in state.disabledSkillsByProject.entries) e.key: List<String>.of(e.value)};
+    final list = byProject[key] ?? <String>[];
+    if (disabled) {
+      if (!list.contains(name)) list.add(name);
+    } else {
+      list.remove(name);
+    }
+    if (list.isEmpty) {
+      byProject.remove(key);
+    } else {
+      byProject[key] = list;
+    }
+    _save(state.copyWith(disabledSkillsByProject: byProject));
+  }
+
   void setSpeedHighlighted(bool on) => _save(state.copyWith(speedHighlighted: on));
+
+  /// Records a `/` list pick ([key] like `skill:name`) at the front of the recents.
+  void recordSlashPick(String key) {
+    final recents = [key, for (final k in state.slashRecents) if (k != key) k].take(5).toList();
+    if (recents.length == state.slashRecents.length && recents.first == state.slashRecents.first) return;
+    _save(state.copyWith(slashRecents: recents));
+  }
 
   void setShowSpeed(bool on) => _save(state.copyWith(showSpeed: on));
 
@@ -232,6 +364,11 @@ class PrefsNotifier extends Notifier<Prefs> {
   }
 
   void closeStarCard() => _save(state.copyWith(starCardClosed: true));
+
+  /// The right panel's width, dragged by its left edge (kept within sane bounds).
+  void setJobsPanelWidth(double width) =>
+      _save(state.copyWith(jobsPanelWidth: width.clamp(180.0, 560.0).toDouble()));
+
 
   /// [modelId]'s thinking from now on: 'off', 'on', or one of its levels.
   void setThinking(String modelId, String choice) =>
@@ -256,33 +393,39 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void _save(Prefs prefs) {
     state = prefs;
-    ref
-        .read(storageProvider)
-        .writePrefs(
-          PrefsData(
-            theme: switch (prefs.theme) {
-              ThemeMode.dark => prefs.darkStyle,
-              ThemeMode.light => prefs.lightStyle,
-              ThemeMode.system => 'system',
-            },
-            sidebarHidden: prefs.sidebarHidden,
-            textScale: prefs.textScale,
-            bell: prefs.bell,
-            thinking: prefs.thinking,
-            engineFolder: prefs.engineFolder,
-            speedHighlighted: prefs.speedHighlighted,
-            showSpeed: prefs.showSpeed,
-            stateLimitGiB: prefs.stateLimitGiB,
-            soundName: prefs.soundName,
-            soundFile: prefs.soundFile,
-            shareBenchmarks: prefs.shareBenchmarks,
-            vramHeadroomGiB: prefs.vramHeadroomGiB,
-            vramHeadroom: prefs.vramHeadroom,
-            thinkingChoices: prefs.thinkingChoices,
-            starReplies: prefs.starReplies,
-            starCardClosed: prefs.starCardClosed,
-          ),
-        );
+    final storage = ref.read(storageProvider);
+    storage.writePrefs(
+      PrefsData(
+        theme: switch (prefs.theme) {
+          ThemeMode.dark => prefs.darkStyle,
+          ThemeMode.light => prefs.lightStyle,
+          ThemeMode.system => 'system',
+        },
+        sidebarHidden: prefs.sidebarHidden,
+        textScale: prefs.textScale,
+        bell: prefs.bell,
+        thinking: prefs.thinking,
+        engineFolder: prefs.engineFolder,
+        speedHighlighted: prefs.speedHighlighted,
+        showSpeed: prefs.showSpeed,
+        stateLimitGiB: prefs.stateLimitGiB,
+        kvCardShare: prefs.kvCardShare,
+        soundName: prefs.soundName,
+        soundFile: prefs.soundFile,
+        shareBenchmarks: prefs.shareBenchmarks,
+        vramHeadroomGiB: prefs.vramHeadroomGiB,
+        vramHeadroom: prefs.vramHeadroom,
+        thinkingChoices: prefs.thinkingChoices,
+        starReplies: prefs.starReplies,
+        starCardClosed: prefs.starCardClosed,
+        keepAwake: prefs.keepAwake,
+        backgroundNotifications: prefs.backgroundNotifications,
+        jobsPanelWidth: prefs.jobsPanelWidth,
+        disabledSkills: prefs.disabledSkills,
+        disabledSkillsByProject: prefs.disabledSkillsByProject,
+        slashRecents: prefs.slashRecents,
+      ),
+    );
   }
 }
 

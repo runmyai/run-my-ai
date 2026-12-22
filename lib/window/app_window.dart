@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:screen_retriever/screen_retriever.dart';
@@ -34,7 +35,7 @@ Future<void> setUpWindow(Storage storage) async {
   if (Platform.isMacOS || Platform.isWindows) {
     await windowManager.setTitleBarStyle(TitleBarStyle.hidden, windowButtonVisibility: true);
   }
-  await windowManager.setMinimumSize(minWindowSize);
+  await setWindowMinimumSize(minWindowSize);
   // The window's close button does not close it by itself: it asks first while a reply or a benchmark is running
   // (lib/ui/close_guard.dart).
   await windowManager.setPreventClose(true);
@@ -52,6 +53,23 @@ Future<void> setUpWindow(Storage storage) async {
   // On Windows the window reports a new size only while the user drags an edge, so the starting size and place are
   // saved once now: maximizing before any drag then still has a normal size to keep.
   saver._later();
+}
+
+/// Sets the window's smallest size. On Linux through the app's own runner (linux/runner/my_application.cc): GTK keeps
+/// it there, while the plugin's hint is overwritten by GTK at the next maximize or resize.
+Future<void> setWindowMinimumSize(Size size) async {
+  if (Platform.isLinux) {
+    try {
+      await const MethodChannel('runmyai/instance').invokeMethod<void>('minSize', {
+        'width': size.width,
+        'height': size.height,
+      });
+      return;
+    } on MissingPluginException {
+      // An older runner: the plugin's way.
+    }
+  }
+  await windowManager.setMinimumSize(size);
 }
 
 /// Linux on Wayland does not let programs choose where their window goes.

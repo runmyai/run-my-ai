@@ -18,11 +18,15 @@ import 'about.dart';
 import 'benchmark.dart';
 import 'chats.dart';
 import 'download_events.dart';
+import 'installed.dart';
 import 'library.dart';
 import 'prefs.dart';
 import 'providers.dart';
 import 'serve.dart';
+import 'store.dart' show StoreEntry;
 import 'tuning_runs.dart';
+
+export '../system/updater.dart' show modelNeedsUpdate;
 
 /// A newer version of the app: its releases newest first, and why it is not put in place by the app, if it is not
 /// (then the user downloads it from the website).
@@ -71,6 +75,7 @@ class UpdatesState {
     this.app,
     this.engine,
     this.models = const [],
+    this.tools = const [],
     this.updating = false,
     this.step,
     this.progress,
@@ -82,6 +87,9 @@ class UpdatesState {
   final EngineUpdate? engine;
   final List<ModelUpdate> models;
 
+  /// Installed skills the Store has newer versions of.
+  final List<({InstalledThing thing, StoreEntry entry})> tools;
+
   /// An update is running: [step] says what it does, [progress] how far its download is.
   final bool updating;
   final String? step;
@@ -92,15 +100,17 @@ class UpdatesState {
   final bool failed;
 
   /// Something is newer than what this PC has.
-  bool get any => app != null || engine != null || models.isNotEmpty;
+  bool get any => app != null || engine != null || models.isNotEmpty || tools.isNotEmpty;
 
   /// Something the Update button puts in place.
-  bool get updatable => engine != null || models.isNotEmpty || (app != null && app!.manual == null);
+  bool get updatable =>
+      engine != null || models.isNotEmpty || tools.isNotEmpty || (app != null && app!.manual == null);
 
   UpdatesState copyWith({
     AppUpdate? Function()? app,
     EngineUpdate? Function()? engine,
     List<ModelUpdate>? models,
+    List<({InstalledThing thing, StoreEntry entry})>? tools,
     bool? updating,
     String? Function()? step,
     DownloadProgress? Function()? progress,
@@ -110,6 +120,7 @@ class UpdatesState {
     app: app != null ? app() : this.app,
     engine: engine != null ? engine() : this.engine,
     models: models ?? this.models,
+    tools: tools ?? this.tools,
     updating: updating ?? this.updating,
     step: step != null ? step() : this.step,
     progress: progress != null ? progress() : this.progress,
@@ -151,7 +162,13 @@ final fileHashesProvider = Provider<FileHashes>(
 class UpdatesNotifier extends Notifier<UpdatesState> {
   @override
   UpdatesState build() {
-    if (ref.read(updatesEnabledProvider)) unawaited(Future(check));
+    if (ref.read(updatesEnabledProvider)) {
+      unawaited(Future(check));
+      // what the Store has newer for installed tools, as soon as it is known (and whenever it changes)
+      ref.listen(storeUpdatesProvider, (_, next) {
+        if (next.value case final tools?) state = state.copyWith(tools: tools);
+      });
+    }
     return const UpdatesState();
   }
 
@@ -336,6 +353,22 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
           ],
         );
       }
+      // installed tools (between messages: nothing updates while a reply is written, see busyReason)
+      final skipped = <String>[];
+      final failedTools = <String>[];
+      for (final t in [...state.tools]) {
+        _step('Updating ${t.thing.name}...');
+        try {
+          await ref.read(storeActionsProvider).update(t.thing, t.entry);
+        } on SkillEdited {
+          skipped.add(t.thing.name);
+        } catch (_) {
+          failedTools.add(t.thing.name);
+        }
+        state = state.copyWith(tools: [for (final x in state.tools) if (x.thing.key != t.thing.key) x]);
+      }
+      if (skipped.isNotEmpty || failedTools.isNotEmpty) ref.invalidate(installedStandingProvider);
+      if (state.tools.isEmpty) ref.invalidate(installedThingsProvider);
       final app = state.app, appFile = ref.read(appFileProvider);
       if (app != null && app.manual == null && appFile != null) {
         _step('Updating Run My AI to ${app.newest.tag}...');
@@ -344,7 +377,12 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
         await ref.read(relaunchProvider)();
         return;
       }
-      state = state.copyWith(updating: false, step: () => null, progress: () => null, message: () => 'Updated.');
+      final notes = <String>[
+        if (skipped.isNotEmpty) 'Skipped (edited by you — updates stopped): ${skipped.join(', ')}',
+        if (failedTools.isNotEmpty) 'Could not update: ${failedTools.join(', ')}',
+      ];
+      final message = notes.isEmpty ? 'Updated.' : 'Updated. ${notes.join('. ')}.';
+      state = state.copyWith(updating: false, step: () => null, progress: () => null, message: () => message);
     } on Exception catch (e) {
       if (!ref.mounted) return;
       state = state.copyWith(

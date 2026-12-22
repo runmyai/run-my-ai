@@ -13,6 +13,7 @@ class ReplyStats {
     this.modelName,
     this.profileName,
     this.contextLength,
+    this.workedMillis,
   });
 
   final double? wordsPerSecond;
@@ -35,6 +36,10 @@ class ReplyStats {
   final String? profileName;
   final int? contextLength;
 
+  /// How long the reply worked: from the sent message to its end, time spent paused left out (the step block's
+  /// "Worked for"). The app's own number, not the engine's.
+  final double? workedMillis;
+
   bool get isEmpty =>
       wordsPerSecond == null &&
       promptTokensPerSecond == null &&
@@ -43,7 +48,8 @@ class ReplyStats {
       replyTokens == null &&
       totalMillis == null &&
       ssdWaitPerWord == null &&
-      hitRate == null;
+      hitRate == null &&
+      workedMillis == null;
 
   /// From the `timings` of a reply's final response, with the time of each word ([wordMillis]) when it came with
   /// them.
@@ -88,6 +94,22 @@ class ReplyStats {
     );
   }
 
+  /// This with the reply's worked time.
+  ReplyStats withWorked(double millis) => ReplyStats(
+    wordsPerSecond: wordsPerSecond,
+    promptTokensPerSecond: promptTokensPerSecond,
+    firstWordMillis: firstWordMillis,
+    promptTokens: promptTokens,
+    replyTokens: replyTokens,
+    totalMillis: totalMillis,
+    ssdWaitPerWord: ssdWaitPerWord,
+    hitRate: hitRate,
+    modelName: modelName,
+    profileName: profileName,
+    contextLength: contextLength,
+    workedMillis: millis,
+  );
+
   ReplyStats withBasis({String? modelName, String? profileName, int? contextLength}) => ReplyStats(
     wordsPerSecond: wordsPerSecond,
     promptTokensPerSecond: promptTokensPerSecond,
@@ -100,6 +122,7 @@ class ReplyStats {
     modelName: modelName ?? this.modelName,
     profileName: profileName ?? this.profileName,
     contextLength: contextLength ?? this.contextLength,
+    workedMillis: workedMillis,
   );
 
   Map<String, Object?> toJson() => {
@@ -114,6 +137,7 @@ class ReplyStats {
     'modelName': ?modelName,
     'profileName': ?profileName,
     'contextLength': ?contextLength,
+    'workedMillis': ?workedMillis,
   };
 
   factory ReplyStats.fromJson(Map<String, Object?> json) => ReplyStats(
@@ -128,5 +152,6 @@ class ReplyStats {
     modelName: json['modelName'] as String?,
     profileName: json['profileName'] as String?,
     contextLength: (json['contextLength'] as num?)?.toInt(),
+    workedMillis: (json['workedMillis'] as num?)?.toDouble(),
   );
 }

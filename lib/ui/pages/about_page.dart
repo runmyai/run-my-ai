@@ -19,7 +19,66 @@ const bundledLicenses = [
   ('Run My AI', 'assets/licenses/LICENSE-run-my-ai'),
   ('TokenWing, the engine (with llama.cpp and ggml)', 'assets/licenses/LICENSE-tokenwing'),
   ('ik_llama.cpp', 'assets/licenses/LICENSE-ik_llama.cpp'),
+  ('The harness: Pi and the packages it carries', 'assets/licenses/LICENSE-harness'),
+  ('Node.js, which runs the harness', 'assets/licenses/LICENSE-nodejs'),
+  ('Python, for skills', 'assets/licenses/LICENSE-python'),
+  ('uv, which installs Python and its libraries', 'assets/licenses/LICENSE-uv'),
+  ('ripgrep, for searching files', 'assets/licenses/LICENSE-ripgrep'),
   ('PDFium', 'assets/licenses/LICENSE-pdfium'),
+  ('Noto Sans and Noto Sans Mono, the fonts', 'assets/licenses/LICENSE-noto-fonts'),
+  ('aes', 'assets/licenses/LICENSE-aes'),
+  ('anyhow', 'assets/licenses/LICENSE-anyhow'),
+  ('bitflags', 'assets/licenses/LICENSE-bitflags'),
+  ('block-buffer', 'assets/licenses/LICENSE-block-buffer'),
+  ('block-padding', 'assets/licenses/LICENSE-block-padding'),
+  ('cbc', 'assets/licenses/LICENSE-cbc'),
+  ('cfg-if', 'assets/licenses/LICENSE-cfg-if'),
+  ('cipher', 'assets/licenses/LICENSE-cipher'),
+  ('cpufeatures', 'assets/licenses/LICENSE-cpufeatures'),
+  ('crypto-common', 'assets/licenses/LICENSE-crypto-common'),
+  ('digest', 'assets/licenses/LICENSE-digest'),
+  ('downcast-rs', 'assets/licenses/LICENSE-downcast-rs'),
+  ('endi', 'assets/licenses/LICENSE-endi'),
+  ('filedescriptor', 'assets/licenses/LICENSE-filedescriptor'),
+  ('generic-array', 'assets/licenses/LICENSE-generic-array'),
+  ('hex', 'assets/licenses/LICENSE-hex'),
+  ('inout', 'assets/licenses/LICENSE-inout'),
+  ('lazy_static', 'assets/licenses/LICENSE-lazy_static'),
+  ('libc', 'assets/licenses/LICENSE-libc'),
+  ('linux-raw-sys', 'assets/licenses/LICENSE-linux-raw-sys'),
+  ('log', 'assets/licenses/LICENSE-log'),
+  ('nix', 'assets/licenses/LICENSE-nix'),
+  ('num-bigint', 'assets/licenses/LICENSE-num-bigint'),
+  ('num-integer', 'assets/licenses/LICENSE-num-integer'),
+  ('num-traits', 'assets/licenses/LICENSE-num-traits'),
+  ('pipreqs (mapping)', 'assets/licenses/LICENSE-pipreqs'),
+  ('portable-pty', 'assets/licenses/LICENSE-portable-pty'),
+  ('proc-macro2', 'assets/licenses/LICENSE-proc-macro2'),
+  ('quote', 'assets/licenses/LICENSE-quote'),
+  ('rustix', 'assets/licenses/LICENSE-rustix'),
+  ('serde_core', 'assets/licenses/LICENSE-serde_core'),
+  ('serde_derive', 'assets/licenses/LICENSE-serde_derive'),
+  ('serde_repr', 'assets/licenses/LICENSE-serde_repr'),
+  ('serde', 'assets/licenses/LICENSE-serde'),
+  ('serial2', 'assets/licenses/LICENSE-serial2'),
+  ('sha2', 'assets/licenses/LICENSE-sha2'),
+  ('shared_library', 'assets/licenses/LICENSE-shared_library'),
+  ('shell-words', 'assets/licenses/LICENSE-shell-words'),
+  ('syn', 'assets/licenses/LICENSE-syn'),
+  ('thiserror-impl', 'assets/licenses/LICENSE-thiserror-impl'),
+  ('thiserror', 'assets/licenses/LICENSE-thiserror'),
+  ('typenum', 'assets/licenses/LICENSE-typenum'),
+  ('unicode-ident', 'assets/licenses/LICENSE-unicode-ident'),
+  ('uuid', 'assets/licenses/LICENSE-uuid'),
+  ('winapi', 'assets/licenses/LICENSE-winapi'),
+  ('windows-link', 'assets/licenses/LICENSE-windows-link'),
+  ('windows-sys', 'assets/licenses/LICENSE-windows-sys'),
+  ('winnow', 'assets/licenses/LICENSE-winnow'),
+  ('winreg', 'assets/licenses/LICENSE-winreg'),
+  ('zbus_macros', 'assets/licenses/LICENSE-zbus_macros'),
+  ('zbus_utils', 'assets/licenses/LICENSE-zbus_utils'),
+  ('zbus', 'assets/licenses/LICENSE-zbus'),
+  ('zcheapstr', 'assets/licenses/LICENSE-zcheapstr'),
 ];
 
 /// The projects and papers the engine draws on, and the people behind its first designs of expert streaming. Kept the
@@ -40,6 +99,7 @@ const modelCredits = [
   (model: 'Ling 3.0 Flash', maker: 'inclusionAI', quant: 'bloomer010 (MXFP4)', licence: 'MIT'),
   (model: 'Flint 40B', maker: 'Recursive', quant: 'Unsloth (UD-Q4_K_XL)', licence: 'Apache 2.0'),
   (model: 'Qwen3.8 Flash Next', maker: 'Qwen', quant: 'Grawnch (WV-v5, 3.5 bpw)', licence: 'Qwen Community License 1.0'),
+  (model: 'Qwen4 35B A3B', maker: 'Qwen', quant: 'Unsloth (UD-Q4_K_XL)', licence: 'Apache 2.0'),
 ];
 
 /// What the author's card says, and the two places it links to.
@@ -127,7 +187,7 @@ class _AboutPageState extends ConsumerState<AboutPage> {
         const SizedBox(height: 16),
         Text(
           'About',
-          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
+          style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 24),
         const _AuthorCard(
@@ -197,7 +257,7 @@ class _AboutPageState extends ConsumerState<AboutPage> {
         const SizedBox(height: 16),
         Fold(
           title: 'Model credits',
-          titleStyle: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+          titleStyle: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -208,7 +268,7 @@ class _AboutPageState extends ConsumerState<AboutPage> {
                     key: Key('model-credit-${m.model}'),
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(m.model, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: c.text)),
+                      Text(m.model, style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w500, color: c.text)),
                       _Paragraph('Made by ${m.maker}. Quantized file by ${m.quant}. Licence: ${m.licence}.'),
                     ],
                   ),
@@ -219,13 +279,13 @@ class _AboutPageState extends ConsumerState<AboutPage> {
         const SizedBox(height: 28),
         Fold(
           title: 'Licences',
-          titleStyle: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+          titleStyle: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 'Run My AI and TokenWing are free software under the MIT licence. Choose one to read it.',
-                style: TextStyle(fontSize: 13, color: c.textSecondary),
+                style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
               ),
               const SizedBox(height: 12),
               _Licenses(id: 'about-licenses', texts: _bundledTexts),
@@ -235,7 +295,7 @@ class _AboutPageState extends ConsumerState<AboutPage> {
         const SizedBox(height: 16),
         Fold(
           title: 'Flutter and its packages',
-          titleStyle: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+          titleStyle: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
           child: _Licenses(id: 'about-package-licenses', texts: _packageTexts),
         ),
       ],
@@ -254,7 +314,7 @@ class _Heading extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
-    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: context.colors.text),
+    style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: context.colors.text),
   );
 }
 
@@ -265,7 +325,7 @@ class _Paragraph extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) =>
-      Text(text, style: TextStyle(fontSize: 13.5, height: 1.45, color: context.colors.textSecondary));
+      Text(text, style: TextStyle(fontSize: FontSizes.body, height: 1.45, color: context.colors.textSecondary));
 }
 
 /// One of the makers: a round photo (or a plain person icon), the name, a quote, a few words and links that open in
@@ -337,7 +397,7 @@ class _AuthorCard extends StatelessWidget {
                 children: [
                   Text(
                     name,
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500, color: c.text),
+                    style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text),
                   ),
                   const SizedBox(height: 10),
                   Container(
@@ -347,7 +407,7 @@ class _AuthorCard extends StatelessWidget {
                     ),
                     child: Text(
                       '“$quote”',
-                      style: TextStyle(fontSize: 14, height: 1.4, fontWeight: FontWeight.w500, color: c.text),
+                      style: TextStyle(fontSize: FontSizes.body, height: 1.4, fontWeight: FontWeight.w500, color: c.text),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -393,13 +453,13 @@ class _Version extends StatelessWidget {
       children: [
         SizedBox(
           width: 150,
-          child: Text(name, style: TextStyle(fontSize: 13.5, color: c.textSecondary)),
+          child: Text(name, style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary)),
         ),
         Expanded(
           child: SelectableText(
             value,
             key: Key(id),
-            style: TextStyle(fontSize: 13.5, color: c.text),
+            style: TextStyle(fontSize: FontSizes.body, color: c.text),
           ),
         ),
       ],
@@ -432,7 +492,7 @@ class _LicensesState extends State<_Licenses> {
           final text = snapshot.hasError || snapshot.connectionState == ConnectionState.done
               ? 'No licence texts were found.'
               : 'Loading…';
-          return Text(text, style: TextStyle(fontSize: 13, color: c.textMuted));
+          return Text(text, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted));
         }
         return DecoratedBox(
           key: Key(widget.id),
@@ -492,7 +552,7 @@ class _Licence extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(
-                    child: Text(licence.name, style: TextStyle(fontSize: 13.5, color: c.text)),
+                    child: Text(licence.name, style: TextStyle(fontSize: FontSizes.body, color: c.text)),
                   ),
                   Icon(open ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down, size: 18, color: c.textMuted),
                 ],
@@ -505,7 +565,7 @@ class _Licence extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
             child: SelectableText(
               licence.text,
-              style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary, fontFamily: 'monospace'),
+              style: TextStyle(fontSize: FontSizes.small, height: 1.4, color: c.textSecondary, fontFamily: codeFont),
             ),
           ),
       ],

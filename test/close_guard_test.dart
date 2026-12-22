@@ -4,6 +4,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/ui/close_guard.dart';
 
 void main() {
+  group('closeQuestion', () {
+    test('running background jobs are asked about first', () {
+      expect(
+        closeQuestion(replying: true, benchmarking: true, hosting: true, runningJobs: 3),
+        '3 background tasks are still running',
+      );
+      expect(
+        closeQuestion(replying: false, benchmarking: false, runningJobs: 1),
+        '1 background task is still running',
+      );
+    });
+
+    test('without jobs the old questions keep their order', () {
+      expect(closeQuestion(replying: true, benchmarking: true), 'A benchmark is still running. Close anyway?');
+      expect(closeQuestion(replying: true, benchmarking: false), 'A reply is still running. Close anyway?');
+      expect(closeQuestion(replying: false, benchmarking: false), isNull);
+    });
+  });
+
   group('closeInBackground', () {
     test('hides the window first, then runs every clean-up step in turn, then ends', () async {
       final done = <String>[];

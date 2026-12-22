@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/ui/context_settings.dart';
 
 void main() {
-  test('Ling, Flint and Qwen sizes follow their formulas, by catalogue id', () {
+  test('Ling, Flint, Qwen and Qwen4 sizes follow their formulas, by catalogue id', () {
     int bytes(String id, int tokens, String quant) => kvCacheBytes(modelId: id, tokens: tokens, quant: quant)!;
     // Ling: 7 x 576 values a token at 1.0625 / 0.5625 / 2 bytes, plus the fixed state.
     expect(bytes('ling-3.0-flash', 65536, 'q8_0'), 359317504);
@@ -19,6 +19,19 @@ void main() {
     // A length that is not a multiple of 256 is sized as the engine rounds it up (100,000 -> 100,096 cells).
     expect(bytes('ling-3.0-flash', 100000, 'q8_0'), 507372544);
     expect(bytes('qwen3.8-flash-next', 200000, 'q8_0'), 3385171968);
+    // Qwen4: within 0.01 MiB of what the engine reported at load (attention + recurrent state + indexer store), MiB.
+    double mib(int tokens, String quant) => bytes('qwen4-35b-a3b', tokens, quant) / (1 << 20);
+    for (final (tokens, quant, engine) in [
+      (32768, 'q8_0', 340 + 63.09 + 14.17),
+      (32768, 'f16', 640 + 63.09 + 26.56),
+      (32768, 'q4_0', 180 + 63.09 + 7.57),
+      (65536, 'q8_0', 680 + 63.09 + 24.92),
+      (131072, 'q8_0', 1360 + 63.09 + 46.42),
+    ]) {
+      expect(mib(tokens, quant), closeTo(engine, 0.01), reason: '$tokens $quant');
+    }
+    // (at 1M the engine picks a smaller batch: its indexer store is 0.9 MiB smaller than the formula's)
+    expect(mib(1048576, 'q4_0'), closeTo(5760 + 63.09 + 184.93, 1));
   });
 
   test('a model without a formula has no size', () {

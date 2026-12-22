@@ -146,6 +146,34 @@ jobs:
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
 
+      - name: Setup Node (harness build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust (terminal helper)
+        shell: bash
+        run: |
+          # (the toolchain itself comes from native/term-helper/rust-toolchain.toml at the build)
+          command -v rustup >/dev/null && exit 0
+          if [ "${{ matrix.platform }}" = windows ]; then
+            curl -sSfL -o rustup-init.exe "https://win.rustup.rs/${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}"
+            ./rustup-init.exe -y --profile minimal --default-toolchain none
+            rm rustup-init.exe
+          else
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Add the harness and the terminal helper
+        shell: bash
+        run: ./tool/packaging/add_harness.sh --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
+
+      - name: Smoke check of the packed harness (Linux)
+        # every package it loads at run time is packed, and one message with a tool call works against a stand-in engine
+        if: matrix.platform == 'linux'
+        run: node tool/packaging/smoke_harness.mjs "build/linux/${{ matrix.arch }}/release/bundle"
+
       - name: Add the command line (Linux)
         if: matrix.platform == 'linux'
         run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"

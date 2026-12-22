@@ -27,6 +27,7 @@ import 'package:runmyai/engine/context_fit.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
+import 'store_models.dart';
 
 Uint8List _makeSyntheticTextImage(int w, int h) {
   // White background with crisp black horizontal/vertical glyph strokes -> textbook text screenshot.
@@ -82,6 +83,7 @@ Uint8List _zipOf(Map<String, String> entries) {
 }
 
 void main() {
+  setUp(useTestStoreModels);
   group('SupportedFormats', () {
     test('classifies images, PDF, office docs, code, and blocks binaries', () {
       expect(SupportedFormats.classify('shot.png'), SupportedFileCategory.image);
@@ -195,7 +197,7 @@ void main() {
             '<w:document><w:body><w:p><w:r><w:t>Hello &amp; Welcome</w:t></w:r></w:p>'
             '<w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:body></w:document>',
       });
-      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\nSecond line');
+      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\n\nSecond line');
 
       final xlsx = _zipOf({
         'xl/sharedStrings.xml': '<sst><si><t>Model</t></si><si><t>Score</t></si><si><t>Qwen</t></si></sst>',
@@ -234,6 +236,61 @@ void main() {
       final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(scannedPdf)));
       expect(res.likelyScanned, isTrue);
     });
+
+    test('extractWholeText returns a .docx whole text from a file', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final docx = _zipOf({
+        'word/document.xml':
+            '<w:document><w:body><w:p><w:r><w:t>Alpha docx text</w:t></w:r></w:p></w:body></w:document>',
+      });
+      final file = File('${dir.path}/doc.docx')..writeAsBytesSync(docx);
+      expect(await FileAttachmentExtractor.extractWholeText(file), contains('Alpha docx text'));
+    });
+
+    test('extractWholeText does not head/tail-cut a long PDF', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-pdf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lines = [for (var i = 1; i <= 4000; i++) '(line $i padding padding padding) Tj'];
+      final pdfStr =
+          '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n'
+          '2 0 obj << /Length ${lines.join('\n').length} >>\nstream\nBT /F1 12 Tf\n${lines.join('\n')}\nET\nendstream\nendobj\n';
+      final file = File('${dir.path}/big.pdf')..writeAsStringSync(pdfStr);
+      final text = await FileAttachmentExtractor.extractWholeText(file);
+      expect(text.length, greaterThan(120000));
+      expect(text, contains('line 4000 padding'));
+      expect(text, isNot(contains('[Truncated:')));
+    });
+
+    test('extractWholeText rejects files over the size limit and non-docx .doc', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-big-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final big = File('${dir.path}/big.pdf');
+      await big.writeAsString(List.filled(51 * 1024 * 1024, 'x').join());
+      await expectLater(FileAttachmentExtractor.extractWholeText(big), throwsFormatException);
+      final doc = File('${dir.path}/old.doc')..writeAsStringSync('not a real doc');
+      await expectLater(FileAttachmentExtractor.extractWholeText(doc), throwsFormatException);
+    });
+
+    test('extract cache key is a content hash; pruning caps oldest-first', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
+      expect(cacheDir.path, '${dir.path}/extract-cache');
+      final k1 = FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3]));
+      expect(k1, FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3])));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 4]))));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3, 4]))));
+
+      await cacheDir.create(recursive: true);
+      for (var i = 0; i < 3; i++) {
+        final f = File('${cacheDir.path}/f$i.txt')..writeAsStringSync('x' * 100);
+        await f.setLastModified(DateTime(2026, 1, 1).add(Duration(days: i)));
+      }
+      await FileAttachmentExtractor.pruneExtractCache(cacheDir, maxBytes: 150);
+      expect(File('${cacheDir.path}/f0.txt').existsSync(), isFalse);
+      expect(File('${cacheDir.path}/f2.txt').existsSync(), isTrue);
+    });
   });
 
   group('OpenAI payload, mmproj discovery, persistence, and DIB wrapping', () {
@@ -267,6 +324,38 @@ void main() {
       expect(imgUrl['url'], 'data:image/png;base64,AAAA');
       expect(imgUrl['detail'], 'high');
       expect(parts[1], {'type': 'text', 'text': 'Read the total'});
+    });
+
+    test('the model is told where each attached file is, and none of it shows in the message', () {
+      final chats = Directory('/chats/attachments');
+      AttachmentImagePart part(String? stored) =>
+          AttachmentImagePart(mimeType: 'image/png', width: 8, height: 8, estimatedTokens: 1, storagePath: stored);
+      ChatAttachment file(String name, AttachmentKind kind, {String? path, String? text, List<String?> images = const []}) =>
+          ChatAttachment(
+            id: name, name: name, kind: kind, mimeType: '', sizeBytes: 1, sourcePath: path, extractedText: text,
+            pdfAsImages: kind == AttachmentKind.pdf, imageParts: [for (final i in images) part(i)],
+          );
+      final cases = {
+        file('a.txt', AttachmentKind.text, path: '/home/a.txt', text: 'hello'):
+            '<file name="a.txt" path="/home/a.txt">\nhello\n</file>',
+        file('b.png', AttachmentKind.image, path: '/home/b.png', images: ['c/b.png']):
+            '[Attached image "b.png"; its file: /home/b.png]',
+        file('pasted.png', AttachmentKind.image, images: ['c/p_0.png']):
+            '[Attached image "pasted.png"; its file: ${chats.path}${Platform.pathSeparator}c${Platform.pathSeparator}p_0.png]',
+        file('tall.png', AttachmentKind.image, images: ['c/t_0.png', 'c/t_1.png']):
+            '[Attached tall image "tall.png" split into 2 overlapping slices top-to-bottom]',
+        file('d.pdf', AttachmentKind.pdf, path: '/home/d.pdf', images: ['c/d_0.png']):
+            '[Attached PDF "d.pdf" rendered as 1 page image(s); its file: /home/d.pdf]',
+      };
+      cases.forEach((a, line) {
+        final content = buildOpenAiMessageContent('hi', [a], dataDir: chats) as List;
+        expect((content.first as Map)['text'], line);
+        expect(a.contributed(line), isTrue);
+        expect(a.contributed('hi'), isFalse);
+      });
+      // Sent before the model was told the place.
+      expect(cases.keys.first.contributed('<file name="a.txt">\nhello\n</file>'), isTrue);
+      expect(cases.keys.last.contributed('[Attached PDF "d.pdf" rendered as 1 page image(s)]'), isTrue);
     });
 
     test('the vision file goes in with --mmproj-on-demand, only when there is one; the batch size is left alone', () {
@@ -303,7 +392,7 @@ void main() {
       Future<Directory> engine(String name, {required bool onDemand}) async {
         final folder = Directory('${dir.path}/$name')..createSync();
         final program = File('${folder.path}/llama-server')
-          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand' : ''}"; exit 0; fi\n'
+          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand --kv-store-dir DIR' : ''}"; exit 0; fi\n'
               'echo "\$@" > "${dir.path}/args"\nexec sleep 300\n');
         await Process.run('chmod', ['+x', program.path]);
         return folder;
@@ -325,11 +414,11 @@ void main() {
       expect(await backend.imageSupport(file('ling-3.0-flash')), ImageSupport.none);
 
       // What each engine is started with: Ling never gets a vision file, Qwen gets its own, loaded on demand.
-      Future<String> startedWith(String id) async {
+      Future<String> startedWith(String id, {int kvCardShare = PrefsData.defaultKvCardShare}) async {
         final args = File('${dir.path}/args');
         if (args.existsSync()) args.deleteSync();
         File('${models.path}/${file(id).parts.first}').writeAsStringSync('');
-        unawaited(backend.startEngine(file(id), const EngineRun(flags: '-c 4096', contextLength: 4096)));
+        unawaited(backend.startEngine(file(id), EngineRun(flags: '-c 4096', contextLength: 4096, kvCardShare: kvCardShare)));
         while (!args.existsSync() || args.readAsStringSync().isEmpty) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
@@ -339,6 +428,11 @@ void main() {
 
       expect(await startedWith('ling-3.0-flash'), isNot(contains('mmproj')));
       expect(await startedWith(qwen.id), contains('--mmproj ${models.path}/${qwen.visionFile} --mmproj-on-demand'));
+      // A model whose KV cache can live partly on the drive gets its folder (with the saved chat states) and 20 % on the
+      // card; other models get neither.
+      expect(await startedWith(qwen.id), contains('--kv-store-dir ${dir.path}/cache/kv --kv-card-share 20'));
+      expect(await startedWith('ling-3.0-flash'), isNot(contains('--kv-store-dir')));
+      expect(await startedWith(qwen.id, kvCardShare: 65), contains('--kv-card-share 65'));
     }, timeout: const Timeout(Duration(minutes: 1)));
 
     test('images a model does not see are neither sent nor counted; a PDF sent as pages falls back to its text', () {
@@ -790,7 +884,7 @@ void main() {
       String name() => tester.widget<Text>(find.byKey(const Key('preview-name'))).data!;
       expect(name(), 'main.py');
       expect(find.text('2 of 2'), findsOneWidget);
-      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, 'monospace');
+      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, codeFont);
 
       await tester.tap(find.byKey(const Key('preview-next')));
       await tester.pump();
@@ -936,8 +1030,9 @@ void main() {
             '</sheetData></worksheet>',
       });
       final text = FileAttachmentExtractor.extractXlsxText(xlsx);
-      expect(text, contains('| Name |  | Score |'));
-      expect(text, contains('| 7 |  | 9 |'));
+      // (Column B is empty in every row, so it is left out.)
+      expect(text, contains('| Name | Score |'));
+      expect(text, contains('| 7 | 9 |'));
     });
   });
 

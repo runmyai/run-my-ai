@@ -21,6 +21,9 @@ const _testBuildKey = String.fromEnvironment('RUNMYAI_TEST_UPDATE_KEY');
 @visibleForTesting
 String checkKey = _testBuildKey.isEmpty ? updateKey : _testBuildKey;
 
+/// The key in use now ([checkKey]), for work handed to another isolate (which starts with its own copy of it).
+String currentCheckKey() => checkKey;
+
 /// Whether [signature] (base64, as in SHA256SUMS.sig) is [key]'s (default [checkKey]) Ed25519 signature of [data].
 bool signedByUs(List<int> data, String signature, {String? key}) {
   try {

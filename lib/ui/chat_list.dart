@@ -8,11 +8,13 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/kept_files.dart';
 import '../data/models.dart';
 import '../state/archive_view.dart';
 import '../state/chats.dart';
 import '../state/delete_guard.dart';
 import '../state/folds.dart';
+import '../state/notifications.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
 import '../state/today.dart';
@@ -40,20 +42,29 @@ typedef ChatGroup = ({String key, String heading, List<ChatInfo> chats, String f
 typedef _Group = ChatGroup;
 
 /// The list's groups, as shown: Pinned, then the other chats by day (a pinned chat is only under Pinned). A folded
-/// group holds only the open chat, if it is in it.
+/// group holds only the open chat, if it is in it. In Projects the other chats group under their main folder
+/// (Default when they have none) instead of by day.
 List<ChatGroup> chatGroups(ChatsState state, DateTime today, Set<String> folds) {
   final pinned = state.shownPins;
   final all = <({String key, String heading, List<ChatInfo> chats, String fold})>[
     if (pinned.isNotEmpty) (key: 'pinned', heading: 'Pinned', chats: pinned, fold: 'pinned'),
   ];
   final pinnedIds = {for (final c in pinned) c.id};
-  for (final chat in state.shown) {
-    if (pinnedIds.contains(chat.id)) continue;
-    final l = dayLabel(chat.updatedAt, today);
-    if (all.isEmpty || all.last.heading != l || all.last.key == 'pinned') {
-      all.add((key: 'day-$l', heading: l, chats: [], fold: dayKey(chat.updatedAt)));
+  if (state.kind == ChatKind.code) {
+    for (final g in state.projectGroups) {
+      final chats = [for (final c in g.chats) if (!pinnedIds.contains(c.id)) c];
+      if (chats.isEmpty) continue;
+      all.add((key: 'folder-${g.key}', heading: g.heading, chats: chats, fold: 'folder-${g.key}'));
     }
-    all.last.chats.add(chat);
+  } else {
+    for (final chat in state.shown) {
+      if (pinnedIds.contains(chat.id)) continue;
+      final l = dayLabel(chat.updatedAt, today);
+      if (all.isEmpty || all.last.heading != l || all.last.key == 'pinned') {
+        all.add((key: 'day-$l', heading: l, chats: [], fold: dayKey(chat.updatedAt)));
+      }
+      all.last.chats.add(chat);
+    }
   }
   return [
     for (final g in all)
@@ -266,7 +277,7 @@ class _ChatListState extends ConsumerState<ChatList> {
             child: Row(children: [
               Icon(Icons.arrow_back, size: 16, color: c.sideMuted),
               const SizedBox(width: 6),
-              Text('Archived', style: TextStyle(fontSize: 12, color: c.sideMuted)),
+              Text('Archived', style: TextStyle(fontSize: FontSizes.small, color: c.sideMuted)),
             ]),
           ),
         ),
@@ -294,7 +305,7 @@ class _ChatListState extends ConsumerState<ChatList> {
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
             child: Text(state.kind == ChatKind.code ? 'Your code chats will show here.' : 'Your chats will show here.',
-                style: TextStyle(fontSize: 13, color: c.sideMuted)),
+                style: TextStyle(fontSize: FontSizes.ui, color: c.sideMuted)),
           ),
           note,
         ]),
@@ -314,13 +325,29 @@ class _ChatListState extends ConsumerState<ChatList> {
             child: Padding(
               padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
               child: Row(children: [
-                Text(g.heading, style: TextStyle(fontSize: 12, color: c.sideMuted)),
+                Text(g.heading, style: TextStyle(fontSize: FontSizes.small, color: c.sideMuted)),
                 const SizedBox(width: 2),
                 AnimatedRotation(
                   turns: g.folded ? -0.25 : 0,
                   duration: _rowMotion,
                   child: Icon(Icons.keyboard_arrow_down, size: 14, color: c.sideMuted),
                 ),
+                // A Projects folder: a new chat in it (Default: a new Default chat, with its own folder).
+                if (g.key.startsWith('folder-')) ...[
+                  const Spacer(),
+                  AppIconButton(
+                    key: Key('new-chat-in-${g.heading}'),
+                    icon: Icons.add,
+                    tooltip: 'New chat in ${g.heading}',
+                    size: 20,
+                    iconSize: 14,
+                    color: c.sideMuted,
+                    onTap: () {
+                      ref.read(sectionProvider.notifier).select(Section.of(state.kind));
+                      ref.read(chatsProvider.notifier).newChatIn(g.key == 'folder-Default' ? null : g.key.substring(7));
+                    },
+                  ),
+                ],
               ]),
             ),
           ),
@@ -441,7 +468,7 @@ class UnreadableNote extends StatelessWidget {
       triggerMode: TooltipTriggerMode.tap,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
-        child: Text(text, key: const Key('unreadable-note'), style: TextStyle(fontSize: 11, color: context.colors.sideMuted)),
+        child: Text(text, key: const Key('unreadable-note'), style: TextStyle(fontSize: FontSizes.tiny, color: context.colors.sideMuted)),
       ),
     );
   }
@@ -790,8 +817,15 @@ class _ChatRowState extends ConsumerState<ChatRow> {
     final guard = ref.read(deleteGuardProvider);
     if (guard.asks && !await _confirmDelete(context, widget.chat.title)) return;
     if (!mounted) return;
+    final chats = ref.read(chatsProvider.notifier);
+    // The chat's own files are moved to the kept files first; the chat stays as long as they can't be.
+    for (;;) {
+      final problem = await chats.keepFilesOf(widget.chat.id);
+      if (problem == null) break;
+      if (!mounted || !await _askToFreeFiles(context, widget.chat.title, problem) || !mounted) return;
+    }
     guard.deleted();
-    ref.read(chatsProvider.notifier).delete(widget.chat.id);
+    chats.delete(widget.chat.id);
   }
 
   @override
@@ -800,6 +834,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
     if (_editing) return _renameBox(c);
 
     final showMenuButton = _hovered || _menuOpen;
+    final needsYou = ref.watch(notificationsProvider).containsKey(widget.chat.id);
     final row = Material(
       color: widget.selected || _menuOpen ? c.rowSelected : Colors.transparent,
       borderRadius: BorderRadius.circular(8),
@@ -815,7 +850,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
               child: CutTitle(
                 TextSpan(
                   text: widget.chat.title,
-                  style: TextStyle(fontSize: 14, color: widget.selected ? c.text : c.sideText),
+                  style: TextStyle(fontSize: FontSizes.body, color: widget.selected ? c.text : c.sideText),
                 ),
                 full: widget.chat.title,
               ),
@@ -836,19 +871,23 @@ class _ChatRowState extends ConsumerState<ChatRow> {
                         child: Icon(Icons.more_horiz, size: 18, color: c.textSecondary),
                       ),
                     )
-                  // A dot while this chat's reply is being written.
-                  : widget.replying
+                  // The chat's dot: white while something new there waits unseen (a reply finished, a question, news of
+                  // a background task); flashing while the AI works in it.
+                  : needsYou
                       ? Center(
                           child: Container(
+                            key: Key('needs-you-${widget.chat.id}'),
                             width: 7,
                             height: 7,
                             decoration: BoxDecoration(color: c.text, shape: BoxShape.circle),
                           ),
                         )
-                      : widget.pinMark
-                          ? Icon(Icons.push_pin_outlined,
-                              key: Key('pin-mark-${widget.chat.id}'), size: 13, color: c.sideMuted)
-                          : null,
+                      : widget.replying
+                      ? Center(child: _FlashingDot(key: Key('working-${widget.chat.id}'), color: c.text))
+                          : widget.pinMark
+                                  ? Icon(Icons.push_pin_outlined,
+                                      key: Key('pin-mark-${widget.chat.id}'), size: 13, color: c.sideMuted)
+                                  : null,
             ),
           ]),
         ),
@@ -859,7 +898,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
       foregroundColor: c.text,
       iconColor: c.textSecondary,
       iconSize: 16,
-      textStyle: const TextStyle(fontSize: 13.5),
+      textStyle: const TextStyle(fontSize: FontSizes.body),
       minimumSize: const Size(168, 34),
       padding: const EdgeInsets.symmetric(horizontal: 12),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
@@ -963,7 +1002,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
 
   /// A menu item's key, at its right.
   Widget _letter(String letter, AppColors c) =>
-      Padding(padding: const EdgeInsets.only(left: 16), child: Text(letter, style: TextStyle(fontSize: 12.5, color: c.textMuted)));
+      Padding(padding: const EdgeInsets.only(left: 16), child: Text(letter, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)));
 
   /// The title as a text box: Enter (or clicking elsewhere) saves, Esc cancels.
   Widget _renameBox(AppColors c) {
@@ -987,7 +1026,7 @@ class _ChatRowState extends ConsumerState<ChatRow> {
           focusNode: _nameFocus,
           autofocus: true,
           onSubmitted: (_) => _endRename(save: true),
-          style: TextStyle(fontSize: 14, color: c.text),
+          style: TextStyle(fontSize: FontSizes.body, color: c.text),
           cursorColor: c.text,
           decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
         ),
@@ -1039,7 +1078,7 @@ class CutTitle extends StatelessWidget {
         constraints: const BoxConstraints(maxWidth: 380),
         margin: EdgeInsets.zero,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        textStyle: TextStyle(fontSize: 13, height: 1.35, color: c.text),
+        textStyle: TextStyle(fontSize: FontSizes.ui, height: 1.35, color: c.text),
         decoration: BoxDecoration(
           color: c.inputFill,
           border: Border.all(color: c.inputBorder),
@@ -1057,6 +1096,45 @@ class CutTitle extends StatelessWidget {
 Future<bool> _confirmDelete(BuildContext context, String title) async {
   final ok = await showDialog<bool>(context: context, builder: (context) => _DeleteBox(title: title));
   return ok ?? false;
+}
+
+/// What stands in the way of moving a deleted chat's files, with Cancel (the chat stays) and Try again (true).
+Future<bool> _askToFreeFiles(BuildContext context, String title, KeepFilesProblem problem) async {
+  final again = await showDialog<bool>(
+    context: context,
+    builder: (context) {
+      final c = context.colors;
+      final open = problem.open;
+      return AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 400),
+        title: Text(
+          open == null ? "The chat's files can't be moved" : 'Close ${open.name} first',
+          style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text),
+        ),
+        content: Text(
+          keepFilesProblemText(title, problem),
+          style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary),
+        ),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        actions: [
+          AppButton(key: const Key('keep-files-cancel'), label: 'Cancel', onTap: () => Navigator.pop(context, false)),
+          MainButton(key: const Key('keep-files-again'), label: 'Try again', onTap: () => Navigator.pop(context, true)),
+        ],
+      );
+    },
+  );
+  return again ?? false;
+}
+
+/// What the box above says about the chat [title].
+String keepFilesProblemText(String title, KeepFilesProblem problem) {
+  final open = problem.open;
+  if (open == null) {
+    return 'Before "$title" is deleted, its files are moved to "$keptFilesFolderName". '
+        "That didn't work: ${problem.reason}. The chat and its files are still there.";
+  }
+  final where = open.program.isEmpty ? 'another program' : open.program;
+  return '"${open.name}" is open in $where. Close it, then try again.';
 }
 
 class _DeleteBox extends StatefulWidget {
@@ -1089,10 +1167,10 @@ class _DeleteBoxState extends State<_DeleteBox> {
       },
       child: AlertDialog(
         constraints: const BoxConstraints(maxWidth: 400),
-        title: Text('Delete this chat?', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500, color: c.text)),
+        title: Text('Delete this chat?', style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text)),
         content: Text(
           '"${widget.title}" will be deleted. This can\'t be undone.',
-          style: TextStyle(fontSize: 14, height: 1.5, color: c.textSecondary),
+          style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary),
         ),
         actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         actions: [
@@ -1159,4 +1237,31 @@ class _Slash extends CustomPainter {
 
   @override
   bool shouldRepaint(_Slash old) => old.color != color;
+}
+
+/// The dot of a chat the AI is working in: it fades in and out.
+class _FlashingDot extends StatefulWidget {
+  const _FlashingDot({super.key, required this.color});
+
+  final Color color;
+
+  @override
+  State<_FlashingDot> createState() => _FlashingDotState();
+}
+
+class _FlashingDotState extends State<_FlashingDot> with SingleTickerProviderStateMixin {
+  late final _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 700))
+    ..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+        opacity: Tween(begin: 1.0, end: 0.2).animate(_pulse),
+        child: Container(width: 7, height: 7, decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle)),
+      );
 }

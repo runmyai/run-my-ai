@@ -5,6 +5,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/jobs.dart';
 import '../state/chat_lines.dart';
 import '../state/chats.dart';
 import '../state/prefs.dart';
@@ -50,10 +51,32 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
     super.initState();
     FocusManager.instance.addListener(_keepKeys);
     WidgetsBinding.instance.addPostFrameCallback((_) => _keepKeys());
+    // Ahead of the focused widgets: a letter typed must reach the message box also when nothing in the window has
+    // the keys (the window's own focus scope, as after the window counted as inactive), where the key never passes
+    // through this scope.
+    HardwareKeyboard.instance.addHandler(_typedAnywhere);
+    if (Platform.isLinux) _life = AppLifecycleListener(onResume: _relinkKeyboard);
+  }
+
+  /// Linux: Flutter's engine links a text field to the system's text input only when the field asks for the keyboard
+  /// (gains focus, is clicked), never when the window becomes active - and on Wayland a field linked while its window
+  /// was not active never receives text (no cursor, typed letters lost) until clicked. So when the window becomes
+  /// active, the field that has the keys is linked again, as a click would.
+  AppLifecycleListener? _life;
+
+  void _relinkKeyboard() {
+    // (after this frame: Flutter gives a field its keys back on the same resume)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final field = FocusManager.instance.primaryFocus?.context?.findAncestorStateOfType<EditableTextState>();
+      if (field != null && field.mounted && !field.widget.readOnly) field.requestKeyboard();
+    });
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_typedAnywhere);
+    _life?.dispose();
     FocusManager.instance.removeListener(_keepKeys);
     _scope.dispose();
     super.dispose();
@@ -67,18 +90,25 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
       return mounted && (primary == null || _scope.ancestors.contains(primary));
     }
 
-    if (!lost()) return;
+    // While the window is inactive Flutter itself holds the keys aside and gives them back (with the keyboard link)
+    // when it is active again; taking them now would leave a text box focused but unlinked from the keyboard.
+    bool active() => WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (!lost() || !active()) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (lost()) _scope.requestFocus();
+      if (lost() && active()) _scope.requestFocus();
     });
   }
 
   bool get _sidebarHidden => ref.read(prefsProvider).sidebarHidden;
 
   /// Something in a menu (a chat's ⋯ menu, the model picker) has the keys.
-  static bool _inMenu() =>
-      SidebarRows.menuOpen ||
-      FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<MenuAnchor>() != null;
+  /// (An open menu only: a menu's own button - the model picker, the thinking menu, a chat's ⋯ - sits inside its
+  /// MenuAnchor while the menu is closed too, and a letter typed there goes to the message box.)
+  static bool _inMenu() {
+    if (SidebarRows.menuOpen) return true;
+    final at = FocusManager.instance.primaryFocus?.context;
+    return at != null && (MenuController.maybeOf(at)?.isOpen ?? false);
+  }
 
   static int _nth(List<String> ids, String id, int occurrence) {
     var seen = 0;
@@ -167,7 +197,7 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
   }
 
   /// Esc, when nothing that closes with it has the keys: closes the search, else the open chat's match highlights,
-  /// else cancels the editing of a message, else stops the reply being written in the open chat. One at a time.
+  /// else pauses the reply being written in the open chat. One at a time.
   void _escape() {
     if (_inMenu()) return;
     if (ref.read(searchProvider).open) return ref.read(searchProvider.notifier).close();
@@ -175,8 +205,7 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
     final inChat = ref.read(sectionProvider).kind != null;
     final find = ref.read(findProvider);
     if (inChat && find != null && find.chatId == chats.openId) return ref.read(findProvider.notifier).close();
-    if (inChat && chats.editing != null) return ref.read(chatsProvider.notifier).cancelEdit();
-    if (inChat && chats.replyingId != null && chats.replyingId == chats.openId) ref.read(chatsProvider.notifier).stop();
+    if (inChat && chats.replyingId != null && chats.replyingId == chats.openId) ref.read(chatsProvider.notifier).pause();
   }
 
   Future<void> _sheet() async {
@@ -190,7 +219,15 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
   /// A letter, number or sign typed while no text box has the cursor goes into the message box (if it is on
   /// screen), and the cursor with it. Not with Ctrl, Alt or Cmd held; not in a menu; and a Space while a button has
   /// the keys presses the button.
-  KeyEventResult _typed(FocusNode _, KeyEvent event) {
+  bool _typedAnywhere(KeyEvent event) {
+    if (!mounted) return false;
+    // Only where this rule applied before: the keys are in this window's part (not a dialog's), or nowhere.
+    final focused = FocusManager.instance.primaryFocus;
+    final here = focused == null || focused == _scope || focused.ancestors.contains(_scope) || _scope.ancestors.contains(focused);
+    return here && _typed(event) == KeyEventResult.handled;
+  }
+
+  KeyEventResult _typed(KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
     final text = event.character;
     if (text == null || text.isEmpty || text.runes.any((r) => r < 0x20 || r == 0x7f)) return KeyEventResult.ignored;
@@ -199,9 +236,18 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
     final focused = FocusManager.instance.primaryFocus;
     final editable = focused?.context?.findAncestorWidgetOfExactType<EditableText>();
     if (editable != null && !editable.readOnly) return KeyEventResult.ignored;
+    // (a widget that takes the typing itself, like the terminal, keeps it)
+    if (focused?.context?.findAncestorWidgetOfExactType<TakesTyping>() != null) return KeyEventResult.ignored;
     if (_inMenu()) return KeyEventResult.ignored;
-    if (text == ' ' && editable == null && focused != _scope) return KeyEventResult.ignored;
+    final nothing = focused == null || focused == _scope || _scope.ancestors.contains(focused);
+    if (text == ' ' && editable == null && !nothing) return KeyEventResult.ignored;
     return typeIntoMessageBox(text) ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  /// The next / previous tab of the right panel, while a chat (and with it the panel) is shown.
+  void _panelTab(int step) {
+    final section = ref.read(sectionProvider);
+    if (section == Section.chat || section == Section.code) ref.read(panelTabProvider.notifier).cycle(step);
   }
 
   @override
@@ -222,6 +268,9 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
           if (!_inMenu()) stepBookmark(1);
         },
         _cmd(LogicalKeyboardKey.keyK): _search,
+        // The right panel's tabs, round (Ctrl on every system, as in browsers).
+        const SingleActivator(LogicalKeyboardKey.tab, control: true): () => _panelTab(1),
+        const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () => _panelTab(-1),
         _cmd(LogicalKeyboardKey.period): () => _onRow(menu: true),
         const SingleActivator(LogicalKeyboardKey.f2): () => _onRow(menu: false),
         const SingleActivator(LogicalKeyboardKey.escape): _escape,
@@ -240,7 +289,7 @@ class _AppShortcutsState extends ConsumerState<AppShortcuts> {
         _cmd(LogicalKeyboardKey.slash): _sheet,
         _cmd(LogicalKeyboardKey.slash, shift: true): _sheet,
       },
-      child: FocusScope(node: _scope, onKeyEvent: _typed, child: widget.child),
+      child: FocusScope(node: _scope, child: widget.child),
     );
   }
 }
@@ -264,6 +313,13 @@ class ShortcutsSheet extends StatelessWidget {
   /// The groups and their rows: the keys (each list one way to press it), what it does, a note under it.
   // dart format off
   static final _groups = <(String, List<(List<List<String>>, String, String?)>)>[
+    ('In the message box', [
+      ([['/']], 'Skills, saved prompts and commands', null),
+      ([['@']], 'Add a file', null),
+      ([['Enter']], 'Send', 'while it works: read at the next moment'),
+      ([[_ctrl, 'Enter']], 'Send after the task ends', null),
+      ([['Shift', 'Enter']], 'New line', null),
+    ]),
     ('Chats', [
       ([[_ctrl, 'N']], 'New chat', null),
       ([[_alt, '↑'], [_alt, '↓']], 'Previous / next chat', null),
@@ -276,10 +332,11 @@ class ShortcutsSheet extends StatelessWidget {
       ([['Enter']], 'Send', null),
       ([['Shift', 'Enter']], 'New line', null),
       ([['Ctrl', 'Enter']], 'While a reply is written: send after it', null),
-      ([['Esc']], 'Stop generating response, or cancel editing a message', null),
+      ([['Esc']], 'Pause generating response, or cancel editing a message', null),
     ]),
     ('App', [
       ([[_ctrl, 'B']], 'Show / hide the sidebar', null),
+      ([['Ctrl', 'Tab'], ['Ctrl', 'Shift', 'Tab']], 'Next / previous tab of the right panel', null),
       ([[_ctrl, ',']], 'Settings', 'again to go back'),
       ([[_ctrl, '=']], 'Bigger text', null),
       ([[_ctrl, '-']], 'Smaller text', null),
@@ -304,7 +361,7 @@ class ShortcutsSheet extends StatelessWidget {
         boxShadow: [BoxShadow(color: c.inputBorder, offset: const Offset(0, 1))],
       ),
       alignment: Alignment.center,
-      child: Text(label, style: TextStyle(fontSize: 13, height: 1, color: c.text)),
+      child: Text(label, style: TextStyle(fontSize: FontSizes.ui, height: 1, color: c.text)),
     );
     Widget keys(List<List<String>> ways) => Row(
       mainAxisSize: MainAxisSize.min,
@@ -313,7 +370,7 @@ class ShortcutsSheet extends StatelessWidget {
           if (i > 0)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Text('/', style: TextStyle(fontSize: 13, color: c.textMuted)),
+              child: Text('/', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
             ),
           for (final (j, k) in way.indexed) ...[if (j > 0) const SizedBox(width: 5), key(k)],
         ],
@@ -334,10 +391,10 @@ class ShortcutsSheet extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(what, style: TextStyle(fontSize: 14.5, color: c.text)),
+                  Text(what, style: TextStyle(fontSize: FontSizes.body, color: c.text)),
                   if (note != null) ...[
                     const SizedBox(height: 3),
-                    Text(note, style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                    Text(note, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                   ],
                 ],
               ),
@@ -372,7 +429,7 @@ class ShortcutsSheet extends StatelessWidget {
                       Expanded(
                         child: Text(
                           'Keyboard shortcuts',
-                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500, color: c.text),
+                          style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text),
                         ),
                       ),
                       AppIconButton(
@@ -396,7 +453,7 @@ class ShortcutsSheet extends StatelessWidget {
                             padding: EdgeInsets.only(top: i == 0 ? 4 : 32, bottom: 4),
                             child: Text(
                               heading,
-                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textSecondary),
+                              style: TextStyle(fontSize: FontSizes.ui, fontWeight: FontWeight.w600, color: c.textSecondary),
                             ),
                           ),
                           for (final (j, r) in rows.indexed) row(r, last: j == rows.length - 1),
@@ -404,7 +461,7 @@ class ShortcutsSheet extends StatelessWidget {
                         const SizedBox(height: 28),
                         Text(
                           'Typing anywhere goes into the message box.',
-                          style: TextStyle(fontSize: 12.5, color: c.textMuted),
+                          style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
                         ),
                       ],
                     ),
@@ -417,4 +474,15 @@ class ShortcutsSheet extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Marks a part of the window that takes typed text itself without being a text field (the terminal): typing there
+/// stays there instead of going to the message box.
+class TakesTyping extends StatelessWidget {
+  const TakesTyping({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => child;
 }

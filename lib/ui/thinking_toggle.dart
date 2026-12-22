@@ -87,7 +87,7 @@ class ThinkingToggle extends ConsumerWidget {
                               child: Text(
                                 thinkingLabel(option),
                                 style: TextStyle(
-                                  fontSize: 12.5,
+                                  fontSize: FontSizes.ui,
                                   fontWeight: option == choice ? FontWeight.w600 : FontWeight.w500,
                                   color: c.text,
                                 ),

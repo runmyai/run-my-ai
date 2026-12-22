@@ -22,4 +22,11 @@ void main() {
     expect(dayLabel(DateTime(2025, 12, 31, 8), DateTime(2026, 1, 1)), 'Yesterday');
     expect(dayLabel(DateTime(2025, 12, 30, 8), DateTime(2026, 1, 1)), '30 Dec 2025');
   });
+
+  test('a stamp: the time today, the date on another day, the year in another year', () {
+    final today = DateTime(2026, 12, 18);
+    expect(stampLabel(DateTime(2026, 12, 18, 9, 5), today), '09:05');
+    expect(stampLabel(DateTime(2026, 12, 17, 23, 59), today), '17 Dec 23:59');
+    expect(stampLabel(DateTime(2025, 1, 2, 13, 40), today), '2 Jan 2025 13:40');
+  });
 }

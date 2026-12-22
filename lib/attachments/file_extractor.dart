@@ -7,9 +7,11 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:pdfrx_engine/pdfrx_engine.dart';
 
 import '../data/attachments.dart';
+import 'document_markdown.dart';
 import 'image_processor.dart';
 import 'supported_formats.dart';
 
@@ -441,6 +443,95 @@ class FileAttachmentExtractor {
       truncated: truncated,
       sourcePath: sourcePath,
     );
+  }
+
+  /// The cache of whole-text conversions for the read tool and run-command searches, under the
+  /// app's main folder.
+  static Directory extractCacheDirIn(String mainFolder) =>
+      Directory('$mainFolder${Platform.pathSeparator}extract-cache');
+
+  /// One cached conversion's file name: the hash of the file's bytes, so identical bytes always
+  /// hit the cache and changed bytes never do (the request carries bytes, never a path).
+  static String extractCacheKeyForBytes(Uint8List bytes) => sha256.convert(bytes).toString();
+
+  /// Caps the extract cache at [maxBytes] (500 MB by default), deleting the oldest files first.
+  static Future<void> pruneExtractCache(Directory dir, {int maxBytes = 500 * 1024 * 1024}) async {
+    if (!await dir.exists()) return;
+    final files = <(File, int, DateTime)>[];
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final stat = await entity.stat();
+      files.add((entity, stat.size, stat.modified));
+      total += stat.size;
+    }
+    files.sort((a, b) => a.$3.compareTo(b.$3));
+    for (final (file, size, _) in files) {
+      if (total <= maxBytes) break;
+      try {
+        await file.delete();
+        total -= size;
+      } catch (_) {
+        // A file going away under us (or unremovable) just stays.
+      }
+    }
+  }
+
+  /// The whole extracted text of a PDF or Word (.docx) [file] for the read tool and run-command
+  /// searches: no head/tail cut (they page and search afterwards), only the safety limits
+  /// ([maxFileBytes] for the file, [maxUnpackedBytes] while unpacking). Throws [FormatException]
+  /// over a limit or when the file holds no readable text. Never prompts for a PDF password: a
+  /// protected PDF is an error here.
+  static Future<String> extractWholeText(File file) async {
+    final name = SupportedFormats.baseNameOf(file.path);
+    _checkSize(name, await file.length());
+    return _extractWholeText(name, await file.readAsBytes(), file.path);
+  }
+
+  /// The whole extracted text of a PDF or Word (.docx) file given its [bytes] (the harness sends
+  /// bytes, never a path).
+  /// Same limits and errors as [extractWholeText].
+  static Future<String> extractWholeTextBytes(String name, Uint8List bytes) async {
+    _checkSize(name, bytes.length);
+    return _extractWholeText(name, bytes, null);
+  }
+
+  static Future<String> _extractWholeText(String name, Uint8List bytes, String? pdfiumPath) async {
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.pdf')) {
+      PdfTextExtraction? viaPdfium;
+      try {
+        viaPdfium = await _extractPdfTextViaPdfium(
+          sourcePath: pdfiumPath,
+          read: () => bytes,
+          passwordProvider: () async => null,
+          maxChars: 1 << 30,
+        );
+      } catch (_) {
+        viaPdfium = null;
+      }
+      if (viaPdfium != null && (viaPdfium.text.trim().isNotEmpty || viaPdfium.isEncrypted)) {
+        if (viaPdfium.text.trim().isEmpty) {
+          throw FormatException('"$name" is password-protected and cannot be read here.');
+        }
+        return viaPdfium.text;
+      }
+      final own = await Isolate.run(() => extractPdfText(bytes, maxChars: 1 << 30));
+      if (own.text.trim().isEmpty) {
+        throw FormatException(
+          own.isEncrypted
+              ? '"$name" is password-protected and cannot be read here.'
+              : '"$name" contains no readable text.',
+        );
+      }
+      return own.text;
+    }
+    if (lower.endsWith('.docx')) {
+      final text = await Isolate.run(() => extractDocxText(bytes));
+      if (text.trim().isEmpty) throw FormatException('"$name" contains no readable text.');
+      return text;
+    }
+    throw FormatException('"$name" is not a PDF or Word (.docx) file.');
   }
 
   /// Re-processes a PDF attachment when the user clicks the `Text <-> Images` mode toggle on its chip.
@@ -1114,82 +1205,149 @@ class FileAttachmentExtractor {
     final read = _zipReader();
     final doc = zip.findFile('word/document.xml');
     if (doc == null) throw const FormatException('Invalid .docx file (missing word/document.xml).');
-    final xml = read(doc);
-    // Preserve paragraph breaks, tabs, line breaks, and table cells.
-    final withBreaks = xml
-        .replaceAll(RegExp(r'<w:tab\b[^>]*/?>'), '\t')
-        .replaceAll(RegExp(r'<w:br\b[^>]*/?>'), '\n')
-        .replaceAll(RegExp(r'</w:tc>'), ' | ')
-        .replaceAll(RegExp(r'</w:tr>'), '\n')
-        .replaceAll(RegExp(r'</w:p>'), '\n');
-    return _stripXmlToText(withBreaks);
+    String part(String name) => switch (zip.findFile(name)) { final f? => read(f), _ => '' };
+    return docxMarkdown(read(doc), styles: part('word/styles.xml'), numbering: part('word/numbering.xml'));
+  }
+
+  /// The sheets of a workbook, each a `## name` heading and its rows as a table.
+  static String _sheetsText(Iterable<({String name, List<List<String>> rows})> sheets, int maxRows) {
+    final out = <String>[];
+    for (final (:name, :rows) in sheets) {
+      out.add(out.isEmpty ? '## $name' : '\n## $name');
+      final filled = [for (final row in rows) if (row.any((c) => c.isNotEmpty)) row];
+      final shown = filled.take(maxRows).toList();
+      final width = shown.fold(0, (w, row) => max(w, row.length));
+      // (Columns with nothing in them are left out: a sheet can have a lone value far to the right.)
+      final columns = [
+        for (var c = 0; c < width; c++)
+          if (shown.any((row) => c < row.length && row[c].isNotEmpty)) c,
+      ];
+      if (shown.isNotEmpty) {
+        out.add(markdownTable([
+          for (final row in shown)
+            [for (final c in columns) c < row.length ? row[c].replaceAll('|', r'\|').replaceAll(RegExp(r'\s*\n\s*'), ' ') : ''],
+        ]));
+      }
+      if (filled.length > shown.length) out.add('... (more rows omitted: only the first $maxRows are here)');
+    }
+    return out.join('\n').trim();
   }
 
   static String extractXlsxText(Uint8List bytes, {int maxRowsPerSheet = defaultMaxSpreadsheetRows}) {
     final zip = ZipDecoder().decodeBytes(bytes);
     final read = _zipReader();
-    final sharedStrings = <String>[];
-    final ssFile = zip.findFile('xl/sharedStrings.xml');
-    if (ssFile != null) {
-      final ssXml = read(ssFile);
-      for (final si in RegExp(r'<si\b[^>]*>([\s\S]*?)</si>').allMatches(ssXml)) {
-        sharedStrings.add(_stripXmlToText(si.group(1)!).replaceAll('\n', ' ').trim());
-      }
-    }
+    String part(String name) => switch (zip.findFile(name)) { final f? => read(f), _ => '' };
+    final sharedStrings = [
+      // (The reading aids beside a Japanese text are not part of it.)
+      for (final si in RegExp(r'<si\b[^>]*?(?:/>|>([\s\S]*?)</si>)').allMatches(part('xl/sharedStrings.xml')))
+        _stripXmlToText((si[1] ?? '').replaceAll(RegExp(r'<rPh\b[\s\S]*?</rPh>'), '')).trim(),
+    ];
 
-    final sheetFiles = zip.files
-        .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
-        .toList()
-      ..sort((a, b) => _trailingNumber(a.name).compareTo(_trailingNumber(b.name)));
-
+    final sheetFiles = [
+      for (final f in zip.files)
+        if (f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name)) f.name,
+    ]..sort((a, b) => _trailingNumber(a).compareTo(_trailingNumber(b)));
     if (sheetFiles.isEmpty) throw const FormatException('Invalid .xlsx file (no worksheets found).');
 
-    final out = StringBuffer();
-    for (var s = 0; s < sheetFiles.length; s++) {
-      final xml = read(sheetFiles[s]);
-      if (out.isNotEmpty) out.writeln();
-      out.writeln('## Sheet ${s + 1}');
-      var rowCount = 0;
-      var skippedRows = 0;
-      // (A self-closing <row .../> or <c .../> is empty: it must not take in what follows it.)
-      for (final rowMatch in RegExp(r'<row\b[^>]*?(?:/>|>([\s\S]*?)</row>)').allMatches(xml)) {
-        if (rowCount >= maxRowsPerSheet) {
-          skippedRows++;
-          continue;
+    // The sheets in the workbook's order, by their names.
+    final workbook = part('xl/workbook.xml');
+    final fileOf = {
+      for (final m in RegExp(r'<Relationship\b([^>]*)>').allMatches(part('xl/_rels/workbook.xml.rels')))
+        xmlAttr(m[1]!, 'Id'): 'xl/${(xmlAttr(m[1]!, 'Target') ?? '').replaceFirst(RegExp(r'^/?xl/'), '')}',
+    };
+    final names = {
+      for (final m in RegExp(r'<sheet\b([^>]*)>').allMatches(workbook))
+        if (fileOf[xmlAttr(m[1]!, 'r:id')] case final file? when sheetFiles.contains(file)) file: xmlAttr(m[1]!, 'name') ?? '',
+    };
+    final order = [...names.keys, for (final f in sheetFiles) if (!names.containsKey(f)) f];
+
+    final isDate = _dateStyles(part('xl/styles.xml'));
+    final from1904 = RegExp(r'<workbookPr\b[^>]*date1904="(?:1|true)"').hasMatch(workbook);
+
+    return _sheetsText([
+      for (final file in order)
+        (
+          name: names[file] ?? 'Sheet ${_trailingNumber(file)}',
+          rows: _xlsxRows(part(file), sharedStrings, isDate, from1904: from1904, maxRows: maxRowsPerSheet),
+        ),
+    ], maxRowsPerSheet);
+  }
+
+  /// Which cell styles of a workbook's `styles.xml` show their number as a date or a time.
+  static List<bool> _dateStyles(String styles) {
+    final own = {
+      for (final m in RegExp(r'<numFmt\b([^>]*)>').allMatches(styles))
+        xmlAttr(m[1]!, 'numFmtId'): RegExp(r'[ymdhs]', caseSensitive: false).hasMatch(
+          // (Quoted words, escaped characters and [Red] are not part of the format; [h] is.)
+          (xmlAttr(m[1]!, 'formatCode') ?? '').replaceAll(RegExp(r'"[^"]*"|\\.|\[[^\]]{3,}\]|General', caseSensitive: false), ''),
+        ),
+    };
+    final cells = RegExp(r'<cellXfs\b[^>]*>([\s\S]*?)</cellXfs>').firstMatch(styles)?[1] ?? '';
+    return [
+      for (final m in RegExp(r'<xf\b([^>]*)>').allMatches(cells))
+        switch (xmlAttr(m[1]!, 'numFmtId')) {
+          final id => own[id] ?? (switch (int.tryParse(id ?? '') ?? 0) { >= 14 && <= 22 || >= 45 && <= 47 => true, _ => false }),
+        },
+    ];
+  }
+
+  /// The rows of a worksheet that hold something, each cell in its own column; one row over [maxRows] tells there
+  /// were more.
+  static List<List<String>> _xlsxRows(
+    String xml,
+    List<String> sharedStrings,
+    List<bool> isDate, {
+    required bool from1904,
+    required int maxRows,
+  }) {
+    final rows = <List<String>>[];
+    // (A self-closing <row .../> or <c .../> is empty: it must not take in what follows it.)
+    for (final rowMatch in RegExp(r'<row\b[^>]*?(?:/>|>([\s\S]*?)</row>)').allMatches(xml)) {
+      if (rows.length > maxRows) break;
+      final cells = <String>[];
+      for (final m in RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)').allMatches(rowMatch.group(1) ?? '')) {
+        final attrs = m.group(1)!;
+        final body = m.group(2) ?? '';
+        // (Empty cells are left out of the file: the place of a cell is in its name, such as C5.)
+        final column = _columnOf(xmlAttr(attrs, 'r')) ?? cells.length;
+        while (cells.length < column) {
+          cells.add('');
         }
-        final cells = <String>[];
-        for (final cMatch in RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)').allMatches(rowMatch.group(1) ?? '')) {
-          final attrs = cMatch.group(1)!;
-          final body = cMatch.group(2) ?? '';
-          final isShared = RegExp(r't="s"').hasMatch(attrs);
-          final isInline = RegExp(r't="inlineStr"').hasMatch(attrs);
-          String val = '';
-          if (isInline) {
-            val = _stripXmlToText(body).replaceAll('\n', ' ').trim();
-          } else {
-            final v = RegExp(r'<v>([\s\S]*?)</v>').firstMatch(body)?.group(1)?.trim() ?? '';
-            if (isShared) {
-              final idx = int.tryParse(v);
-              val = (idx != null && idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : v;
-            } else {
-              val = _unescapeXml(v);
-            }
-          }
-          cells.add(val.replaceAll('|', '\\|'));
-        }
-        if (cells.any((c) => c.isNotEmpty)) {
-          out.writeln('| ${cells.join(' | ')} |');
-          if (rowCount == 0) {
-            out.writeln('| ${List.filled(cells.length, '---').join(' | ')} |');
-          }
-          rowCount++;
-        }
+        final v = unescapeXml(RegExp(r'<v\b[^>]*>([\s\S]*?)</v>').firstMatch(body)?.group(1)?.trim() ?? '');
+        cells.add(switch (xmlAttr(attrs, 't')) {
+          'inlineStr' => _stripXmlToText(body).trim(),
+          's' => sharedStrings.elementAtOrNull(int.tryParse(v) ?? -1) ?? v,
+          'b' => v == '1' ? 'TRUE' : 'FALSE',
+          'str' || 'e' || 'd' => v,
+          _ => _cellNumber(v, date: isDate.elementAtOrNull(int.tryParse(xmlAttr(attrs, 's') ?? '') ?? 0) ?? false, from1904: from1904),
+        });
       }
-      if (skippedRows > 0) {
-        out.writeln('... ($skippedRows additional row(s) omitted)');
-      }
+      if (cells.any((c) => c.isNotEmpty)) rows.add(cells);
     }
-    return out.toString().trim();
+    return rows;
+  }
+
+  /// The column (from 0) of a cell named like `C5`; null when it has no such name.
+  static int? _columnOf(String? name) {
+    final letters = RegExp(r'^([A-Z]{1,3})\d+$').firstMatch(name ?? '')?[1];
+    return letters == null ? null : letters.codeUnits.fold(0, (n, c) => n * 26 + c - 0x40) - 1;
+  }
+
+  /// A number cell as the sheet shows it: a [date] from its count of days, and no digits past the 15 a sheet keeps
+  /// (33.299999999999997 is 33.3).
+  static String _cellNumber(String v, {required bool date, required bool from1904}) {
+    final n = double.tryParse(v);
+    if (n == null || !n.isFinite) return v;
+    if (date && n >= 0 && n < 2958466) {
+      final at = DateTime.utc(from1904 ? 1904 : 1899, from1904 ? 1 : 12, from1904 ? 1 : 30)
+          .add(Duration(seconds: (n * Duration.secondsPerDay).round()));
+      final iso = at.toIso8601String();
+      final day = iso.substring(0, 10), time = iso.substring(11, at.second == 0 ? 16 : 19);
+      return n < 1 ? time : (n == n.truncateToDouble() ? day : '$day $time');
+    }
+    if (v.length <= 15 || !v.contains('.')) return v;
+    final short = double.parse(n.toStringAsPrecision(15)).toString();
+    return short.endsWith('.0') ? short.substring(0, short.length - 2) : short;
   }
 
   static String extractPptxText(Uint8List bytes) {
@@ -1201,24 +1359,19 @@ class FileAttachmentExtractor {
       ..sort((a, b) => _trailingNumber(a.name).compareTo(_trailingNumber(b.name)));
     if (slides.isEmpty) throw const FormatException('Invalid .pptx file (no slides found).');
 
-    final out = StringBuffer();
-    for (var i = 0; i < slides.length; i++) {
-      final slideNum = _trailingNumber(slides[i].name);
-      final xml = utf8.decode(slides[i].content as List<int>, allowMalformed: true);
-      final text = _stripXmlToText(xml.replaceAll(RegExp(r'</a:p>'), '\n').replaceAll(RegExp(r'<a:br\b[^>]*/?>'), '\n'));
-      if (out.isNotEmpty) out.writeln('\n');
-      out.writeln('## Slide $slideNum');
-      out.write(text);
+    final out = <String>[];
+    for (final slide in slides) {
+      final slideNum = _trailingNumber(slide.name);
+      final (:title, :body) = slideMarkdown(read(slide));
+      out.add('## Slide $slideNum${title.isEmpty ? '' : ': $title'}');
+      if (body.isNotEmpty) out.add(body);
       final notes = zip.findFile('ppt/notesSlides/notesSlide$slideNum.xml');
       if (notes != null) {
-        final notesXml = read(notes);
-        final notesText = _stripXmlToText(notesXml.replaceAll(RegExp(r'</a:p>'), '\n'));
-        if (notesText.isNotEmpty) {
-          out.writeln('\n[Speaker notes]\n$notesText');
-        }
+        final notesText = _stripXmlToText(read(notes).replaceAll(RegExp(r'</a:p>'), '\n'));
+        if (notesText.isNotEmpty) out.add('[Speaker notes]\n$notesText');
       }
     }
-    return out.toString().trim();
+    return out.join('\n\n').trim();
   }
 
   static String extractOdfText(Uint8List bytes) {
@@ -1227,14 +1380,9 @@ class FileAttachmentExtractor {
     final content = zip.findFile('content.xml');
     if (content == null) throw const FormatException('Invalid OpenDocument file (missing content.xml).');
     final xml = read(content);
-    return _stripXmlToText(
-      xml
-          .replaceAll(RegExp(r'<text:tab\b[^>]*/?>'), '\t')
-          .replaceAll(RegExp(r'<text:line-break\b[^>]*/?>'), '\n')
-          .replaceAll(RegExp(r'</table:table-cell>'), ' | ')
-          .replaceAll(RegExp(r'</table:table-row>'), '\n')
-          .replaceAll(RegExp(r'</text:[ph]>'), '\n'),
-    );
+    return xml.contains('<office:spreadsheet')
+        ? _sheetsText(odsSheets(xml, maxRows: defaultMaxSpreadsheetRows), defaultMaxSpreadsheetRows)
+        : odfMarkdown(xml);
   }
 
   static String extractEpubText(Uint8List bytes) {
@@ -1245,19 +1393,10 @@ class FileAttachmentExtractor {
         .toList()
       ..sort((a, b) => a.name.compareTo(b.name));
     if (htmls.isEmpty) throw const FormatException('Invalid .epub file (no HTML chapters found).');
-    final out = StringBuffer();
-    for (final h in htmls) {
-      final raw = read(h);
-      final cleaned = raw
-          .replaceAll(RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), '')
-          .replaceAll(RegExp(r'</(p|div|h[1-6]|li|tr|br)\b[^>]*>', caseSensitive: false), '\n');
-      final text = _stripXmlToText(cleaned);
-      if (text.isNotEmpty) {
-        if (out.isNotEmpty) out.writeln('\n');
-        out.write(text);
-      }
-    }
-    return out.toString().trim();
+    return [
+      for (final h in htmls)
+        if (htmlMarkdown(read(h)) case final text when text.isNotEmpty) text,
+    ].join('\n\n');
   }
 
   static String extractRtfText(String rtf) {
@@ -1273,7 +1412,7 @@ class FileAttachmentExtractor {
 
   static String _stripXmlToText(String xml) {
     final noTags = xml.replaceAll(RegExp(r'<[^>]+>'), '');
-    final decoded = _unescapeXml(noTags);
+    final decoded = unescapeXml(noTags);
     return decoded
         .split('\n')
         .map((l) => l.trimRight())
@@ -1281,15 +1420,6 @@ class FileAttachmentExtractor {
         .replaceAll(RegExp(r'\n{3,}'), '\n\n')
         .trim();
   }
-
-  static String _unescapeXml(String text) => text
-      .replaceAll('&amp;', '&')
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&apos;', "'")
-      .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) => String.fromCharCode(int.parse(m[1]!, radix: 16)))
-      .replaceAllMapped(RegExp(r'&#(\d+);'), (m) => String.fromCharCode(int.parse(m[1]!)));
 
   static int _trailingNumber(String path) =>
       int.tryParse(RegExp(r'(\d+)(?=\.[^.]+$)').firstMatch(path)?.group(1) ?? '') ?? 0;

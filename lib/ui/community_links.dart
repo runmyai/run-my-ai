@@ -104,7 +104,7 @@ class StarCard extends ConsumerWidget {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(starCardText, style: TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary)),
+                  child: Text(starCardText, style: TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary)),
                 ),
               ],
             ),

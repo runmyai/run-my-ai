@@ -36,6 +36,8 @@ import 'package:runmyai/ui/thinking_toggle.dart';
 import 'package:runmyai/ui/sidebar.dart';
 import 'package:runmyai/ui/welcome.dart';
 
+import 'fake_harness_client.dart';
+
 /// Today's date with no clock ticking behind it.
 class _Today extends TodayNotifier {
   @override
@@ -53,7 +55,8 @@ class _Backend extends DummyBackend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) => held?.stream ?? Stream.value(const ReplyText('ok'));
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 }
 
 /// While set, a reply is written until the test closes it.
@@ -108,6 +111,12 @@ void main() {
         storageProvider.overrideWithValue(storage),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(_Backend()),
+        harnessChatClientProvider.overrideWithValue(
+          FakeHarnessClient()
+            ..autoComplete = true
+            ..heldOf = (() => held),
+        ),
+        foldersProvider.overrideWith(() => _Folders(dir.path)),
         todayProvider.overrideWith(_Today.new),
         starCardForcedProvider.overrideWithValue(starForced),
         linkOpenerProvider.overrideWithValue((url) async {
@@ -405,6 +414,8 @@ void main() {
     Future<void> send(WidgetTester tester, String text) async {
       await tester.enterText(find.byType(TextField), text);
       await tester.tap(find.byKey(const Key('send')));
+      // (A turn starts after the previous one's end has been synced with the chat store: real async work.)
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
     }
@@ -418,7 +429,7 @@ void main() {
       final container = await open(tester, seen: seen);
       held = StreamController<ReplyEvent>();
       await send(tester, 'one');
-      expect(find.byKey(const Key('stop')), findsOneWidget, reason: 'the box shows the reply is being written');
+      expect(find.byKey(const Key('pause')), findsOneWidget, reason: 'the box shows the reply is being written');
       final builds = <String, int>{};
       debugOnRebuildDirtyWidget = (element, _) {
         final name = element.widget.runtimeType.toString();

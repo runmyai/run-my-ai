@@ -361,3 +361,9 @@ Future<void> replaceAppFile({
     if (part.existsSync()) part.deleteSync();
   }
 }
+
+/// Whether this app ([app], its version) or its engine ([engine], the installed release; null when unknown, e.g. the
+/// user's own engine folder) is older than [model] needs: the Store then offers an update instead of Download.
+bool modelNeedsUpdate(CatalogModel model, {required String app, String? engine}) =>
+    (model.minApp.isNotEmpty && compareVersions(app, model.minApp) < 0) ||
+    (model.minEngine.isNotEmpty && engine != null && compareVersions(engine, model.minEngine) < 0);

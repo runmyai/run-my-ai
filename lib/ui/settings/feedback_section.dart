@@ -89,7 +89,7 @@ class _FeedbackFormState extends ConsumerState<FeedbackForm> {
         maxLines: 10,
         maxLength: feedbackMessageMax,
         onChanged: (_) => setState(() {}),
-        style: TextStyle(fontSize: 13, height: 1.4, color: c.text),
+        style: TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.text),
         cursorColor: c.text,
         decoration: decoration('What would you like to tell us?'),
       ),
@@ -100,7 +100,7 @@ class _FeedbackFormState extends ConsumerState<FeedbackForm> {
         enabled: !sending,
         maxLength: feedbackEmailMax,
         keyboardType: TextInputType.emailAddress,
-        style: TextStyle(fontSize: 13, color: c.text),
+        style: TextStyle(fontSize: FontSizes.ui, color: c.text),
         cursorColor: c.text,
         decoration: decoration('Your email, if you would like a reply (optional)'),
       ),
@@ -120,7 +120,7 @@ class _FeedbackFormState extends ConsumerState<FeedbackForm> {
             ),
             const SizedBox(width: 2),
             Expanded(
-              child: Text("Attach the engine's log (no chat text)", style: TextStyle(fontSize: 13, color: c.text)),
+              child: Text("Attach the engine's log (no chat text)", style: TextStyle(fontSize: FontSizes.ui, color: c.text)),
             ),
           ],
         ),
@@ -130,7 +130,7 @@ class _FeedbackFormState extends ConsumerState<FeedbackForm> {
         Text(
           'Could not send. Check your internet connection and try again.',
           key: const Key('feedback-error'),
-          style: TextStyle(fontSize: 13, color: c.danger),
+          style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
         ),
       ],
     ];
@@ -147,14 +147,14 @@ class _FeedbackFormState extends ConsumerState<FeedbackForm> {
               Text(
                 sent ? 'Thank you' : 'Send feedback',
                 key: const Key('feedback-title'),
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: c.text),
+                style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w600, color: c.text),
               ),
               const SizedBox(height: 12),
               if (sent)
                 Text(
                   'Your feedback has been sent. We read every message.',
                   key: const Key('feedback-sent'),
-                  style: TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary),
+                  style: TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary),
                 )
               else
                 Flexible(

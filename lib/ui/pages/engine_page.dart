@@ -33,10 +33,10 @@ class EnginePage extends ConsumerWidget {
     return ListView(
       padding: const EdgeInsets.fromLTRB(40, 28, 40, 40),
       children: [
-        Text('Benchmark', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text)),
+        Text('Benchmark', style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text)),
         const SizedBox(height: 16),
         if (entry == null || control == null)
-          Text('Get a model from the Store first.', style: TextStyle(fontSize: 14, color: c.textSecondary))
+          Text('Get a model from the Store first.', style: TextStyle(fontSize: FontSizes.body, color: c.textSecondary))
         else ...[
           const SizedBox(height: 16),
           _BenchmarkTab(entry: entry),

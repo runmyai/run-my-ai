@@ -9,6 +9,7 @@ import '../../backend/engine_backend.dart';
 import '../../engine/engine_download.dart';
 import '../../state/benchmark.dart';
 import '../../state/chats.dart';
+import '../../state/jobs.dart';
 import '../../state/library.dart';
 import '../../state/prefs.dart';
 import '../../state/providers.dart';
@@ -115,6 +116,8 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
         (ref.watch(chatsProvider.select((s) => s.replyingId != null)) ||
             ref.watch(benchmarkProvider.select((s) => s.running)) ||
             ref.watch(serveProvider.select((s) => s.busy)));
+    // Moving the chats starts the app again, which would end the background tasks.
+    final tasks = ref.watch(jobsProvider.select((s) => s.jobs.values.any((j) => j.running && j.kind != 'terminal')));
     final installed = installedEngine(engine);
     final installedLine = installed == null
         ? ''
@@ -131,8 +134,15 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
             },
     );
 
-    Widget row(String id, String title, String about, String path, {required VoidCallback onMove, Widget? extra}) =>
-        _FolderRow(
+    Widget row(
+      String id,
+      String title,
+      String about,
+      String path, {
+      required VoidCallback onMove,
+      Widget? extra,
+      String? held, // why it cannot be moved now
+    }) => _FolderRow(
           id: id,
           title: title,
           about: about,
@@ -143,11 +153,14 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
             spacing: 8,
             children: [
               ?extra,
-              AppButton(
-                key: Key('folder-move-$id'),
-                label: 'Change...',
-                dense: true,
-                onTap: busy || inUse ? null : onMove,
+              Tooltip(
+                message: held ?? '',
+                child: AppButton(
+                  key: Key('folder-move-$id'),
+                  label: 'Change...',
+                  dense: true,
+                  onTap: busy || inUse || held != null ? null : onMove,
+                ),
               ),
             ],
           ),
@@ -215,6 +228,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       'Chats',
       'Your conversations, one file per chat.',
       folders.chats,
+      held: tasks ? 'A background task is running. Stop it first.' : null,
       // The open chats are saved and closed first; the app then starts again on the new folder (or on the old one if
       // the move failed), so no change is written to the folder the files left.
       onMove: () async {
@@ -268,7 +282,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: first
           ? [
-              Text(foldersAbout, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+              Text(foldersAbout, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
               mainRow,
               modelsRow,
               chatsRow,
@@ -322,7 +336,7 @@ class _StateLimitState extends ConsumerState<_StateLimit> {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final label = TextStyle(fontSize: 13, color: c.textMuted);
+    final label = TextStyle(fontSize: FontSizes.ui, color: c.textMuted);
     return Row(
       mainAxisSize: MainAxisSize.min,
       spacing: 6,
@@ -337,7 +351,7 @@ class _StateLimitState extends ConsumerState<_StateLimit> {
               final gib = double.tryParse(text.trim());
               if (gib != null && gib > 0) ref.read(prefsProvider.notifier).setStateLimit(gib);
             },
-            style: TextStyle(fontSize: 13, color: c.text),
+            style: TextStyle(fontSize: FontSizes.ui, color: c.text),
             cursorColor: c.text,
             decoration: InputDecoration(
               isDense: true,
@@ -393,13 +407,13 @@ class _FolderRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SettingName(title, size: 14, description: aboutAsTooltip ? about : null),
-                    if (!aboutAsTooltip) Text(about, style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                    SettingName(title, size: FontSizes.body, description: aboutAsTooltip ? about : null),
+                    if (!aboutAsTooltip) Text(about, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                     const SizedBox(height: 2),
                     SelectableText(
                       path,
                       key: Key('folder-path-$id'),
-                      style: TextStyle(fontSize: 13, color: c.textSecondary),
+                      style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
                     ),
                   ],
                 ),
@@ -420,7 +434,7 @@ class _FolderRow extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               'Moving... ${(progress.$1 / 1e9).toStringAsFixed(1)} of ${(progress.$2 / 1e9).toStringAsFixed(1)} GB',
-              style: TextStyle(fontSize: 12, color: c.textSecondary),
+              style: TextStyle(fontSize: FontSizes.small, color: c.textSecondary),
             ),
           ],
           if (failure != null) ...[
@@ -428,7 +442,7 @@ class _FolderRow extends StatelessWidget {
             Text(
               failure!,
               key: Key('folder-failure-$id'),
-              style: TextStyle(fontSize: 12.5, color: c.danger),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
             ),
           ],
         ],
@@ -465,7 +479,7 @@ class _ReadFolders extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(
-                    child: SelectableText(dir, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+                    child: SelectableText(dir, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
                   ),
                   AppButton(label: 'Remove', dense: true, onTap: enabled ? () => onRemove(dir) : null),
                 ],

@@ -133,21 +133,21 @@ class _PageState extends State<_Page> {
               children: [
                 Text(
                   'Run My AI is running in the terminal',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w500, color: c.text),
+                  style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
                 ),
                 const SizedBox(height: 12),
                 if (_doing != null) ...[
-                  Text(_doing!, style: TextStyle(fontSize: 14, height: 1.5, color: c.text)),
+                  Text(_doing!, style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.text)),
                   const SizedBox(height: 8),
                 ],
                 Text(
                   'Only one of the two runs at a time. Stop it here to open the app, or in the terminal with: '
                   'runmyai stop',
-                  style: TextStyle(fontSize: 14, height: 1.5, color: c.textSecondary),
+                  style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary),
                 ),
                 if (_problem != null) ...[
                   const SizedBox(height: 12),
-                  Text(_problem!, style: TextStyle(fontSize: 14, height: 1.5, color: c.danger)),
+                  Text(_problem!, style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.danger)),
                 ],
                 const SizedBox(height: 24),
                 Row(

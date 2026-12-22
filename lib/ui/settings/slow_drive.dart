@@ -56,7 +56,7 @@ class _SlowDriveBox extends StatelessWidget {
     final c = context.colors;
     return AlertDialog(
       constraints: const BoxConstraints(maxWidth: 400),
-      content: Text(warning, style: TextStyle(fontSize: 15, height: 1.5, color: c.text)),
+      content: Text(warning, style: TextStyle(fontSize: FontSizes.title, height: 1.5, color: c.text)),
       actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
       actions: [
         AppButton(

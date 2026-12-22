@@ -373,6 +373,32 @@ void main() {
       expect(main.listSync().map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), ['engine']);
     });
 
+    test('an update uses the last install\'s recorded checksums; a recorded file at another size is downloaded again', () async {
+      final shared = List<int>.generate(300000, (i) => i % 251), other = List<int>.generate(200000, (i) => (i * 3) % 251);
+      final program = utf8.encode('#!/bin/sh\necho new engine\n');
+      github.put(asset, _engineTar());
+      github.putFileList('linux-x64-cpu', {'llama-server': program, 'libggml.so.1': shared, 'libother.so': other});
+      Directory(engine).createSync();
+      File('$engine/libggml.so.1').writeAsBytesSync(shared);
+      File('$engine/libother.so').writeAsBytesSync(other.sublist(0, 1000)); // damaged: its size is not the list's
+      File('$engine/llama-server').writeAsStringSync('old engine');
+      File('$engine/$installedFileName').writeAsStringSync(jsonEncode({
+        'build': 'cpu',
+        'version': 'v0.0.9',
+        'files': {
+          'libggml.so.1': '${sha256.convert(shared)}',
+          'libother.so': '${sha256.convert(other)}',
+          'llama-server': '${sha256.convert(utf8.encode('old engine'))}',
+        },
+      }));
+      expect(await download(await github.latest()).run(), isTrue);
+      expect(github.storeAsked, {'${sha256.convert(program)}', '${sha256.convert(other)}'},
+          reason: 'the recorded file at its size is reused; the damaged one comes again');
+      expect(File('$engine/libggml.so.1').readAsBytesSync(), shared);
+      expect(File('$engine/libother.so').readAsBytesSync(), other);
+      expect(File('$engine/llama-server').readAsBytesSync(), program);
+    });
+
     test('a file list whose checksum is not the signed one installs nothing', () async {
       github.put(asset, _engineTar());
       github.putFileList('linux-x64-cpu', {'llama-server': utf8.encode('x')});

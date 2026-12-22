@@ -9,19 +9,20 @@ import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/quote_row.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_process.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/drafts.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/queue.dart';
 
-/// Replies stay open until the test ends them.
-class _Backend implements Backend {
-  final asked = <String>[];
-  final sent = <ChatMessage>[];
-  final replies = <StreamController<ReplyEvent>>[];
+import 'fake_harness_client.dart';
 
+/// The engine side; replies go through the fake harness client instead.
+class _Backend implements Backend {
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -31,13 +32,8 @@ class _Backend implements Backend {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    asked.add(messages.last.text);
-    sent.add(messages.last);
-    final reply = StreamController<ReplyEvent>();
-    replies.add(reply);
-    return reply.stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -71,6 +67,7 @@ void main() {
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
+  late FakeHarnessClient client;
   late ProviderContainer container;
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 20));
 
@@ -80,11 +77,22 @@ void main() {
   ChatQueue? waiting() => container.read(queueProvider)[state().openId];
   List<String> texts() => [for (final m in waiting()?.messages ?? const <QueuedMessage>[]) m.text];
 
-  /// Ends the reply being written; the text arrives first.
+  /// Waits (up to 30 s) until [ok]: on a busy PC (the whole suite at once) a reply's end can take seconds to save.
+  Future<void> until(bool Function() ok) async {
+    for (var i = 0; i < 1500 && !ok(); i++) {
+      await settle();
+    }
+  }
+
+  /// Ends the reply being written (once it has started); the text arrives first. Returns once the next one started or
+  /// none is being written.
   Future<void> finish([String text = 'reply']) async {
-    final reply = backend.replies.last;
+    await until(() => client.replies.isNotEmpty && !client.replies.last.isClosed);
+    final reply = client.replies.last;
+    final count = client.replies.length;
     reply.add(ReplyText(text));
     await reply.close();
+    await until(() => client.replies.length > count || (state().replyingId == null && !chats().handingOver));
     await settle();
   }
 
@@ -92,11 +100,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-queue-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    client = FakeHarnessClient();
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
       ],
     );
@@ -116,17 +127,17 @@ void main() {
       ..add(id, 'b')
       ..add(id, 'c')
       ..add(id, 'a');
-    queue().move(id, 2, 0);
+    queue().move(id, [for (final m in container.read(queueProvider)[id]!.messages) m.id], 2, 0);
     expect(texts(), ['a', 'b', 'c']);
     final second = waiting()!.messages[1];
     queue().remove(id, second.id);
     expect(texts(), ['a', 'c']);
 
     await finish();
-    expect(backend.asked, ['first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
     expect(state().replyingId, id, reason: 'no gap: other chats stay blocked');
     await finish();
-    expect(backend.asked, ['first', 'a', 'c']);
+    expect(client.promptTexts, ['first', 'a', 'c']);
     await finish();
     expect(state().replyingId, isNull);
     expect(state().open!.messages.map((m) => m.text), ['first', 'reply', 'a', 'reply', 'c', 'reply']);
@@ -140,28 +151,30 @@ void main() {
       ..add(id, 'a')
       ..add(id, 'b');
     await settle();
-    chats().stop();
+    chats().pause();
     await settle();
-    expect(backend.asked, ['first'], reason: 'nothing starts by itself');
+    expect(client.promptTexts, ['first'], reason: 'nothing starts by itself');
     expect(waiting()!.hold, QueueHold.stopped);
 
     chats().sendQueued(file);
-    expect(backend.asked, ['first', 'a']);
+    await settle();
+    expect(client.promptTexts, ['first', 'a']);
     expect(waiting()!.hold, isNull);
     await finish();
-    expect(backend.asked, ['first', 'a', 'b']);
+    expect(client.promptTexts, ['first', 'a', 'b']);
   });
 
   test('a new message sent while on hold goes first, and the queue stays on hold', () async {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
-    chats().stop();
+    await settle();
+    chats().pause();
     await settle();
 
     chats().send('new', file);
     await finish();
-    expect(backend.asked, ['first', 'new']);
+    expect(client.promptTexts, ['first', 'new']);
     expect(waiting()!.hold, QueueHold.stopped);
     expect(texts(), ['a']);
   });
@@ -170,33 +183,37 @@ void main() {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
-    backend.replies.last.addError(const EngineFailure('stopped'));
+    await settle();
+    client.replies.last.addError(const EngineFailure('stopped'));
     await settle();
     expect(state().failure, isNotNull);
     expect(waiting()!.hold, QueueHold.failed);
-    expect(backend.asked, ['first']);
+    expect(client.promptTexts, ['first']);
 
     chats().retry();
     await settle();
-    expect(backend.asked, ['first', 'first']);
+    expect(client.retryEntryIds, ['e1']);
     await finish();
-    expect(backend.asked, ['first', 'first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
   });
 
   test('Try again does not undo a Stop', () async {
     chats().send('first', file);
     final id = state().openId!;
     queue().add(id, 'a');
-    chats().stop();
+    await settle();
+    chats().pause();
     await settle();
     chats().send('new', file);
-    backend.replies.last.addError(const EngineFailure('stopped'));
+    await settle();
+    client.replies.last.addError(const EngineFailure('stopped'));
     await settle();
 
     chats().retry();
     await settle();
     await finish();
-    expect(backend.asked, ['first', 'new', 'new'], reason: 'still on hold');
+    expect(client.promptTexts, ['first', 'new'], reason: 'still on hold');
+    expect(client.retryEntryIds, ['e3']);
     expect(waiting()!.hold, QueueHold.stopped);
   });
 
@@ -206,7 +223,7 @@ void main() {
     queue().add(id, 'a');
     chats().newChat();
     await finish();
-    expect(backend.asked, ['first', 'a']);
+    expect(client.promptTexts, ['first', 'a']);
     expect(state().openId, isNull, reason: 'the screen stays where the user went');
     expect(state().replyingId, id);
   });
@@ -231,6 +248,60 @@ void main() {
     expect(restored.messages.map((m) => m.text), ['a', 'b']);
     expect(restored.hold, QueueHold.stopped);
     await finish();
+  });
+
+  test('a waiting message keeps its version when saved; reordering one version leaves the others in place', () async {
+    const m = QueuedMessage(7, 'hi', after: 4);
+    final back = QueuedMessage.fromJson(7, m.toJson())!;
+    expect((back.text, back.after), ('hi', 4));
+    expect(QueuedMessage.fromJson(1, 'plain')!.after, isNull, reason: 'one saved before versions counted: any version');
+
+    chats().send('first', file);
+    final id = state().openId!;
+    queue()
+      ..add(id, 'a', after: 1)
+      ..add(id, 'x', after: 9)
+      ..add(id, 'b', after: 1);
+    final shown = [for (final m in container.read(queueProvider)[id]!.messages) if (m.after == 1) m.id];
+    queue().move(id, shown, 1, 0);
+    expect(texts(), ['b', 'x', 'a'], reason: 'b and a swap; x keeps its place');
+    expect(queue().take(id, {1})!.text, 'b');
+    expect(queue().take(id, {5}), isNull, reason: 'no message of that version waits');
+  });
+
+  test('a waiting message keeps its rows when saved, and they go to the model with it', () async {
+    const sky = QuoteRow(quote: 'blue sky', source: 'from your earlier reply', comment: 'why?', node: 1, from: 2, to: 10);
+    const m = QueuedMessage(7, 'hi', rows: [sky]);
+    final back = QueuedMessage.fromJson(7, m.toJson())!;
+    expect((back.text, back.rows.single.quote, back.rows.single.comment, back.rows.single.node), ('hi', 'blue sky', 'why?', 1));
+    expect(const QueuedMessage(8, '', rows: [sky]).toJson(), isA<Map>(), reason: 'rows alone are kept too');
+
+    chats().send('first', file);
+    final id = state().openId!;
+    queue().add(id, '', rows: const [sky]);
+    await settle();
+    await finish();
+    expect(client.promptTexts.last, withRows(const [sky], ''));
+    expect(state().open!.messages[2].rows.single.quote, 'blue sky', reason: 'the sent message shows its row');
+    expect(state().open!.messages[2].text, '');
+  });
+
+  test('what is in the box goes along when a waiting message goes out on the version shown', () async {
+    chats().send('first', file);
+    final id = state().openId!;
+    queue().add(id, 'queued', after: lastShownNode(state().open!.messages));
+    final drafts = container.read(draftsProvider.notifier);
+    final before = shownDraftKey(state());
+    drafts.set(before, 'half typed');
+    container.read(draftRowsProvider.notifier).add(before, const QuoteRow(quote: 'repl', source: 'from your earlier reply', node: 1, from: 0, to: 4));
+
+    await finish();
+    expect(client.promptTexts, ['first', 'queued'], reason: 'the waiting message went out');
+    final after = shownDraftKey(state());
+    expect(after, isNot(before));
+    expect(container.read(draftsProvider)[after], 'half typed');
+    expect(container.read(draftRowsProvider.notifier).of(after), hasLength(1));
+    expect(container.read(draftsProvider)[before], isNull);
   });
 
   test('a deleted chat takes its waiting messages with it', () async {
@@ -281,8 +352,9 @@ void main() {
     expect(restored.attachments.last.imageParts.single.storagePath, 'c/att_2_0.png');
 
     await finish();
-    expect(backend.sent.last.text, 'look');
-    expect([for (final a in backend.sent.last.attachments) a.id], ['att_1', 'att_2']);
+    expect(client.promptTexts.last, 'look');
+    expect([for (final p in client.contents.last ?? const <HarnessPromptPart>[]) if (p is HarnessTextPart) p.text].join(),
+        contains('hello'));
     await finish();
     await finish();
   });

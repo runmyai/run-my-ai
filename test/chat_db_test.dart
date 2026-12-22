@@ -7,6 +7,7 @@ import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/chat_db.dart';
+import 'package:runmyai/data/chat_file.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/search/chat_search.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -33,7 +34,7 @@ void main() {
     ];
     final db = ChatDb.inMemory();
     for (final chat in chats) {
-      db.createChat(chat.info);
+      db.createChat(chat.newInfo);
       for (var i = 0; i < chat.messages.length; i++) {
         db.addMessage(chat.id, i, chat.messages[i]);
       }
@@ -94,6 +95,172 @@ void main() {
     expect([for (final c in db.chats()) c.title], ['Bravo renamed']);
     expect(db.pins(), ['b']);
     expect(db.messages('b').last.text, 'zebra crossing');
+    db.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('a Password entered display line survives the index (chat.jsonl import)', () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-db-');
+    final data = Directory('${dir.path}/data')..createSync();
+    final folder = Directory('${dir.path}/chats');
+    final chatDir = Directory('${folder.path}/Chat/chat-pw')..createSync(recursive: true);
+    File('${chatDir.path}/chat.jsonl')
+        .writeAsStringSync(File('test/fixtures/chat_jsonl/password-entered.jsonl').readAsStringSync());
+
+    var db = ChatDb.open(data, folder);
+    var messages = db.path('chat-pw').messages;
+    expect(messages.map((m) => m.text), ['question one', 'answer one', 'Password entered', 'question two', 'answer two']);
+    expect(messages[2].note, isTrue, reason: 'the display line keeps its note flag through the index');
+    expect(messages[2].node, isNull, reason: 'display lines carry no node of their own');
+    db.close();
+
+    // Reopening (index persisted, file unchanged) still shows it.
+    db = ChatDb.open(data, folder);
+    messages = db.path('chat-pw').messages;
+    expect(messages.map((m) => m.text), contains('Password entered'));
+    db.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('a reply cut off mid-way is in the index as a stopped reply (its partial deltas joined)', () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-db-');
+    final data = Directory('${dir.path}/data')..createSync();
+    final folder = Directory('${dir.path}/chats');
+    final chatDir = Directory('${folder.path}/Chat/chat-half')..createSync(recursive: true);
+    String line(Map<String, Object?> e) => jsonEncode(e);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync([
+      line({'type': 'session', 'version': 3, 'id': 'chat-half', 'timestamp': '2026-01-01T10:00:00.000Z', 'cwd': '/chats/chat-half/files'}),
+      line({'type': 'custom', 'id': 'h1', 'parentId': null, 'timestamp': '2026-01-01T10:00:01.000Z',
+          'customType': 'runmyai-header', 'data': {'formatVersion': 1, 'pcId': 'pc-1'}}),
+      line({'type': 'message', 'id': 'u1', 'parentId': 'h1', 'timestamp': '2026-01-01T10:00:02.000Z',
+          'message': {'role': 'user', 'content': 'question', 'timestamp': 1767262802000}}),
+      line({'type': 'custom', 'id': 'p1', 'parentId': 'u1', 'timestamp': '2026-01-01T10:00:03.000Z',
+          'customType': 'runmyai-partial', 'data': {'seq': 1, 'textDelta': 'half ', 'thinkingDelta': 'thin'}}),
+      line({'type': 'custom', 'id': 'p2', 'parentId': 'p1', 'timestamp': '2026-01-01T10:00:04.000Z',
+          'customType': 'runmyai-partial', 'data': {'seq': 2, 'textDelta': 'reply', 'thinkingDelta': 'king'}}),
+    ].map((l) => '$l\n').join());
+
+    final db = ChatDb.open(data, folder);
+    final messages = db.path('chat-half').messages;
+    expect(messages.map((m) => m.text), ['question', 'half reply']);
+    expect(messages.last.role, Role.assistant);
+    expect(messages.last.stopped, isTrue);
+    db.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('a paused reply a Resume continued is no version in the index (no "1/2")', () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-db-');
+    final data = Directory('${dir.path}/data')..createSync();
+    final folder = Directory('${dir.path}/chats');
+    final chatDir = Directory('${folder.path}/Chat/chat-r')..createSync(recursive: true);
+    String line(Map<String, Object?> e) => jsonEncode(e);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync([
+      line({'type': 'session', 'version': 3, 'id': 'chat-r', 'timestamp': '2026-01-01T10:00:00.000Z', 'cwd': '/chats/chat-r/files'}),
+      line({'type': 'message', 'id': 'u1', 'parentId': null, 'timestamp': '2026-01-01T10:00:01.000Z',
+          'message': {'role': 'user', 'content': 'tell me a story', 'timestamp': 0}}),
+      line({'type': 'message', 'id': 'a1', 'parentId': 'u1', 'timestamp': '2026-01-01T10:00:02.000Z',
+          'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Once upon a time'}], 'stopReason': 'aborted', 'timestamp': 0}}),
+      line({'type': 'message', 'id': 'a2', 'parentId': 'u1', 'timestamp': '2026-01-01T10:00:03.000Z',
+          'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Once upon a time there was a fox.'}], 'stopReason': 'stop', 'timestamp': 0}}),
+      line({'type': 'custom', 'id': 's1', 'parentId': 'a2', 'timestamp': '2026-01-01T10:00:04.000Z',
+          'customType': 'runmyai-shown', 'data': {'parent': 'u1', 'child': 'a2'}}),
+      line({'type': 'custom', 'id': 'r1', 'parentId': 's1', 'timestamp': '2026-01-01T10:00:05.000Z',
+          'customType': 'runmyai-resumed', 'data': {'entryId': 'a1'}}),
+    ].map((l) => '$l\n').join());
+
+    final db = ChatDb.open(data, folder);
+    final path = db.path('chat-r');
+    expect(path.messages.map((m) => m.text), ['tell me a story', 'Once upon a time there was a fox.']);
+    expect(path.messages.map((m) => (m.node, m.version, m.versions)).toList(), [(0, 0, 1), (2, 0, 1)]);
+    expect(path.nextNode, 3);
+    db.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('a rewind shows nothing after its place, in the file and the index; a message made there is shown again', () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-db-');
+    final data = Directory('${dir.path}/data')..createSync();
+    final folder = Directory('${dir.path}/chats');
+    final chatDir = Directory('${folder.path}/Chat/chat-w')..createSync(recursive: true);
+    final file = File('${chatDir.path}/chat.jsonl');
+    String line(Map<String, Object?> e) => jsonEncode(e);
+    Map<String, Object?> msg(String id, String? parent, String role, String text) => {
+          'type': 'message', 'id': id, 'parentId': parent, 'timestamp': '2026-01-01T10:00:01.000Z',
+          'message': role == 'user'
+              ? {'role': 'user', 'content': text, 'timestamp': 0}
+              : {'role': 'assistant', 'content': [{'type': 'text', 'text': text}], 'stopReason': 'stop', 'timestamp': 0},
+        };
+    Map<String, Object?> shown(String id, String parentId, String? place, String? child) => {
+          'type': 'custom', 'id': id, 'parentId': parentId, 'timestamp': '2026-01-01T10:00:09.000Z',
+          'customType': 'runmyai-shown', 'data': {'parent': place, 'child': child},
+        };
+    final base = [
+      line({'type': 'session', 'version': 3, 'id': 'chat-w', 'timestamp': '2026-01-01T10:00:00.000Z', 'cwd': '/x'}),
+      line(msg('u1', null, 'user', 'first')),
+      line(msg('a1', 'u1', 'assistant', 'A1')),
+      line(msg('u2', 'a1', 'user', 'second')),
+      line(msg('a2', 'u2', 'assistant', 'A2')),
+    ];
+    // Rewound to before "second": the chat ends at A1.
+    file.writeAsStringSync([...base, line(shown('s1', 'a1', 'a1', null))].map((l) => '$l\n').join());
+    expect(ChatFile.parse(file.readAsStringSync()).path.messages.map((m) => m.text), ['first', 'A1']);
+    final db = ChatDb.open(data, folder);
+    expect(db.path('chat-w').messages.map((m) => m.text), ['first', 'A1']);
+
+    // Rewound to before the very first message: nothing shown.
+    file.writeAsStringSync([...base, line(shown('s1', 'a2', null, null))].map((l) => '$l\n').join());
+    expect(ChatFile.parse(file.readAsStringSync()).path.messages, isEmpty);
+    db.refreshFromFile('chat-w');
+    expect(db.path('chat-w').messages, isEmpty);
+
+    // A message sent after the rewind, chosen as shown there.
+    file.writeAsStringSync([
+      ...base,
+      line(shown('s1', 'a1', 'a1', null)),
+      line(msg('u3', 's1', 'user', 'third')),
+      line(shown('s2', 'u3', 'a1', 'u3')),
+      line(msg('a3', 's2', 'assistant', 'A3')),
+    ].map((l) => '$l\n').join());
+    expect(ChatFile.parse(file.readAsStringSync()).path.messages.map((m) => m.text), ['first', 'A1', 'third', 'A3']);
+    db.refreshFromFile('chat-w');
+    expect(db.path('chat-w').messages.map((m) => m.text), ['first', 'A1', 'third', 'A3']);
+    db.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('display entries survive a legacy file round trip', () {
+    final dir = Directory.systemTemp.createTempSync('runmyai-db-');
+    final data = Directory('${dir.path}/data')..createSync();
+    final folder = Directory('${dir.path}/chats');
+    final chatFolder = Directory('${folder.path}/Chat')..createSync(recursive: true);
+    File('${chatFolder.path}/Legacy.json').writeAsStringSync(jsonEncode({
+      'format': 1,
+      'id': 'legacy1',
+      'title': 'Legacy',
+      'kind': 'chat',
+      'created': '2026-01-01T10:00:00.000Z',
+      'updated': '2026-01-01T10:01:00.000Z',
+      'messages': [
+        {'node': 0, 'role': 'user', 'text': 'question one'},
+        {'node': 1, 'parent': 0, 'role': 'assistant', 'text': 'answer one'},
+      ],
+      'display': [
+        {'after': 1, 'role': 'user', 'text': 'Password entered', 'note': true},
+      ],
+    }));
+
+    var db = ChatDb.open(data, folder);
+    var messages = db.path('legacy1').messages;
+    expect(messages.map((m) => m.text), ['question one', 'answer one', 'Password entered']);
+    expect(messages[2].note, isTrue);
+    db.rename('legacy1', 'Legacy renamed');
+    db.close();
+
+    db = ChatDb.open(data, folder);
+    messages = db.path('legacy1').messages;
+    expect(messages.map((m) => m.text), ['question one', 'answer one', 'Password entered'],
+        reason: 'written back to the legacy file and read again');
     db.close();
     dir.deleteSync(recursive: true);
   });

@@ -50,12 +50,12 @@ class CommunityPage extends ConsumerWidget {
       children: [
         Text(
           'Community',
-          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
+          style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 8),
         Text(
           "Run My AI is free and open source. Here's how to follow along and help.",
-          style: TextStyle(fontSize: 14, color: c.textMuted),
+          style: TextStyle(fontSize: FontSizes.body, color: c.textMuted),
         ),
         const SizedBox(height: 24),
         LayoutBuilder(
@@ -72,7 +72,7 @@ class CommunityPage extends ConsumerWidget {
         const SizedBox(height: 28),
         Text(
           'Follow us',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+          style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 12),
         Wrap(
@@ -92,7 +92,7 @@ class CommunityPage extends ConsumerWidget {
                     children: [
                       SocialIcon(name.toLowerCase().replaceAll(' ', ''), color: c.textSecondary),
                       const SizedBox(width: 8),
-                      Text(name, style: TextStyle(fontSize: 14, color: c.text)),
+                      Text(name, style: TextStyle(fontSize: FontSizes.body, color: c.text)),
                     ],
                   ),
                 ),
@@ -137,9 +137,9 @@ class _Card extends StatelessWidget {
             children: [
               SocialIcon(icon, color: c.text, size: 22),
               const SizedBox(height: 12),
-              Text(title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: c.text)),
+              Text(title, style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text)),
               const SizedBox(height: 6),
-              Text(line, style: TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary)),
+              Text(line, style: TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary)),
               const SizedBox(height: 16),
             ],
           ),

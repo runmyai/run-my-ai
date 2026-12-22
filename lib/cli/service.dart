@@ -518,7 +518,7 @@ class CliService {
       ],
       'reach': setup.reach.name,
       'connection': setup.connection.name,
-      'context': storage.readLibrary().contextLength ?? defaultContextLength,
+      'context': storedContextLength(storage.readLibrary().contextLength ?? defaultContextLength),
     });
     reply.end();
   }
@@ -555,6 +555,7 @@ class CliService {
       file,
       contextLength,
       VramHeadroom(byCard: prefs.vramHeadroom, others: prefs.vramHeadroomGiB ?? defaultVramHeadroomGiB),
+      kvCardShare: prefs.kvCardShare,
     );
     // (the app remembers the length picked last; so does this)
     storage.writeLibrary(
@@ -851,7 +852,7 @@ class CliService {
     final library = storage.readLibrary();
     if (args.isEmpty) {
       final profiles = parseProfiles(storage.readProfiles());
-      reply.line('context-length    ${contextTokens(library.contextLength ?? defaultContextLength)}');
+      reply.line('context-length    ${contextTokens(storedContextLength(library.contextLength ?? defaultContextLength))}');
       for (final f in _files.where(_downloaded)) {
         final kv = profiles[f.id]?.kv ?? const {};
         reply.line(
@@ -891,8 +892,9 @@ class CliService {
     if (hosting && name != 'share-usage-data') return reply.fail('A model is hosted. Stop hosting first: runmyai stop');
     switch (name) {
       case 'context-length':
-        final n = _tokens(values.firstOrNull);
-        if (n == null || n < 1024) return reply.fail('Give a number of tokens, e.g. 32768 or 32k.');
+        final asked = _tokens(values.firstOrNull);
+        if (asked == null || asked < 1024) return reply.fail('Give a number of tokens, e.g. 32768 or 32k.');
+        final n = storedContextLength(asked);
         storage.writeLibrary(LibraryData(downloaded: library.downloaded, picked: library.picked, contextLength: n));
         reply.line('Context length: ${contextTokens(n)} (each model takes the closest length it has).');
       case 'kv-cache':

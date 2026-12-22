@@ -43,6 +43,19 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('runmyai-files-'));
   tearDown(() => dir.deleteSync(recursive: true));
 
+  test('a chat the app makes for the harness never gets an old-format file, and survives a restart before its file exists', () {
+    final db = open()
+      ..createChat(info('h', 'Hii'), harness: true)
+      ..addMessage('h', 0, const ChatMessage(Role.user, 'Hii'))
+      ..writeFiles();
+    expect(Directory('${folder.path}/Chat').existsSync() ? names() : <String>[], isEmpty,
+        reason: 'no Hii.json: the converter would later replace the real chat.jsonl with it');
+    db.close();
+    final again = open();
+    expect([for (final c in again.chats()) c.id], ['h'], reason: 'kept while the harness has not written its file yet');
+    again.close();
+  });
+
   test('a chat with versions, branches, stats and every setting comes back whole from its file alone', () async {
     var db = open();
     db
@@ -340,6 +353,47 @@ void main() {
     chatFile('broken.json').deleteSync();
     db = open();
     expect(db.unreadable, hasLength(2), reason: 'a file that is removed no longer counts');
+    db.close();
+  });
+  test('deleting a Chat-section chat deletes its folder with its jobs, but never files that are still in it', () {
+    final chatDir = Directory('${folder.path}/Chat/chat-partial')..createSync(recursive: true);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync(File('test/fixtures/chat_jsonl/partial.jsonl').readAsStringSync());
+    Directory('${chatDir.path}/files').createSync();
+    File('${chatDir.path}/files/a.txt').writeAsStringSync('x');
+    Directory('${chatDir.path}/jobs').createSync();
+    final db = open();
+    expect([for (final c in db.chats()) c.id], ['chat-partial']);
+    db.delete('chat-partial');
+    expect([for (final e in chatDir.listSync(recursive: true)) e.path], [
+      '${chatDir.path}/files',
+      '${chatDir.path}/files/a.txt',
+    ]);
+    db.close();
+  });
+
+  test('a Projects chat deleted before its file was ever read does not come back', () {
+    final db = open()..createChat(info('p1', 'P', kind: ChatKind.code), harness: true);
+    final chatDir = Directory('${folder.path}/Projects/Default/p1')..createSync(recursive: true);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync(
+        File('test/fixtures/chat_jsonl/partial.jsonl').readAsStringSync().replaceAll('chat-partial', 'p1'));
+    db.delete('p1');
+    expect(chatDir.existsSync(), isFalse);
+    db.close();
+    final again = open();
+    expect(again.chats(), isEmpty);
+    again.close();
+  });
+
+  test('deleting a Projects chat deletes only its own folder, never the shared files', () {
+    final chatDir = Directory('${folder.path}/Projects/Default/chat-partial')..createSync(recursive: true);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync(File('test/fixtures/chat_jsonl/partial.jsonl').readAsStringSync());
+    final shared = Directory('${folder.path}/Projects/Default/files')..createSync(recursive: true);
+    File('${shared.path}/keep.txt').writeAsStringSync('keep');
+    final db = open();
+    expect([for (final c in db.chats()) c.id], ['chat-partial']);
+    db.delete('chat-partial');
+    expect(chatDir.existsSync(), isFalse);
+    expect(File('${shared.path}/keep.txt').existsSync(), isTrue);
     db.close();
   });
 }

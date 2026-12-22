@@ -24,6 +24,9 @@ import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/pages/store_page.dart';
 import 'package:runmyai/system/watch.dart';
 
+import 'fake_harness_client.dart';
+import 'store_models.dart';
+
 /// A backend whose tunes end when the test says, with an engine that only remembers what it was told.
 class _Backend implements Backend, EngineControl, TuneControl {
   @override
@@ -82,10 +85,8 @@ class _Backend implements Backend, EngineControl, TuneControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -138,6 +139,7 @@ const _model = CatalogModel(
 );
 
 void main() {
+  setUp(useTestStoreModels);
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
@@ -148,11 +150,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-tune-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    final client = FakeHarnessClient()..onPrompt = (_) => backend.calls.add('reply');
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         chimeProvider.overrideWith(_Chime.new),
       ],
     );
@@ -196,9 +201,9 @@ void main() {
     await settle();
     expect(backend.calls, ['reply']);
     expect(tuning().waiting, ['m/f']);
-    chats.stop();
+    chats.pause();
     await settle();
-    expect(backend.calls, ['reply', 'tune m/f']);
+    expect(backend.calls, ['reply', 'stop', 'tune m/f']);
     expect(tuning().waiting, isEmpty);
   });
 
@@ -341,6 +346,8 @@ void main() {
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         catalogProvider.overrideWith((ref) => [_model]),
       ],
     );
@@ -355,12 +362,26 @@ void main() {
     final tune = find.descendant(of: find.byKey(const Key('tune-again-m/f')), matching: find.byType(AppButton));
     bool on() => tester.widget<AppButton>(tune).onTap != null;
     expect(on(), isTrue);
+    // Delete is off while the engine has the model, and says what to stop first.
+    final delete = find.widgetWithText(AppButton, 'Delete');
+    bool deleteOn() => tester.widget<AppButton>(delete).onTap != null;
+    expect(deleteOn(), isTrue);
+    await backend.startEngine(_file, const EngineRun(flags: '', contextLength: 4096));
+    await tester.pump();
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is loaded. Unload it in a chat first.'), findsOneWidget);
     scope.read(chatsProvider.notifier).send('hello', _file);
     await tester.pump();
     expect(on(), isFalse);
-    scope.read(chatsProvider.notifier).stop();
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is replying. Stop the reply first.'), findsOneWidget);
+    scope.read(chatsProvider.notifier).pause();
     await tester.pump();
     expect(on(), isTrue);
+    expect(deleteOn(), isFalse, reason: 'still loaded');
+    await backend.stopEngine();
+    await tester.pump();
+    expect(deleteOn(), isTrue);
   });
 
   group('the engine', () {

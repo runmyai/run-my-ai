@@ -34,6 +34,8 @@ import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/update_page.dart';
 import 'package:runmyai/system/watch.dart';
 
+import 'fake_harness_client.dart';
+
 import 'signing.dart';
 
 class _Folders extends FoldersNotifier {
@@ -104,10 +106,8 @@ class _Backend implements Backend, EngineControl {
     bool thinking = false,
     String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -226,6 +226,44 @@ void main() {
   });
 
   group('versions', () {
+    test('a model needing a newer app or engine waits for an update; unknown engine versions never block', () {
+      CatalogModel model({String minApp = '', String minEngine = ''}) => CatalogModel(
+        id: 'm',
+        name: 'M',
+        lab: '',
+        parameters: '',
+        activeParameters: '',
+        madeBy: '',
+        country: '',
+        released: '',
+        type: '',
+        input: '',
+        output: '',
+        maxContext: '',
+        files: const [],
+        minApp: minApp,
+        minEngine: minEngine,
+      );
+      expect(modelNeedsUpdate(model(), app: '0.3.2', engine: 'v0.3.2'), isFalse);
+      expect(modelNeedsUpdate(model(minApp: '0.4.0'), app: '0.3.2', engine: 'v0.4.0'), isTrue);
+      expect(modelNeedsUpdate(model(minApp: '0.4.0'), app: '0.4.0', engine: null), isFalse);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: 'v0.3.2'), isTrue);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: 'v0.4.1'), isFalse);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: null), isFalse);
+      expect(
+        CatalogModel.fromJson({
+          'id': 'q',
+          'name': 'Q',
+          'minApp': '0.4.0',
+          'minEngine': '0.4.0',
+          'files': [
+            {'id': 'q/f', 'quantization': 'Q', 'sizeBytes': 1, 'repo': 'r', 'parts': ['a.gguf']},
+          ],
+        })?.minEngine,
+        '0.4.0',
+      );
+    });
+
     test('semantic versions are compared by number, a pre-release before its release', () {
       expect(compareVersions('v0.1.0', '0.1.0'), 0);
       expect(compareVersions('v0.1.10', 'v0.1.9'), greaterThan(0));
@@ -343,6 +381,7 @@ void main() {
           storageProvider.overrideWithValue(Storage(Directory('${dir.path}/data'))),
           chatStoreProvider.overrideWithValue(store),
           backendProvider.overrideWithValue(backend),
+          harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
           chimeProvider.overrideWith(_Chime.new),
           foldersProvider.overrideWith(() => _Folders(main)),
           gitHubApiProvider.overrideWithValue(hub.uri),

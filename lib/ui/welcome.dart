@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/providers.dart';
 import '../state/first_run.dart';
 import '../state/section.dart';
 import '../theme.dart';
@@ -27,11 +28,31 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
     // The app was closed in the engine step last time: the step comes back, as the app has no engine yet.
     final f = ref.read(firstRunProvider);
     if (f.welcomeShown && f.setupOpen) WidgetsBinding.instance.addPostFrameCallback((_) => _afterWelcome());
+    // An app that was set up before (an update brought the assistant's tools, or something went missing): the setup
+    // step comes back for what is missing.
+    if (f.welcomeShown && !f.setupOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (await _setupMissing() && mounted) await showEngineSetup(context, firstStart: true);
+      });
+    }
   }
 
-  /// The engine step if the engine is missing, then the chat section of the main window.
+  /// Whether the harness still needs something (the assistant's tools, Python, Git), once the setup has looked.
+  Future<bool> _setupMissing() async {
+    final setup = ref.read(harnessManagerProvider)?.setup;
+    if (setup == null) return false;
+    for (var i = 0; i < 50 && setup.value.checking; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    return !setup.value.complete;
+  }
+
+  /// The setup step if the engine or anything the harness needs is missing, then the chat section of the main window.
   Future<void> _afterWelcome() async {
-    if (engineMissing(ref)) await showEngineSetup(context, firstStart: true);
+    if (engineMissing(ref) || await _setupMissing()) {
+      if (!mounted) return;
+      await showEngineSetup(context, firstStart: true);
+    }
     if (!mounted) return;
     ref.read(sectionProvider.notifier).select(Section.chat);
     ref.read(firstRunProvider.notifier).setupDone();
@@ -93,7 +114,7 @@ class _Welcome extends StatelessWidget {
                     Flexible(
                       child: Text(
                         'Welcome to Run My AI',
-                        style: TextStyle(fontSize: 31, fontWeight: FontWeight.w600, color: c.text),
+                        style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text),
                       ),
                     ),
                   ],
@@ -102,7 +123,7 @@ class _Welcome extends StatelessWidget {
                 Text(
                   'Simple, private, fast and models beyond your memory. This is an early version, getting better every '
                   "week. We're here to provide you the best local AI experience. We'd love to hear from you anytime.",
-                  style: TextStyle(fontSize: 17, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
                 ),
                 const SizedBox(height: 28),
                 MainButton(

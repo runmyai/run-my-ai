@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"chat-bash","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/chats/chat-bash/files"}
+{"type":"custom","id":"s1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","customType":"runmyai-chat","data":{"kind":"chat"}}
+{"type":"message","id":"u1","parentId":"s1","timestamp":"2026-01-01T10:00:02.000Z","message":{"role":"user","content":"first question","timestamp":1767266402000}}
+{"type":"message","id":"b1","parentId":"u1","timestamp":"2026-01-01T10:00:03.000Z","message":{"role":"bashExecution","command":"echo hi","output":"hi\n","exitCode":0,"cancelled":false,"truncated":false,"timestamp":1767266403000}}
+{"type":"message","id":"a1","parentId":"b1","timestamp":"2026-01-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop","timestamp":1767266404000}}
+{"type":"message","id":"b2","parentId":"a1","timestamp":"2026-01-01T10:00:05.000Z","message":{"role":"bashExecution","command":"sleep 30","output":"","exitCode":null,"cancelled":true,"truncated":false,"timestamp":1767266405000}}
