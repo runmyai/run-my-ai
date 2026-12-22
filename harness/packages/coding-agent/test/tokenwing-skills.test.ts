@@ -203,7 +203,8 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		// Cached per interpreter: the same Set comes back.
 		expect(pythonStdlibNames("python3")).toBe(fromEnv);
 		const fallback = pythonStdlibNames(null);
-		for (const name of fromEnv) expect(fallback.has(name), name).toBe(true);
+		// (names with an underscore are internal to one Python version)
+		for (const name of fromEnv) if (!name.startsWith("_")) expect(fallback.has(name), name).toBe(true);
 		expect(fallback.has("distutils")).toBe(true);
 	});
 
