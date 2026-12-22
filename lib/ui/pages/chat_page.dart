@@ -1404,7 +1404,7 @@ class _Message extends StatelessWidget {
             // (the reply's first block counts from Enter; one under words from those, or from the step being written
             // after them; any other from its own first step)
             startedAt: wordsLast
-                ? (toolDraft == null ? wordsSince : draftSince ?? wordsSince)
+                ? (draftSince ?? wordsSince)
                 : (closedBlocks == 0 ? startedAt : null),
             heldAt: heldAt,
             compacting: compacting,

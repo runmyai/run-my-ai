@@ -92,11 +92,12 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
  * Event stream of one assistant response. It also times the response: the final message (`done` or `error` event, or
  * the result passed to `end()`) gets `durationMs`, measured with a monotonic clock from the stream's creation, unless
  * the message already has one or its `timestamp` predates the stream. A stream that forwards a response which started
- * elsewhere, such as a deferred result fetched later, therefore leaves it untimed.
+ * elsewhere, such as a deferred result fetched later, therefore leaves it untimed. `partsMs` comes with it.
  */
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
 	readonly #startedAt = Date.now();
 	readonly #startedAtMonotonic = performance.now();
+	readonly #partsMs: number[] = [];
 
 	constructor() {
 		super(
@@ -115,6 +116,9 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 	override push(event: AssistantMessageEvent): void {
 		if (event.type === "done") this.#time(event.message);
 		else if (event.type === "error") this.#time(event.error);
+		else if (event.type === "text_start" || event.type === "thinking_start" || event.type === "toolcall_start") {
+			this.#partsMs[event.contentIndex] ??= this.#elapsed();
+		}
 		super.push(event);
 	}
 
@@ -125,7 +129,14 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 
 	#time(message: AssistantMessage): void {
 		if (this.done || message.durationMs !== undefined || message.timestamp < this.#startedAt) return;
-		message.durationMs = Math.max(0, Math.round(performance.now() - this.#startedAtMonotonic));
+		message.durationMs = this.#elapsed();
+		// (left out when a part was never announced)
+		const parts = Array.from(message.content, (_, i) => this.#partsMs[i]);
+		if (parts.length > 0 && parts.every((ms) => ms !== undefined)) message.partsMs = parts;
+	}
+
+	#elapsed(): number {
+		return Math.max(0, Math.round(performance.now() - this.#startedAtMonotonic));
 	}
 }
 

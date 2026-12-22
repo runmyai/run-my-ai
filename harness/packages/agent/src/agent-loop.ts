@@ -644,7 +644,16 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 	const attemptThinking = attempt.content.find((b) => b.type === "thinking");
 	const thinking = `${baseThinking?.type === "thinking" ? baseThinking.thinking : ""}${attemptThinking?.type === "thinking" ? attemptThinking.thinking : ""}`;
 	const content: AssistantMessage["content"] = [];
+	// When each part began: one of the base as long before this attempt as it was before the base's end.
+	const partsMs: (number | undefined)[] = [];
+	const baseMs = (type: "thinking" | "text"): number | undefined => {
+		const ms = base.partsMs?.[base.content.findIndex((b) => b.type === type)];
+		return ms === undefined || base.durationMs === undefined ? undefined : ms - base.durationMs;
+	};
+	const attemptMs = (block: AssistantMessage["content"][number] | undefined): number | undefined =>
+		block && attempt.partsMs?.[attempt.content.indexOf(block)];
 	if (thinking) {
+		partsMs.push(baseThinking ? baseMs("thinking") : attemptMs(attemptThinking));
 		content.push({
 			type: "thinking",
 			thinking,
@@ -659,18 +668,31 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 	for (const block of attempt.content) {
 		if (block.type === "thinking") continue;
 		if (!textJoined && block.type === "text") {
+			partsMs.push(baseMs("text"));
 			content.push({ ...block, text: baseText + block.text });
 			textJoined = true;
 		} else {
 			if (!textJoined && block.type === "toolCall") {
+				partsMs.push(baseMs("text"));
 				content.push({ type: "text", text: baseText });
 				textJoined = true;
 			}
+			partsMs.push(attemptMs(block));
 			content.push(block);
 		}
 	}
-	if (!textJoined) content.push({ type: "text", text: baseText });
-	return { ...attempt, content, usage: sumUsage(base.usage, attempt.usage) };
+	if (!textJoined) {
+		partsMs.push(baseMs("text"));
+		content.push({ type: "text", text: baseText });
+	}
+	const { partsMs: _attemptParts, ...rest } = attempt;
+	const timed = partsMs.every((ms): ms is number => ms !== undefined);
+	return {
+		...rest,
+		...(timed && attempt.partsMs ? { partsMs } : {}),
+		content,
+		usage: sumUsage(base.usage, attempt.usage),
+	};
 }
 
 /**
@@ -694,9 +716,10 @@ async function streamAssistantResponse(
 	if (resume) {
 		// The paused message stands in the last slot as a finished one (pi-ai's message transform drops
 		// aborted assistants before conversion); its partial tool calls go, the model writes them again.
-		const { errorMessage: _dropped, ...rest } = resume.message;
+		const { errorMessage: _dropped, partsMs, ...rest } = resume.message;
 		continuationBase = {
 			...rest,
+			...(partsMs ? { partsMs: partsMs.filter((_, i) => resume.message.content[i]?.type !== "toolCall") } : {}),
 			content: resume.message.content.filter((b) => b.type !== "toolCall"),
 			stopReason: "stop",
 		};

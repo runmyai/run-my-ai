@@ -153,6 +153,28 @@ describe("AssistantMessageEventStream timing", () => {
 		expect(preset.durationMs).toBe(1234);
 	});
 
+	it("sets partsMs, when each part began, unless a part was never announced", async () => {
+		const stream = new AssistantMessageEventStream();
+		const answer = message(Date.now());
+		answer.content = [
+			{ type: "thinking", thinking: "plan" },
+			{ type: "toolCall", id: "t1", name: "write", arguments: {} },
+		];
+		stream.push({ type: "thinking_start", contentIndex: 0, partial: answer });
+		await sleep(30);
+		stream.push({ type: "toolcall_start", contentIndex: 1, partial: answer });
+		await sleep(30);
+		stream.push({ type: "done", reason: "toolUse", message: answer });
+		const [thinking, call] = answer.partsMs ?? [];
+		expect(call - thinking).toBeGreaterThanOrEqual(25);
+		expect((answer.durationMs ?? 0) - call).toBeGreaterThanOrEqual(25);
+
+		const unannounced = message(Date.now());
+		unannounced.content = [{ type: "text", text: "hi" }];
+		new AssistantMessageEventStream().push({ type: "done", reason: "stop", message: unannounced });
+		expect(unannounced.partsMs).toBeUndefined();
+	});
+
 	it("leaves a message untimed when it started before the stream, such as a fetched deferred result", () => {
 		const fetched = message(Date.now() - 60_000);
 		new AssistantMessageEventStream().push({ type: "done", reason: "stop", message: fetched });

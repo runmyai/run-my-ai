@@ -647,6 +647,25 @@ describe("resuming a paused reply", () => {
 		]);
 	});
 
+	it("keeps when each part began, the pause left out", async () => {
+		const paused = assistantMsg(
+			[
+				{ type: "thinking", thinking: "A short story.", thinkingSignature: "reasoning_content" },
+				{ type: "text", text: "Once upon a time there" },
+				{ type: "toolCall", id: "t1", name: "read", arguments: { path: "half" } },
+			],
+			"aborted",
+		);
+		// Thought from 1 s on, wrote from 5 s on, paused at 9 s.
+		const agent = resumeAgent([{ text: [" lived a fox."] }], []);
+		await agent.resume({ ...paused, durationMs: 9000, partsMs: [1000, 5000, 8000] }, "content");
+		expect((agent.state.messages.at(-1) as AssistantMessage).partsMs).toEqual([-8000, -4000]);
+		// A paused reply from before the times were kept.
+		const old = resumeAgent([{ text: [" lived a fox."] }], []);
+		await old.resume(paused, "content");
+		expect(old.state.messages.at(-1)).not.toHaveProperty("partsMs");
+	});
+
 	it("continues a reply paused in its thinking in the thinking", async () => {
 		const calls: RecordedCall[] = [];
 		const agent = resumeAgent([{ thinking: [" then answer."], text: ["Hello."] }], calls);

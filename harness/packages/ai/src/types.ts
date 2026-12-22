@@ -561,6 +561,11 @@ export interface AssistantMessage {
 	 * for deferred results fetched later.
 	 */
 	durationMs?: number;
+	/**
+	 * Milliseconds from `timestamp` at which each part of `content` began to be written, set with `durationMs`. Below
+	 * zero for a part of an earlier attempt that this response continues.
+	 */
+	partsMs?: number[];
 }
 
 /** A tool call that another tool made while it ran, for example from a codemode script. */

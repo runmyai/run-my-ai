@@ -61,9 +61,10 @@ class ReplyNextMessage extends ReplyEvent {
 }
 
 /// A step the model is writing right now, before it runs ([name]: its tool; [argsJson]: its arguments so far, as
-/// written); a draft with no [name] ends the one being written.
+/// written; [callId]: its call); a draft with no [name] ends the one being written.
 class ReplyToolDraft extends ReplyEvent {
-  const ReplyToolDraft({this.name, this.argsJson = ''});
+  const ReplyToolDraft({this.callId, this.name, this.argsJson = ''});
+  final String? callId;
   final String? name;
   final String argsJson;
 }

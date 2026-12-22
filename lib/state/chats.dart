@@ -198,7 +198,7 @@ class ChatsState {
   /// Since when the words after the reply's latest work are being written; null before any and once new work began.
   final DateTime? wordsSince;
 
-  /// Since when [toolDraft] is being written.
+  /// Since when the steps after the reply's latest words (or work) are being written; null once the first of them runs.
   final DateTime? draftSince;
 
   /// The question a waiting moment is asking right now (a password prompt's tail, a stuck
@@ -972,6 +972,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _replying = chat;
     _turnRows = [if (sent != null && sent.rows.isNotEmpty) (text: sent.modelText, rows: sent.rows)];
     _turnSteps = [];
+    _draftStarts.clear();
     _failedReply = null;
     _turnModel = model;
     _turnThinking = thinking.on;
@@ -2528,10 +2529,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
         }
       case ReplyContext(:final tokens):
         _setContextAt(tokens);
-      case ReplyToolDraft(:final name, :final argsJson):
-        if ((name == null) != (state.toolDraft == null)) {
-          final since = name == null ? null : DateTime.now();
-          state = state.copyWith(draftSince: () => since);
+      case ReplyToolDraft(:final callId, :final name, :final argsJson):
+        if (name != null) {
+          if (callId != null) _draftStarts.putIfAbsent(callId, DateTime.now);
+          if (state.draftSince == null) {
+            final since = DateTime.now();
+            state = state.copyWith(draftSince: () => since);
+          }
         }
         state = state.copyWith(toolDraft: () => name == null ? null : (name: name, argsJson: argsJson));
       case ReplyUserMessage(:final text):
@@ -2539,14 +2543,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
       case ReplyNextMessage(:final interrupted):
         _onNextMessageInRun(interrupted);
       case ReplyThinking(:final text):
-        if (state.wordsSince != null) state = state.copyWith(wordsSince: () => null);
+        if (state.wordsSince != null || state.draftSince != null) {
+          state = state.copyWith(wordsSince: () => null, draftSince: () => null);
+        }
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
         _growThinkingStep(text);
       case ReplyText(:final text):
-        if (state.wordsSince == null) {
-          final since = DateTime.now();
-          state = state.copyWith(wordsSince: () => since);
+        if (state.wordsSince == null || state.draftSince != null) {
+          final since = state.wordsSince ?? DateTime.now();
+          state = state.copyWith(wordsSince: () => since, draftSince: () => null);
         }
         _closeThinkingStep();
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
@@ -2561,7 +2567,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
             label: label,
             argsText: argsText,
             args: args,
-            startedAt: DateTime.now(),
+            // (from when the model began to write it: a file's content can take minutes)
+            startedAt: _draftStarts.remove(callId) ?? DateTime.now(),
             textBefore: _replyTextLength,
           ),
         ];
@@ -2592,6 +2599,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!ref.mounted) return;
     state = state.copyWith(turnSteps: List.of(_turnSteps));
   }
+
+  /// When the model began to write each step that does not run yet, by its call.
+  final _draftStarts = <String, DateTime>{};
 
   /// The index of the still-open thinking segment, or -1.
   int get _openThinking => _turnSteps.isNotEmpty && _turnSteps.last.isThinking && _turnSteps.last.endedAt == null
@@ -2927,6 +2937,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       })());
     }
     _turnSteps = [];
+    _draftStarts.clear();
     _reply = null;
     _clientEventsSub?.cancel();
     _clientEventsSub = null;

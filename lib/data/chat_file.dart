@@ -801,12 +801,18 @@ class ChatFile {
           if (mm['role'] == 'assistant') {
             final content = mm['content'];
             if (content is List) {
-              for (final p in content) {
+              // When each part began to be written; null in a chat file from before that was kept.
+              final began = numberOf(mm['timestamp'])?.toInt();
+              final partsMs = mm['partsMs'];
+              DateTime? startOf(int at) => began != null && partsMs is List && at < partsMs.length && partsMs[at] is num
+                  ? DateTime.fromMillisecondsSinceEpoch(began + (partsMs[at] as num).toInt())
+                  : null;
+              for (final (at, p) in content.indexed) {
                 if (p is! Map) continue;
                 final part = p.cast<String, Object?>();
                 if (part['type'] == 'text' && part['text'] is String) {
                   // (an answer ends the thinking before it: thinking after it is a block of its own)
-                  if ((part['text'] as String).isNotEmpty) closeThinking(tsOf(e));
+                  if ((part['text'] as String).isNotEmpty) closeThinking(startOf(at) ?? tsOf(e));
                   cumText += (part['text'] as String).length;
                 } else if (part['type'] == 'thinking' && part['thinking'] is String) {
                   final text = part['thinking'] as String;
@@ -822,13 +828,15 @@ class ChatFile {
                         name: 'thinking',
                         label: 'Thinking',
                         resultText: text,
-                        startedAt: endTs != null && saved != null ? endTs.subtract(Duration(milliseconds: saved)) : endTs,
+                        startedAt: startOf(at) ??
+                            (endTs != null && saved != null ? endTs.subtract(Duration(milliseconds: saved)) : endTs),
                         textBefore: cumText,
                       ),
                     );
                   }
                 } else if (part['type'] == 'toolCall') {
-                  closeThinking(tsOf(e));
+                  final start = startOf(at) ?? tsOf(e);
+                  closeThinking(start);
                   final args = part['arguments'] is Map ? (part['arguments'] as Map).cast<String, Object?>() : null;
                   final callId = stringOf(part['id']) ?? '';
                   final name = stringOf(part['name']) ?? '';
@@ -840,7 +848,7 @@ class ChatFile {
                       label: name,
                       argsText: stepArgsText(name, args),
                       args: args,
-                      startedAt: tsOf(e),
+                      startedAt: start,
                       textBefore: cumText,
                     ),
                   );

@@ -534,6 +534,29 @@ void main() {
       final steps = chat.turnSteps.values.single;
       expect(stepDoneLine(steps), startsWith('Worked for 12 s'));
     });
+
+    test('a step counts from when the model began to write it, in the block it belongs to', () {
+      // Thinks 2-10 s, says a line at 10-12 s, writes a file 12-372 s; it is saved at once.
+      final start = DateTime.utc(2026, 1, 1, 10).millisecondsSinceEpoch;
+      List<String> lines(String partsMs) => [
+        '{"type":"session","version":3,"id":"c","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/files"}',
+        '{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T10:00:00.000Z",'
+            '"message":{"role":"user","content":"hi","timestamp":0}}',
+        '{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:06:12.000Z",'
+            '"message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Now the game."},'
+            '{"type":"toolCall","id":"w1","name":"write","arguments":{"path":"Game.ts","content":"x"}}],'
+            '"timestamp":$start,"durationMs":372000$partsMs}}',
+        '{"type":"message","id":"r1","parentId":"a1","timestamp":"2026-01-01T10:06:13.000Z",'
+            '"message":{"role":"toolResult","toolCallId":"w1","toolName":"write","content":[{"type":"text","text":"ok"}]}}',
+        '{"type":"message","id":"a2","parentId":"r1","timestamp":"2026-01-01T10:06:20.000Z",'
+            '"message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"timestamp":0}}',
+      ];
+      List<String?> done(String partsMs) =>
+          [for (final steps in ChatFile.parse(lines(partsMs).join('\n')).turnSteps.values) stepDoneLine(steps)];
+      expect(done(',"partsMs":[2000,10000,12000]'), ['Worked for 8 s', 'Worked for 6 min 1 s · wrote 1']);
+      // A chat file from before the times were kept.
+      expect(done(''), ['Worked for 1 s', 'Worked for 1 s · wrote 1']);
+    });
   });
 
   test('a chat is as old as its newest message: a rename, pin or move does not count, an unarchiving does', () {

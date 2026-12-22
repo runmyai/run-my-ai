@@ -1092,7 +1092,7 @@ class _Turn {
               _draftName = delta['toolName'] is String ? delta['toolName'] as String : 'tool';
               _draftJson = '';
               _draftShown = DateTime.now();
-              _out.add(ReplyToolDraft(name: _draftName));
+              _out.add(ReplyToolDraft(callId: delta['id'] is String ? delta['id'] as String : null, name: _draftName));
               return;
             case 'toolcall_delta':
               final name = _draftName;
