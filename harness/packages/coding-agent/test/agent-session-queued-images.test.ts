@@ -91,4 +91,54 @@ describe("AgentSession queued message images", () => {
 		expect(sentImages.some((block) => block.data === image.data)).toBe(false);
 		expect(harness.session.pendingMessageCount).toBe(0);
 	});
+
+	it("keeps the files of a queued message, their order and their records, also behind a steering note", async () => {
+		harness = await createHarness({ responses: [{ text: "first", delayMs: 300 }, "second", "third"] });
+		harness.session.setSteeringMode("all");
+		const image: ImageContent = { type: "image", data: createPng(1200, 9000), mimeType: "image/png" };
+		const file = { type: "text" as const, text: '<file name="a.xlsx">| 1 |</file>' };
+		const line = { type: "text" as const, text: '[Attached image "b.png"]' };
+		const content = (text: string) => [file, line, image, { type: "text" as const, text }];
+		const started: (string | undefined)[] = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "user") {
+				started.push(harness!.session.steeringTextOf(event.message));
+			}
+		});
+
+		const run = harness.session.prompt("idle", { content: content("idle"), attachments: [{ id: "idle" }] });
+		await waitFor(() => harness!.session.isStreaming);
+		await harness.session.steer("steer", undefined, { content: content("steer"), attachments: [{ id: "s" }] });
+		await harness.session.followUp("later", undefined, { content: content("later"), attachments: [{ id: "f" }] });
+		expect(harness.session.getSteeringMessages()).toEqual(["steer"]);
+		await run;
+		await waitFor(() => !harness!.session.isStreaming && harness!.faux.callCount >= 3);
+
+		expect(started).toEqual([undefined, "steer", "later"]);
+		expect(harness.session.pendingMessageCount).toBe(0);
+		const entries = harness.sessionManager.getEntries();
+		const users = entries.filter((e) => e.type === "message" && e.message.role === "user");
+		expect(users).toHaveLength(3);
+		for (const [i, id] of ["idle", "s", "f"].entries()) {
+			const user = users[i];
+			if (user.type !== "message" || user.message.role !== "user" || typeof user.message.content === "string") {
+				throw new Error("no parts");
+			}
+			const parts = user.message.content.filter(
+				(p) => p.type === "image" || p === undefined || !p.text.includes("displayed at"),
+			);
+			const at = parts.findIndex((p) => p.type === "text" && p.text === file.text);
+			expect(at).toBeGreaterThanOrEqual(0);
+			expect(parts[at + 1]).toEqual(line);
+			expect(parts[at + 2].type).toBe("image");
+			expect((parts[at + 2] as ImageContent).data).not.toBe(image.data);
+			const record = entries.find(
+				(e) =>
+					e.type === "custom" &&
+					e.customType === "runmyai-attachments" &&
+					(e.data as { entryId: string }).entryId === user.id,
+			);
+			expect(record).toMatchObject({ data: { attachments: [{ id }] } });
+		}
+	});
 });

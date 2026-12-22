@@ -47,9 +47,9 @@ Map<String, String> _seal(Map<String, Object?> entry) {
 }
 
 /// A GitHub archive of one repo holding `skills/<name>/SKILL.md`.
-List<int> _repoArchive(String name) {
+List<int> _repoArchive(String name, {String body = 'Body'}) {
   final tar = Archive();
-  final bytes = utf8.encode('---\nname: $name\ndescription: $name does things.\n---\nBody\n');
+  final bytes = utf8.encode('---\nname: $name\ndescription: $name does things.\n---\n$body\n');
   tar.addFile(ArchiveFile('repo-abc123/skills/$name/SKILL.md', bytes.length, bytes));
   return GZipEncoder().encode(TarEncoder().encode(tar));
 }
@@ -76,6 +76,7 @@ void main() {
   late Directory data;
   late SkillsEnv fakeSkillsEnv;
   late List<List<String>> envInstalls;
+  late String archiveBody;
   final oldArchiveBase = githubArchiveBase;
   final oldApiBase = githubApiBase;
   final oldRawBase = githubRawBase;
@@ -91,6 +92,7 @@ void main() {
     rawPaths = [];
     treeEnabled = false;
     down = false;
+    archiveBody = 'Body';
     // Real loopback HTTP for the stand-in: flutter_test's mock client (installed by the binding) answers 400.
     HttpOverrides.global = null;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -129,7 +131,7 @@ void main() {
         // GitHub's archive: /<owner>/<repo>/tar.gz/<ref>
         final repo = request.uri.pathSegments[1];
         archiveRefs.add(request.uri.pathSegments[3]);
-        request.response.add(_repoArchive(repo == 'skills' ? 'some-skill' : repo));
+        request.response.add(_repoArchive(repo == 'skills' ? 'some-skill' : repo, body: archiveBody));
         await request.response.close();
         return;
       }
@@ -257,6 +259,7 @@ void main() {
   });
 
   testWidgets('auto-installs missing Python needs right after a skill installs', (tester) async {
+    archiveBody = '```python\nimport yaml\n```';
     live = [_skill('acme', 'skills', 'some-skill')];
     client.skillsFixture = ({folder, includeDisabled = false}) => [
       SkillCommand(

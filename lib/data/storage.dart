@@ -26,6 +26,7 @@ class PrefsData {
     this.speedHighlighted = false,
     this.showSpeed = false,
     this.stateLimitGiB = defaultStateLimitGiB,
+    this.kvCardShare = defaultKvCardShare,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
@@ -36,8 +37,6 @@ class PrefsData {
     this.keepAwake = true,
     this.backgroundNotifications = true,
     this.jobsPanelWidth = 300,
-    this.undoLimitBytes = defaultUndoLimitBytes,
-    this.undoSkipPatterns = const [],
     this.disabledSkills = const [],
     this.disabledSkillsByProject = const {},
     this.slashRecents = const [],
@@ -45,7 +44,7 @@ class PrefsData {
 
   static const defaultStateLimitGiB = 10.0;
 
-  /// The most all chats' undo stores may take together, unless Settings picks another.
+  /// The most all chats' undo stores may take together.
   static const defaultUndoLimitBytes = 2000000000;
 
   /// 'system', 'light' or 'dark'.
@@ -79,6 +78,16 @@ class PrefsData {
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
+  /// The percent of a drive-backed KV cache kept on the graphics card (10 to 100 in steps of 5); the engine reads
+  /// the rest from the drive when a step needs it.
+  final int kvCardShare;
+
+  static const defaultKvCardShare = 20;
+
+  /// The allowed share nearest to [saved]; the default for anything that is not a number.
+  static int kvCardShareOf(Object? saved) =>
+      saved is num && saved.isFinite ? (saved.clamp(10, 100) / 5).round() * 5 : defaultKvCardShare;
+
   /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
   final bool shareBenchmarks;
 
@@ -109,12 +118,6 @@ class PrefsData {
   /// The remembered width of the right (jobs) panel.
   final double jobsPanelWidth;
 
-  /// The most all chats' undo stores (shadow repos and outside backups) may take together.
-  final int undoLimitBytes;
-
-  /// The user's own extra folders undo skips (one gitignore-style pattern each).
-  final List<String> undoSkipPatterns;
-
   /// Our own skills the user has turned off everywhere (Settings -> Skills).
   final List<String> disabledSkills;
 
@@ -141,6 +144,7 @@ class PrefsData {
     speedHighlighted: speedHighlighted,
     showSpeed: showSpeed,
     stateLimitGiB: stateLimitGiB,
+    kvCardShare: kvCardShare,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
@@ -151,8 +155,6 @@ class PrefsData {
     keepAwake: keepAwake,
     backgroundNotifications: backgroundNotifications,
     jobsPanelWidth: jobsPanelWidth,
-    undoLimitBytes: undoLimitBytes,
-    undoSkipPatterns: undoSkipPatterns,
     disabledSkills: disabledSkills,
     disabledSkillsByProject: disabledSkillsByProject,
     slashRecents: slashRecents,
@@ -240,6 +242,7 @@ class Storage {
       speedHighlighted: json['speedHighlighted'] as bool? ?? false,
       showSpeed: json['showSpeed'] as bool? ?? false,
       stateLimitGiB: (json['stateLimitGiB'] as num?)?.toDouble() ?? PrefsData.defaultStateLimitGiB,
+      kvCardShare: PrefsData.kvCardShareOf(json['kvCardShare']),
       shareBenchmarks: json['shareBenchmarks'] as bool? ?? true,
       vramHeadroomGiB: (json['vramHeadroomGiB'] as num?)?.toDouble(),
       vramHeadroom: {
@@ -256,11 +259,6 @@ class Storage {
       keepAwake: json['keepAwake'] as bool? ?? true,
       backgroundNotifications: json['backgroundNotifications'] as bool? ?? true,
       jobsPanelWidth: (json['jobsPanelWidth'] as num?)?.toDouble() ?? 300,
-      undoLimitBytes: (json['undoLimitBytes'] as num?)?.toInt() ?? PrefsData.defaultUndoLimitBytes,
-      undoSkipPatterns: [
-        for (final p in json['undoSkipPatterns'] as List? ?? const [])
-          if (p is String) p,
-      ],
       disabledSkills: [for (final n in json['disabledSkills'] as List? ?? const []) if (n is String) n],
       disabledSkillsByProject: {
         for (final MapEntry(:key, :value) in (json['disabledSkillsByProject'] as Map? ?? const {}).entries)
@@ -282,6 +280,7 @@ class Storage {
     'speedHighlighted': data.speedHighlighted,
     'showSpeed': data.showSpeed,
     'stateLimitGiB': data.stateLimitGiB,
+    if (data.kvCardShare != PrefsData.defaultKvCardShare) 'kvCardShare': data.kvCardShare,
     'shareBenchmarks': data.shareBenchmarks,
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,
     if (data.vramHeadroom.isNotEmpty) 'vramHeadroom': data.vramHeadroom,
@@ -292,8 +291,6 @@ class Storage {
     if (!data.keepAwake) 'keepAwake': false,
     if (!data.backgroundNotifications) 'backgroundNotifications': false,
     'jobsPanelWidth': data.jobsPanelWidth,
-    'undoLimitBytes': data.undoLimitBytes,
-    if (data.undoSkipPatterns.isNotEmpty) 'undoSkipPatterns': data.undoSkipPatterns,
     if (data.disabledSkills.isNotEmpty) 'disabledSkills': data.disabledSkills,
     if (data.disabledSkillsByProject.isNotEmpty) 'disabledSkillsByProject': data.disabledSkillsByProject,
     if (data.slashRecents.isNotEmpty) 'slashRecents': data.slashRecents,

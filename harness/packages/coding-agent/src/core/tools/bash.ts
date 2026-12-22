@@ -79,17 +79,14 @@ const bashSchema = Type.Object({
 	run_held: Type.Optional(
 		Type.String({
 			description:
-				"`run_held` (optional): id of a held step from an earlier message in this turn (shown in that step's held result). When given, the harness runs that held step exactly as written and ignores your other arguments.",
+				"Only for a held step: the id shown in its result. The app then runs that step exactly as it was written and ignores the other arguments.",
 		}),
 	),
 });
 
 export const bashToolSystemPromptContribution = {
 	snippet: "Run shell commands; long ones carry on as background jobs",
-	guidelines: [
-		"You can inspect PI_* environment variables for current model and session details.",
-		"Long-running commands: give them a wait you can use, then keep working on something else; the job tool shows a running job's output and can stop it. Never start the same long command twice because its first start was backgrounded.",
-	],
+	guidelines: [],
 } as const;
 
 export type BashToolInput = Static<typeof bashSchema>;
@@ -411,7 +408,7 @@ export function createShellToolDefinition(
 	return {
 		name: config.name,
 		label: config.label,
-		description: `Run a ${config.shellName} command here and show its output. How long to wait before carrying on without it is wait_seconds (default 10, at most 600; 0 starts it in the background at once). A command that outlives the wait keeps running as a background job: you are told when it finishes, fails, or needs input — do not poll for it. Start a server or any program that keeps running as the command itself (wait_seconds 0, or ready_text for its ready line), never with "&", "nohup" or "setsid": run that way it is a background job the user sees and can stop, and you are told when it listens on a port. To look at a background job, write to it, or stop it, use the job tool. Set ready_text to be told when a long-running command shows a text you are waiting for (for example a server's "ready" line). Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, ${config.name === "bash" ? "the full output is kept with this chat (the newest 5 MB)" : "full output is saved to a temp file"}. rg also searches inside PDF and Word (.docx) files.`,
+		description: `Run a ${config.shellName} command here and show its output. How long to wait before carrying on without it is wait_seconds (default 10, at most 600; 0 starts it in the background at once). A command that outlives the wait keeps running as a background job: go on with other work, or end your turn if there is none. You are told when it finishes, fails, or needs input, so do not start it again. Start a server or any program that keeps running as the command itself (wait_seconds 0, or ready_text for its ready line), never with "&", "nohup" or "setsid": run that way it is a background job the user sees and can stop, and you are told when it listens on a port. To look at a background job, write to it, or stop it, use the job tool. Set ready_text to be told when a long-running command shows a text you are waiting for (for example a server's "ready" line). Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, ${config.name === "bash" ? "the full output is kept with this chat (the newest 5 MB)" : "full output is saved to a temp file"}. rg also searches inside PDF and Word (.docx) files.`,
 		promptSnippet: config.promptSnippet,
 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
 		parameters: bashSchema,

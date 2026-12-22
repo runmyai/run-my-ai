@@ -1,690 +1,355 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
-import type { CompactionPreparation, CompactionResult } from "../../core/compaction/compaction.ts";
 import { serializeConversation } from "../../core/compaction/utils.ts";
 import { convertToLlm } from "../../core/messages.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { estimateTextTokens } from "./context-fit.ts";
+import { messagesTokens } from "./trim.ts";
 
 /**
- * Our own compaction, run through Pi's `session_before_compact`
- * hook: Pi owns the cut point, the entry append and the projection; this
- * module owns everything between preparation and the returned result —
- * the cheap trim, the stop rule, the summary call in a fresh context, the
- * details check, condensing of the already-compacted part, the archive the
- * look-back reads, and the stop switch. Model-facing lines live in the
- * constants below.
+ * The model's notes on a chat's older steps. It reads the shortened steps in a fresh context and writes what it needs
+ * to go on, as a list of notes. The app numbers the notes and keeps them: the model only adds notes and replaces
+ * outdated ones by number, so nothing depends on it copying what is saved already. What the user wants is marked
+ * `USER:` and never shortened. Texts the model reads live in the constants below.
  */
 
 export const COMPACTION_SYSTEM_TEXT =
-	"You are compacting one chat so the same work can continue in less room. You read a trimmed transcript of earlier messages and write notes for the model that continues. Do not continue the chat, do not answer its questions, and do not call tools. Output only the notes, in the exact format requested.";
+	"You are writing your own notes about your chat with the user, so that you can continue the work from the notes alone. Do not answer the chat and do not call tools. Output only the notes.";
 
-export const COMPACTION_TASK_TEXT = `Write the compacted part of this chat in exactly this format:
-## Kept
-then one line per kept item as ITEM <kind> <text>, where kind is instruction, decision, lesson, fact or promise. An instruction is something the user told the model to always or never do — copy it in the user's own words. A decision is a choice that still stands, with its reason in the same line. If a decision was replaced later, write one line: replaced: <the old decision in its exact words> — <what replaced it>. A lesson is something found out the hard way. A fact is anything exact that later work needs: file paths, names, numbers, commands, error messages — copy those exactly, never paraphrase them. A promise is an open task the model owes. Then one section per part of the chat, headed ## §<n> <short heading>, in order. In each section write what happened, keeping exact paths, names, numbers and error messages word for word; a user's "no" is a fact — write what was refused. Thinking is not included. Older sections may be shorter (a gist is enough), newer ones keep the details later work will use. End with ## Open and one line per open promise. Keep every line starting with its § label where the format asks for one.`;
+export const COMPACTION_TASK_TEXT = `The messages above are about to be erased from your context. Your notes will replace them. You will continue the work with only your notes and the newest messages. Write the notes so that you can carry on as well as if you still had every message. Write down what you know, not a retelling of the chat.
 
-export const CONDENSING_TASK_TEXT = `Shrink these compacting notes without losing anything still in force. Rules:
-instructions and preferences stay word for word; decisions still in force stay with their reasons; a replaced
-decision becomes one line; lessons stay, the stories behind them go; important facts stay exactly (paths, names,
-numbers, error messages); a part that is only about work already finished becomes its heading and one gist line;
-details stay only where a kept item needs them. Output the notes in the same format, nothing else.`;
+Go through the messages from the first to the last. Preserve:
+- What the user wants you to follow: rules, preferences, decisions, corrections and way of working. Keep them until the user changes them.
+- Facts the work depends on, such as names, numbers, paths, commands, settings and error messages.
+- What you have come to understand: how things work, why they are done this way, what was tried and why it did not work.
+- Where the work stands: what is done, what is in progress, what comes next, and which files were changed.
+Also preserve everything else that matters, is useful, or may be needed or referred to later.
 
-/** Marker left where the cheap trim cut tool output (the full text is in the archive). */
-export const cutMarkerText = (cutLines: number): string => `… ${cutLines} lines cut, full output in the archive`;
+Keep the notes correct:
+- Copy exact things exactly, and keep the user's own words where the wording matters.
+- Write what really happened, not what was only planned.
+- If something was uncertain or not tested, say so.
+- If something changed, write only how it is now and what it replaced.
+- Long outputs are shortened here ("… 120 lines cut"). You saw them in full, and chat_search finds them in full later.
+- Newer messages exist that you cannot see here, so do not write that something was never done.`;
 
-export const lookBackLineText = (archivePath: string): string =>
-	`Earlier parts of this chat are compacted above. The full chat is saved at ${archivePath}: search it with rg and read the matching § sections when you need the exact words.`;
+/** Said after the task: which message is the one being worked on. */
+export const currentRequestText =
+	"The user's last message above is the current request: write it down with every detail.";
+export const newerMessagesText =
+	"The user wrote newer messages after these, so none of the messages above is the current request.";
 
-export const compactedHeaderText = (archivePath: string): string =>
-	`The earlier part of this chat was compacted to save room. It is saved in full at ${archivePath}; open the § sections there when you need the exact words.`;
+export const NOTES_FORMAT_TEXT = `Write the notes as a list, one point on each line. Start a point with USER: when it is something the user wants, decided or told you. For example:
+USER: Never change the files in legacy/; another team still uses them.
+USER: Use PostgreSQL instead of MySQL, because the hosting only offers PostgreSQL.
+The server starts with \`npm run dev\` on port 3000; its settings are in config/server.json.
+Sending e-mail through port 25 failed, because the provider blocks it. Port 587 works.
+The login page is finished and tested. Next: the "forgot password" page.`;
 
-/**
- * The stop switch: after three compactions in a row that leave the chat full,
- * compaction stands down and this line is shown. (There is no user off-switch
- * for compaction itself: if the next step still cannot fit, the task stops
- * with a plain line instead.)
- */
-export const stopSwitchText = `This chat is full again after compacting. Earlier messages take most of the room. A new chat may work better.`;
+/** Said last when there are notes already. */
+export const EARLIER_NOTES_TEXT = `Your earlier notes are above, with their numbers. They stay saved: write only what is new. If something changed and an earlier note is no longer right, start the line with REPLACES and its number. For example:
+REPLACES 2: USER: Use SQLite instead of PostgreSQL, because the app now runs on one PC only.`;
+
+export const SHORTENING_TASK_TEXT = `These are your notes about the earlier part of this chat. They have grown long. Make them shorter, so that you can still continue the work from the notes alone. The USER notes stay as they are.
+
+Join notes that say the same thing, and shorten notes about finished work to what may be needed or referred to later. Keep exact things exact: paths, names, numbers, commands and error messages.
+
+To shorten or join notes, write their numbers and the new note, one line for each change. For example:
+REPLACES 5, 6: the login page is finished and tested`;
+
+/** The lines on top of the notes. */
+export const compactedHeaderText =
+	"These are your own notes about the earlier part of this chat. The original messages and outputs are saved in full. If something is missing from the notes, use chat_search instead of guessing.";
 
 // ---------------------------------------------------------------------------
-// Carried part (persisted in the compaction entry's details)
+// The notes
 
-export type KeptKind = "instruction" | "decision" | "lesson" | "fact" | "promise";
-
-export interface KeptItem {
-	id: string;
-	kind: KeptKind;
+export interface Note {
+	number: number;
 	text: string;
-	/** False for a decision that was replaced (kept one line, dropped by later condensing). */
-	inForce: boolean;
+	/** Something the user wants, decided or told. */
+	user: boolean;
 }
 
-export interface CompactChapter {
-	/** § label, e.g. "§3" (the archive uses the same numbering). */
-	id: string;
-	heading: string;
+/** One line of an answer: a note, and the numbers of the earlier notes it takes the place of. */
+export interface WrittenNote {
+	text: string;
+	user: boolean;
+	replaces: number[];
 }
 
 export interface CompactDetails {
-	version: 1;
-	items: KeptItem[];
-	chapters: CompactChapter[];
-	nextItem: number;
-	nextChapter: number;
-	/** Consecutive compactions that left the chat full (the stop switch). */
-	ineffectiveStreak: number;
+	version: 2;
+	notes: Note[];
 }
 
-const KIND_RE = /^(instruction|decision|lesson|fact|promise)$/;
-
-/** The carried part of the latest of our compaction entries, if any. */
-export function latestCompactDetails(entries: readonly SessionEntry[]): CompactDetails | undefined {
+/** The notes saved with the latest compaction; undefined when it wrote none in this form. */
+export function latestNotes(entries: readonly SessionEntry[]): Note[] | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i]!;
 		if (entry.type !== "compaction") continue;
 		const d = entry.details as CompactDetails | undefined;
-		if (d && d.version === 1 && Array.isArray(d.items) && Array.isArray(d.chapters)) return d;
+		return d?.version === 2 && Array.isArray(d.notes) ? d.notes : undefined;
 	}
 	return undefined;
 }
 
-/** The stop-switch streak after the last word (details win by position over streak markers). */
-export function compactStreakOf(entries: readonly SessionEntry[]): number {
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i]!;
-		if (entry.type === "compaction") {
-			const d = entry.details as CompactDetails | undefined;
-			if (d && d.version === 1) return d.ineffectiveStreak;
-		}
-		if (entry.type === "custom" && entry.customType === "runmyai-compact-streak") {
-			const n = (entry.data as { count?: unknown } | undefined)?.count;
-			return typeof n === "number" && n > 0 ? n : 0;
-		}
-	}
-	return 0;
+/** The shortened steps keep at most this much of an output, so nothing of theirs is cut again. */
+const TOOL_RESULT_CHARS = 6000;
+
+function transcriptText(messages: readonly AgentMessage[]): string {
+	return serializeConversation(convertToLlm([...messages]), TOOL_RESULT_CHARS);
 }
 
-// ---------------------------------------------------------------------------
-// Cheap trim
+/** [text] for comparing: case, spaces and punctuation do not matter. */
+const plain = (text: string): string =>
+	text
+		.toLowerCase()
+		.replace(/[\s\p{P}\p{S}]+/gu, " ")
+		.trim();
 
-interface ToolCallShape {
-	name: string;
-	args: Record<string, unknown>;
-}
+const BULLET = /^(?:[-*•]|\d+[.)])\s+/;
+const NUMBER = /^\d+[.):]?\s+/;
+const NUMBERS = String.raw`(\d+(?:\s*(?:,|&|\/|-|–|and|to)\s*\d+)*)`;
+/** The note numbers in `4`, `4, 5 and 7`, `19/21` or `5-7`. */
+const numbersIn = (text: string): number[] =>
+	[...text.matchAll(/(\d+)(?:\s*(?:-|–|to)\s*(\d+))?/g)].flatMap(([, from, to]) => {
+		const first = Number(from);
+		const last = to === undefined ? first : Number(to);
+		return last >= first && last - first < 100
+			? Array.from({ length: last - first + 1 }, (_, i) => first + i)
+			: [first, last];
+	});
+const USER_MARK = /^\**USER\**\s*:\**\s*/i;
+const REPLACES_MARK = new RegExp(
+	String.raw`^\**REPLACES\s+(?:notes?\s+)?${NUMBERS}\**\s*(?:\([^)\n]*\)\s*)?\**\s*:\**\s*`,
+	"i",
+);
+/** The same inside a line, where a model may put it all the same (in capitals, so never as a word of its own). */
+const REPLACES_INSIDE = new RegExp(String.raw`[\s(→–—-]*\**\bREPLACES\s+(?:notes?\s+)?${NUMBERS}\**\)?\s*:?\**\s*`);
+/** The same said in words: every note named after them is meant ("supersedes the design in notes 6 and 21-28"). */
+const IN_WORDS = /\b(?:supersedes?|replaces?)\b/i;
+const NOTES_NAMED = new RegExp(String.raw`\bnotes?\s+${NUMBERS}`, "gi");
+/** A line over a list of what the user wants, with or without the mark. */
+const USER_LIST =
+	/\buser\b.*\b(?:constraints?|rules?|preferences?|wants?|requirements?|decisions?|instructions?|wishes)\b/i;
 
-function textOf(message: AgentMessage): string {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter(
-			(b): b is { type: "text"; text: string } =>
-				typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text",
-		)
-		.map((b) => b.text)
-		.join("\n");
-}
-
-function toolText(message: AgentMessage): string {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter(
-			(b): b is { type: "text"; text: string } =>
-				typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text",
-		)
-		.map((b) => b.text)
-		.join("\n");
-}
-
-/** Distinctive words (paths, names, numbers) the later text uses — lines carrying them stay verbatim. */
-function usedWordsOf(messages: readonly AgentMessage[]): Set<string> {
-	const words = new Set<string>();
-	for (const m of messages) {
-		if (m.role === "toolResult") continue;
-		for (const w of textOf(m)
-			.toLowerCase()
-			.match(/[a-z0-9_./-]{5,}/g) ?? [])
-			words.add(w);
+/** The lines of an answer that make up its points: a line starts one unless it goes on with the one before it. */
+function pointsOf(answer: string): Array<{ indent: number; bullet: boolean; text: string }> {
+	const points: Array<{ indent: number; bullet: boolean; text: string }> = [];
+	let fenced = false;
+	for (const line of answer.split("\n")) {
+		const text = line.trim();
+		const indent = line.length - line.trimStart().length;
+		const fence = text.startsWith("```");
+		const last = points.at(-1);
+		// (in a code block, or indented without being a point of its own)
+		if (last && text && (fenced || fence || (indent >= 2 && !BULLET.test(text)))) {
+			last.text += `\n${line.trimEnd()}`;
+		} else if (text) points.push({ indent, bullet: BULLET.test(text), text });
+		if (fence) fenced = !fenced;
 	}
-	return words;
-}
-
-function lineKept(line: string, used: ReadonlySet<string>): boolean {
-	if (/^\s*(error|failed|exception|traceback|fatal)\b/i.test(line)) return true;
-	const lower = line.toLowerCase();
-	for (const w of lower.match(/[a-z0-9_./-]{5,}/g) ?? []) {
-		if (used.has(w)) return true;
-	}
-	return false;
-}
-
-/** Head + used-lines + tail of a long tool output, with the cut marker between. */
-export function trimLongText(
-	text: string,
-	used: ReadonlySet<string>,
-	head: number,
-	tail: number,
-	middleCap: number,
-): string {
-	const lines = text.split("\n");
-	if (lines.length <= head + tail + 2) return text;
-	const kept = new Set<number>();
-	for (let i = 0; i < head; i++) kept.add(i);
-	for (let i = Math.max(head, lines.length - tail); i < lines.length; i++) kept.add(i);
-	const middleIdx = lines
-		.map((l, i) => (i >= head && i < lines.length - tail && lineKept(l, used) ? i : -1))
-		.filter((i) => i >= 0)
-		.slice(0, middleCap);
-	for (const i of middleIdx) kept.add(i);
-	const out: string[] = [];
-	let runStart = -1;
-	for (let i = 0; i < lines.length; i++) {
-		if (kept.has(i)) {
-			if (runStart >= 0) {
-				out.push(cutMarkerText(runStart === 0 ? i : i - runStart - (runStart === 0 ? 0 : 0)));
-				runStart = -1;
-			}
-			out.push(lines[i]!);
-		} else if (runStart < 0) {
-			runStart = i;
-		}
-	}
-	if (runStart >= 0) out.push(cutMarkerText(lines.length - runStart));
-	return out.join("\n");
-}
-
-function trimResultText(
-	text: string,
-	call: ToolCallShape | undefined,
-	isError: boolean,
-	used: ReadonlySet<string>,
-): string {
-	const lines = text.split("\n");
-	const name = call?.name ?? "";
-	if (name === "write") {
-		const path = typeof call?.args.path === "string" ? call.args.path : "the file";
-		return lines.length === 1 ? `wrote ${path} (1 line)` : `wrote ${path} (${lines.length} lines)`;
-	}
-	if (name === "edit") {
-		const changed = lines.filter((l) => l.startsWith("+") || l.startsWith("-"));
-		if (changed.length > 0 && changed.length < lines.length) {
-			return [...changed, cutMarkerText(lines.length - changed.length)].join("\n");
-		}
-		return trimLongText(text, used, 6, 3, 30);
-	}
-	if (name === "read") {
-		return trimLongText(text, used, 40, 0, 60);
-	}
-	if (isError) {
-		return trimLongText(text, used, 10, 10, 60);
-	}
-	return trimLongText(text, used, 3, 3, 40);
+	return points;
 }
 
 /**
- * The cheap harness step over one part of the chat: old outputs trimmed to
- * head/tail plus later-used lines (marker names the archive), reads to first
- * lines plus used lines, writes to one line, edits to changed lines,
- * repeats shown once, failures kept fuller, images to a note, thinking out.
- * Pure: returns new messages where changed, the input order preserved.
+ * An answer's notes, read back: one per point, whatever marks the model puts around them. The points of a list belong
+ * to the line over it: under `USER: constraints:` they are what the user wants too.
  */
-export function cheapTrimMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-	const callById = new Map<string, ToolCallShape>();
-	for (const m of messages) {
-		if (m.role !== "assistant") continue;
-		const content = (m as { content?: unknown }).content;
-		if (!Array.isArray(content)) continue;
-		for (const b of content) {
-			if (typeof b !== "object" || b === null) continue;
-			const block = b as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
-			if (block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
-				callById.set(block.id, {
-					name: block.name,
-					args: (block.arguments as Record<string, unknown> | undefined) ?? {},
-				});
-			}
+export function parseNotes(answer: string): WrittenNote[] {
+	const points = pointsOf(answer);
+	// The model may number its notes too, as it saw them. (One line that starts with a number is just a note.)
+	const top = points.filter((p) => p.indent === 0);
+	const numbered = top.length > 1 && top.filter((p) => NUMBER.test(p.text)).length > top.length / 2;
+	let list: { indent: number; bullet: boolean; user: boolean } | undefined;
+	return points.flatMap((point, i): WrittenNote[] => {
+		let text = point.text;
+		if (numbered && point.indent === 0) text = text.replace(NUMBER, "");
+		text = text.replace(/^[-*•]\s+/, "");
+		if (i === 0 && /^(?:here (?:are|is)|these are)\b[^\n]*:$/i.test(text)) return [];
+		text = text.replace(/^#+\s*(.*?)[:\s]*(?=\n|$)/, "$1:");
+		let user = false;
+		let replaces: number[] = [];
+		for (;;) {
+			const mark = USER_MARK.exec(text);
+			const target = REPLACES_MARK.exec(text);
+			if (!mark && !target) break;
+			if (mark) user = true;
+			else replaces = numbersIn(target![1]!);
+			text = text.slice((mark ?? target)![0].length);
 		}
-	}
-	const used = usedWordsOf(messages);
-	const seenResults = new Map<string, number>();
-	const out: AgentMessage[] = [];
-	for (const m of messages) {
-		if (m.role === "toolResult") {
-			const tr = m as unknown as { toolCallId?: string; isError?: boolean };
-			const text = toolText(m);
-			const call = tr.toolCallId ? callById.get(tr.toolCallId) : undefined;
-			let next = text;
-			const seen = seenResults.get(text) ?? 0;
-			if (seen > 0 && text.length > 0) {
-				next = "Same as before (full output in the archive).";
-			} else {
-				seenResults.set(text, seen + 1);
-				next = trimResultText(text, call, tr.isError === true, used);
-			}
-			if (next === text) {
-				out.push(m);
-				continue;
-			}
-			out.push({ ...m, content: [{ type: "text", text: next }] } as AgentMessage);
-			continue;
+		const inside = REPLACES_INSIDE.exec(text);
+		if (inside && replaces.length === 0) {
+			replaces = numbersIn(inside[1]!);
+			text = `${text.slice(0, inside.index)}: ${text.slice(inside.index + inside[0].length)}`.replace(
+				/^: |: $/g,
+				"",
+			);
 		}
-		const content = (m as { content?: unknown }).content;
-		if (Array.isArray(content)) {
-			let changed = false;
-			const blocks = content.flatMap((b) => {
-				const block = b as { type?: unknown };
-				if (block.type === "thinking") {
-					changed = true;
-					return [];
-				}
-				if (block.type === "image") {
-					changed = true;
-					return [{ type: "text", text: "[image in the archive]" }];
-				}
-				return [b];
-			});
-			out.push(changed ? ({ ...m, content: blocks } as AgentMessage) : m);
-			continue;
+		const inWords = IN_WORDS.exec(text);
+		if (inWords && replaces.length === 0) {
+			replaces = [...text.slice(inWords.index).matchAll(NOTES_NAMED)].flatMap((m) => numbersIn(m[1]!));
 		}
-		out.push(m);
-	}
-	return out;
-}
+		// ("USER wants ...", "USER constraints: ...": the mark without its colon)
+		user ||= /^\**USER\b/.test(text);
+		text = text.trim();
 
-// ---------------------------------------------------------------------------
-// Rendering + token estimates
+		const inList =
+			list && (point.indent > list.indent || (point.indent === list.indent && point.bullet && !list.bullet));
+		if (!inList) list = undefined;
+		else user ||= list!.user;
+		if (/:\**$/.test(text)) list = { indent: point.indent, bullet: point.bullet, user: user || USER_LIST.test(text) };
 
-export function serializeTrimmed(messages: readonly AgentMessage[]): string {
-	return serializeConversation(convertToLlm([...messages]) as never);
-}
-
-export function estimateMessagesTokens(messages: readonly AgentMessage[]): number {
-	return estimateTextTokens(serializeTrimmed(messages));
-}
-
-/** User-turn blocks of a rendered part, for chaptering (a block starts at a user message). */
-export function chapterOf(messages: readonly AgentMessage[]): AgentMessage[][] {
-	const blocks: AgentMessage[][] = [];
-	for (const m of messages) {
-		if (m.role === "user" || blocks.length === 0) blocks.push([m]);
-		else blocks.at(-1)!.push(m);
-	}
-	return blocks;
-}
-
-// Strong markers only (I-4a): weak words (keep/only/stop) promote ordinary
-// messages to forever-items, and instructions are never dropped afterwards.
-const INSTRUCTION_RE = /\b(always|never|must|don't|do not|remember to|make sure|from now on)\b/i;
-
-/** Standing instructions, in the user's own words (deterministic extraction for the check). */
-export function extractInstructions(messages: readonly AgentMessage[]): string[] {
-	const out: string[] = [];
-	for (const m of messages) {
-		if (m.role !== "user") continue;
-		const text = textOf(m).trim();
-		if (text.length < 20 || text.length > 600 || out.length >= 20) continue;
-		if (INSTRUCTION_RE.test(text) && !out.includes(text)) out.push(text);
-	}
-	return out;
-}
-
-/** ITEM lines (and equivalent kind bullets) a summary model wrote, lifted into kept items. */
-export function parseItemLines(text: string): { kind: KeptKind; text: string }[] {
-	const out: { kind: KeptKind; text: string }[] = [];
-	for (const line of text.split("\n")) {
-		const trimmed = line.trim();
-		const m =
-			/^ITEM\s+(\S+)\s+(.+)$/.exec(trimmed) ??
-			/^[-*]\s*(Instruction|Decision|Lesson|Fact|Promise):\s+(.+)$/i.exec(trimmed);
-		if (!m) continue;
-		const kind = m[1]!.toLowerCase();
-		if (!KIND_RE.test(kind)) continue;
-		out.push({ kind: kind as KeptKind, text: m[2]!.trim() });
-	}
-	return out;
-}
-
-/** Chapter headings a summary model wrote (`## §<n> <heading>`), in order. */
-export function parseChapterHeadings(text: string): CompactChapter[] {
-	const out: CompactChapter[] = [];
-	for (const line of text.split("\n")) {
-		const m = /^##\s+(§\d+)\s+(.+)$/.exec(line.trim());
-		if (m) out.push({ id: m[1]!, heading: m[2]!.trim() });
-	}
-	return out;
-}
-
-// ---------------------------------------------------------------------------
-// The mechanical (stop-rule) summary: no model call.
-
-export function mechanicalSummary(input: {
-	trimmed: readonly AgentMessage[];
-	instructions: readonly string[];
-	headerLine: string;
-	firstChapter: number;
-	previousText?: string;
-}): { text: string; chapters: CompactChapter[] } {
-	const blocks = chapterOf(input.trimmed);
-	const chapters: CompactChapter[] = [];
-	// The previous carried part rides along verbatim (I-1): without it the
-	// mechanical summary would drop every earlier decision/fact while the
-	// map still claimed them, and the verbatim check below would (rightly)
-	// refuse it on every repeat compaction.
-	const sections: string[] = [
-		input.headerLine,
-		...(input.previousText ? ["", input.previousText] : []),
-		"",
-		"## Kept",
-	];
-	for (const instruction of input.instructions) sections.push(`ITEM instruction ${instruction}`);
-	blocks.forEach((block, i) => {
-		const n = input.firstChapter + i;
-		const heading = firstLine(textOf(block[0]!), 70);
-		chapters.push({ id: `§${n}`, heading });
-		const lines = block
-			.flatMap((m) => textOf(m).split("\n"))
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.slice(0, 4)
-			.map((l) => (l.length > 200 ? `${l.slice(0, 200)}…` : l));
-		sections.push("", `## §${n} ${heading}`, ...lines.map((l) => `§${n} ${l}`));
+		const words = plain(text);
+		if (words === "" || /^(?:none|notes|my notes|new notes|no changes|no new notes)$/.test(words)) return [];
+		return [{ text, user, replaces }];
 	});
-	return { text: sections.join("\n"), chapters };
 }
 
-function firstLine(text: string, cap: number): string {
-	const line =
-		text
-			.split("\n")
-			.map((l) => l.trim())
-			.find(Boolean) ?? "";
-	return line.length > cap ? `${line.slice(0, cap)}…` : line;
+export const renderNotes = (notes: readonly Note[]): string =>
+	notes.map((n) => `${n.number} ${n.user ? "USER: " : ""}${n.text}`).join("\n");
+
+/**
+ * [saved] with [written] added. A note takes the place of the ones it names; what the user wants is only replaced by
+ * something the user wants, and a note that names nothing saved is just new.
+ */
+export function mergeNotes(saved: readonly Note[], written: readonly WrittenNote[]): Note[] {
+	let notes = [...saved];
+	let next = Math.max(0, ...notes.map((n) => n.number)) + 1;
+	for (const { text, user, replaces } of written) {
+		notes = notes.filter((n) => !replaces.includes(n.number) || (n.user && !user));
+		const said = plain(text);
+		if (notes.some((n) => plain(n.text) === said && n.user === user)) continue;
+		notes.push({ number: next++, text, user });
+	}
+	return notes;
 }
 
-// ---------------------------------------------------------------------------
-// Details check
-
-export function checkSummary(input: {
-	summary: string;
-	instructions: readonly string[];
-	items: readonly KeptItem[];
-	chapters: readonly CompactChapter[];
-}): string[] {
-	const missing: string[] = [];
-	for (const instruction of input.instructions) {
-		if (!input.summary.includes(instruction)) missing.push(`instruction missing: ${instruction.slice(0, 80)}`);
+/** [saved] with the notes the model made shorter; every other note, and what the user wants, stays as it is. */
+export function shortenNotes(saved: readonly Note[], written: readonly WrittenNote[]): Note[] {
+	let notes = [...saved];
+	for (const { text, replaces } of written) {
+		const old = notes.filter((n) => !n.user && replaces.includes(n.number));
+		if (old.length === 0 || text.length >= old.reduce((sum, n) => sum + n.text.length, 0)) continue;
+		// (in the place of the first one, under its number: later notes may build on the order)
+		notes = notes.flatMap((n) => {
+			if (n === old[0]) return [{ ...n, text }];
+			return old.includes(n) ? [] : [n];
+		});
 	}
-	for (const item of input.items) {
-		if (!input.summary.includes(item.text)) missing.push(`kept item missing: ${item.text.slice(0, 80)}`);
-	}
-	for (const chapter of input.chapters) {
-		if (!input.summary.includes(chapter.id)) missing.push(`chapter ${chapter.id} missing`);
-	}
-	return missing;
+	return notes;
 }
 
-// ---------------------------------------------------------------------------
-// Archive (the look-back's full original chat)
-
-export function renderArchive(entries: readonly SessionEntry[]): string {
-	const parts: string[] = [];
-	let chapter = 0;
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "user") {
-			chapter++;
-			parts.push(`## §${chapter} ${firstLine(textOf(message), 90)}`);
-			parts.push(textOf(message));
-		} else if (message.role === "assistant") {
-			const text = textOf(message);
-			if (text) parts.push(`[Assistant]: ${text}`);
-			const content = (message as { content?: unknown }).content;
-			if (Array.isArray(content)) {
-				for (const b of content) {
-					const block = b as { type?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
-					if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-						parts.push(`[Thinking]: ${block.thinking}`);
-					} else if (block.type === "toolCall") {
-						parts.push(`[Called ${String(block.name ?? "")}]: ${JSON.stringify(block.arguments ?? {})}`);
-					}
-				}
+/**
+ * The notes of a chat compacted before notes were numbered (`## Kept` items, `## §n` sections, `## Open`), or by
+ * another program: one note per item, section and open task, else the whole text as one note.
+ */
+export function notesFromOlder(summary: string): Note[] {
+	const written: WrittenNote[] = [];
+	for (const part of summary.split(/^(?=##[ \t])/m)) {
+		const m = /^##[ \t]+(?:§[ \t]*\d+[ \t]*)?(.*)\n?([\s\S]*)$/.exec(part);
+		if (!m) continue;
+		const heading = m[1]!.trim();
+		const lines = m[2]!.split("\n").filter((l) => l.trim());
+		if (/^kept$/i.test(heading)) {
+			for (const line of lines) {
+				const item = /^ITEM\s+(\w+)\s+(.*)$/.exec(line);
+				written.push({ text: item?.[2] ?? line, user: item?.[1] === "instruction", replaces: [] });
 			}
-		} else if (message.role === "toolResult") {
-			const text = toolText(message);
-			if (text) parts.push(`[Tool result]: ${text}`);
+		} else if (/^open$/i.test(heading)) {
+			for (const line of lines) {
+				written.push({ text: `Still to do: ${line.trim().replace(BULLET, "")}`, user: false, replaces: [] });
+			}
+		} else {
+			const body = lines.map((l) => `  ${l.trim()}`).join("\n");
+			written.push({ text: body ? `${heading}:\n${body}` : heading, user: false, replaces: [] });
 		}
 	}
-	return parts.join("\n\n");
+	if (written.length === 0 && summary.trim()) written.push({ text: summary.trim(), user: false, replaces: [] });
+	return mergeNotes([], written);
 }
 
 // ---------------------------------------------------------------------------
-// The compaction run
+// Writing the notes
 
-export type Summarizer = (
-	system: string,
-	userText: string,
-	signal?: AbortSignal,
-) => Promise<{ text: string; usage?: Usage }>;
+/** One call to the model in a fresh context; throws when no complete answer came. */
+export type Summarizer = (system: string, userText: string) => Promise<{ text: string; usage?: Usage }>;
 
-export type CompactOutcome =
-	| { cancelled: true; reason: string }
-	| { cancelled: false; result: CompactionResult<CompactDetails> };
+/** The share of the context the notes that can be shortened may take before they are. */
+const SHORTEN_SHARE = 0.15;
 
-function mergeItems(
-	previous: readonly KeptItem[],
-	fresh: readonly { kind: KeptKind; text: string }[],
-	nextItemStart: number,
-	instructions: readonly string[],
-): { items: KeptItem[]; nextItem: number } {
-	// Previous items keep their IDs (the map/archive refer to them); new
-	// items take fresh IDs. A fresh copy of a previous item does not
-	// duplicate it, and a fresh "replaced" line flips the old item out.
-	const items: KeptItem[] = previous.map((i) => ({ ...i }));
-	const byKey = new Map<string, KeptItem>(items.map((i) => [`${i.kind}\0${i.text}`, i]));
-	let next = nextItemStart;
-	const push = (kind: KeptKind, text: string, inForce: boolean) => {
-		const key: string = `${kind}\0${text}`;
-		const existing = byKey.get(key);
-		if (existing) {
-			existing.inForce = inForce;
-			return;
-		}
-		const item: KeptItem = { id: `K${next++}`, kind, text, inForce };
-		items.push(item);
-		byKey.set(key, item);
-	};
-	for (const instruction of instructions) push("instruction", instruction, true);
-	for (const item of fresh) {
-		const replaced = /^replaced\b/i.test(item.text);
-		if (replaced) {
-			// The replaced line names the old item in its exact words: flip
-			// that item out of force (I-3). The fresh line itself is kept as
-			// the one-line record, not in force.
-			for (const existing of items) {
-				if (existing.kind === item.kind && existing.inForce && item.text.includes(existing.text)) {
-					existing.inForce = false;
-				}
-			}
-		}
-		push(item.kind, item.text, !replaced);
-	}
-	return { items, nextItem: next };
+/** [messages] in [count] parts of about the same size, cut between steps. */
+export function splitBetweenSteps(messages: readonly AgentMessage[], count: number): AgentMessage[][] {
+	const sizes = messages.map((m) => messagesTokens([m]));
+	const total = sizes.reduce((sum, size) => sum + size, 0);
+	const parts: AgentMessage[][] = [[]];
+	let before = 0;
+	messages.forEach((message, i) => {
+		// (cut where that is nearer to an even share than after this message; never between a call and its results)
+		const share = (total * parts.length) / count;
+		const between = message.role !== "toolResult" && parts.at(-1)!.length > 0;
+		if (parts.length < count && between && before + sizes[i]! / 2 > share) parts.push([]);
+		parts.at(-1)!.push(message);
+		before += sizes[i]!;
+	});
+	return parts;
 }
 
-export async function runOurCompaction(input: {
-	preparation: CompactionPreparation;
-	previousDetails?: CompactDetails;
+/**
+ * The notes of a chat after [messages], its next steps (already shortened), joined it. Throws when the model failed
+ * twice in a row to write notes on them.
+ */
+export async function compactSteps(input: {
+	messages: readonly AgentMessage[];
+	previousNotes?: readonly Note[];
+	/** The text the last compaction left, for a chat whose notes are not in this form yet. */
 	previousSummary?: string;
-	archivePath: string;
-	contextWindow?: number;
+	contextWindow: number;
+	/** Whether a message of the user comes after [messages]. */
+	userWroteLater?: boolean;
 	signal?: AbortSignal;
 	summarize: Summarizer;
-}): Promise<CompactOutcome> {
-	const { preparation } = input;
-	const all = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
-	const trimmed = cheapTrimMessages(all);
-	const headerLine = compactedHeaderText(input.archivePath);
-	const instructions = extractInstructions(all);
-	const previous = input.previousDetails;
+}): Promise<{ summary: string; notes: Note[]; usage?: Usage }> {
+	const { messages, contextWindow, signal, summarize } = input;
+	let notes = [...(input.previousNotes ?? notesFromOlder(input.previousSummary ?? ""))];
+	const notesBlock = () => (notes.length > 0 ? `<notes>\n${renderNotes(notes)}\n</notes>\n\n` : "");
 
-	// Stop rule: the trimmed part is about 30% of its size — no model call.
-	const originalTokens = Math.max(1, estimateMessagesTokens(all));
-	const trimmedTokens = estimateMessagesTokens(trimmed);
-	const firstChapter = previous?.nextChapter ?? 1;
-	if (trimmedTokens <= originalTokens * 0.3) {
-		const mech = mechanicalSummary({
-			trimmed,
-			instructions,
-			headerLine,
-			firstChapter,
-			previousText: input.previousSummary,
-		});
-		const merged = mergeItems(previous?.items ?? [], [], previous?.nextItem ?? 1, instructions);
-		const chapters = [...(previous?.chapters ?? []), ...mech.chapters];
-		const missing = checkSummary({
-			summary: mech.text,
-			instructions,
-			items: merged.items.filter((i) => i.inForce),
-			chapters: mech.chapters,
-		});
-		if (missing.length === 0) {
-			const details: CompactDetails = {
-				version: 1,
-				items: merged.items,
-				chapters,
-				nextItem: merged.nextItem,
-				nextChapter: firstChapter + mech.chapters.length,
-				ineffectiveStreak: 0,
-			};
-			return {
-				cancelled: false,
-				result: {
-					summary: mech.text,
-					firstKeptEntryId: preparation.firstKeptEntryId,
-					tokensBefore: preparation.tokensBefore,
-					estimatedTokensAfter: estimateTextTokens(mech.text),
-					details,
-				},
-			};
-		}
-	}
-
-	// Condense the already-compacted part first when it has grown past 15% of
-	// the context (condensing works from the carried part only).
-	let carriedText = input.previousSummary;
-	const window = input.contextWindow ?? 0;
-	if (previous && carriedText && window > 0 && estimateTextTokens(carriedText) > window * 0.15) {
+	if (estimateTextTokens(renderNotes(notes.filter((n) => !n.user))) > contextWindow * SHORTEN_SHARE) {
 		try {
-			const condensed = await input.summarize(
-				COMPACTION_SYSTEM_TEXT,
-				`<previous-summary>\n${carriedText}\n</previous-summary>\n\n${CONDENSING_TASK_TEXT}`,
-				input.signal,
-			);
-			const inForce = previous.items.filter((i) => i.inForce);
-			const missing = checkSummary({ summary: condensed.text, instructions: [], items: inForce, chapters: [] });
-			if (missing.length === 0 && condensed.text.trim()) carriedText = condensed.text;
+			const { text } = await summarize(COMPACTION_SYSTEM_TEXT, `${notesBlock()}${SHORTENING_TASK_TEXT}`);
+			notes = shortenNotes(notes, parseNotes(text));
 		} catch {
-			// Keep the previous carried part as it was.
+			// (not shortened this time: they stay as they were)
+			signal?.throwIfAborted();
 		}
 	}
 
-	const trimmedText = serializeTrimmed(trimmed);
-	let summaryText = "";
+	const tokens = estimateTextTokens(transcriptText(messages)) + estimateTextTokens(renderNotes(notes));
 	let usage: Usage | undefined;
-	let lastError = "the model returned nothing";
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			const extra =
-				attempt === 1 && lastError
-					? `\n\nThe previous attempt was missing: ${lastError}. Include those exactly.`
-					: "";
-			const userText = carriedText
-				? `<conversation>\n${trimmedText}\n</conversation>\n\n<previous-summary>\n${carriedText}\n</previous-summary>\n\n${COMPACTION_TASK_TEXT}${extra}`
-				: `<conversation>\n${trimmedText}\n</conversation>\n\n${COMPACTION_TASK_TEXT}${extra}`;
-			// Chunk long inputs (>~50% of the window) with a running summary.
-			const windowHalf = window > 0 ? Math.floor(window / 2) : Number.POSITIVE_INFINITY;
-			if (estimateTextTokens(userText) <= windowHalf || window === 0) {
-				const r = await input.summarize(COMPACTION_SYSTEM_TEXT, userText, input.signal);
-				summaryText = r.text;
-				usage = r.usage;
-			} else {
-				let running = carriedText ?? "";
-				const blocks = chapterOf(trimmed);
-				let chunk: AgentMessage[] = [];
-				const flush = async () => {
-					if (chunk.length === 0) return;
-					const chunkText = serializeTrimmed(chunk);
-					const prompt = running
-						? `<conversation>\n${chunkText}\n</conversation>\n\n<previous-summary>\n${running}\n</previous-summary>\n\n${COMPACTION_TASK_TEXT}`
-						: `<conversation>\n${chunkText}\n</conversation>\n\n${COMPACTION_TASK_TEXT}`;
-					const r = await input.summarize(COMPACTION_SYSTEM_TEXT, prompt, input.signal);
-					running = r.text;
-					usage = r.usage;
-					chunk = [];
-				};
-				for (const block of blocks) {
-					if (chunk.length > 0 && estimateTextTokens(serializeTrimmed([...chunk, ...block])) > windowHalf)
-						await flush();
-					chunk.push(...block);
-				}
-				await flush();
-				summaryText = running;
-			}
-		} catch (e) {
-			lastError = e instanceof Error ? e.message : String(e);
-			summaryText = "";
-		}
-		if (!summaryText.trim()) {
-			lastError = "the model returned nothing";
-			continue;
-		}
-		const fresh = parseItemLines(summaryText);
-		const merged = mergeItems(previous?.items ?? [], fresh, previous?.nextItem ?? 1, instructions);
-		// Chapters come from the summary's own headings (the model may group
-		// turns); renumbered past the previous map so IDs never collide, and
-		// the heading lines in the text are rewritten to match.
-		const parsedChapters = parseChapterHeadings(summaryText);
-		const missing: string[] = [];
-		for (const instruction of instructions) {
-			if (!summaryText.includes(instruction)) missing.push(`instruction missing: ${instruction.slice(0, 80)}`);
-		}
-		for (const item of merged.items) {
-			if (item.inForce && !summaryText.includes(item.text)) {
-				missing.push(`kept item missing: ${item.text.slice(0, 80)}`);
-			}
-		}
-		if (parsedChapters.length === 0) missing.push("no chapter headings (## §<n> ...) in the summary");
-		if (missing.length > 0) {
-			lastError = missing.join("; ");
-			continue;
-		}
-		const offset = firstChapter - 1;
-		const renumbered = parsedChapters.map((c, i) => ({ id: `§${firstChapter + i}`, heading: c.heading }));
-		const rewritten = summaryText.replace(/^##\s+§(\d+)\s+/gm, (_m, n: string) => `## §${offset + Number(n)} `);
-		const chapters: CompactChapter[] = [...(previous?.chapters ?? []), ...renumbered];
-		const withHeader = rewritten.startsWith(headerLine) ? rewritten : `${headerLine}\n\n${rewritten}`;
-		const details: CompactDetails = {
-			version: 1,
-			items: merged.items,
-			chapters,
-			nextItem: merged.nextItem,
-			nextChapter: firstChapter + renumbered.length,
-			ineffectiveStreak: 0,
+	// In one go up to half of the context, so there is room to think and write; else in two halves (more only when
+	// the chat was written with a larger context than it has now).
+	const parts = splitBetweenSteps(messages, Math.ceil(tokens / (contextWindow / 2)));
+	const asks = (steps: readonly AgentMessage[]) => steps.some((m) => m.role === "user");
+	for (const [i, steps] of parts.entries()) {
+		const newer = input.userWroteLater || parts.slice(i + 1).some(asks);
+		const task = [
+			COMPACTION_TASK_TEXT,
+			...(newer ? [newerMessagesText] : asks(steps) ? [currentRequestText] : []),
+			NOTES_FORMAT_TEXT,
+			...(notes.length > 0 ? [EARLIER_NOTES_TEXT] : []),
+		].join("\n\n");
+		const userText = `<conversation>\n${transcriptText(steps)}\n</conversation>\n\n${notesBlock()}${task}`;
+		const write = async () => {
+			const answer = await summarize(COMPACTION_SYSTEM_TEXT, userText);
+			if (!answer.text.trim()) throw new Error("the model returned nothing");
+			return answer;
 		};
-		return {
-			cancelled: false,
-			result: {
-				summary: withHeader,
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: preparation.tokensBefore,
-				estimatedTokensAfter: estimateTextTokens(withHeader),
-				usage,
-				details,
-			},
-		};
+		const answer = await write().catch((error) => {
+			if (signal?.aborted) throw error;
+			return write();
+		});
+		usage = answer.usage;
+		notes = mergeNotes(notes, parseNotes(answer.text));
 	}
-	return { cancelled: true, reason: lastError };
+	return { summary: `${compactedHeaderText}\n\n${renderNotes(notes)}`, notes, usage };
 }

@@ -4,7 +4,8 @@
 
 import { dirname, join } from "node:path";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
-import { getAgentDir, getDocsPath } from "../config.ts";
+import { getAgentDir } from "../config.ts";
+import { skillFormatPath } from "./skill-format.ts";
 import { formatSkillsForPrompt, type Skill } from "./skills.ts";
 
 export interface BuildSystemPromptOptions {
@@ -123,6 +124,10 @@ function buildRules(
 	addRule("When the user gives you a password or code in the chat, use it where a command asks for one");
 	addRule("Be concise in your responses");
 	addRule("Show file paths clearly when working with files");
+	addRule(
+		"If you need to delete something outside the current working folder, ask the user first, unless the user already told you to delete it",
+	);
+	addRule("Messages that start with [App note] are written by the app, not by the user. They tell you what happened");
 	return rules.map((rule) => `- ${rule}`).join("\n");
 }
 
@@ -133,7 +138,6 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		customPrompt,
 		selectedTools,
 		hiddenTools,
-		toolSnippets,
 		toolGuidelines,
 		promptGuidelines,
 		appendSystemPrompt,
@@ -160,14 +164,11 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 	} else {
 		promptSections.preamble =
 			"You are an assistant running inside Run My AI, on the user's own computer, with a local model. Help users inspect files, run commands, modify code, and do almost any other task they ask for.";
-		const visibleTools = declaredTools.filter((name) => !!toolSnippets[name]);
-		const tools =
-			visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
-		promptSections.tools = `${tools}\n\nAdditional tools may be available.`;
+		// (No list of the tools: every request declares them in full.)
 		promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
 		// Pi's pointer to its own docs is replaced by ours: the skill format and the folder new skills go in.
 		promptSections.docs = `Skills (read only when the user asks you to write or change a skill):
-- The skill format: ${join(getDocsPath(), "skills.md")}
+- The skill format: ${skillFormatPath()}
 - New skills go in: ${join(dirname(dirname(getAgentDir())), "skills")}`;
 	}
 

@@ -8,6 +8,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../search/chat_search.dart';
 import 'attachments.dart';
 import 'chat_file.dart';
+import 'kept_files.dart';
 import 'models.dart';
 import 'quote_row.dart';
 import 'reply_stats.dart';
@@ -513,10 +514,9 @@ class ChatDb {
     _insertChat(
         chat.id, chat.title, chat.createdAt.millisecondsSinceEpoch, chat.updatedAt.millisecondsSinceEpoch, chat.kind);
     if (harness) {
-      // A placeholder path (only its chat.jsonl ending matters; the scan records the real place once the file
-      // exists) with no mtime: never seen on the disk yet.
+      // Where the harness writes it, with no mtime: never seen on the disk yet.
       _db.execute('INSERT OR REPLACE INTO files (chat, path, mtime, size, dirty) VALUES (?, ?, NULL, NULL, 0)',
-          [chat.id, 'Chat/${chat.id}/chat.jsonl']);
+          [chat.id, '${chat.kind == ChatKind.chat ? 'Chat' : 'Projects/Default'}/${chat.id}/chat.jsonl']);
     }
     // A chat created with its folders already known keeps them (the caller need not re-set them).
     if (chat.mainFolder != null || chat.extraFolders.isNotEmpty) {
@@ -745,21 +745,24 @@ class ChatDb {
     dropImageFiles(images);
   }
 
-  /// Removes a chat's files: a chat in its own folder (`Chat/<id>/` or `Projects/<project>/<id>/`) takes the whole
-  /// folder with its files and jobs. Anything else (an old-format file, a chat file placed in a project's own folder)
+  /// Removes a chat from the disk: a chat in its own folder (`Chat/<id>/` or `Projects/<project>/<id>/`) takes that
+  /// folder, but never files that are still in it (they are moved out before, see keepFiles). Anything else (an old-format file, a chat file placed in a project's own folder)
   /// is only its chat file, so the project's and the shared folders are never touched.
   void _deleteChatFiles(String chatId, String path) {
     final parts = path.split('/');
     final ownFolder = parts.last == 'chat.jsonl' &&
         parts[parts.length - 2] == chatId &&
         ((parts.length == 3 && parts.first == 'Chat') || (parts.length == 4 && parts.first == 'Projects'));
-    if (ownFolder) {
-      final dir = Directory(_onDisk(parts.sublist(0, parts.length - 1).join('/')));
-      if (dir.existsSync()) dir.deleteSync(recursive: true);
-      return;
-    }
+    // The chat file first: without it the chat never comes back, whatever else in its folder is still in use.
     final file = File(_onDisk(path));
     if (file.existsSync()) file.deleteSync();
+    if (!ownFolder) return;
+    try {
+      removeChatFolder(file.parent);
+    } on FileSystemException catch (e) {
+      // (A task of the chat still runs in it: the app removes the rest once the task has ended.)
+      stderr.writeln('Run My AI: the folder of the deleted chat $chatId is still in use: $e');
+    }
   }
 
   /// The folder attached images are kept in (`<chat id>/<file>` in it); null without a chats folder (tests).
@@ -1558,7 +1561,7 @@ class ChatDb {
     }
     _inTransaction(() {
       for (final chat in chats) {
-        createChat(chat.info);
+        createChat(chat.newInfo);
         for (var i = 0; i < chat.messages.length; i++) {
           _addMessage(chat.id, i, chat.messages[i]);
         }

@@ -12,12 +12,13 @@
  */
 
 import * as crypto from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { appNote } from "../../core/app-note.ts";
 import { type ChatMetaData, chatMetaFromEntries } from "../../core/chat-meta.ts";
 import type {
 	ExtensionUIContext,
@@ -44,9 +45,17 @@ import {
 import { type ExtractTextResult, setExtractTextHandler } from "../../core/tools/extract-text.ts";
 import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import { truncateHead } from "../../core/tools/truncate.ts";
-import { pruneUndoChats, restoreSnapshotPath, scanUndoChats } from "../../core/undo/restores.ts";
+import {
+	type FolderState,
+	pruneUndoChats,
+	removeMadeFolders,
+	restoreSnapshotPath,
+	scanUndoChats,
+} from "../../core/undo/restores.ts";
 import {
 	canonicalFolderPath,
+	isKeptOut,
+	isOwnFilesFolder,
 	ShadowSnapshots,
 	setUndoSkipPatterns,
 	snapshotRepoName,
@@ -73,6 +82,7 @@ import {
 	tokenWingEngineFromEntryData,
 	tokenWingEngineSettingsEqual,
 } from "../../extensions/tokenwing/engine-state.ts";
+import { filesKeptEntryType } from "../../extensions/tokenwing/notes.ts";
 import { setOpenHandler } from "../../extensions/tokenwing/open-tool.ts";
 import { TokenWingContextError } from "../../extensions/tokenwing/provider.ts";
 import {
@@ -1146,6 +1156,39 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		];
 	};
 
+	/**
+	 * Where a folder recorded with a copy is now: the chat's own files folder moves with the chats folder (the user
+	 * moved it in Settings), and its copies are still its own. Any other folder is the one recorded.
+	 */
+	const folderNow = (recorded: string): string => {
+		const cwd = canonicalFolderPath(session.sessionManager.getCwd());
+		return isOwnFilesFolder(recorded, session.sessionId) && isOwnFilesFolder(cwd, session.sessionId)
+			? cwd
+			: canonicalFolderPath(recorded);
+	};
+
+	/** The chat's own files folder moved: its store, named by the folder's path, takes the new path's name. */
+	const adoptMovedStore = (): void => {
+		try {
+			const folder = canonicalFolderPath(session.sessionManager.getCwd());
+			const root = undoRootFor(session.sessionId);
+			const now = join(root, snapshotRepoName(folder));
+			if (!isOwnFilesFolder(folder, session.sessionId) || existsSync(now)) return;
+			for (const entry of [...session.sessionManager.getEntries()].reverse()) {
+				if (entry.type !== "custom" || entry.customType !== "runmyai-snapshot") continue;
+				for (const f of (entry.data as { folders?: Array<{ path?: unknown }> } | undefined)?.folders ?? []) {
+					if (typeof f?.path !== "string" || !isOwnFilesFolder(f.path, session.sessionId)) continue;
+					const before = join(root, snapshotRepoName(f.path));
+					if (!existsSync(before)) continue;
+					renameSync(before, now);
+					return;
+				}
+			}
+		} catch (error) {
+			console.error(`[undo] the moved chat's copies were not found again: ${error}`);
+		}
+	};
+
 	const repoForFolder = (folder: string): ShadowSnapshots => {
 		let repo = snapshotRepos.get(folder);
 		if (!repo) {
@@ -1194,7 +1237,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			const at = atOverride ?? latestUserEntryId();
 			if (!at) return;
 			const reply = replyEntryIdForStep(toolCallId);
-			const folders: Array<{ path: string; commit: string; excluded: string[] }> = [];
+			const folders: Array<{ path: string } & FolderState> = [];
 			const tracked = snapshotFolders();
 			for (const folder of tracked) {
 				// Named by the folder's identity, not its position: removing an
@@ -1214,7 +1257,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				try {
 					const result = rels ? repo.snapshotPaths(kind, rels) : repo.snapshot(kind);
 					if (!result.deduped || (kind !== "turn-end" && kind !== "job-end")) {
-						folders.push({ path: folder, commit: result.commit, excluded: result.excluded });
+						folders.push({
+							path: folder,
+							commit: result.commit,
+							excluded: result.excluded,
+							...(result.dirs ? { dirs: result.dirs } : {}),
+						});
 					}
 				} catch (error) {
 					console.error(
@@ -1319,8 +1367,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		commit: string;
 		/** Present-but-excluded paths at that snapshot (absent on legacy entries). */
 		excluded?: string[];
+		/** The folders with no copied file in them at that snapshot (absent on legacy entries). */
+		dirs?: string[];
 	}
 	interface SnapshotRec {
+		time: number;
 		index: number;
 		id: string;
 		at: string;
@@ -1344,16 +1395,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			for (const f of data.folders as Array<Record<string, unknown>>) {
 				if (f && typeof f.path === "string" && typeof f.commit === "string") {
 					folders.push({
-						path: canonicalFolderPath(f.path),
+						path: folderNow(f.path),
 						commit: f.commit,
 						...(Array.isArray(f.excluded)
 							? { excluded: (f.excluded as unknown[]).filter((x): x is string => typeof x === "string") }
+							: {}),
+						...(Array.isArray(f.dirs)
+							? { dirs: (f.dirs as unknown[]).filter((x): x is string => typeof x === "string") }
 							: {}),
 					});
 				}
 			}
 			out.push({
 				index,
+				time: Date.parse(entry.timestamp),
 				id: entry.id,
 				at: data.at,
 				...(typeof data.reply === "string" ? { reply: data.reply } : {}),
@@ -1445,6 +1500,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							toolCallId: r.toolCallId,
 							commit: f.commit,
 							excluded: f.excluded ?? [],
+							dirs: f.dirs,
+							time: r.time,
 						},
 					]
 				: [];
@@ -1462,6 +1519,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		const beforeEntry = mine.find((x) => x.kind === "before");
 		const before = beforeEntry?.commit ?? [...full].reverse().find((x) => x.index < mine[0]!.index)?.commit;
 		return { before, after: mine.at(-1)!.commit };
+	};
+
+	/** The folder before and after the turn [at], for what a tree of files does not show; undefined without a start copy. */
+	const madeInTurn = (recs: SnapshotRec[], folder: string, at: string) => {
+		const group = replyGroupOf(at);
+		const mine = folderTimeline(recs, folder).filter((x) => x.at === at && recMatchesReply(x, group));
+		const [before, after] = [mine[0], mine.at(-1)];
+		return before?.kind === "before" && after ? { before, after, endedAt: after.time } : undefined;
 	};
 
 	const stepCommits = (
@@ -1545,8 +1610,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		return new Set();
 	};
 
-	const recordUndo = (files: string[]): void => {
-		if (files.length > 0) session.sessionManager.appendCustomEntry("runmyai-undo", { files });
+	/** [told]: whether the model hears of it. A rewind's are not: the chat no longer holds what was undone. */
+	const recordUndo = (files: string[], told = true): void => {
+		if (files.length > 0) session.sessionManager.appendCustomEntry("runmyai-undo", { files, told });
 	};
 
 	const canonicalFilePath = (path: string): string => join(canonicalFolderPath(dirname(path)), basename(path));
@@ -1568,6 +1634,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		partialTurn = undefined;
 		snapshotRepos.clear();
 		snapshotStep = 0;
+		adoptMovedStore();
 		// Background jobs: point the registry at the live session (notices,
 		// job entries, spool paths). The previous session's handle is dropped.
 		if (previousJobSessionId && previousJobSessionId !== session.sessionId) {
@@ -1590,7 +1657,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Timed to arrive when the current reply ends if busy
 				// (the job waits frozen meanwhile), else it wakes the model.
 				await session.sendCustomMessage(
-					{ customType: "runmyai-secret-pick", content: text, display: false, details },
+					{ customType: "runmyai-secret-pick", content: appNote(text), display: false, details },
 					session.isStreaming ? { deliverAs: "followUp" } : { triggerTurn: true },
 				);
 			},
@@ -1601,7 +1668,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				session.sendCustomMessage(
 					{
 						customType: "runmyai-job-notice",
-						content,
+						content: appNote(content),
 						display: false,
 						// wake: the news started a reply of its own (the app shows it apart from the one before)
 						details: { noticeIds: opts.noticeIds, wake: opts.triggerTurn === true },
@@ -1789,7 +1856,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					const note = paused ? pauseNoteFor(entries, paused.id) : undefined;
 					if (note) {
 						void session.sendCustomMessage(
-							{ customType: "runmyai-pause-note", content: note, display: false },
+							{ customType: "runmyai-pause-note", content: appNote(note), display: false },
 							{ deliverAs: "nextTurn" },
 						);
 					}
@@ -1810,6 +1877,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					.prompt(command.message ?? "", {
 						images: command.images,
 						content: command.content,
+						attachments: command.attachments,
 						streamingBehavior: command.streamingBehavior,
 						source: "rpc",
 						preflightResult: (disposition) => {
@@ -1830,12 +1898,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
-				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
+				const disposition = await session.steer(command.message, command.images, {
+					source: "rpc",
+					content: command.content,
+					attachments: command.attachments,
+				});
 				return success(id, "steer", { disposition });
 			}
 
 			case "follow_up": {
-				const disposition = await session.followUp(command.message, command.images, { source: "rpc" });
+				const disposition = await session.followUp(command.message, command.images, {
+					source: "rpc",
+					content: command.content,
+					attachments: command.attachments,
+				});
 				return success(id, "follow_up", { disposition });
 			}
 
@@ -2056,9 +2132,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "add_reply_records": {
-				// What the app knows of a finished reply and its user message and the harness does not (the reply's
-				// stats and thinking time, the attachments' records): kept in the chat file, so the app's view
-				// rebuilt from the file has them (the reader takes runmyai-reply-stats / runmyai-attachments / runmyai-rows).
+				// What the app knows of a finished reply and the harness does not (its stats and thinking time, the
+				// quoted rows of its user messages): kept in the chat file, so the app's view rebuilt from the file
+				// has them (the reader takes runmyai-reply-stats / runmyai-rows).
 				const reply = session.sessionManager.getEntry(command.entryId);
 				if (reply?.type !== "message" || reply.message.role !== "assistant") {
 					return error(id, "add_reply_records", `Not an assistant message: ${command.entryId}`);
@@ -2069,13 +2145,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return user?.type === "message" && user.message.role === "user";
 				};
 				const rowItems = Array.isArray(command.rows) ? command.rows : [];
-				const withAttachments =
-					command.userEntryId !== undefined &&
-					Array.isArray(command.attachments) &&
-					command.attachments.length > 0;
-				if (withAttachments && !isUser(command.userEntryId as string)) {
-					return error(id, "add_reply_records", `Not a user message: ${command.userEntryId}`);
-				}
 				const badRow = rowItems.find((item) => !isUser(item.entryId));
 				if (badRow) return error(id, "add_reply_records", `Not a user message: ${badRow.entryId}`);
 				let written = 0;
@@ -2086,13 +2155,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						entryId: command.entryId,
 						...(hasStats ? { stats: command.stats } : {}),
 						...(hasThinking ? { thinkingMillis: Math.round(command.thinkingMillis as number) } : {}),
-					});
-					written++;
-				}
-				if (withAttachments) {
-					session.sessionManager.appendCustomEntry("runmyai-attachments", {
-						entryId: command.userEntryId,
-						attachments: command.attachments,
 					});
 					written++;
 				}
@@ -2119,6 +2181,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				else session.sessionManager.resetLeaf();
 				// "Nothing shown after this place" until the next message is written there (see rewound).
 				session.sessionManager.appendCustomEntry("runmyai-shown", { parent: place, child: null });
+				// (a chat gone back to its start remembers no file)
+				if (command.filesKept && place) session.sessionManager.appendCustomEntry(filesKeptEntryType, {});
 				rewound = {
 					sessionId: session.sessionId,
 					place,
@@ -2232,7 +2296,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Cut in a step (something was stopped): the line saying what goes in, and the turn carries on from
 				// there; the model decides what to do.
 				if (note) {
-					await session.sendCustomMessage({ customType: "runmyai-pause-note", content: note, display: false });
+					await session.sendCustomMessage({
+						customType: "runmyai-pause-note",
+						content: appNote(note),
+						display: false,
+					});
 				}
 				// A reply written afresh reads the news that waited for this Resume before it writes (a job that
 				// finished meanwhile, a password entered): handed over as a steer, it would come after its words.
@@ -2352,7 +2420,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						// state; otherwise deleting it could take the user's file.
 						const beforeTree = repo.treeFiles(range.before);
 						if (!beforeTree.has(rel)) {
-							if (excludedAtCommit(recs, folder, range.before).has(rel)) {
+							if (isKeptOut(excludedAtCommit(recs, folder, range.before), rel)) {
 								return error(
 									id,
 									"undo_file",
@@ -2461,6 +2529,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						}
 					}
 					const restored: string[] = [];
+					const left: string[] = [];
 					const recsNow = snapshotRecs();
 					const startIdx = atIdx;
 					for (const folder of snapshotFolders()) {
@@ -2481,7 +2550,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							const afterTree = repo.treeFiles(r.after);
 							for (const c of repo.diffEntries(r.before, r.after)) {
 								mine.add(c.path);
-								if (c.kind === "added" && !exclBefore.has(c.path)) {
+								if (c.kind === "added" && !isKeptOut(exclBefore, c.path)) {
 									const sha = afterTree.get(c.path)?.sha;
 									if (sha) createdSha.set(c.path, sha);
 								}
@@ -2495,22 +2564,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 								// creation (not excluded then, still byte-identical
 								// to the creating step's after-state).
 								const sha = createdSha.get(relPath);
-								if (!sha || targetExcluded.has(relPath)) continue;
+								if (!sha || isKeptOut(targetExcluded, relPath)) continue;
 								let untouched = false;
 								try {
 									untouched =
 										repo.filteredBlobSha(relPath, readFileSync(join(folder, ...relPath.split("/")))) === sha;
 								} catch {}
-								if (!untouched) continue;
+								if (!untouched) {
+									if (existsSync(join(folder, ...relPath.split("/")))) left.push(relPath);
+									continue;
+								}
 							}
 							const status = restoreSnapshotPath(repo, target, relPath);
 							if (status === "restored" || status === "deleted") {
 								restored.push(join(folder, ...relPath.split("/")));
 							}
 						}
+						if (command.phase !== "before-turn") continue;
+						const undone = turns.slice(startIdx).flatMap((turn) => madeInTurn(recsNow, folder, turn) ?? []);
+						if (undone.length > 0) left.push(...removeMadeFolders(repo, undone[0]!.before, undone));
 					}
-					recordUndo([...new Set(restored)]);
-					return success(id, "restore_to");
+					recordUndo([...new Set(restored)], false);
+					return success(id, "restore_to", { left });
 				} catch (e) {
 					return error(id, "restore_to", e instanceof Error ? e.message : String(e));
 				}
@@ -2541,7 +2616,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							baseRec = timeline.find((x) => x.at === turnsNow[ti]);
 						}
 						baseRec ??= [...timeline].reverse().find((x) => x.index <= atIndex);
-						if (timeline.some((x) => x.index > (baseRec?.index ?? atIndex) && x.commit !== baseRec?.commit)) {
+						// (new folders with no copied file in them count too, a program's caches do not)
+						const had = new Set([...(baseRec?.dirs ?? []), ...(baseRec?.excluded ?? [])]);
+						const newFolder = (x: (typeof timeline)[number]) =>
+							baseRec?.dirs !== undefined &&
+							[...(x.dirs ?? []), ...x.excluded].some((e) => !had.has(e) && !/(__pycache__|_cache)\/$/.test(e));
+						if (
+							timeline.some(
+								(x) => x.index > (baseRec?.index ?? atIndex) && (x.commit !== baseRec?.commit || newFolder(x)),
+							)
+						) {
 							changed = true;
 							break;
 						}
@@ -2565,6 +2649,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return error(id, "delete_chat_files", "the open chat cannot be deleted this way");
 				}
 				try {
+					await jobRegistry.forgetSession(command.chatId);
 					rmSync(join(dirname(dirname(runtimeHost.services.agentDir)), "undo", command.chatId), {
 						recursive: true,
 						force: true,
@@ -2607,10 +2692,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				// Re-selecting the current model is a no-op: setModel appends a model-change entry to the chat file,
-				// and the app re-sends set_model with every send.
+				// The app re-sends set_model with every send, and setModel appends a model-change entry to the chat file:
+				// a re-selection only takes the model's current details (the engine may have restarted at another
+				// context size since).
 				if (session.model?.provider !== model.provider || session.model?.id !== model.id) {
 					await session.setModel(model);
+				} else {
+					session.agent.state.model = model;
 				}
 				return success(id, "set_model", model);
 			}
@@ -2669,6 +2757,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "compact": {
+				if (command.atNextPause) {
+					await session.compactAtNextPause();
+					return success(id, "compact");
+				}
 				const result = await session.compact(command.customInstructions);
 				return success(id, "compact", result);
 			}
@@ -2743,6 +2835,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					const settings = getTokenWingEngine(session.sessionId) ?? getActiveTokenWingEngine();
 					const counter = createContextCounter(settings?.baseUrl ?? null, session.sessionId);
 					const projection = session.sessionManager.buildSessionProjection();
+					// (counts are kept by id: a shortened message goes by the edit that shortened it)
+					const editIds = new Map<string, string>();
+					for (const { sourceEntry } of projection.entries) {
+						if (sourceEntry.type === "context_edit") editIds.set(sourceEntry.targetId, sourceEntry.id);
+					}
 					let earlier: number | null = null;
 					let chat = 0;
 					let files = 0;
@@ -2768,7 +2865,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							const msg = entry.messages[mi];
 							const role = (msg as { role: string }).role;
 							const content = (msg as { content?: unknown }).content;
-							const n = (await counter.message(`${src.id}#${mi}`, msg)) + CONTEXT_FIT_MESSAGE_OVERHEAD;
+							const countId = `${editIds.get(src.id) ?? src.id}#${mi}`;
+							const n = (await counter.message(countId, msg)) + CONTEXT_FIT_MESSAGE_OVERHEAD;
 							if (role === "toolResult" || role === "bashExecution") {
 								files += n;
 								oaiMessages.push(
@@ -3168,6 +3266,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "stop_all_jobs": {
+				if (command.chatId !== undefined) {
+					const stopping = await jobRegistry.stopSession(command.chatId);
+					return success(id, "stop_all_jobs", { stopping });
+				}
 				const stopping = await jobRegistry.stopAllJobs("user", command.appClosing === true);
 				return success(id, "stop_all_jobs", { stopping });
 			}

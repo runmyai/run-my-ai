@@ -25,6 +25,7 @@ class Prefs {
     this.speedHighlighted = false,
     this.showSpeed = false,
     this.stateLimitGiB = PrefsData.defaultStateLimitGiB,
+    this.kvCardShare = PrefsData.defaultKvCardShare,
     this.shareBenchmarks = true,
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
@@ -34,8 +35,6 @@ class Prefs {
     this.keepAwake = true,
     this.backgroundNotifications = true,
     this.jobsPanelWidth = 300,
-    this.undoLimitBytes = PrefsData.defaultUndoLimitBytes,
-    this.undoSkipPatterns = const [],
     this.disabledSkills = const [],
     this.disabledSkillsByProject = const {},
     this.slashRecents = const [],
@@ -104,6 +103,9 @@ class Prefs {
   /// The most the chats' saved states may take on the disk.
   final double stateLimitGiB;
 
+  /// The percent of a drive-backed KV cache kept on the graphics card (see [PrefsData.kvCardShare]).
+  final int kvCardShare;
+
   /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
   final bool shareBenchmarks;
 
@@ -124,12 +126,6 @@ class Prefs {
   final bool backgroundNotifications;
   /// The remembered width of the right (jobs) panel.
   final double jobsPanelWidth;
-
-  /// The most all chats' undo stores may take together (Settings: Undo storage).
-  final int undoLimitBytes;
-
-  /// The user's own extra folders undo skips (Settings: Folders undo skips).
-  final List<String> undoSkipPatterns;
 
   /// Our own skills turned off everywhere (Settings -> Skills).
   final List<String> disabledSkills;
@@ -178,6 +174,7 @@ class Prefs {
     bool? speedHighlighted,
     bool? showSpeed,
     double? stateLimitGiB,
+    int? kvCardShare,
     bool? shareBenchmarks,
     Map<String, double>? vramHeadroom,
     Map<String, String>? thinkingChoices,
@@ -186,8 +183,6 @@ class Prefs {
     bool? keepAwake,
     bool? backgroundNotifications,
     double? jobsPanelWidth,
-    int? undoLimitBytes,
-    List<String>? undoSkipPatterns,
     List<String>? disabledSkills,
     Map<String, List<String>>? disabledSkillsByProject,
     List<String>? slashRecents,
@@ -205,6 +200,7 @@ class Prefs {
     speedHighlighted: speedHighlighted ?? this.speedHighlighted,
     showSpeed: showSpeed ?? this.showSpeed,
     stateLimitGiB: stateLimitGiB ?? this.stateLimitGiB,
+    kvCardShare: kvCardShare ?? this.kvCardShare,
     shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
@@ -214,19 +210,11 @@ class Prefs {
     keepAwake: keepAwake ?? this.keepAwake,
     backgroundNotifications: backgroundNotifications ?? this.backgroundNotifications,
     jobsPanelWidth: jobsPanelWidth ?? this.jobsPanelWidth,
-    undoLimitBytes: undoLimitBytes ?? this.undoLimitBytes,
-    undoSkipPatterns: undoSkipPatterns ?? this.undoSkipPatterns,
     disabledSkills: disabledSkills ?? this.disabledSkills,
     disabledSkillsByProject: disabledSkillsByProject ?? this.disabledSkillsByProject,
     slashRecents: slashRecents ?? this.slashRecents,
   );
 }
-
-/// The undo fields the chat settings push carries, read from [prefs] in one place.
-({int undoLimitBytes, List<String> undoSkipPatterns}) undoSettingsFields(Prefs prefs) => (
-  undoLimitBytes: prefs.undoLimitBytes,
-  undoSkipPatterns: prefs.undoSkipPatterns,
-);
 
 /// The canonical key a project folder's skill switches are stored under: its
 /// real folder (symlinks resolved), so the same folder reached by two
@@ -277,6 +265,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       speedHighlighted: saved.speedHighlighted,
       showSpeed: saved.showSpeed,
       stateLimitGiB: saved.stateLimitGiB,
+      kvCardShare: saved.kvCardShare,
       shareBenchmarks: saved.shareBenchmarks,
       vramHeadroomGiB: saved.vramHeadroomGiB,
       vramHeadroom: saved.vramHeadroom,
@@ -286,8 +275,6 @@ class PrefsNotifier extends Notifier<Prefs> {
       keepAwake: saved.keepAwake,
       backgroundNotifications: saved.backgroundNotifications,
       jobsPanelWidth: saved.jobsPanelWidth,
-      undoLimitBytes: saved.undoLimitBytes,
-      undoSkipPatterns: saved.undoSkipPatterns,
       disabledSkills: saved.disabledSkills,
       disabledSkillsByProject: saved.disabledSkillsByProject,
       slashRecents: saved.slashRecents,
@@ -316,9 +303,11 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void setStateLimit(double gib) => _save(state.copyWith(stateLimitGiB: gib));
 
-  void setUndoLimitBytes(int bytes) => _save(state.copyWith(undoLimitBytes: bytes));
-
-  void setUndoSkipPatterns(List<String> patterns) => _save(state.copyWith(undoSkipPatterns: patterns));
+  /// Applies the next time the model loads.
+  void setKvCardShare(int percent) {
+    final share = PrefsData.kvCardShareOf(percent);
+    if (share != state.kvCardShare) _save(state.copyWith(kvCardShare: share));
+  }
 
   /// Turns skill [name] off or on: everywhere ([projectFolder] null, our own
   /// skills) or in one project folder only. Saved at once; the caller pushes
@@ -420,6 +409,7 @@ class PrefsNotifier extends Notifier<Prefs> {
         speedHighlighted: prefs.speedHighlighted,
         showSpeed: prefs.showSpeed,
         stateLimitGiB: prefs.stateLimitGiB,
+        kvCardShare: prefs.kvCardShare,
         soundName: prefs.soundName,
         soundFile: prefs.soundFile,
         shareBenchmarks: prefs.shareBenchmarks,
@@ -431,8 +421,6 @@ class PrefsNotifier extends Notifier<Prefs> {
         keepAwake: prefs.keepAwake,
         backgroundNotifications: prefs.backgroundNotifications,
         jobsPanelWidth: prefs.jobsPanelWidth,
-        undoLimitBytes: prefs.undoLimitBytes,
-        undoSkipPatterns: prefs.undoSkipPatterns,
         disabledSkills: prefs.disabledSkills,
         disabledSkillsByProject: prefs.disabledSkillsByProject,
         slashRecents: prefs.slashRecents,

@@ -2,7 +2,7 @@
 name = "term-helper"
 version = "0.1.0"
 edition = "2021"
-description = "Run My AI terminal helper: owns the hidden terminals and background jobs (see the H08 design)."
+description = "Run My AI terminal helper: owns the hidden terminals and background jobs."
 license = "MIT"
 
 [[bin]]

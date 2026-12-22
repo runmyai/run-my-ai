@@ -195,7 +195,7 @@ export function failedNoticeText(command: string, exit: HelperExitInfo, tail: st
 }
 
 export function stoppedByUserNoticeText(command: string): string {
-	return `Background job stopped by the user: ${commandPreview(command)}\nIt did not finish. Do not start it again unless the user asks.`;
+	return `The user stopped this background job before it finished: ${commandPreview(command)}\nDo not start the same job again on your own. If you still need its result, try another way, or ask the user whether you may start it again.`;
 }
 
 export function appClosedNoticeText(command: string): string {
@@ -237,18 +237,12 @@ export function readyTextNoticeText(jobId: string, command: string, readyText: s
 	return `Background job ${jobId} (${commandPreview(command)}) now shows the text you asked for: "${readyText}".`;
 }
 
-export function quietReminderText(
-	jobId: string,
-	command: string,
-	silenceMs: number,
-	totalMs: number,
-	cpuPercent: number,
-	nextInMs: number | null,
-): string {
-	const head = `Background job ${jobId} (${commandPreview(command)}) has produced no output for ${formatDuration(silenceMs)} (running ${formatDuration(totalMs)} in all). CPU use in the last minute: ${cpuPercent}%. Check it, leave it, or stop it`;
-	return nextInMs === null
-		? `${head}.`
-		: `${head}; you will be reminded again in ${formatDuration(nextInMs)} unless you set your own time with the job tool.`;
+/** [working]: the job itself used the CPU or the disk in the last minute, only its output is missing. */
+export function quietReminderText(jobId: string, command: string, silenceMs: number, working: boolean): string {
+	const head = `Background job ${jobId} (${commandPreview(command)}) has shown no output for ${formatDuration(silenceMs)}`;
+	return working
+		? `${head}, but it is still using the CPU or the disk. Look at it and decide what to do.`
+		: `${head} and is not using the CPU or the disk. It may be stuck. Look at it and decide what to do.`;
 }
 
 export function takeoverNoticeText(jobs: { jobId: string; command: string; startedAt: number }[], now: number): string {
@@ -256,12 +250,12 @@ export function takeoverNoticeText(jobs: { jobId: string; command: string; start
 		(j) =>
 			`- ${j.jobId} — ${commandPreview(j.command)} — still running (started ${formatDuration(now - j.startedAt)} ago)`,
 	);
-	return `The harness restarted; your background jobs kept running:\n${lines.join("\n")}\nNothing was lost. Jobs that finished while the harness was down are reported separately, as usual.`;
+	return `Part of the app restarted. These background jobs are still running:\n${lines.join("\n")}`;
 }
 
 export function helperCrashedNoticeText(jobs: { jobId: string; command: string }[]): string {
 	const lines = jobs.map((j) => `- ${j.jobId} — ${commandPreview(j.command)}`);
-	return `The terminal helper crashed, so these background jobs ended:\n${lines.join("\n")}\nTheir saved output is kept with this chat. Starting them again is up to you.`;
+	return `A problem in the app ended these background jobs:\n${lines.join("\n")}\nTheir saved output is kept with this chat. Start them again if they are still needed.`;
 }
 
 export function bundleNoticeTexts(texts: string[]): string {
@@ -291,6 +285,12 @@ export interface RegistryOptions {
 
 const DEFAULT_QUIET_LADDER_MS = [10 * 60_000, 30 * 60_000, 3_600_000, 7_200_000, 10_800_000, 18_000_000];
 
+/** From this point of the ladder on (1 h) a job that is still working is reported too: it may be going in circles. */
+const WORKING_FIRST_STAGE = 2;
+/** What a job must have used in the last minute to count as working: CPU (% of one core) or disk. */
+const WORKING_CPU_PERCENT = 2;
+const WORKING_DISK_BYTES = 64 * 1024;
+
 /** How much of a terminal's screen history the app gets when it opens the terminal. */
 const TERMINAL_HISTORY_BYTES = 256 * 1024;
 
@@ -313,6 +313,8 @@ export class JobRegistry {
 	private readonly takeoverNoticed = new Set<string>();
 	private focusedSessionId: string | null = null;
 	private wakeHandler: ((sessionId: string) => void) | null = null;
+	/** The chats deleted in this run: no news is kept for them. */
+	private readonly forgotten = new Set<string>();
 	private hosting = false;
 	private started = false;
 	private unsubscribers: Array<() => void> = [];
@@ -936,15 +938,17 @@ export class JobRegistry {
 		if (!this.quietEligible(record)) return;
 		const now = this.now();
 		const silenceMs = Math.max(0, now - record.lastOutputAt);
-		let cpuPercent = record.cpuPercent ?? 0;
+		let diskBytes = 0;
 		try {
 			const snap = await this.client.snapshot(record.jobId, 0);
-			if (snap.job.cpuPercent !== undefined) cpuPercent = snap.job.cpuPercent;
+			if (snap.job.cpuPercent !== undefined) record.cpuPercent = snap.job.cpuPercent;
+			diskBytes = snap.job.diskBytes ?? 0;
 		} catch {
-			// Snapshot unavailable: quote the last known CPU figure.
+			// Snapshot unavailable: the last known CPU figure counts.
 		}
-		record.cpuPercent = cpuPercent;
+		const working = (record.cpuPercent ?? 0) >= WORKING_CPU_PERCENT || diskBytes >= WORKING_DISK_BYTES;
 		const viaOverride = record.remindOverride?.kind === "at";
+		const stage = record.quietStage;
 		if (viaOverride) {
 			record.remindOverride = undefined;
 			// Persist the clear, or a restart fold would resurrect the
@@ -956,15 +960,15 @@ export class JobRegistry {
 		// early override would leave quietStage at a point already past
 		// and refire immediately.)
 		record.quietStage = this.nextLadderPoint(silenceMs).stage;
-		const next = this.nextLadderPoint(silenceMs);
-		const nextAt = record.lastOutputAt + next.pointMs;
-		const nextInMs = record.remindOverride?.kind === "never" ? null : Math.max(0, nextAt - now);
-		this.createNotice(
-			record.sessionId,
-			"quiet",
-			quietReminderText(record.jobId, record.command, silenceMs, now - record.startedAt, cpuPercent, nextInMs),
-			record.jobId,
-		);
+		// A job that is plainly working is left alone at the first points (a time the model set itself always counts).
+		if (viaOverride || !working || stage >= WORKING_FIRST_STAGE) {
+			this.createNotice(
+				record.sessionId,
+				"quiet",
+				quietReminderText(record.jobId, record.command, silenceMs, working),
+				record.jobId,
+			);
+		}
 		this.scheduleQuiet(record);
 	}
 
@@ -1122,6 +1126,34 @@ export class JobRegistry {
 		if (appClosing) for (const j of running) j.appClosing = true;
 		await Promise.all(running.map((j) => this.stopJob(j.jobId, by)));
 		return running.map((j) => j.jobId);
+	}
+
+	/** Stops a chat's running jobs, its terminal too; done when they have ended ([waitMs] at most). */
+	async stopSession(sessionId: string, waitMs = 10_000): Promise<string[]> {
+		const running = [...this.jobs.values()].filter((j) => j.sessionId === sessionId && !j.exit);
+		await Promise.all(running.map((j) => this.stopJob(j.jobId, "user")));
+		for (const end = this.now() + waitMs; running.some((j) => !j.exit) && this.now() < end; ) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		return running.map((j) => j.jobId);
+	}
+
+	/**
+	 * A deleted chat: its running jobs (its terminal too) are stopped, and their records and news go, now and for
+	 * whatever still comes. Done when the jobs have ended ([waitMs] at most).
+	 */
+	async forgetSession(sessionId: string, waitMs = 10_000): Promise<void> {
+		this.forgotten.add(sessionId);
+		const jobs = [...this.jobs.values()].filter((j) => j.sessionId === sessionId);
+		await this.stopSession(sessionId, waitMs);
+		for (const job of jobs) {
+			// (One that did not end in time stays known: stopping every task when the app closes reaches it.)
+			if (job.exit) this.jobs.delete(job.jobId);
+		}
+		const news = this.notices.filter((n) => n.sessionId === sessionId);
+		this.notices = this.notices.filter((n) => n.sessionId !== sessionId);
+		for (const n of news) this.appendLine(this.noticesLogPath, { noticeId: n.noticeId, delivered: true });
+		this.compactLogs();
 	}
 
 	/** Type into a job's terminal (job tool `write`). */
@@ -1542,6 +1574,7 @@ export class JobRegistry {
 			jobId,
 			createdAt: this.now(),
 		};
+		if (this.forgotten.has(sessionId)) return notice;
 		this.notices.push(notice);
 		this.appendLine(this.noticesLogPath, notice);
 		this.tryDeliver(sessionId, jobId);

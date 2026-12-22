@@ -545,100 +545,38 @@ function moduleForPackage(packageName: string): string {
 }
 
 /**
- * A small built-in stdlib list, used only until the env python can be asked for its own
- * `sys.stdlib_module_names` (cached per interpreter path + mtime): the common top-level modules.
+ * Python 3.14's `sys.stdlib_module_names` plus the modules removed in recent releases, used only until
+ * the env python can be asked for its own list (cached per interpreter path + mtime).
  */
-const FALLBACK_PYTHON_STDLIB: ReadonlySet<string> = new Set([
-	"__future__",
-	"abc",
-	"argparse",
-	"array",
-	"ast",
-	"asyncio",
-	"base64",
-	"binascii",
-	"bisect",
-	"calendar",
-	"collections",
-	"concurrent",
-	"configparser",
-	"contextlib",
-	"copy",
-	"csv",
-	"dataclasses",
-	"datetime",
-	"decimal",
-	"difflib",
-	"email",
-	"enum",
-	"errno",
-	"faulthandler",
-	"fileinput",
-	"fnmatch",
-	"fractions",
-	"ftplib",
-	"functools",
-	"gc",
-	"getopt",
-	"gettext",
-	"glob",
-	"gzip",
-	"hashlib",
-	"heapq",
-	"html",
-	"http",
-	"importlib",
-	"inspect",
-	"io",
-	"ipaddress",
-	"itertools",
-	"json",
-	"keyword",
-	"logging",
-	"math",
-	"mmap",
-	"operator",
-	"os",
-	"pathlib",
-	"pickle",
-	"platform",
-	"pprint",
-	"queue",
-	"random",
-	"re",
-	"secrets",
-	"select",
-	"shutil",
-	"signal",
-	"socket",
-	"sqlite3",
-	"statistics",
-	"string",
-	"struct",
-	"subprocess",
-	"sys",
-	"sysconfig",
-	"tempfile",
-	"textwrap",
-	"threading",
-	"time",
-	"tkinter",
-	"tokenize",
-	"trace",
-	"traceback",
-	"types",
-	"typing",
-	"unicodedata",
-	"unittest",
-	"urllib",
-	"uuid",
-	"warnings",
-	"weakref",
-	"xml",
-	"zipfile",
-	"zoneinfo",
-	"zlib",
-]);
+const FALLBACK_PYTHON_STDLIB: ReadonlySet<string> = new Set(
+	`__future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse _asyncio _bisect _blake2 _bz2
+	_codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc
+	_colorize _compat_pickle _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm _decimal
+	_elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _hmac _imp
+	_interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5
+	_multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle
+	_posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal _pyio _pylong _pyrepl _queue
+	_random _remote_debugging _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat
+	_statistics _string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter
+	_tokenize _tracemalloc _types _typing _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo _zstd abc
+	aifc annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb
+	binascii binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop
+	collections colorsys compileall compression concurrent configparser contextlib contextvars copy copyreg
+	crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis distutils doctest email encodings
+	ensurepip enum errno faulthandler fcntl filecmp fileinput fnmatch formatter fractions ftplib functools gc
+	genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib
+	imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma
+	mailbox mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt
+	ntpath nturl2path numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle pickletools
+	pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc
+	pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select
+	selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd sqlite3 sre_compile
+	sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symbol symtable sys
+	sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter
+	token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest
+	urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp
+	zipfile zipimport zlib zoneinfo`.split(/\s+/),
+);
 
 const stdlibCache = new Map<string, { mtimeMs: number; names: ReadonlySet<string> }>();
 
@@ -684,15 +622,83 @@ export function pythonStdlibNames(pythonPath: string | null | undefined): Readon
 	return FALLBACK_PYTHON_STDLIB;
 }
 
+/** Replace Python strings and comments with spaces (keeping newlines), so only real code is parsed. */
+function stripPythonStringsAndComments(source: string): string {
+	const out = new Array<string>(source.length);
+	const blank = (from: number, to: number): void => {
+		for (let k = from; k < to; k++) out[k] = source[k] === "\n" ? "\n" : " ";
+	};
+	let i = 0;
+	while (i < source.length) {
+		const ch = source[i]!;
+		if (ch === "#") {
+			let j = i;
+			while (j < source.length && source[j] !== "\n") j++;
+			blank(i, j);
+			i = j;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			const triple = source.startsWith(ch.repeat(3), i);
+			const quoteLen = triple ? 3 : 1;
+			const start = i;
+			i += quoteLen;
+			while (i < source.length) {
+				if (source[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (triple) {
+					if (source.startsWith(ch.repeat(3), i)) {
+						i += 3;
+						break;
+					}
+					i++;
+				} else {
+					if (source[i] === ch) {
+						i++;
+						break;
+					}
+					if (source[i] === "\n") break;
+					i++;
+				}
+			}
+			if (i > source.length) i = source.length;
+			blank(start, i);
+			continue;
+		}
+		out[i] = ch;
+		i++;
+	}
+	return out.join("");
+}
+
 function pythonImportsOf(
 	code: string,
 	local: ReadonlySet<string>,
 	stdlib: ReadonlySet<string> = FALLBACK_PYTHON_STDLIB,
 ): string[] {
+	const clean = stripPythonStringsAndComments(code);
 	const found = new Set<string>();
-	for (const match of code.matchAll(/^\s*(?:import|from)\s+([A-Za-z_][\w]*)/gm)) {
-		const name = match[1];
-		if (name && !stdlib.has(name) && !local.has(name)) found.add(name);
+	const add = (name: string | undefined): void => {
+		const top = name?.split(".")[0];
+		if (top && !stdlib.has(top) && !local.has(top)) found.add(top);
+	};
+	const stmtRe = /(?:^|[;\n])[ \t]*(import|from)[ \t]+/g;
+	for (const match of clean.matchAll(stmtRe)) {
+		const keyword = match[1];
+		const rest = clean.slice((match.index ?? 0) + match[0].length);
+		if (keyword === "from") {
+			const mod = /^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/.exec(rest);
+			add(mod?.[1]);
+		} else {
+			const lineEnd = rest.search(/[\n;]/);
+			const line = lineEnd < 0 ? rest : rest.slice(0, lineEnd);
+			for (const part of line.split(",")) {
+				const mod = /^[ \t]*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/.exec(part);
+				add(mod?.[1]);
+			}
+		}
 	}
 	return [...found];
 }
@@ -710,21 +716,23 @@ export function detectSkillNeeds(
 	} catch {}
 	const declared = declaredNeedsOf(metadata);
 	const pyFiles: string[] = [];
-	const walkPy = (dir: string, depth: number): void => {
+	// The skill's own modules and packages (any folder holding .py files): never libraries.
+	const local = new Set<string>();
+	const walkPy = (dir: string, depth: number, parents: string[]): void => {
 		if (depth > 6) return;
 		try {
 			for (const e of readdirSync(dir, { withFileTypes: true })) {
 				if (e.isDirectory()) {
 					if (e.name.startsWith(".") || e.name === "node_modules") continue;
-					walkPy(join(dir, e.name), depth + 1);
+					walkPy(join(dir, e.name), depth + 1, [...parents, e.name]);
 				} else if (e.isFile() && e.name.endsWith(".py")) {
 					pyFiles.push(join(dir, e.name));
+					for (const name of [...parents, basename(e.name, ".py")]) local.add(name);
 				}
 			}
 		} catch {}
 	};
-	walkPy(entry.baseDir, 0);
-	const local = new Set(pyFiles.map((f) => basename(f, ".py")));
+	walkPy(entry.baseDir, 0, []);
 	const byModule = new Map<string, PythonNeed>(declared.python.map((n) => [n.module, n]));
 	const scan = (code: string): void => {
 		for (const name of pythonImportsOf(code, local, stdlib)) {
@@ -1238,7 +1246,7 @@ export async function openSkill(
 	];
 	if (missing.length > 0) {
 		notes.push(
-			`Missing: ${missing.join(", ")}. Say exactly what's missing and how to get it, try another way first, and carry on with the rest.`,
+			`Not found: ${missing.join(", ")}. If you need them, install them (for a project, inside the project). If that fails, tell the user what's missing.`,
 		);
 	}
 	if (!entry.savedPrompt && options.availableSkillNames) {
@@ -1251,7 +1259,7 @@ export async function openSkill(
 			notes.push(`Referenced skill(s) not installed: ${missingRefs.join(", ")}. Available skills: ${avail}.`);
 		}
 	}
-	if (!entry.savedPrompt) {
+	if (!entry.savedPrompt && missing.length === 0) {
 		notes.push(
 			"If a program or library this skill uses is missing, install it the way the skill or the tool's own site says, then carry on.",
 		);

@@ -4,13 +4,12 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.ts";
-import { applyContextFit, countMessageTokens, estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
+import { estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
 import {
-	assembleProjectNotesText,
-	folderMovedNoticeText,
-	insertProjectNotes,
+	insertUserNews,
 	notesBudgetTokens,
-	notesReserveTokens,
+	projectNotes,
+	projectNotesText,
 } from "../src/extensions/tokenwing/notes.ts";
 
 const BIG_CTX = 200_000;
@@ -69,7 +68,8 @@ function assemble(
 	contextWindow = BIG_CTX,
 	kind: "chat" | "code" | null = "code",
 ) {
-	return assembleProjectNotesText({ mainFolder, kind, cwd, entries, contextWindow });
+	const notes = projectNotes({ mainFolder, kind, cwd, entries, contextWindow });
+	return notes && projectNotesText(notes);
 }
 
 describe("project notes assembly", () => {
@@ -132,7 +132,7 @@ describe("project notes assembly", () => {
 		const main = join(root, "proj");
 		mkdirSync(main, { recursive: true });
 		writeFileSync(join(main, "AGENTS.override.md"), "override-marker\n");
-		expect(assemble(main, [], main)).toBeUndefined();
+		expect(assemble(main, [], main)).not.toContain("override-marker");
 	});
 
 	it("reads a symlinked notes file only once", () => {
@@ -166,16 +166,40 @@ describe("project notes assembly", () => {
 		mkdirSync(main, { recursive: true });
 		writeFileSync(join(main, "AGENTS.md"), "marker\n");
 		expect(assemble(main, [], main, BIG_CTX, "chat")).toBeUndefined();
-		expect(
-			notesReserveTokens({ mainFolder: main, kind: "chat", cwd: main, entries: [], contextWindow: BIG_CTX }),
-		).toBe(0);
 	});
 
-	it("treats an empty notes file as no notes", () => {
+	it("tells an opened project where to save notes, also while its file is empty", () => {
 		const main = join(root, "proj");
-		mkdirSync(main, { recursive: true });
-		writeFileSync(join(main, "AGENTS.md"), "  \n\n");
-		expect(assemble(main, [], main)).toBeUndefined();
+		mkdirSync(main);
+		writeFileSync(join(main, "AGENTS.md"), "   \n\n");
+		const empty = assemble(main, [], main)!;
+		expect(empty).toContain(`Project notes for proj:\n\n${join(main, "AGENTS.md")} in the project folder is for`);
+		expect(empty.endsWith(`${join(main, "AGENTS.md")} is empty now.`)).toBe(true);
+		writeFileSync(join(main, "AGENTS.md"), "Use tabs.\n");
+		const filled = assemble(main, [], main)!;
+		expect(filled).toContain("what you saved");
+		expect(filled).toContain("Use tabs.");
+		expect(filled).not.toContain("is empty now");
+	});
+
+	it("names the project's own CLAUDE.md when that is its notes file", () => {
+		const main = join(root, "proj");
+		mkdirSync(main);
+		writeFileSync(join(main, "CLAUDE.md"), "Use tabs.\n");
+		const text = assemble(main, [], main)!;
+		expect(text).toContain(`${join(main, "CLAUDE.md")} in the project folder is for`);
+		expect(text).not.toContain("AGENTS.md");
+	});
+
+	it("does not tell a Default chat to save notes: no later chat reads them", () => {
+		const cwd = join(root, "files");
+		mkdirSync(cwd);
+		writeFileSync(join(cwd, "AGENTS.md"), "");
+		expect(assemble(null, [], cwd)).toBeUndefined();
+		writeFileSync(join(cwd, "AGENTS.md"), "Use tabs.\n");
+		const text = assemble(null, [], cwd)!;
+		expect(text).toContain("Use tabs.");
+		expect(text).not.toContain("what you saved");
 	});
 
 	it("picks up a mid-chat edit on the next assembly", () => {
@@ -203,7 +227,7 @@ describe("project notes assembly", () => {
 		expect(assemble(main, asEntries(entries), main)).toContain("sub-marker");
 
 		entries.push(userMsg("u11"));
-		expect(assemble(main, asEntries(entries), main)).toBeUndefined();
+		expect(assemble(main, asEntries(entries), main)).not.toContain("sub-marker");
 	});
 
 	it("keeps a subfolder touched 3+ times past the 10-message window, at most 5 subfolders", () => {
@@ -268,7 +292,7 @@ describe("project notes assembly", () => {
 			stopReason: "toolUse",
 			timestamp: 0,
 		});
-		expect(assemble(main, asEntries([userMsg("u1"), callOnly]), main)).toBeUndefined();
+		expect(assemble(main, asEntries([userMsg("u1"), callOnly]), main)).not.toContain("sub-marker");
 	});
 
 	it("truncates an over-budget file with its headings and the shorten line, inside the budget", () => {
@@ -312,7 +336,8 @@ describe("project notes assembly", () => {
 		expect(text).toContain("main-end");
 	});
 
-	it("the folder-moved line folds in only for the next call (entry after the last user message)", () => {
+	it("tells that the folder moved right before the user's next message, the same on every later call", () => {
+		const user = (id: string, timestamp: number) => messageEntry(id, { role: "user", content: id, timestamp });
 		const moved = (id: string, path: unknown) => ({
 			id,
 			type: "custom",
@@ -320,146 +345,37 @@ describe("project notes assembly", () => {
 			data: { path },
 			timestamp: "2026-01-01T00:00:00.000Z",
 		});
+		const shown = (entries: unknown[]) => {
+			const messages = entries.flatMap((e) => {
+				const { message } = e as { message?: AgentMessage };
+				return message ? [message] : [];
+			});
+			return insertUserNews(messages, asEntries(entries)).map((m) => String((m as { content: unknown }).content));
+		};
 		const line = (path: string) =>
-			`The project folder moved or was deleted, so this chat now works in a new folder: ${path}. Files from the old folder may be missing.`;
+			`[App note] The project folder moved or was deleted, so this chat now works in a new folder: ${path}. Files from the old folder may be missing.`;
 
-		expect(folderMovedNoticeText(asEntries([userMsg("u1")]))).toBeNull();
-		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj")]))).toBe(line("/tmp/newproj"));
-		// Appended just before its prompt: at the call, that user message already stands after
-		// the entry — still told (that turn only).
-		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj"), userMsg("u2")]))).toBe(
-			line("/tmp/newproj"),
-		);
-		// A second user message after the entry: already told, never again.
-		expect(
-			folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/newproj"), userMsg("u2"), userMsg("u3")])),
-		).toBeNull();
-		// The latest entry after the last user message wins; a relative path is not one.
-		expect(
-			folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "/tmp/first"), moved("m2", "/tmp/second")])),
-		).toBe(line("/tmp/second"));
-		expect(folderMovedNoticeText(asEntries([userMsg("u1"), moved("m1", "relative/path")]))).toBeNull();
+		const first = [user("u1", 1), moved("m1", "/tmp/first"), moved("m2", "/tmp/second"), user("u2", 2)];
+		expect(shown(first)).toEqual(["u1", line("/tmp/second"), "u2"]);
+		expect(shown([...first, user("u3", 3)])).toEqual(["u1", line("/tmp/second"), "u2", "u3"]);
+		// Nothing to tell yet without a next message; a relative path is not one.
+		expect(shown([user("u1", 1), moved("m1", "/tmp/first")])).toEqual(["u1"]);
+		expect(shown([user("u1", 1), moved("m1", "relative/path"), user("u2", 2)])).toEqual(["u1", "u2"]);
 	});
 
-	it("inserts the notes right after the existing system messages, or first when there are none", () => {
-		const sys = (content: string) => ({ role: "system", content, timestamp: 0 });
-		const user = { role: "user", content: "hi", timestamp: 0 };
-		const withSystems = insertProjectNotes([sys("a"), sys("b"), user] as unknown as AgentMessage[], "NOTES");
-		expect(withSystems.map((m) => m.role)).toEqual(["system", "system", "system", "user"]);
-		expect(JSON.stringify(withSystems[2])).toContain("NOTES");
+	it("tells of a rewind that kept the files, with a moved folder in the same line", () => {
+		const user = (id: string, timestamp: number) => messageEntry(id, { role: "user", content: id, timestamp });
+		const custom = (customType: string, data: unknown) => ({ id: customType, type: "custom", customType, data });
+		const kept = custom("runmyai-files-kept", {});
+		const line =
+			"[App note] The user went back to an earlier point in this chat but kept the newer files. Read a file again before you change it.";
+		const messages = [1, 2].map((t) => ({ role: "user", content: `u${t}`, timestamp: t }) as AgentMessage);
+		const shown = (entries: unknown[]) =>
+			insertUserNews(messages, asEntries(entries)).map((m) => String((m as { content: unknown }).content));
 
-		const bare = insertProjectNotes([user] as unknown as AgentMessage[], "NOTES");
-		expect(bare.map((m) => m.role)).toEqual(["system", "user"]);
-	});
-
-	it("a long chat fitted with the notes reserve plus the largest notes block stays under the context", async () => {
-		const ctxLen = 32_768;
-		const main = join(root, "proj");
-		mkdirSync(main, { recursive: true });
-		writeFileSync(join(main, "AGENTS.md"), `# Notes\n${"word ".repeat(2400)}\n`);
-
-		const messages: AgentMessage[] = [];
-		for (let i = 0; i < 40; i++) {
-			messages.push({ role: "user", content: `question ${i} ${"x ".repeat(1000)}`, timestamp: i } as AgentMessage);
-			messages.push({
-				role: "assistant",
-				content: [{ type: "text", text: `answer ${i} ${"y ".repeat(1000)}` }],
-				api: "openai-completions",
-				provider: "tokenwing",
-				model: "flint-40b",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				},
-				stopReason: "stop",
-				timestamp: i,
-			} as unknown as AgentMessage);
-		}
-		const failingFetch = (async () => {
-			throw new Error("offline");
-		}) as unknown as typeof globalThis.fetch;
-		const notes = assemble(main, [], main, ctxLen);
-		expect(notes).toBeDefined();
-		expect(estimateTextTokens(notes!)).toBeLessThanOrEqual(notesBudgetTokens(ctxLen));
-		const reserve = notesReserveTokens({
-			mainFolder: main,
-			kind: "code",
-			cwd: main,
-			entries: [],
-			contextWindow: ctxLen,
-		});
-		// The reserve covers the assembled block (plus its margin), not the whole budget blindly.
-		expect(reserve).toBeGreaterThanOrEqual(estimateTextTokens(notes!));
-		expect(reserve).toBeLessThan(notesBudgetTokens(ctxLen) * 1.2);
-
-		const fitted = await applyContextFit(
-			messages,
-			undefined,
-			ctxLen - reserve,
-			"notes-budget-session",
-			"http://engine.test",
-			failingFetch,
-		);
-		expect(fitted.length).toBeLessThan(messages.length);
-
-		const tokenize = async (t: string) => estimateTextTokens(t);
-		let total = estimateTextTokens(notes!);
-		for (const m of fitted) total += (await countMessageTokens(m, tokenize)) + 8;
-		expect(total).toBeLessThanOrEqual(ctxLen);
-	});
-
-	it("reserves nothing for a project chat with no notes file, so it fits exactly as before", async () => {
-		const ctxLen = 32_768;
-		const main = join(root, "proj");
-		mkdirSync(main, { recursive: true });
-
-		const reserve = notesReserveTokens({
-			mainFolder: main,
-			kind: "code",
-			cwd: main,
-			entries: [],
-			contextWindow: ctxLen,
-		});
-		expect(reserve).toBe(0);
-
-		const messages: AgentMessage[] = [];
-		for (let i = 0; i < 40; i++) {
-			messages.push({ role: "user", content: `question ${i} ${"x ".repeat(1000)}`, timestamp: i } as AgentMessage);
-			messages.push({
-				role: "assistant",
-				content: [{ type: "text", text: `answer ${i} ${"y ".repeat(1000)}` }],
-				api: "openai-completions",
-				provider: "tokenwing",
-				model: "flint-40b",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				},
-				stopReason: "stop",
-				timestamp: i,
-			} as unknown as AgentMessage);
-		}
-		const failingFetch = (async () => {
-			throw new Error("offline");
-		}) as unknown as typeof globalThis.fetch;
-		const plain = await applyContextFit(messages, undefined, ctxLen, "s1", "http://engine.test", failingFetch);
-		const reserved = await applyContextFit(
-			messages,
-			undefined,
-			ctxLen - reserve,
-			"s2",
-			"http://engine.test",
-			failingFetch,
-		);
-		expect(reserved).toEqual(plain);
-		expect(plain.length).toBeLessThan(messages.length);
+		expect(shown([user("u1", 1), kept, kept, user("u2", 2)])).toEqual(["u1", line, "u2"]);
+		const both = shown([user("u1", 1), kept, custom("runmyai-folder-moved", { path: "/tmp/x" }), user("u2", 2)]);
+		expect(both).toHaveLength(3);
+		expect(both[1]).toContain(`${line} The project folder moved`);
 	});
 });

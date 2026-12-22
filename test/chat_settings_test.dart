@@ -8,7 +8,6 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chat_settings.dart';
 import 'package:runmyai/state/chats.dart';
-import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 
 import 'fake_harness_client.dart';
@@ -65,12 +64,10 @@ void main() {
       'skillsDisabled': <String>[],
     });
 
-    container.read(prefsProvider.notifier).setUndoLimitBytes(3000000000);
-    container.read(prefsProvider.notifier).setUndoSkipPatterns(['build/']);
     await settings().pushAllNow();
     expect(client.settingsCalls.last['sessionId'], 'sess-1');
-    expect(client.settingsCalls.last['undoLimitBytes'], 3000000000);
-    expect(client.settingsCalls.last['undoSkipPatterns'], ['build/']);
+    expect(client.settingsCalls.last['undoLimitBytes'], 2000000000);
+    expect(client.settingsCalls.last['undoSkipPatterns'], <String>[]);
   });
 
   test('a fallback-bound chat is never pushed under its chat id, nor to a session serving another chat', () async {

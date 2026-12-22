@@ -18,8 +18,7 @@ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wra
 const replaceEditSchema = Type.Object(
 	{
 		oldText: Type.String({
-			description:
-				"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+			description: "The exact text to replace.",
 		}),
 		newText: Type.String({ description: "Replacement text for this targeted edit." }),
 	},
@@ -31,12 +30,12 @@ const editSchema = Type.Object(
 		path: Type.String({ description: "Path to the file to edit (relative or absolute)" }),
 		edits: Type.Array(replaceEditSchema, {
 			description:
-				"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+				"The replacements. Each one is matched against the original file, not against the result of the ones before it.",
 		}),
 		run_held: Type.Optional(
 			Type.String({
 				description:
-					"`run_held` (optional): id of a held step from an earlier message in this turn (shown in that step's held result). When given, the harness runs that held step exactly as written and ignores your other arguments.",
+					"Only for a held step: the id shown in its result. The app then runs that step exactly as it was written and ignores the other arguments.",
 			}),
 		),
 	},
@@ -45,10 +44,7 @@ const editSchema = Type.Object(
 
 export const editToolSystemPromptContribution = {
 	snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
-	guidelines: [
-		"Use edit for targeted changes. Batch changes to one file in a single call.",
-		"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
-	],
+	guidelines: ["Use edit for targeted changes. Batch changes to one file in a single call."],
 } as const;
 
 export type EditToolInput = Static<typeof editSchema>;

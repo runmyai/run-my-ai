@@ -1,5 +1,6 @@
 import '../backend/backend.dart';
 import '../data/models.dart';
+import '../data/storage.dart' show PrefsData;
 import 'commands.dart';
 
 // How the engine is run for a model: its profiles (Auto and the user's own), the context cache type per length, and
@@ -127,8 +128,16 @@ EngineRun runSettingsFor(
   Map<String, ModelProfiles> profiles,
   ModelFile file,
   int contextLength,
-  VramHeadroom vramHeadroom,
-) => runWithProfile(profiles, file, activeProfile(backend, profiles, file), contextLength, vramHeadroom);
+  VramHeadroom vramHeadroom, {
+  int kvCardShare = PrefsData.defaultKvCardShare,
+}) => runWithProfile(
+  profiles,
+  file,
+  activeProfile(backend, profiles, file),
+  contextLength,
+  vramHeadroom,
+  kvCardShare: kvCardShare,
+);
 
 /// How to run [file] at [contextLength] with [profile].
 EngineRun runWithProfile(
@@ -136,15 +145,16 @@ EngineRun runWithProfile(
   ModelFile file,
   EngineProfile profile,
   int contextLength,
-  VramHeadroom vramHeadroom,
-) {
+  VramHeadroom vramHeadroom, {
+  int kvCardShare = PrefsData.defaultKvCardShare,
+}) {
   final length = closestContext(profile.lengths, contextLength);
   var command = profile.commands.firstWhere((c) => contextOf(c) == length);
   // Auto's commands leave the engine its own RAM headroom (no --moe-stream-ram-free; a custom profile keeps what its
   // command says): elastic RAM fills only empty RAM and gives it back when other apps need it.
   if (profile.isAuto) command = withoutRamFree(command);
   if (profiles[file.id]?.kv[length] case final type?) command = withKvType(command, type);
-  return EngineRun(flags: command, contextLength: length, vramHeadroom: vramHeadroom);
+  return EngineRun(flags: command, contextLength: length, vramHeadroom: vramHeadroom, kvCardShare: kvCardShare);
 }
 
 /// [wanted] if it is among [options] (smallest first); else the largest below it; else the smallest.

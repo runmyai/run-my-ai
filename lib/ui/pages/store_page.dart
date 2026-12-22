@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../thinking_toggle.dart' show thinkingLabel;
 import '../../backend/backend.dart';
+import '../../state/serve.dart';
+import '../watch_listenable.dart';
 import '../../data/models.dart';
 import '../../engine/engine_download.dart' show installedEngine;
 import '../../harness/harness_chat_client.dart';
@@ -671,7 +673,6 @@ class _StorePageState extends ConsumerState<StorePage> {
           }
           final platform = Platform.isWindows ? 'windows' : Platform.isMacOS ? 'macos' : 'linux';
           final cmd = command;
-          final needsItems = cmd == null ? const <SkillNeedDisplay>[] : skillNeedsDisplay(cmd);
           return AlertDialog(
             constraints: const BoxConstraints(maxWidth: 520),
             title: Text(e.name),
@@ -732,20 +733,36 @@ class _StorePageState extends ConsumerState<StorePage> {
                       const SizedBox(height: 6),
                       _Fact(skillsTypeOnlyText),
                     ],
-                    if (needsItems.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      _detailLine('Needs', skillsNeedsValue(cmd)),
-                      for (final keyName in cmd.needsMissingKeys)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: AppButton(
-                            key: Key('store-add-key-$keyName'),
-                            label: 'Add key',
-                            dense: true,
-                            onTap: () => addKeyFor(keyName),
-                          ),
-                        ),
-                    ],
+                    Consumer(
+                      builder: (context, watchRef, _) {
+                        final folder = installed!.key;
+                        final live = watchRef.watch(installedSkillsProvider).value;
+                        final liveCmd = live
+                                ?.where((s) => File(s.skillPath).parent.path == folder)
+                                .firstOrNull ??
+                            cmd;
+                        final installing = watchRef.watch(skillInstallingProvider).contains(skillFolderKey(folder));
+                        final needs = skillNeedsDisplay(liveCmd, installing: installing);
+                        if (needs.isEmpty) return const SizedBox.shrink();
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const SizedBox(height: 6),
+                            _detailLine('Needs', skillsNeedsValue(liveCmd, installing: installing)),
+                            for (final keyName in liveCmd.needsMissingKeys)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: AppButton(
+                                  key: Key('store-add-key-$keyName'),
+                                  label: 'Add key',
+                                  dense: true,
+                                  onTap: () => addKeyFor(keyName),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
                     const SizedBox(height: 6),
                     _detailLine('Installed at', installed!.key),
                   ],
@@ -1153,8 +1170,8 @@ class _FileRow extends ConsumerWidget {
             onTap: engineBusy ? null : () => ref.read(tuningRunsProvider.notifier).tuneAgain(file),
           ),
         if (deletable)
-          _TextAction(
-            label: 'Delete',
+          _DeleteAction(
+            file: file,
             onTap: () async {
               if (await _confirmDelete(context, model.name, file.sizeBytes) == true) await notifier.delete(file);
             },
@@ -1325,6 +1342,39 @@ Future<bool?> _confirmDelete(BuildContext context, String name, int bytes) => sh
     );
   },
 );
+
+/// Delete, greyed while the engine has the model loaded; its tooltip then says what to stop first.
+class _DeleteAction extends ConsumerWidget {
+  const _DeleteAction({required this.file, required this.onTap});
+
+  final ModelFile file;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final backend = ref.watch(backendProvider);
+    if (backend is! EngineControl) return _TextAction(label: 'Delete', onTap: onTap);
+    final hosting = ref.watch(serveProvider.select((s) => s.busy));
+    final benchmarking = ref.watch(benchmarkProvider.select((s) => s.running));
+    final replying = ref.watch(chatsProvider.select((s) => s.replyingId != null));
+    return ValueListenableBuilder<EngineState>(
+      valueListenable: listenableOf((backend as EngineControl).engineState),
+      builder: (context, engine, _) {
+        if (engine.phase == EnginePhase.stopped || engine.modelId != file.id) return _TextAction(label: 'Delete', onTap: onTap);
+        return Tooltip(
+          message: hosting
+              ? 'The model is hosted. Stop hosting first.'
+              : benchmarking
+              ? 'The model is being benchmarked. Stop the benchmark first.'
+              : replying
+              ? 'The model is replying. Stop the reply first.'
+              : 'The model is loaded. Unload it in a chat first.',
+          child: const _TextAction(label: 'Delete', onTap: null),
+        );
+      },
+    );
+  }
+}
 
 class _TextAction extends StatelessWidget {
   const _TextAction({super.key, required this.label, required this.onTap});

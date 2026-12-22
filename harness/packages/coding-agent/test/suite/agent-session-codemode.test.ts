@@ -161,7 +161,6 @@ describe("AgentSession codemode tool", () => {
 		harness.setResponses([record]);
 		await harness.session.prompt("on");
 		expect(requestTools[0]).toEqual(expect.arrayContaining(["read", "echo", "codemode"]));
-		expect(requestPrompts[0]).toContain("\n- read: ");
 
 		// only: codemode lists echo, which stays active but is left out of requests.
 		harness.settingsManager.applyOverrides({ codemode: { mode: "only" } });
@@ -174,10 +173,6 @@ describe("AgentSession codemode tool", () => {
 		expect(requestTools[1]).toContain("codemode");
 		expect(requestTools[1]).not.toContain("echo");
 		expect(requestTools[1]).not.toContain("read");
-		// The prompt's tool list matches the declarations: hidden tools are not listed (#10192).
-		expect(requestPrompts[1]).not.toContain("\n- read: ");
-		expect(requestPrompts[1]).toContain("\n- codemode: ");
-		expect(harness.session.systemPrompt).not.toContain("\n- read: ");
 		// Hidden tools' guidelines move from the rules to their codemode sections (#10343).
 		expect(requestPrompts[1]).not.toContain("Use read to examine files");
 		expect(description("codemode")).toContain("- Use read to examine files instead of cat or sed.");

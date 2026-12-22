@@ -300,9 +300,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	peekSteeringMessages?: () => Promise<AgentMessage[]>;
 
-	/** Puts steering messages taken at a cut back in the queue (the ones that do not belong in the cut). */
-	requeueSteeringMessages?: (messages: AgentMessage[]) => void;
-
 	/**
 	 * The steering queue mode for this run ("all" drains every queued message
 	 * at a drain point; "one-at-a-time" only the oldest). The loop uses it to
@@ -310,14 +307,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * re-polling after preparation. Snapshot at run start.
 	 */
 	steeringMode?: QueueMode;
-
-	/**
-	 * Called when steering was cut into the thinking phase and the same
-	 * assistant message is being continued with the steering text inserted
-	 * into its thinking. Receives the drained steering messages and the
-	 * merged partial assistant message about to be continued.
-	 */
-	onThinkingSteer?: (info: { steering: AgentMessage[]; assistantMessage: AssistantMessage }) => void | Promise<void>;
 
 	/**
 	 * Called after a visible-text steering cut's partial assistant message
@@ -329,10 +318,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/**
 	 * Called when a steering message's text is replaced by the steering note
 	 * (the persisted user entry keeps the note the model saw). Receives the
-	 * noted message about to be delivered and the user's own text, so the
-	 * session layer can record what was typed for the screen.
+	 * noted message about to be delivered, the queued message it was made from
+	 * and the user's own text, so the session layer can record what was typed
+	 * for the screen.
 	 */
-	onSteeringNote?: (info: { message: AgentMessage; userText: string }) => void | Promise<void>;
+	onSteeringNote?: (info: { message: AgentMessage; original: AgentMessage; userText: string }) => void | Promise<void>;
 
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.

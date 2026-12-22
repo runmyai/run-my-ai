@@ -211,7 +211,6 @@ class _SettingsList extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 28),
-        const UndoStorageSection(),
         const _VramHeadroom(),
         Fold(title: 'Folders', titleStyle: settingsFoldTitle(c), tooltip: foldersAbout, child: const FoldersSection()),
         const SizedBox(height: 28),
@@ -326,7 +325,51 @@ class _Context extends ConsumerWidget {
           Text('Download a model from the Store first.', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted))
         else
           ContextSettings(entry: entry),
+        // Only a model whose KV cache can live partly on the drive has a share to set.
+        if (entry != null && entry.model.kvStore) const _KvCardShare(),
       ],
+    );
+  }
+}
+
+/// How much of the KV cache stays on the graphics card; the rest is on the SSD.
+class _KvCardShare extends ConsumerWidget {
+  const _KvCardShare();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.colors;
+    final share = ref.watch(prefsProvider.select((p) => p.kvCardShare));
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SettingName(
+            'KV cache on the graphics card',
+            description: "How much of the chat's memory stays on the graphics card. The rest is kept on the SSD. "
+                'Higher is faster in long chats but uses more graphics card memory.',
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Slider(
+                  key: const Key('kv-card-share'),
+                  value: share.toDouble(),
+                  min: 10,
+                  max: 100,
+                  divisions: 18,
+                  activeColor: c.text,
+                  inactiveColor: c.inputBorder,
+                  semanticFormatterCallback: (v) => '${v.round()}%',
+                  onChanged: (v) => ref.read(prefsProvider.notifier).setKvCardShare(v.round()),
+                ),
+              ),
+              Text('$share%', style: TextStyle(fontSize: FontSizes.ui, color: c.text)),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

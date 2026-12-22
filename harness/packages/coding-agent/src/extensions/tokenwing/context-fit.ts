@@ -1,8 +1,8 @@
 /**
- * The context handling for tokenwing sessions: put the latest unfinished
- * reply back into the model's context from its `runmyai-partial` deltas, then
- * drop the oldest messages until the rest fits the context (today's
- * oldest-out rule, counted with the engine's `/tokenize`).
+ * The context of tokenwing sessions: puts the latest unfinished reply back
+ * into what the model sees from its `runmyai-partial` deltas, leaves finished
+ * secret picks out, and counts messages for the context ring with the engine's
+ * `/tokenize`.
  *
  * Counts are cached per message entry id for the process's life. The
  * wide-rune estimator is only the fallback when the engine cannot be reached
@@ -72,46 +72,6 @@ export function stripSecretPicks(messages: AgentMessage[], entries: readonly Ses
 
 /** What a message costs besides its text (its role and the marks around it), in tokens. */
 export const CONTEXT_FIT_MESSAGE_OVERHEAD = 8;
-
-/** The tokens that must stay free for the reply. */
-export function contextFitReplyRoom(contextLength: number): number {
-	return Math.floor(contextLength / 8);
-}
-
-/** When too much is sent, messages go until this many tokens are left, so it does not happen again at once. */
-export function contextFitTarget(contextLength: number): number {
-	return Math.floor((contextLength * 3) / 4);
-}
-
-/**
- * How many of the oldest messages to leave out, given each message's [tokens];
- * 0 when all of them fit. The last message always stays, and what is sent
- * starts with a user message.
- */
-export function contextFitToDrop(
-	messages: readonly { role: string }[],
-	tokens: readonly number[],
-	contextLength: number,
-): number {
-	const costFrom = (start: number): number => {
-		let cost = 0;
-		for (let i = start; i < messages.length; i++) {
-			cost += tokens[i] + CONTEXT_FIT_MESSAGE_OVERHEAD;
-		}
-		return cost;
-	};
-
-	if (costFrom(0) <= contextLength - contextFitReplyRoom(contextLength)) return 0;
-	const last = messages.length - 1;
-	let start = 0;
-	while (start < last && costFrom(start) > contextFitTarget(contextLength)) {
-		start++;
-	}
-	while (start < last && messages[start].role !== "user") {
-		start++;
-	}
-	return start;
-}
 
 // Wide-rune estimator (fallback only): wide runes count one token each,
 // everything else at 3.6 characters per token.
@@ -190,29 +150,8 @@ export async function countMessageTokens(message: AgentMessage, tokenize: Tokeni
 	return total;
 }
 
-/** Whether [messages] are sure to fit, without counting their tokens: a token is at least a third of a character. */
-function surelyFits(messages: readonly AgentMessage[], contextLength: number): boolean {
-	let most = 0;
-	for (const message of messages) {
-		const content = (message as { content?: unknown }).content;
-		let textChars = 0;
-		if (typeof content === "string") {
-			textChars = content.length;
-		} else if (Array.isArray(content)) {
-			for (const part of content as ContentPartLike[]) {
-				if (part.type === "text" && typeof part.text === "string") textChars += part.text.length;
-				else if (part.type === "thinking" && typeof part.thinking === "string") textChars += part.thinking.length;
-				else if (part.type === "image") most += imageEstimate(part) + 16;
-			}
-		}
-		most += textChars * 3 + CONTEXT_FIT_MESSAGE_OVERHEAD;
-	}
-	return most <= contextLength - contextFitReplyRoom(contextLength);
-}
-
 /** A text counter for the context ring's breakdown: engine `/tokenize` when reachable,
- * the wide-rune estimator (logged once) otherwise; per-entry message counts are cached
- * in the same cache the fit uses, so both count a message identically. */
+ * the wide-rune estimator (logged once) otherwise; message counts are cached per entry. */
 export function createContextCounter(
 	baseUrl: string | null,
 	sessionId: string,
@@ -288,54 +227,6 @@ function logFallbackOnce(sessionId: string): void {
 	fallbackLoggedSessions.add(sessionId);
 	// stderr, never stdout: stdout carries the RPC protocol.
 	console.error(`tokenwing context fit: /tokenize unreachable for session ${sessionId}; using estimated token counts`);
-}
-
-/**
- * Drop the oldest messages until the rest fits [contextLength], counting with
- * the engine's `/tokenize` (cached per entry id) and falling back to the
- * estimator for this call when the engine is unreachable. Returns the input
- * array unchanged when nothing is dropped. [entryIds], when given, aligns
- * with [messages] by index; without it messages are counted uncached.
- */
-export async function applyContextFit(
-	messages: AgentMessage[],
-	entryIds: readonly (string | undefined)[] | undefined,
-	contextLength: number,
-	sessionId: string,
-	baseUrl: string,
-	fetchFn: typeof globalThis.fetch = globalThis.fetch,
-): Promise<AgentMessage[]> {
-	if (!Number.isFinite(contextLength) || contextLength <= 0 || messages.length === 0) return messages;
-	if (surelyFits(messages, contextLength)) return messages;
-
-	let useEstimator = false;
-	const tokenize: TokenizeText = async (text) => {
-		if (useEstimator) return estimateTextTokens(text);
-		try {
-			return await tokenizeText(baseUrl, text, fetchFn);
-		} catch {
-			useEstimator = true;
-			logFallbackOnce(sessionId);
-			return estimateTextTokens(text);
-		}
-	};
-
-	const tokens: number[] = [];
-	for (let i = 0; i < messages.length; i++) {
-		const entryId = entryIds?.[i];
-		const cacheKey = entryId ? `${sessionId}\0${entryId}` : undefined;
-		const cached = cacheKey ? tokenCountCache.get(cacheKey) : undefined;
-		if (cached !== undefined) {
-			tokens.push(cached);
-			continue;
-		}
-		const count = await countMessageTokens(messages[i], tokenize);
-		tokens.push(count);
-		if (cacheKey && !useEstimator) cacheTokenCount(cacheKey, count);
-	}
-
-	const drop = contextFitToDrop(messages, tokens, contextLength);
-	return drop > 0 ? messages.slice(drop) : messages;
 }
 
 interface PartialDelta {
@@ -458,9 +349,8 @@ export function restoreUnfinishedReply(
 	const { text, thinking } = joinDeltas(group.map((e) => deltaByEntryId.get(e.id)!));
 	if (!text && !thinking) return messages;
 
-	// Unaligned ids (a compaction summary, a job notice, a branch summary or a
-	// context edit broke the zip): restore nothing. Guessing the turn from the
-	// last user message would attach this partial to the wrong turn.
+	// Unaligned ids: restore nothing. Guessing the turn from the last user
+	// message would attach this partial to the wrong turn.
 	if (entryIds === undefined || entryIds.length !== messages.length) return messages;
 	const userIndex = entryIds.indexOf(userEntryId);
 	if (userIndex < 0 || messages[userIndex].role !== "user") return messages;
@@ -485,6 +375,14 @@ export function restoreUnfinishedReply(
 		return out;
 	}
 	if (segment.length > 0) return messages;
+	// (the reply is in the file and was left out on purpose: it filled the context and is written again)
+	const leftOut = entries.some((e) => {
+		const target = e.type === "context_edit" && e.replacement === null ? byId.get(e.targetId) : undefined;
+		return (
+			target?.type === "message" && target.message.role === "assistant" && userPlaceOf(target, byId) === userEntryId
+		);
+	});
+	if (leftOut) return messages;
 
 	const lastDelta = deltaByEntryId.get(group.at(-1)!.id)!;
 	const synthetic: AssistantMessage = {

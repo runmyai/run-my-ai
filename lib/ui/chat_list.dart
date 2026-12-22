@@ -8,6 +8,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/kept_files.dart';
 import '../data/models.dart';
 import '../state/archive_view.dart';
 import '../state/chats.dart';
@@ -816,8 +817,15 @@ class _ChatRowState extends ConsumerState<ChatRow> {
     final guard = ref.read(deleteGuardProvider);
     if (guard.asks && !await _confirmDelete(context, widget.chat.title)) return;
     if (!mounted) return;
+    final chats = ref.read(chatsProvider.notifier);
+    // The chat's own files are moved to the kept files first; the chat stays as long as they can't be.
+    for (;;) {
+      final problem = await chats.keepFilesOf(widget.chat.id);
+      if (problem == null) break;
+      if (!mounted || !await _askToFreeFiles(context, widget.chat.title, problem) || !mounted) return;
+    }
     guard.deleted();
-    ref.read(chatsProvider.notifier).delete(widget.chat.id);
+    chats.delete(widget.chat.id);
   }
 
   @override
@@ -1088,6 +1096,45 @@ class CutTitle extends StatelessWidget {
 Future<bool> _confirmDelete(BuildContext context, String title) async {
   final ok = await showDialog<bool>(context: context, builder: (context) => _DeleteBox(title: title));
   return ok ?? false;
+}
+
+/// What stands in the way of moving a deleted chat's files, with Cancel (the chat stays) and Try again (true).
+Future<bool> _askToFreeFiles(BuildContext context, String title, KeepFilesProblem problem) async {
+  final again = await showDialog<bool>(
+    context: context,
+    builder: (context) {
+      final c = context.colors;
+      final open = problem.open;
+      return AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 400),
+        title: Text(
+          open == null ? "The chat's files can't be moved" : 'Close ${open.name} first',
+          style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w500, color: c.text),
+        ),
+        content: Text(
+          keepFilesProblemText(title, problem),
+          style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.textSecondary),
+        ),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        actions: [
+          AppButton(key: const Key('keep-files-cancel'), label: 'Cancel', onTap: () => Navigator.pop(context, false)),
+          MainButton(key: const Key('keep-files-again'), label: 'Try again', onTap: () => Navigator.pop(context, true)),
+        ],
+      );
+    },
+  );
+  return again ?? false;
+}
+
+/// What the box above says about the chat [title].
+String keepFilesProblemText(String title, KeepFilesProblem problem) {
+  final open = problem.open;
+  if (open == null) {
+    return 'Before "$title" is deleted, its files are moved to "$keptFilesFolderName". '
+        "That didn't work: ${problem.reason}. The chat and its files are still there.";
+  }
+  final where = open.program.isEmpty ? 'another program' : open.program;
+  return '"${open.name}" is open in $where. Close it, then try again.';
 }
 
 class _DeleteBox extends StatefulWidget {

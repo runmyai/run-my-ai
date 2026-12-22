@@ -218,8 +218,8 @@ String _cwdOf(Directory chatsDir, ChatKind kind, String id) =>
 /// Messages keep their tree: a message's `parentId` is its parent message's entry id (null when it starts the
 /// chat, so its nearest message ancestor is the start). Satellites (attachments, stats, label, branch) are
 /// parented to the previous written entry, chain links the readers skip. Entry times are synthesized as
-/// created + node seconds; the last entry carries the larger of the old updated time and that span, so the
-/// file's derived updated time is the old one whenever it is the later.
+/// created + node seconds; the last message (or, in a chat with none, the last entry) carries the larger of the old
+/// updated time and that span, so the file's derived updated time is the old one whenever it is the later.
 List<Map<String, Object?>> _entriesOf(
   _OldChat old,
   Directory chatsDir,
@@ -411,7 +411,7 @@ List<Map<String, Object?>> _entriesOf(
       'data': {'parent': null, 'child': 'm${old.shown}'},
     });
   }
-  entries.last['timestamp'] = iso(updatedMs);
+  entries.lastWhere((e) => e['type'] == 'message', orElse: () => entries.last)['timestamp'] = iso(updatedMs);
   return entries;
 }
 
@@ -423,18 +423,8 @@ Object _userContent(_OldMessage m, Directory attachmentsDir) {
   final parts = <Map<String, Object?>>[];
   for (final a in m.attachments) {
     if (a.sendsImages) {
-      if (a.kind == AttachmentKind.pdf && a.imageParts.isNotEmpty) {
-        parts.add({
-          'type': 'text',
-          'text':
-              '[Attached PDF "${a.name}" rendered as ${a.imageParts.length} page image(s)]',
-        });
-      } else if (a.imageParts.length > 1) {
-        parts.add({
-          'type': 'text',
-          'text':
-              '[Attached tall image "${a.name}" split into ${a.imageParts.length} overlapping slices top-to-bottom]',
-        });
+      if (a.imagesLine() case final line?) {
+        parts.add({'type': 'text', 'text': line});
       }
       for (final part in a.imageParts) {
         parts.add({

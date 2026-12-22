@@ -207,7 +207,7 @@ describe("background jobs end-to-end", () => {
 		const second = wireRegistry(harness, sock, agentDir);
 		await second.start();
 
-		await waitFor(() => expect(customTexts(harness).join("\n")).toContain("The harness restarted"), {
+		await waitFor(() => expect(customTexts(harness).join("\n")).toContain("Part of the app restarted"), {
 			timeout: 20000,
 			interval: 100,
 		});

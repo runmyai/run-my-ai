@@ -1,16 +1,32 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SystemMessage } from "@earendil-works/pi-ai";
+import { appNote } from "../../core/app-note.ts";
 import { findGitPaths } from "../../core/footer-data-provider.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { getResourcePathKey } from "../../core/source-info.ts";
 import { canonicalizePath, isPathWithin, pathsEqual } from "../../utils/paths.ts";
-import { CONTEXT_FIT_MESSAGE_OVERHEAD, estimateTextTokens } from "./context-fit.ts";
+import { estimateTextTokens } from "./context-fit.ts";
 
 // The notes block wording (approved harness texts, section 4), kept in
 // this one place so a wording change is a single edit.
 const notesHeader = (mainFolderName: string): string => `Project notes for ${mainFolderName}:`;
+// (the full path: a folder above may have a notes file of the same name)
+const saveNotesText = (
+	path: string,
+): string => `${path} in the project folder is for what every later chat in this project should know. You get it at the start of each chat.
+
+Save something there when the user tells you how they want things done in this project, or when you learn something a later chat needs and can't see from the project's files. For example:
+- "Use tabs, not spaces."
+- "Saved games stay JSON files, because the user wants to edit them by hand."
+- "The build fails while the dev server is running. Stop the server first."
+
+Write one short line for each, and tell the user what you saved. When something changes, correct its line.`;
+const emptyNotesText = (path: string): string => `${path} is empty now.`;
+const folderMovedText = (path: string): string =>
+	`The project folder moved or was deleted, so this chat now works in a new folder: ${path}. Files from the old folder may be missing.`;
+const filesKeptText =
+	"The user went back to an earlier point in this chat but kept the newer files. Read a file again before you change it.";
 const notesListLine = (path: string, heading: string | undefined): string => `- ${path} — ${heading ?? "no heading"}`;
 const notesTruncationLine = (path: string, headings: readonly { text: string; line: number }[]): string => {
 	const list = headings.length > 0 ? headings.map((h) => `${h.text} (line ${h.line})`).join(", ") : "none";
@@ -30,31 +46,13 @@ const MAX_SUBFOLDERS = 5;
 /** Tool names whose file arguments mark a folder as touched. */
 const TOUCH_TOOLS = new Set(["read", "edit", "write"]);
 
-/** The notes token budget: `min(4000, max(2500, 5% of the context))`, counted with the fit's estimator. */
+/** The notes token budget: `min(4000, max(2500, 5% of the context))`, counted with the estimator. */
 export function notesBudgetTokens(contextWindow: number | undefined): number {
 	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) return 4000;
 	return Math.min(4000, Math.max(2500, Math.floor(contextWindow * 0.05)));
 }
 
-/**
- * What the fit must hold back for the notes assembled for this same
- * call: their estimated size plus a margin, or zero when there are no
- * notes (a project chat with no notes file fits exactly as before).
- * The margin is 10% of the estimate plus one message overhead: the fit
- * counts history with the engine's `/tokenize` when reachable while the
- * notes are sized with the estimator, and 10% covers that divergence
- * for typical text (the estimator is conservative at 3.6 chars/token
- * for narrow text); the overhead covers the system message's own
- * framing.
- */
-export function notesReserveTokens(options: ProjectNotesOptions): number {
-	const text = assembleProjectNotesText(options);
-	if (!text) return 0;
-	const estimate = estimateTextTokens(text);
-	return estimate + Math.ceil(estimate * 0.1) + CONTEXT_FIT_MESSAGE_OVERHEAD;
-}
-
-interface NotesFile {
+export interface NotesFile {
 	path: string;
 	content: string;
 	firstHeading: string | undefined;
@@ -65,6 +63,15 @@ interface Candidate {
 	file: NotesFile;
 	/** Render order: main chain top-first, then subfolders. */
 	displayOrder: number;
+}
+
+/** The notes files that apply to a chat right now, the most important first, and the room they have. */
+export interface ProjectNotes {
+	folderName: string;
+	candidates: Candidate[];
+	budget: number;
+	/** The project's own notes file, where the model saves; undefined for a chat outside an opened folder. */
+	saveTo?: { path: string; empty: boolean };
 }
 
 const fileCache = new Map<string, { mtimeMs: number; size: number; content: string }>();
@@ -103,10 +110,9 @@ function headingsOf(content: string): NotesFile["headings"] {
 /**
  * The one notes file a directory contributes: `AGENTS.md` in any casing
  * (the exact name wins a case-only tie), else `CLAUDE.md` in any casing.
- * `AGENTS.override.md` is never a candidate. An empty file contributes
- * nothing yet.
+ * `AGENTS.override.md` is never a candidate.
  */
-function notesFileForDir(dir: string): NotesFile | undefined {
+function notesNameForDir(dir: string): string | undefined {
 	let names: string[];
 	try {
 		names = readdirSync(dir);
@@ -115,7 +121,12 @@ function notesFileForDir(dir: string): NotesFile | undefined {
 	}
 	const exact = (want: string) => names.find((n) => n === want);
 	const folded = (lower: string) => names.filter((n) => n.toLowerCase() === lower).sort()[0];
-	const name = exact("AGENTS.md") ?? folded("agents.md") ?? exact("CLAUDE.md") ?? folded("claude.md");
+	return exact("AGENTS.md") ?? folded("agents.md") ?? exact("CLAUDE.md") ?? folded("claude.md");
+}
+
+/** The directory's notes file with its text; an empty file contributes nothing yet. */
+function notesFileForDir(dir: string): NotesFile | undefined {
+	const name = notesNameForDir(dir);
 	if (!name) return undefined;
 	const path = join(dir, name);
 	const content = readNotesContent(path);
@@ -227,15 +238,10 @@ export interface ProjectNotesOptions {
 }
 
 /**
- * The notes block for one model call, or undefined when the chat is
- * Chat-kind, has no main folder, or has no notes file with content. Rebuilt from disk and the
- * entries on every call: the main-folder chain (git top to the folder)
- * is always in; touched subfolders follow the window/count rule.
- * Allocation is closest-first within the notes budget; a file that does
- * not fit whole is truncated with its headings, never dropped silently
- * while budget remains.
+ * The notes files that apply to a chat: the main folder's and those above it up to the git top, and those of the
+ * subfolders worked in lately. Closest first: the main folder's own, then the subfolders', then the ones above.
  */
-export function assembleProjectNotesText(options: ProjectNotesOptions): string | undefined {
+export function projectNotes(options: ProjectNotesOptions): ProjectNotes | undefined {
 	const { mainFolder, kind, cwd, entries, contextWindow } = options;
 	// A Projects chat with no folder of its own picked (a Default chat) has its notes in the folder it works in, that
 	// folder only: never the folders above it (the app's data folder may sit inside some git project).
@@ -275,30 +281,38 @@ export function assembleProjectNotesText(options: ProjectNotesOptions): string |
 			if (candidate) subCandidates.push(candidate);
 		}
 	}
-	if (candidates.length === 0) return undefined;
+	// (a Default chat's folder is its own: no later chat reads its notes, so nothing is to be saved there)
+	if (candidates.length === 0 && ownFolder) return undefined;
 
 	const mainDir = chainDirs.at(-1)!;
 	const mainCandidate = chainCandidates.find((c) => pathsEqual(dirname(c.file.path), mainDir));
 	const ancestors = chainCandidates.filter((c) => c !== mainCandidate).reverse();
 	const priority: Candidate[] = [...(mainCandidate ? [mainCandidate] : []), ...subCandidates, ...ancestors];
 
-	const budget = notesBudgetTokens(contextWindow);
-	const chosen = new Map<string, string>();
-	const render = (): string => {
-		const included = candidates
-			.filter((c) => chosen.has(c.file.path))
-			.sort((a, b) => a.displayOrder - b.displayOrder);
-		const parts = [
-			notesHeader(basename(main)),
-			...included.map((c) => notesListLine(c.file.path, c.file.firstHeading)),
-		];
-		const sections = included.map((c) => `## ${c.file.path}\n${chosen.get(c.file.path)!}`);
-		return [...parts, "", sections.join("\n\n")].join("\n");
+	return {
+		folderName: basename(main),
+		candidates: priority,
+		budget: notesBudgetTokens(contextWindow),
+		...(ownFolder
+			? {}
+			: { saveTo: { path: join(main, notesNameForDir(main) ?? "AGENTS.md"), empty: !mainCandidate } }),
 	};
-	const fits = (): boolean => estimateTextTokens(render()) <= budget;
+}
+
+/**
+ * The texts of [candidates] (the first ones first) that fit in [budget] tokens once [render]ed together; a file that
+ * does not fit whole is cut, with its headings named.
+ */
+export function fitNotesFiles(
+	candidates: readonly Candidate[],
+	budget: number,
+	render: (chosen: ReadonlyMap<string, string>) => string,
+): Map<string, string> {
+	const chosen = new Map<string, string>();
+	const fits = (): boolean => estimateTextTokens(render(chosen)) <= budget;
 	const bodyOf = (content: string): string => (content.endsWith("\n") ? content.slice(0, -1) : content);
 
-	for (const candidate of priority) {
+	for (const candidate of candidates) {
 		chosen.set(candidate.file.path, bodyOf(candidate.file.content));
 		if (fits()) continue;
 		chosen.delete(candidate.file.path);
@@ -341,44 +355,64 @@ export function assembleProjectNotesText(options: ProjectNotesOptions): string |
 		if (!fits()) chosen.delete(candidate.file.path);
 	}
 
-	if (chosen.size === 0) return undefined;
-	const text = render();
-	return estimateTextTokens(text) <= budget ? text : undefined;
+	return chosen;
+}
+
+/** The opening's project notes: what to save in them, the files' list, then their texts. */
+export function projectNotesText({ folderName, candidates, budget, saveTo }: ProjectNotes): string | undefined {
+	const render = (chosen: ReadonlyMap<string, string>): string => {
+		const included = candidates
+			.filter((c) => chosen.has(c.file.path))
+			.sort((a, b) => a.displayOrder - b.displayOrder);
+		const list = included.map((c) => notesListLine(c.file.path, c.file.firstHeading)).join("\n");
+		const sections = included.map((c) => `## ${c.file.path}\n${chosen.get(c.file.path)!}`);
+		if (!saveTo) return [`${notesHeader(folderName)}\n${list}`, ...sections].join("\n\n");
+		return [
+			notesHeader(folderName),
+			saveNotesText(saveTo.path),
+			...(saveTo.empty ? [emptyNotesText(saveTo.path)] : []),
+			...(list ? [list] : []),
+			...sections,
+		].join("\n\n");
+	};
+	const chosen = fitNotesFiles(candidates, budget, render);
+	return chosen.size > 0 || saveTo ? render(chosen) : undefined;
+}
+
+/** The custom entry of a rewind that left the files as they were. */
+export const filesKeptEntryType = "runmyai-files-kept";
+/** The custom message type of [insertUserNews]' lines; they are built per call and never saved as messages. */
+export const userNewsType = "runmyai-user-news";
+
+/** What a custom entry the app left says of something the user did; undefined for every other entry. */
+function userNewsOf(entry: SessionEntry): string | undefined {
+	if (entry.type !== "custom") return undefined;
+	if (entry.customType === filesKeptEntryType) return filesKeptText;
+	if (entry.customType !== "runmyai-folder-moved") return undefined;
+	const path = (entry.data as { path?: unknown } | undefined)?.path;
+	return typeof path === "string" && isAbsolute(path) ? folderMovedText(path) : undefined;
 }
 
 /**
- * The folder-moved line for the next model call, or null. The app appends a
- * `runmyai-folder-moved` custom entry {path} just before the prompt that follows picking a new
- * main folder for a chat whose old one was moved or deleted; it folds into that call (and its
- * tool-loop calls) only — once a second user message stands after the entry, the line has been
- * told and is never repeated. (At the first call the current user message already stands after
- * the entry: the prompt is persisted before the call runs.)
+ * [messages] with one line for what the user did between two messages (the chat's folder moved, a rewind that kept
+ * the files): right before the user's next message, the same on every later call, so what the engine has read
+ * stays valid.
  */
-export function folderMovedNoticeText(entries: readonly SessionEntry[]): string | null {
-	let movedAt = -1;
-	let movedPath: string | null = null;
-	let usersAfter = 0;
-	for (let i = 0; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type === "message" && entry.message.role === "user") {
-			if (movedAt >= 0) usersAfter++;
-		} else if (entry.type === "custom" && entry.customType === "runmyai-folder-moved") {
-			const path = (entry.data as { path?: unknown } | undefined)?.path;
-			if (typeof path === "string" && isAbsolute(path)) {
-				movedAt = i;
-				movedPath = path;
-				usersAfter = 0;
-			}
+export function insertUserNews(messages: readonly AgentMessage[], entries: readonly SessionEntry[]): AgentMessage[] {
+	const out = [...messages];
+	// (of the same kind, the last one counts)
+	let news = new Map<string, string>();
+	for (const entry of entries) {
+		const text = userNewsOf(entry);
+		if (text) news.set((entry as { customType: string }).customType, text);
+		if (news.size === 0 || entry.type !== "message" || entry.message.role !== "user") continue;
+		const { timestamp } = entry.message;
+		const at = out.findIndex((m) => m.role === "user" && m.timestamp === timestamp);
+		if (at >= 0) {
+			const content = appNote([...news.values()].join(" "));
+			out.splice(at, 0, { role: "custom", customType: userNewsType, content, display: false, timestamp });
 		}
+		news = new Map();
 	}
-	if (movedPath === null || usersAfter > 1) return null;
-	return `The project folder moved or was deleted, so this chat now works in a new folder: ${movedPath}. Files from the old folder may be missing.`;
-}
-
-/** The notes as one system message right after the existing system messages (or first when there are none). */
-export function insertProjectNotes(messages: readonly AgentMessage[], text: string): AgentMessage[] {
-	let at = 0;
-	while (at < messages.length && messages[at].role === "system") at++;
-	const note: SystemMessage = { role: "system", content: text, timestamp: Date.now() };
-	return [...messages.slice(0, at), note, ...messages.slice(at)];
+	return out;
 }

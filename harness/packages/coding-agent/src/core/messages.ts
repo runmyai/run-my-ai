@@ -7,14 +7,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
-
-export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
-
-<summary>
-`;
-
-export const COMPACTION_SUMMARY_SUFFIX = `
-</summary>`;
+import { appNote } from "./app-note.ts";
 
 export const BRANCH_SUMMARY_PREFIX = `The following is a summary of a branch that this conversation came back from:
 
@@ -185,9 +178,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 				case "compactionSummary":
 					return {
 						role: "user",
-						content: [
-							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
-						],
+						content: [{ type: "text" as const, text: appNote(m.summary) }],
 						timestamp: m.timestamp,
 					};
 				case "system":

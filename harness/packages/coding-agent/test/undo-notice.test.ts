@@ -134,6 +134,11 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 			expect(result).toBeDefined();
 			expect(result!.content).toContain("The user undid some file changes");
 			expect(result!.content).not.toContain("Changed outside");
+
+			// Put back by a rewind: the chat no longer holds the change, so nothing is told, and it is no outside change.
+			const rewound = notice([...readRound("a.txt", "tc1"), { ...undoEntry, data: { files: [file], told: false } }]);
+			expect(rewound!.content).toBe("");
+			expect(rewound!.marker).toMatchObject({ files: [], undoEntryIds: ["undo1"] });
 		},
 	);
 });

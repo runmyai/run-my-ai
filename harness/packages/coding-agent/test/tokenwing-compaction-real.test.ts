@@ -1,8 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it } from "vitest";
-import type { CompactionPreparation } from "../src/core/compaction/compaction.ts";
-import { type CompactDetails, runOurCompaction, type Summarizer } from "../src/extensions/tokenwing/compaction.ts";
+import { compactSteps, type Summarizer } from "../src/extensions/tokenwing/compaction.ts";
 
 /**
  * A check against a real model, gated: needs RUNMYAI_COMPACT_PROBE pointing at a
@@ -65,7 +64,7 @@ function longChat(round: number): AgentMessage[] {
 		assistant("fixing", [{ id: `c${round}4`, name: "edit", args: { path: "src/ringbuffer.c" } }]),
 		result(`c${round}4`, "+ fixed flush_ring guard\n- removed unsafe cast"),
 	];
-	// Filler turns so the trimmed part is well over the stop-rule ratio.
+	// Filler turns, so there is a long middle to summarise.
 	for (let i = 0; i < 50; i++) {
 		msgs.push(user(`filler question ${round}-${i} about module ${i}: summarize module ${i} in one line`));
 		msgs.push(
@@ -76,19 +75,6 @@ function longChat(round: number): AgentMessage[] {
 		msgs.push(result(`f${round}-${i}`, `module${i}: files a.ts b.ts (${i} tests)`));
 	}
 	return msgs;
-}
-
-function prep(messages: AgentMessage[], previousSummary?: string): CompactionPreparation {
-	return {
-		firstKeptEntryId: "kept-1",
-		messagesToSummarize: messages,
-		turnPrefixMessages: [],
-		isSplitTurn: false,
-		tokensBefore: 20000,
-		previousSummary,
-		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-		settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-	} as CompactionPreparation;
 }
 
 describe.skipIf(!probeUrl)("real-model compaction probe (spec check)", () => {
@@ -105,14 +91,14 @@ describe.skipIf(!probeUrl)("real-model compaction probe (spec check)", () => {
 			contextWindow: 32768,
 			maxTokens: 4096,
 		} as never;
-		const summarize: Summarizer = async (system, userText, signal) => {
+		const summarize: Summarizer = async (system, userText) => {
 			const response = await completeSimple(
 				model,
 				{
 					systemPrompt: system,
 					messages: [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }],
 				} as never,
-				{ signal, apiKey: "none", sessionId: "probe" } as never,
+				{ apiKey: "none", sessionId: "probe" } as never,
 			);
 			const text = response.content
 				.filter((b): b is { type: "text"; text: string } => b.type === "text")
@@ -128,15 +114,12 @@ describe.skipIf(!probeUrl)("real-model compaction probe (spec check)", () => {
 			return r.text;
 		};
 
-		const first = await runOurCompaction({
-			preparation: prep(longChat(1)),
-			archivePath: "/tmp/probe-archive.md",
+		const first = await compactSteps({
+			messages: longChat(1),
 			contextWindow: 32768,
 			summarize,
 		});
-		expect(first.cancelled).toBe(false);
-		if (first.cancelled) return;
-		const summary1 = first.result.summary;
+		const summary1 = first.summary;
 		expect(summary1).toContain("always deploy on Fridays after noon");
 
 		const probes1 = await ask(
@@ -148,19 +131,14 @@ describe.skipIf(!probeUrl)("real-model compaction probe (spec check)", () => {
 		expect(probes1).toContain("ringbuffer.c");
 
 		// Second compaction: new messages only, carried part from the first.
-		const details1: CompactDetails = first.result.details!;
-		const second = await runOurCompaction({
-			preparation: prep(longChat(2), summary1),
-			previousDetails: details1,
-			previousSummary: summary1,
-			archivePath: "/tmp/probe-archive.md",
+		const second = await compactSteps({
+			messages: longChat(2),
+			previousNotes: first.notes,
 			contextWindow: 32768,
 			summarize,
 		});
-		expect(second.cancelled).toBe(false);
-		if (second.cancelled) return;
 		const probes2 = await ask(
-			second.result.summary,
+			second.summary,
 			"When may deploys happen, what is forbidden, which script deploys, and where was the linker error?",
 		);
 		expect(probes2.toLowerCase()).toContain("friday");

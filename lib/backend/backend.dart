@@ -1,4 +1,5 @@
 import '../data/models.dart';
+import '../data/storage.dart' show PrefsData;
 import '../engine/commands.dart';
 import '../engine/engine_process.dart';
 import '../system/watch.dart';
@@ -162,6 +163,7 @@ class EngineRun {
     required this.contextLength,
     this.memoryCapGiB,
     this.vramHeadroom = const VramHeadroom(),
+    this.kvCardShare = PrefsData.defaultKvCardShare,
     this.keepState = true,
     this.reportProgress = false,
     this.addedFlags = '',
@@ -175,6 +177,9 @@ class EngineRun {
 
   /// The graphics card memory left free on each card.
   final VramHeadroom vramHeadroom;
+
+  /// For a model whose KV cache can live partly on the drive: the percent kept on the graphics card.
+  final int kvCardShare;
 
   /// What a request asks besides the chat (these do not change how the engine starts): whether the engine saves the
   /// conversation's state when the reply ends, and whether it reports how far it is in reading the prompt.
@@ -190,6 +195,7 @@ class EngineRun {
     contextLength: contextLength,
     memoryCapGiB: memoryCapGiB,
     vramHeadroom: vramHeadroom,
+    kvCardShare: kvCardShare,
     keepState: keepState,
     reportProgress: reportProgress,
     addedFlags: addedFlags,
@@ -201,6 +207,7 @@ class EngineRun {
     contextLength: contextLength,
     memoryCapGiB: memoryCapGiB,
     vramHeadroom: vramHeadroom,
+    kvCardShare: kvCardShare,
     keepState: false,
     reportProgress: true,
     addedFlags: added,

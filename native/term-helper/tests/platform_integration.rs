@@ -292,6 +292,34 @@ fn quiet_fires_once_with_cpu_field() {
 }
 
 #[test]
+fn snapshot_tells_disk_use_of_the_last_minute() {
+    let dir = std::env::current_dir().unwrap().join("target");
+    let file = dir.join(format!("disk-use-{}", std::process::id()));
+    let mut h = Helper::start(&[], false);
+    // (/tmp is memory on many systems: the file goes next to the build, on a real disk)
+    let script = format!(
+        "import os,time\nf=open({:?},'wb')\nfor i in range(40):\n f.write(b'x'*262144); f.flush(); os.fsync(f.fileno()); time.sleep(0.1)\ntime.sleep(30)\n",
+        file.display().to_string()
+    );
+    let reply = h.spawn("d1", vec![s("python3"), s("-c"), s(&script)]);
+    assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true), "spawn: {reply:?}");
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let snap = {
+            h.send(obj(vec![("id".into(), s("snap")), ("type".into(), s("snapshot")), ("jobId".into(), s("d1"))]));
+            h.recv_until("snapshot", |v| v.get("id").and_then(Value::as_str) == Some("snap"))
+        };
+        seen = snap.get("job").and_then(|j| j.get("diskBytes")).and_then(Value::as_i64).unwrap_or(0);
+    }
+    h.stop("d1", 300);
+    h.wait_exit("d1");
+    let _ = std::fs::remove_file(&file);
+    assert!(seen > 100_000, "disk use seen: {seen}");
+}
+
+#[test]
 fn cgroup_mode_kills_double_fork_escapee() {
     let mut h = Helper::start(&[], true);
     let hello = h.hello();

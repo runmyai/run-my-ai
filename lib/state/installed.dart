@@ -6,12 +6,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../engine/engine_download.dart' show thisOs;
 import '../engine/runtime_install.dart' show RuntimePaths, runtimeFolderOf;
 import '../harness/harness_chat_client.dart';
-import '../harness/skill_analysis.dart' show RepoFileMapping;
+import '../harness/skill_analysis.dart' show RepoFileMapping, pythonPackageSpecsInFolder;
 import '../harness/skill_automation.dart';
 import '../harness/skill_collection.dart';
 import '../harness/skills_env.dart';
@@ -71,44 +72,73 @@ final skillAutomationProvider = Provider<SkillAutomation>(
   ),
 );
 
+/// Skill folders whose automatic needs are installing right now (kept out of
+/// red "missing" in the UI until the install succeeds or fails).
+String skillFolderKey(String folder) {
+  final sep = Platform.pathSeparator;
+  var p = Directory(folder).path;
+  while (p.length > 1 && p.endsWith(sep)) {
+    p = p.substring(0, p.length - sep.length);
+  }
+  return p;
+}
+
+class SkillInstallingNotifier extends Notifier<Set<String>> {
+  @override
+  Set<String> build() => const {};
+
+  void begin(Iterable<String> folders) {
+    state = {...state, for (final f in folders) skillFolderKey(f)};
+  }
+
+  void end(Iterable<String> folders) {
+    final next = {...state};
+    for (final f in folders) {
+      next.remove(skillFolderKey(f));
+    }
+    state = next;
+  }
+}
+
+final skillInstallingProvider = NotifierProvider<SkillInstallingNotifier, Set<String>>(SkillInstallingNotifier.new);
+
 /// Finishes a skill install (main + companions): Node link/packages, exact
-/// user-level install lines, Python packages the harness catalog reports
-/// missing, then provider refreshes.
+/// user-level install lines, Python packages detected from the skill's own
+/// files (works without the harness running), then provider refreshes.
 class SkillInstallFinisher {
   SkillInstallFinisher(this.ref);
 
   final Ref ref;
 
-  String _norm(String folder) {
-    final sep = Platform.pathSeparator;
-    var p = Directory(folder).path;
-    while (p.length > 1 && p.endsWith(sep)) {
-      p = p.substring(0, p.length - sep.length);
-    }
-    return p;
-  }
-
   Future<void> finish(List<SkillInstalledPart> parts) async {
     if (parts.isEmpty) return;
     final folders = [for (final p in parts) p.folderPath];
-    await ref.read(skillAutomationProvider).automateFolders(folders);
-    final client = ref.read(harnessChatClientProvider);
-    if (client != null) {
-      try {
-        final targetSet = {for (final f in folders) _norm(f)};
-        final skills = await client.getSkills(includeDisabled: true);
-        final packages = <String>{
-          for (final s in skills)
-            if (targetSet.contains(_norm(File(s.skillPath).parent.path))) ...s.needsMissingPython.map((n) => n.package),
-        };
-        if (packages.isNotEmpty) await ref.read(skillsEnvProvider).install(packages.toList());
-      } catch (_) {
-        // The Needs line stays for a manual Install tap.
+    final installing = ref.read(skillInstallingProvider.notifier);
+    installing.begin(folders);
+    try {
+      await ref.read(skillAutomationProvider).automateFolders(folders);
+      final packages = <String>[];
+      final seen = <String>{};
+      for (final folder in folders) {
+        for (final spec in pythonPackageSpecsInFolder(Directory(folder))) {
+          final key = spec.toLowerCase();
+          if (seen.add(key)) packages.add(spec);
+        }
       }
+      if (packages.isNotEmpty) await ref.read(skillsEnvProvider).install(packages);
+    } catch (e) {
+      debugPrint('Run My AI: skill needs were not all installed: $e');
+    } finally {
+      ref.invalidate(installedSkillsProvider);
+      ref.invalidate(installedThingsProvider);
+      ref.invalidate(installedStandingProvider);
+      try {
+        await ref.read(installedSkillsProvider.future);
+      } catch (_) {
+        // The list refresh is best effort; the Needs line still reflects the disk.
+      }
+      installing.end(folders);
     }
-    ref.invalidate(installedSkillsProvider);
-    ref.invalidate(installedThingsProvider);
-    ref.invalidate(installedStandingProvider);
   }
 }
 

@@ -13,7 +13,7 @@ const writeSchema = Type.Object({
 	run_held: Type.Optional(
 		Type.String({
 			description:
-				"`run_held` (optional): id of a held step from an earlier message in this turn (shown in that step's held result). When given, the harness runs that held step exactly as written and ignores your other arguments.",
+				"Only for a held step: the id shown in its result. The app then runs that step exactly as it was written and ignores the other arguments.",
 		}),
 	),
 });

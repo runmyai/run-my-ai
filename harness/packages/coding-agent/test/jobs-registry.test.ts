@@ -127,6 +127,38 @@ describe("job registry", () => {
 		expect(registry.pendingNotices("sess-1")).toEqual([]);
 	});
 
+	it("a deleted chat's jobs are stopped and forgotten, with no news left; another chat's go on", async () => {
+		const registry = makeRegistry();
+		registry.registerSession(handle());
+		registry.registerSession({ ...handle(), sessionId: "sess-2" });
+		await registry.start();
+		const record = await spawnVia(registry);
+		registry.markBackgrounded(record.jobId);
+		const other = await registry.spawnJob({
+			sessionId: "sess-2",
+			kind: "command",
+			command: "sleep 30",
+			argv: ["/bin/bash", "-c", "sleep 30"],
+			env: {},
+			cwd: tmp,
+		});
+		registry.createNotice("sess-1", "finished", "older news");
+		let done = false;
+		const forgotten = registry.forgetSession("sess-1").then(() => {
+			done = true;
+		});
+		await waitFor(() => expect(fake.stops.map((s) => s.jobId)).toEqual([record.jobId]));
+		expect(done).toBe(false);
+		fake.emitExit(record.jobId, 143);
+		await forgotten;
+		expect(registry.listJobs().map((j) => j.jobId)).toEqual([other.jobId]);
+		await new Promise((r) => setTimeout(r, 60));
+		expect(registry.pendingNotices("sess-1")).toEqual([]);
+		// Nothing of it comes back with the logs after a restart.
+		expect(readFileSync(join(agentDir, "job-registry.jsonl"), "utf8")).not.toContain(record.jobId);
+		expect(readFileSync(join(agentDir, "job-notices.jsonl"), "utf8")).not.toContain("older news");
+	});
+
 	it("a job the user stopped in the active chat: the model is asked to go on (it may ask why)", async () => {
 		const registry = makeRegistry();
 		const woken: string[] = [];
@@ -309,7 +341,9 @@ describe("job registry", () => {
 		await registry.stopJob(a.jobId, "user");
 		fake.emitExit(a.jobId, undefined, "SIGTERM");
 		await waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
-		expect(registry.pendingNotices("sess-1")[0]!.text).toContain("stopped by the user");
+		expect(registry.pendingNotices("sess-1")[0]!.text).toContain(
+			"The user stopped this background job before it finished",
+		);
 
 		const b = await spawnVia(registry, "sleep 32");
 		registry.markBackgrounded(b.jobId);
@@ -333,7 +367,7 @@ describe("job registry", () => {
 		await waitFor(() => expect(second.pendingNotices("sess-1").length).toBe(1));
 		const notice = second.pendingNotices("sess-1")[0]!;
 		expect(notice.kind).toBe("takeover");
-		expect(notice.text).toContain("The harness restarted; your background jobs kept running");
+		expect(notice.text).toContain("Part of the app restarted. These background jobs are still running");
 		expect(notice.text).toContain(record.jobId);
 		expect(second.getJob(record.jobId)?.exit).toBeUndefined();
 	});
@@ -359,7 +393,7 @@ describe("job registry", () => {
 		await waitFor(() => expect(registry.pendingNotices("sess-1").length).toBe(1));
 		const notice = registry.pendingNotices("sess-1")[0]!;
 		expect(notice.kind).toBe("helper_crashed");
-		expect(notice.text).toContain("The terminal helper crashed");
+		expect(notice.text).toContain("A problem in the app ended these background jobs");
 		// The seeded record is in the log file the registry folded.
 		expect(readFileSync(join(agentDir, "job-registry.jsonl"), "utf8")).toContain("jseeded1");
 	});
@@ -408,15 +442,36 @@ describe("job registry", () => {
 		registry.markBackgrounded(record.jobId);
 		// First reminder at ~100 ms of silence, waking the idle focused chat.
 		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
-		expect(sent[0]!.content).toContain("has produced no output for");
-		expect(sent[0]!.content).toContain("you will be reminded again in");
+		expect(sent[0]!.content).toContain("has shown no output for");
+		expect(sent[0]!.content).toContain(
+			"and is not using the CPU or the disk. It may be stuck. Look at it and decide what to do.",
+		);
 		// New output restarts the ladder: no second reminder for a while,
 		// then the next one a full first-point later.
 		fake.emitOutput(record.jobId, "still alive\n");
 		await new Promise((r) => setTimeout(r, 60));
 		expect(sent.length).toBe(1);
 		await waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
-		expect(sent[1]!.content).toContain("has produced no output for");
+		expect(sent[1]!.content).toContain("has shown no output for");
+	});
+
+	it.each([
+		["the CPU", { cpuPercent: 40 }],
+		["the disk", { diskBytes: 5_000_000 }],
+	])("a quiet job that is using %s is left alone at the first two points, then told as working", async (_, use) => {
+		Object.assign(fake, use);
+		const registry = makeRegistry({ quietLadderMs: [50, 100, 300], quietStepMs: 5000 });
+		registry.registerSession(handle());
+		registry.setFocused("sess-1");
+		await registry.start();
+		const record = await spawnVia(registry, "sleep 62");
+		registry.markBackgrounded(record.jobId);
+		await new Promise((r) => setTimeout(r, 200));
+		expect(sent).toEqual([]);
+		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
+		expect(sent[0]!.content).toContain(
+			"but it is still using the CPU or the disk. Look at it and decide what to do.",
+		);
 	});
 
 	it("remind after overrides the next reminder; never stops quiet reminders but exit still wakes", async () => {
@@ -451,7 +506,7 @@ describe("job registry", () => {
 		registry.markBackgrounded(waiter.jobId);
 		fake.emitWaitingInput(waiter.jobId, "Name? ");
 		await new Promise((r) => setTimeout(r, 450));
-		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has shown no output"));
 		expect(quietTexts).toEqual([]);
 	});
 
@@ -471,7 +526,7 @@ describe("job registry", () => {
 		second.setFocused("sess-1");
 		fake.lastOutputAtMs = Date.now() - 150;
 		await second.start();
-		await waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+		await waitFor(() => expect(sent.some((s) => s.content.includes("has shown no output"))).toBe(true), {
 			timeout: 3000,
 			interval: 10,
 		});
@@ -486,14 +541,13 @@ describe("job registry", () => {
 		registry.markBackgrounded(record.jobId);
 		registry.setReminder(record.jobId, { kind: "in", ms: 300 });
 		await waitFor(() => expect(sent.length).toBe(1), { timeout: 3000, interval: 10 });
-		expect(sent[0]!.content).toContain("has produced no output for");
+		expect(sent[0]!.content).toContain("has shown no output for");
 		// The next ladder point after ~300 ms of silence is 400 ms: no
 		// second reminder may fire immediately after the override.
 		await new Promise((r) => setTimeout(r, 50));
 		expect(sent.length).toBe(1);
 		await waitFor(() => expect(sent.length).toBe(2), { timeout: 3000, interval: 10 });
-		expect(sent[1]!.content).toContain("has produced no output for");
-		expect(sent[1]!.content).toContain("you will be reminded again in");
+		expect(sent[1]!.content).toContain("has shown no output for");
 	});
 
 	it("an override cleared by new output does not resurrect after a restart", async () => {
@@ -515,7 +569,7 @@ describe("job registry", () => {
 		second.registerSession(handle());
 		second.setFocused("sess-1");
 		await second.start();
-		await waitFor(() => expect(sent.some((s) => s.content.includes("has produced no output"))).toBe(true), {
+		await waitFor(() => expect(sent.some((s) => s.content.includes("has shown no output"))).toBe(true), {
 			timeout: 3000,
 			interval: 10,
 		});
@@ -537,7 +591,7 @@ describe("job registry", () => {
 		second.setFocused("sess-1");
 		await second.start();
 		await new Promise((r) => setTimeout(r, 350));
-		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has shown no output"));
 		expect(quietTexts).toEqual([]);
 	});
 
@@ -557,7 +611,7 @@ describe("job registry", () => {
 		second.setFocused("sess-1");
 		await second.start();
 		await new Promise((r) => setTimeout(r, 350));
-		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has shown no output"));
 		expect(quietTexts).toEqual([]);
 	});
 
@@ -577,7 +631,7 @@ describe("job registry", () => {
 		second.setFocused("sess-1");
 		await second.start();
 		await new Promise((r) => setTimeout(r, 350));
-		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has produced no output"));
+		const quietTexts = sent.map((s) => s.content).filter((c) => c.includes("has shown no output"));
 		expect(quietTexts).toEqual([]);
 	});
 
@@ -724,7 +778,7 @@ describe("job registry", () => {
 		await fake.close();
 		const outcome = await Promise.race([waited, new Promise<string>((r) => setTimeout(() => r("hung"), 5000))]);
 		expect(outcome).not.toBe("hung");
-		await waitFor(() => expect(sent.some((n) => n.content.includes("terminal helper crashed"))).toBe(true));
+		await waitFor(() => expect(sent.some((n) => n.content.includes("A problem in the app ended"))).toBe(true));
 	});
 });
 

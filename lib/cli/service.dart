@@ -555,6 +555,7 @@ class CliService {
       file,
       contextLength,
       VramHeadroom(byCard: prefs.vramHeadroom, others: prefs.vramHeadroomGiB ?? defaultVramHeadroomGiB),
+      kvCardShare: prefs.kvCardShare,
     );
     // (the app remembers the length picked last; so does this)
     storage.writeLibrary(

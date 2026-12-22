@@ -52,6 +52,20 @@ void main() {
     await expectLater(env.ensure(), throwsA(isA<SkillsEnvException>()));
   });
 
+  test('a failing combined install installs the others one by one and still reports', () async {
+    final env = SkillsEnv(paths, runner: (exe, args, environment) async {
+      await fakeRunner(exe, args, environment);
+      return (exitCode: args.contains('nope') ? 1 : 0, stderr: 'no such package');
+    });
+    await expectLater(env.install(['a', 'nope', 'b']), throwsA(isA<SkillsEnvException>()));
+    expect([for (final c in calls.where((c) => c.args.first == 'pip')) c.args.sublist(4)], [
+      ['a', 'nope', 'b'],
+      ['a'],
+      ['nope'],
+      ['b'],
+    ]);
+  });
+
   test('install refuses specs that could be read as uv flags', () async {
     final env = SkillsEnv(paths, runner: fakeRunner);
     calls.clear();

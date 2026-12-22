@@ -159,7 +159,8 @@ class ChatAttachment {
   final bool truncated;
 
   /// Original local file path when available: re-processing on a quality or PDF mode toggle before send; the preview
-  /// draws a PDF's pages from it and opens the file in its own program (kept with the sent message for that).
+  /// draws a PDF's pages from it and opens the file in its own program (kept with the sent message for that). The model
+  /// is told it, so its tools can work on the file itself.
   final String? sourcePath;
 
   /// Source image dimensions before smart downscaling.
@@ -195,14 +196,38 @@ class ChatAttachment {
   }
 
   /// Formatted text block injected for text/office/PDF-text attachments. [images]: images are sent; otherwise a PDF
-  /// sent as page images falls back to its text.
-  String? formattedTextBlock({bool images = true}) {
+  /// sent as page images falls back to its text. [path]: with where the file is.
+  String? formattedTextBlock({bool images = true, bool path = true}) {
     if (kind == AttachmentKind.image || (images && sendsImages)) return null;
     final body = extractedText;
     if (body == null || body.isEmpty) return null;
     final fmt = formatLabel.isEmpty ? '' : ' format="${formatLabel.toLowerCase()}"';
-    return '<file name="$name"$fmt>\n$body\n</file>';
+    final at = path && sourcePath != null ? ' path="$sourcePath"' : '';
+    return '<file name="$name"$fmt$at>\n$body\n</file>';
   }
+
+  /// What the line in front of the attachment's images says, without where its file is.
+  String get _imagesLine => kind == AttachmentKind.pdf && imageParts.isNotEmpty
+      ? '[Attached PDF "$name" rendered as ${imageParts.length} page image(s)'
+      : imageParts.length > 1
+      ? '[Attached tall image "$name" split into ${imageParts.length} overlapping slices top-to-bottom'
+      : '[Attached image "$name"';
+
+  static const _itsFile = '; its file: ';
+
+  /// The line in front of the attachment's images: what they are, and where the file is ([sourcePath]; for a pasted
+  /// image the copy the app keeps in [dataDir]). Null for one image with no file.
+  String? imagesLine([Directory? dataDir]) {
+    final path = sourcePath ?? (imageParts.length == 1 ? imageParts.single.resolveFile(dataDir)?.path : null);
+    if (path != null) return '$_imagesLine$_itsFile$path]';
+    return kind == AttachmentKind.pdf && imageParts.isNotEmpty || imageParts.length > 1 ? '$_imagesLine]' : null;
+  }
+
+  /// Whether [text], a text part of a sent message, came from this attachment and not from the user. Messages sent
+  /// before the model was told where files are carry no path.
+  bool contributed(String text) => sendsImages
+      ? text == '$_imagesLine]' || (text.startsWith('$_imagesLine$_itsFile') && text.endsWith(']'))
+      : text == formattedTextBlock() || text == formattedTextBlock(path: false);
 
   ChatAttachment copyWith({
     String? name,
@@ -296,17 +321,7 @@ Object buildOpenAiMessageContent(
   final parts = <Map<String, Object?>>[];
   for (final a in attachments) {
     if (includeImages && a.sendsImages) {
-      if (a.kind == AttachmentKind.pdf && a.imageParts.isNotEmpty) {
-        parts.add({
-          'type': 'text',
-          'text': '[Attached PDF "${a.name}" rendered as ${a.imageParts.length} page image(s)]',
-        });
-      } else if (a.imageParts.length > 1) {
-        parts.add({
-          'type': 'text',
-          'text': '[Attached tall image "${a.name}" split into ${a.imageParts.length} overlapping slices top-to-bottom]',
-        });
-      }
+      if (a.imagesLine(dataDir) case final line?) parts.add({'type': 'text', 'text': line});
       for (final img in a.imageParts) {
         final uri = img.toDataUri(dataDir);
         if (uri == null) continue;

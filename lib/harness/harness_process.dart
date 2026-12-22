@@ -61,7 +61,8 @@ Future<Process> startInOwnProcessGroup(
 Future<void> killProcessGroup(int pid, {bool force = false}) async {
   if (Platform.isWindows) return;
   try {
-    await Process.run('/bin/kill', [force ? '-KILL' : '-TERM', '-$pid']);
+    // (`--`: without it the kill of Ubuntu 22.04 and Debian 11 ends our own group instead)
+    await Process.run('/bin/kill', [force ? '-KILL' : '-TERM', '--', '-$pid']);
   } on ProcessException {
     // The group is already gone.
   }

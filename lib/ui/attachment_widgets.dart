@@ -14,6 +14,8 @@ import '../state/providers.dart';
 import '../system/open_url.dart';
 import '../theme.dart';
 import 'buttons.dart';
+import 'markdown/md_view.dart';
+import 'preview_table.dart';
 
 /// Why images cannot be sent with [model] now, in a short sentence; null when they can.
 String? imageNote(ImageSupport support, CatalogEntry? model) => switch (support) {
@@ -761,11 +763,22 @@ class _PreviewBody extends StatelessWidget {
     }
     final text = a.extractedText;
     if (text == null || text.isEmpty) return const _PreviewNote('This file is no longer on the computer.');
-    return _PreviewText(
-      text: text,
-      code: SupportedFormats.classify(a.name) == SupportedFileCategory.plainText,
-      side: side,
-    );
+    final ext = SupportedFormats.extensionOf(a.name);
+    switch (SupportedFormats.classify(a.name)) {
+      // (A chat from before spreadsheets were kept as tables has other text: it is shown as a document.)
+      case SupportedFileCategory.officeXlsx || SupportedFileCategory.officeOdf when ext != 'odt' && ext != 'odp' && text.contains('\n| '):
+        return PreviewTables(text: text, extension: ext, side: side);
+      case SupportedFileCategory.officeXlsx ||
+          SupportedFileCategory.officeDocx ||
+          SupportedFileCategory.officePptx ||
+          SupportedFileCategory.officeOdf ||
+          SupportedFileCategory.ebookEpub:
+        return _PreviewDocument(text: text, side: side);
+      case SupportedFileCategory.plainText when ext == 'csv' || ext == 'tsv':
+        return PreviewTables(text: text, extension: ext, side: side);
+      case final category:
+        return _PreviewText(text: text, code: category == SupportedFileCategory.plainText, side: side);
+    }
   }
 }
 
@@ -909,6 +922,27 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
       ],
     );
   }
+}
+
+/// A document's text with its headings, lists and tables.
+class _PreviewDocument extends StatelessWidget {
+  const _PreviewDocument({required this.text, required this.side});
+
+  final String text;
+  final double side;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    key: const Key('preview-document'),
+    padding: EdgeInsets.fromLTRB(side, 16, side, 16),
+    child: SizedBox(
+      width: double.infinity,
+      child: MarkdownView(
+        text: text,
+        style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: context.colors.text),
+      ),
+    ),
+  );
 }
 
 class _PreviewText extends StatelessWidget {

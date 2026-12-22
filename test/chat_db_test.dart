@@ -34,7 +34,7 @@ void main() {
     ];
     final db = ChatDb.inMemory();
     for (final chat in chats) {
-      db.createChat(chat.info);
+      db.createChat(chat.newInfo);
       for (var i = 0; i < chat.messages.length; i++) {
         db.addMessage(chat.id, i, chat.messages[i]);
       }

@@ -47,12 +47,36 @@ class DownloadProgress {
   final bool checking;
 }
 
+/// The answer to [request]. A server that takes the request and then says nothing for [limit] is given up on (a
+/// [TimeoutException]), its connection dropped.
+Future<HttpClientResponse> _answer(HttpClientRequest request, Duration limit) =>
+    request.close().timeout(limit, onTimeout: () {
+      final silent = TimeoutException('the server did not answer', limit);
+      request.abort(silent);
+      throw silent;
+    });
+
 /// The sizes and checksums of [names] in [repo], from Hugging Face's list of the repo's files.
-Future<List<RemoteFile>> remoteFiles(HttpClient client, Uri server, String repo, List<String> names) async {
-  final response = await (await client.getUrl(server.resolve('/api/models/$repo/tree/main'))).close();
-  final body = await response.transform(utf8.decoder).join();
+Future<List<RemoteFile>> remoteFiles(
+  HttpClient client,
+  Uri server,
+  String repo,
+  List<String> names, {
+  Duration idleTimeout = downloadIdleTimeout,
+}) async {
+  final response = await _answer(await client.getUrl(server.resolve('/api/models/$repo/tree/main')), idleTimeout);
+  final body = await response.timeout(idleTimeout).transform(const Utf8Decoder(allowMalformed: true)).join();
   if (response.statusCode != 200) throw DownloadFailure(_refused(response.statusCode));
-  final list = jsonDecode(body);
+  final Object? list;
+  try {
+    list = jsonDecode(body);
+  } on FormatException {
+    // Something else answered in Hugging Face's place: a WiFi's sign-in page, mostly.
+    throw const DownloadFailure(
+      'This internet connection did not let the download through. If the WiFi has a sign-in page, open your browser '
+      'and sign in there, then press Resume.',
+    );
+  }
   final byName = {
     if (list is List)
       for (final e in list)
@@ -359,9 +383,10 @@ class ModelDownload {
       Directory(folder).createSync(recursive: true);
       final List<RemoteFile> files;
       try {
-        files = known ?? await remoteFiles(client, server, file.repo!, file.allParts);
-      } on IOException {
+        files = known ?? await remoteFiles(client, server, file.repo!, file.allParts, idleTimeout: idleTimeout);
+      } on Exception catch (e) {
         if (_stopped) return false;
+        if (e is! IOException && e is! TimeoutException) rethrow;
         throw const DownloadFailure('Could not reach Hugging Face. Check the internet connection, then press Resume.');
       }
       if (_stopped) return false;
@@ -658,8 +683,8 @@ class _Fetch {
         for (var hop = 0; hop < 3; hop++) {
           final request = await client.headUrl(at);
           request.followRedirects = false;
-          final response = await request.close();
-          await response.drain<void>();
+          final response = await _answer(request, d.idleTimeout);
+          await response.timeout(d.idleTimeout).drain<void>();
           final to = response.headers.value(HttpHeaders.locationHeader);
           if (response.isRedirect && to != null) {
             at = at.resolve(to);
@@ -761,7 +786,7 @@ class _Fetch {
         try {
           final request = await client.getUrl(link);
           if (!_whole) request.headers.set(HttpHeaders.rangeHeader, 'bytes=$at-${end - 1}');
-          final response = await request.close();
+          final response = await _answer(request, d.idleTimeout);
           final status = response.statusCode;
           if (status != (_whole ? 200 : 206)) {
             // dropped unread (from a server that ignores ranges it can be the whole file)

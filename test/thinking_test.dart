@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/state/thinking.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/ui/markdown/reveal_text.dart';
 import 'package:runmyai/ui/step_block.dart';
 
 typedef _Shown = ({bool show, bool thinking, String text, int? millis});
@@ -196,6 +197,34 @@ void main() {
       await end(tester);
     });
 
+    testWidgets('new words of an open thinking block come in smoothly; what was there shows at once', (tester) async {
+      await start(tester);
+      await tester.tap(title);
+      await settle(tester);
+      double edge() => tester.widget<RevealText>(find.byType(RevealText).last).reveal.edge;
+      expect(edge(), 'First line'.length, reason: 'opened after it was written: all of it at once');
+
+      const more = 'First line and then a good many more words of thinking';
+      update(text: more);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(edge(), lessThan(more.length));
+      await settle(tester);
+
+      update(thinking: false, millis: 900);
+      await settle(tester);
+      await settle(tester);
+      expect(find.byType(RevealText), findsNothing, reason: 'a finished block has no motion');
+
+      // Closed and opened again, it is all there.
+      await tester.tap(title);
+      await settle(tester);
+      await tester.tap(title);
+      await settle(tester);
+      expect(find.byType(RevealText), findsNothing);
+      await end(tester);
+    });
+
     testWidgets('the header is the same row before and after the thinking ends', (tester) async {
       await start(tester);
       fakeNow = fakeNow.add(const Duration(seconds: 12));
@@ -322,9 +351,12 @@ void main() {
 
       final grown = '$text\nMore at the end.';
       update(text: grown);
-      await tester.pump();
-      await tester.pump();
-      expect(find.textContaining('More at the end.'), findsWidgets);
+      await settle(tester);
+      await settle(tester);
+      // The line being written is painted by the reveal, not a Text: its edge has reached the end.
+      expect(tester.widget<RevealText>(find.byType(RevealText).last).reveal.edge, grown.length);
+      final scroll = tester.state<ScrollableState>(find.descendant(of: window, matching: find.byType(Scrollable)).first);
+      expect(scroll.position.extentAfter, 0, reason: 'the window stays at the last line as words appear');
       await end(tester);
     });
 

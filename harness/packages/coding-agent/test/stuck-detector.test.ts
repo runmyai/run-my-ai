@@ -1,6 +1,4 @@
-// The stuck detector: repeated-step tells at 5 and 8 repeats with a
-// stop at the 10th, the fix-and-test progress question, the every-30-steps
-// question, and the repeated-text mid-stream stop — plus the session wiring
+// The stuck detector: repeated-step tells at 5 and 10 repeats, and the repeated-text mid-stream stop — plus the session wiring
 // (notes in the transcript, runmyai_stuck stop consume) and the thinking-case
 // steering display entry that the model context must skip.
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -18,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { STUCK_PROGRESS_QUESTION, STUCK_STOP_TEXT_TEXT, StuckDetector } from "../src/core/stuck-detector.ts";
+import { STUCK_STOP_TEXT_TEXT, StuckDetector } from "../src/core/stuck-detector.ts";
 import { createModelRegistry, getModelRuntime, inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./suite/harness.ts";
 import { createTestResourceLoader, fixtureModel } from "./utilities.ts";
@@ -42,14 +40,14 @@ describe("StuckDetector pattern rule", () => {
 		detector.observeToolEnd(toolEnd());
 		const [first] = detector.takeNotes();
 		expect(first).toBe(
-			"Note: you have run the same step 5 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
+			"You have run the same step 5 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
 		);
 		for (let i = 0; i < 4; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
 		detector.observeToolEnd(toolEnd());
 		const [second] = detector.takeNotes();
 		expect(second).toBe(
-			"Note: the same step has now run 10 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
+			"You have run the same step 10 times in a row with the same result (echo x). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.",
 		);
 		for (let i = 0; i < 3; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
@@ -68,67 +66,50 @@ describe("StuckDetector pattern rule", () => {
 		expect(detector.takeNotes()).toEqual([]);
 		detector.observeToolEnd(a);
 		detector.observeToolEnd(b);
-		expect(detector.takeNotes()[0]).toContain("you have run the same steps 5 times");
+		expect(detector.takeNotes()[0]).toContain("You have run the same steps 5 times");
 		detector.observeToolEnd(toolEnd({ toolName: "other" }));
 		for (let i = 0; i < 4; i++) detector.observeToolEnd(toolEnd());
 		expect(detector.takeNotes()).toEqual([]);
 	});
 
-	it("asks the progress question every 30 steps", () => {
+	it("does not call a changing number, or a change far down, the same result", () => {
 		const detector = new StuckDetector();
 		detector.resetRun();
-		for (let i = 0; i < 29; i++) detector.observeToolEnd(toolEnd({ args: { value: `v${i}` } }));
+		for (let i = 1; i <= 9; i++) detector.observeToolEnd(toolEnd({ resultText: `downloaded ${i}0%` }));
+		const long = "same line\n".repeat(200);
+		for (let i = 1; i <= 9; i++) detector.observeToolEnd(toolEnd({ resultText: `${long}row ${i}` }));
 		expect(detector.takeNotes()).toEqual([]);
-		detector.observeToolEnd(toolEnd({ args: { value: "v29" } }));
-		expect(detector.takeNotes()).toEqual([STUCK_PROGRESS_QUESTION]);
+	});
+
+	it("still sees the same result when only times differ", () => {
+		const detector = new StuckDetector();
+		detector.resetRun();
+		for (let i = 1; i <= 5; i++)
+			detector.observeToolEnd(toolEnd({ resultText: `12:00:0${i} 3 tests failed in 2.${i}s` }));
+		expect(detector.takeNotes()[0]).toContain("5 times");
+	});
+
+	it("says nothing in a long run of different steps", () => {
+		const detector = new StuckDetector();
+		detector.resetRun();
+		for (let i = 0; i < 100; i++) detector.observeToolEnd(toolEnd({ args: { value: `v${i}` } }));
+		expect(detector.takeNotes()).toEqual([]);
 	});
 });
 
-describe("StuckDetector fix-and-test rule", () => {
-	function bashFail(failedCount: number, intervening = true) {
-		return {
-			toolName: "bash",
-			args: { command: "npm test" },
-			resultText: `3 tests failed\n${failedCount} failed`,
-			isError: true,
-			intervening,
-		};
-	}
-
-	it("asks at the 5th similar failure with changes in between", () => {
+describe("StuckDetector and a command that keeps failing", () => {
+	it("says nothing while other steps come in between: that is how a bug gets fixed", () => {
 		const detector = new StuckDetector();
 		detector.resetRun();
-		for (let i = 0; i < 5; i++) {
-			detector.observeToolEnd(bashFail(3));
-			if (i < 4) detector.observeToolEnd(toolEnd({ toolName: "edit", args: { path: "f.py", content: `v${i}` } }));
-		}
-		expect(detector.takeNotes()).toContain(STUCK_PROGRESS_QUESTION);
-	});
-
-	it("stays quiet while the failure count keeps dropping", () => {
-		const detector = new StuckDetector();
-		detector.resetRun();
-		for (const failed of [9, 7, 5, 3, 1, 0]) {
-			detector.observeToolEnd(bashFail(failed));
-			detector.observeToolEnd(toolEnd({ toolName: "edit", args: { path: "f.py", content: `v${failed}` } }));
-		}
-		expect(detector.takeNotes()).toEqual([]);
-	});
-
-	it("resets when the command succeeds", () => {
-		const detector = new StuckDetector();
-		detector.resetRun();
-		for (let i = 0; i < 4; i++) {
-			detector.observeToolEnd(bashFail(3));
+		for (let i = 0; i < 12; i++) {
+			detector.observeToolEnd({
+				toolName: "bash",
+				args: { command: "npm test" },
+				resultText: "3 failed",
+				isError: true,
+			});
 			detector.observeToolEnd(toolEnd({ toolName: "edit", args: { path: "f.py", content: `v${i}` } }));
 		}
-		detector.observeToolEnd({
-			toolName: "bash",
-			args: { command: "npm test" },
-			resultText: "all passed",
-			isError: false,
-		});
-		detector.observeToolEnd(bashFail(3));
 		expect(detector.takeNotes()).toEqual([]);
 	});
 });
@@ -181,7 +162,6 @@ describe("StuckDetector repeated-text rule", () => {
 describe("stop texts", () => {
 	it("are the decided lines (broken-reply stop only; repeated steps never stop)", () => {
 		expect(STUCK_STOP_TEXT_TEXT).toBe("Stopped: the reply repeated the same text over and over.");
-		expect(STUCK_PROGRESS_QUESTION).toBe("Are you making progress, or stuck in a loop?");
 	});
 });
 
@@ -266,15 +246,15 @@ describe("AgentSession stuck integration", () => {
 			];
 		});
 		expect(noteTexts).toHaveLength(2);
-		expect(noteTexts[0]).toContain("you have run the same step 5 times");
-		expect(noteTexts[1]).toContain("has now run 10 times");
+		expect(noteTexts[0]).toContain("[App note] You have run the same step 5 times");
+		expect(noteTexts[1]).toContain("You have run the same step 10 times");
 		expect(harness.session.consumeStuckStop()).toBeUndefined();
 		expect(getAssistantTexts(harness)).toContain("finished");
 		expect(getUserTexts(harness)).toEqual(["start"]);
 	});
 });
 
-describe("thinking steering display entry in session", () => {
+describe("steering entries in session", () => {
 	let session: AgentSession | undefined;
 	let tempDir: string;
 
@@ -288,119 +268,11 @@ describe("thinking steering display entry in session", () => {
 		if (tempDir && existsSync(tempDir)) rmSync(tempDir, { recursive: true });
 	});
 
-	it("appends the display entry after the assistant entry and keeps it out of context", async () => {
-		const model = fixtureModel("anthropic", "claude-sonnet-4-6")!;
-		let calls = 0;
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: "Test", tools: [] },
-			streamFn: (_model, _context, options) => {
-				calls++;
-				const stream = createAssistantMessageEventStream();
-				const partial: AssistantMessage = {
-					role: "assistant",
-					content: [],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "mock",
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: Date.now(),
-				};
-				void (async () => {
-					await new Promise((r) => setTimeout(r, 1));
-					stream.push({ type: "start", partial: { ...partial, content: [] } });
-					if (calls === 1) {
-						const chunks = ["First thought here. ", "Second starts ", "continues and ends. ", "never lands "];
-						for (const chunk of chunks) {
-							if (options?.signal?.aborted) {
-								stream.push({
-									type: "error",
-									reason: "aborted",
-									error: { ...partial, content: [...partial.content], stopReason: "aborted" },
-								});
-								return;
-							}
-							partial.content = [
-								{
-									type: "thinking",
-									thinking: chunks.slice(0, chunks.indexOf(chunk) + 1).join(""),
-									thinkingSignature: "reasoning_content",
-								},
-							];
-							stream.push({
-								type: "thinking_delta",
-								contentIndex: 0,
-								delta: chunk,
-								partial: { ...partial, content: [...partial.content] },
-							});
-							await new Promise((r) => setTimeout(r, 1));
-						}
-						stream.push({ type: "done", reason: "stop", message: { ...partial, content: [...partial.content] } });
-					} else {
-						stream.push({
-							type: "done",
-							reason: "stop",
-							message: {
-								...partial,
-								content: [
-									{ type: "thinking", thinking: "and finishes. ", thinkingSignature: "reasoning_content" },
-									{ type: "text", text: "Final." },
-								],
-							},
-						});
-					}
-				})();
-				return stream;
-			},
-		});
+	it("keeps an older chat's display entry out of the context", () => {
 		const sessionManager = SessionManager.inMemory();
-		const settingsManager = SettingsManager.create(tempDir, tempDir);
-		const authStorage = inMemoryCredentialStore();
-		const modelRegistry = await createModelRegistry(authStorage, tempDir);
-		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
-		getModelRuntime(modelRegistry).registerProvider("anthropic", {
-			name: "Anthropic",
-			baseUrl: "https://example.test/v1",
-			api: "openai-completions",
-			models: [model],
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settingsManager,
-			cwd: tempDir,
-			modelRuntime: getModelRuntime(modelRegistry),
-			resourceLoader: createTestResourceLoader(),
-		});
-		session.setSteeringMode("all");
-
-		let thinkingDeltas = 0;
-		session.subscribe((event) => {
-			if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
-				thinkingDeltas++;
-				if (thinkingDeltas === 2) void session!.steer("change course");
-			}
-		});
-		await session.prompt("do it");
-
-		const entries = sessionManager.getEntries();
-		const steerEntries = entries.filter((e) => e.type === "custom_message" && e.customType === "runmyai-steer");
-		expect(steerEntries).toHaveLength(1);
-		expect(steerEntries[0]).toMatchObject({ display: true });
-		const context = sessionManager.buildSessionContext();
-		expect(context.messages.some((m) => m.role === "custom")).toBe(false);
-		const lastAssistant = [...context.messages].reverse().find((m) => m.role === "assistant");
-		expect(JSON.stringify(lastAssistant?.content)).toContain("The user just said: 'change course'");
-		// Delivered into the thinking: no longer on the waiting list the app shows.
-		expect(session!.getSteeringMessages()).toEqual([]);
+		sessionManager.appendMessage({ role: "user", content: "do it", timestamp: 1 });
+		sessionManager.appendCustomMessageEntry("runmyai-steer", "change course", true, { steeringCount: 1 });
+		expect(sessionManager.buildSessionContext().messages.map((m) => m.role)).toEqual(["user"]);
 	});
 
 	it("records what the user typed for a note-carrying steering entry (runmyai-steer-text)", async () => {

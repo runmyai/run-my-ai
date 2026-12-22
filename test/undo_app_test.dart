@@ -15,7 +15,6 @@ import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/ui/pages/chat_page.dart' show putFilesBackFailedText;
-import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/watch.dart';
 
@@ -145,21 +144,6 @@ void main() {
     );
   });
 
-  test('undo prefs default to 2 GB and persist; undoSettingsFields carries them', () async {
-    final prefs = container.read(prefsProvider);
-    expect(prefs.undoLimitBytes, 2000000000);
-    expect(prefs.undoSkipPatterns, isEmpty);
-    expect(undoSettingsFields(prefs).undoLimitBytes, 2000000000);
-
-    container.read(prefsProvider.notifier).setUndoLimitBytes(5000000000);
-    container.read(prefsProvider.notifier).setUndoSkipPatterns(['build/', '*.tmp']);
-    final saved = Storage(dir).readPrefs();
-    expect(saved.undoLimitBytes, 5000000000);
-    expect(saved.undoSkipPatterns, ['build/', '*.tmp']);
-    final now = container.read(prefsProvider);
-    expect(undoSettingsFields(now).undoSkipPatterns, ['build/', '*.tmp']);
-  });
-
   test('deleting a chat removes its undo repo and backups, another chat untouched', () async {
     final id = await threeExchanges();
     final undoDir = Directory('${dir.path}/undo/$id/f-x')..createSync(recursive: true);
@@ -183,6 +167,59 @@ void main() {
     expect(backups.existsSync(), isFalse);
     expect(Directory('${dir.path}/undo/other').existsSync(), isTrue);
     expect(otherBackups.existsSync(), isTrue);
+  });
+
+  test('deleting a chat whose reply is written: the harness leaves it, then stops its tasks, then the rest goes', () async {
+    await exchange('one', 'A1');
+    final id = state().openId!;
+    chats().send('two', file);
+    await settle();
+    // What a task still running wrote after the chat's files went.
+    final late = Directory('${dir.path}/chats/Chat/$id/files')..createSync(recursive: true);
+    client.commands.clear();
+    chats().delete(id);
+    chats().send('next chat', file);
+    await settle(200);
+    expect(client.deletedChatFiles, [id]);
+    expect(late.parent.existsSync(), isFalse);
+    expect(client.newSessionPaths.last, contains(state().openId!), reason: 'the next chat stays the open one');
+    expect(client.commands.lastWhere((c) => c == 'new_session' || c == 'open_session'), 'new_session');
+    expect(state().openId, isNot(id));
+    await finish();
+  });
+
+  test("a deleted chat's files are kept: moved first, then the chat goes with the rest of its folder", () async {
+    final id = await threeExchanges();
+    final folder = Directory('${dir.path}/chats/Chat/$id');
+    File('${folder.path}/files/web/a.txt')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('a');
+    final title = state().byId(id)!.title;
+    client.commands.clear();
+    expect(await chats().keepFilesOf(id), isNull);
+    expect(client.commands, contains('stop_all_jobs'), reason: 'a task may still write there');
+    expect(state().byId(id), isNotNull);
+    chats().delete(id);
+    await settle(200);
+    expect(folder.existsSync(), isFalse);
+    expect(File('${dir.path}/chats/Kept files/$title/web/a.txt').readAsStringSync(), 'a');
+  });
+
+  test("a chat's files that can't be moved stay, and so does the chat", () async {
+    final id = await threeExchanges();
+    final file = File('${dir.path}/chats/Chat/$id/files/a.txt')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('a');
+    // (A file where the kept files' folder would go.)
+    File('${dir.path}/chats/Kept files').createSync();
+    final problem = await chats().keepFilesOf(id);
+    expect(problem?.open, isNull);
+    expect(problem?.reason, isNotEmpty);
+    expect(file.existsSync(), isTrue);
+    // Deleted all the same: the files are never deleted with it.
+    chats().delete(id);
+    await settle(200);
+    expect(file.existsSync(), isTrue);
   });
 
   test('the direct undo-store delete helper removes repos and backups', () async {

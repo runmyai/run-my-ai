@@ -40,6 +40,9 @@ class _Backend implements Backend, EngineControl, VisionControl {
   final _state = Watch(const EngineState(EnginePhase.stopped));
   final _logChanged = Signal();
 
+  /// Set: the model is loading until it completes.
+  Completer<void>? loading;
+
   @override
   Watchable<EngineState> get engineState => _state;
   @override
@@ -47,8 +50,10 @@ class _Backend implements Backend, EngineControl, VisionControl {
   @override
   Changes get logChanged => _logChanged;
   @override
-  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async =>
-      _state.value = EngineState(EnginePhase.ready, modelId: file.id, run: run);
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    await loading?.future;
+    _state.value = EngineState(EnginePhase.ready, modelId: file.id, run: run);
+  }
   @override
   Future<void> stopEngine() async => _state.value = const EngineState(EnginePhase.stopped);
   @override
@@ -125,6 +130,7 @@ void main() {
     late Directory dir;
     late ChatStore store;
     late FakeHarnessClient client;
+    late _Backend backend;
     late ProviderContainer container;
 
     Future<void> settle([int ms = 50]) => Future<void>.delayed(Duration(milliseconds: ms));
@@ -157,11 +163,12 @@ void main() {
       dir = Directory.systemTemp.createTempSync('runmyai-folders-');
       store = await ChatStore.open(dir);
       client = FakeHarnessClient();
+      backend = _Backend();
       container = ProviderContainer(
         overrides: [
           storageProvider.overrideWithValue(Storage(dir)),
           chatStoreProvider.overrideWithValue(store),
-          backendProvider.overrideWithValue(_Backend()),
+          backendProvider.overrideWithValue(backend),
           pickedModelProvider.overrideWithValue((model: model, file: file)),
           harnessChatClientProvider.overrideWithValue(client),
           foldersProvider.overrideWith(() => FakeFolders(dir.path)),
@@ -209,6 +216,29 @@ void main() {
       await store.close();
       store = await ChatStore.open(dir);
       expect(store.chats.firstWhere((c) => c.id == id).mainFolder, proj.path);
+    });
+
+    test('stopped while the model loads, then rewound: the chat still works in its folder', () async {
+      container.read(sectionProvider.notifier).select(Section.code);
+      await settle();
+      final proj = picked('myproj');
+      chats().addNewChatFolders([proj.path]);
+      backend.loading = Completer();
+      expect(await chats().send('hello', file), isTrue);
+      await settle();
+      chats().pause();
+      await settle();
+      await chats().rewind(0, undoFiles: false);
+      await settle();
+      backend.loading!.complete();
+      await settle();
+      expect(await chats().send('hello again', file), isTrue);
+      await settle(100);
+
+      expect(client.newSessionCwds, isNotEmpty);
+      expect({...client.newSessionCwds, ...client.openedCwds}, {proj.path});
+      expect({for (final m in client.metas) m['mainFolder']}, {proj.path});
+      await finishTurn();
     });
 
     test('a new Projects chat\'s folders, picked before its first message, become its own', () async {
@@ -650,7 +680,8 @@ void main() {
 
       reply.add(const ReplyProgress(processed: 0, total: 1000));
       await wait();
-      expect(find.textContaining('Reading… 0.0%'), findsOneWidget);
+      expect(find.textContaining('Reading…'), findsOneWidget);
+      expect(find.textContaining('0.0%'), findsNothing, reason: 'nothing to tell yet: no number');
       reply.add(const ReplyProgress(processed: 500, total: 1000));
       await wait();
       expect(find.textContaining('Reading… 50.0%'), findsOneWidget);

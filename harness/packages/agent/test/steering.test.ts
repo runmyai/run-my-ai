@@ -4,7 +4,6 @@
 import {
 	type Api,
 	type AssistantMessage,
-	type AssistantMessageEvent,
 	createAssistantMessageEventStream,
 	type JsonObject,
 	type Message,
@@ -249,49 +248,29 @@ function thinkingOf(message: AgentMessage): string {
 }
 
 describe("steering during thinking", () => {
-	it("cuts at a sentence end and continues the same message with the insert in its thinking", async () => {
-		const harness = steeringConfig("stop and do X instead");
-		const thinkingSteers: Array<{ texts: string[] }> = [];
-		const { events, messages, calls } = await runLoop(
+	it("lets the reply finish, then the message gets its own answer", async () => {
+		const harness = steeringConfig("what is 2 + 2?");
+		const { messages, calls } = await runLoop(
 			[
 				{
-					thinking: [
-						"First thought here. ",
-						"Second thought starts ",
-						"continues and ends. ",
-						"More thinking never lands. ",
-					],
+					thinking: ["First thought here. ", "Second thought ends. ", "Third thought ends. "],
+					text: ["The story starts. ", "It goes on. ", "It ends."],
 					onChunk: (i) => {
 						if (i === 1) harness.steerFlag = true;
 					},
 				},
-				{ thinking: ["and finishes the thought. "], text: ["Continuing the answer."] },
+				{ text: ["It is 4."] },
 			],
-			{
-				...harness.config,
-				onThinkingSteer: ({ steering }) => {
-					thinkingSteers.push({ texts: steering.map((m) => textOf(m)) });
-				},
-			},
+			harness.config,
 		);
 
 		expect(calls).toHaveLength(2);
-		expect(calls[1].continueFinalMessage).toBe("reasoning_content");
-		const continued = calls[1].messages[calls[1].messages.length - 1];
-		expect(thinkingOf(continued)).toContain("First thought here. Second thought starts continues and ends.");
-		expect(thinkingOf(continued)).toContain("The user just said: 'stop and do X instead'");
-		expect(thinkingSteers).toEqual([{ texts: ["stop and do X instead"] }]);
-
-		const final = messages[messages.length - 1];
-		expect(thinkingOf(final)).toContain("and finishes the thought.");
-		expect(textOf(final)).toContain("Continuing the answer.");
-		// One message only: one start, one end (the aborted attempt emitted no message_end).
-		expect(events.filter((e) => e.type === "message_start")).toHaveLength(2); // user prompt + assistant
-		expect(events.filter((e) => e.type === "message_end" && e.message.role === "assistant")).toHaveLength(1);
-		const deltas = events.flatMap((e) =>
-			e.type === "message_update" ? [e.assistantMessageEvent] : [],
-		) as AssistantMessageEvent[];
-		expect(deltas.some((d) => d.type === "thinking_delta" && d.delta.includes("The user just said:"))).toBe(true);
+		expect(messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		expect(thinkingOf(messages[1])).toBe("First thought here. Second thought ends. Third thought ends. ");
+		expect(textOf(messages[1])).toContain("The story starts. It goes on. It ends.");
+		expect(messages[1].role === "assistant" && messages[1].stopReason).toBe("stop");
+		expect(textOf(messages[2])).toContain("what is 2 + 2?");
+		expect(textOf(messages[3])).toBe("It is 4.");
 	});
 });
 
@@ -525,15 +504,13 @@ describe("steering arriving during preparation", () => {
 });
 
 describe("Agent queue wiring", () => {
-	it("agent.steer during thinking continues through the queue peek", async () => {
+	it("agent.steer during thinking is delivered after the reply, its files kept beside the note", async () => {
 		const calls: RecordedCall[] = [];
 		const agent = new Agent({
 			initialState: { model: createModel(), systemPrompt: "", tools: [] },
 			streamFn: scriptedStreamFn(
 				[
-					{
-						thinking: ["Plan one here. ", "Plan two starts ", "plan two ends. ", "never lands "],
-					},
+					{ thinking: ["Plan one here. ", "Plan two starts ", "plan two ends. "], text: ["First answer."] },
 					{ text: ["Final answer."] },
 				],
 				calls,
@@ -545,13 +522,26 @@ describe("Agent queue wiring", () => {
 		agent.subscribe((event) => {
 			if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
 				thinkingDeltas++;
-				if (thinkingDeltas === 2) agent.steer(userMsg("use the blue file instead"));
+				if (thinkingDeltas === 2) {
+					agent.steer({
+						role: "user",
+						content: [
+							{ type: "text", text: "use the blue file instead" },
+							{ type: "text", text: '<file name="blue.txt">blue</file>' },
+						],
+						timestamp: 1,
+					});
+				}
 			}
 		});
 		await agent.prompt("do it");
 		const last = agent.state.messages[agent.state.messages.length - 1];
 		expect(calls).toHaveLength(2);
-		expect(thinkingOf(last)).toContain("The user just said: 'use the blue file instead'");
+		const steered = agent.state.messages[agent.state.messages.length - 2];
+		const content = steered.role === "user" && Array.isArray(steered.content) ? steered.content : [];
+		expect(content[0]).toMatchObject({ type: "text" });
+		expect(textOf(steered)).toContain("while you were working: 'use the blue file instead'.");
+		expect(content[1]).toEqual({ type: "text", text: '<file name="blue.txt">blue</file>' });
 		expect(textOf(last)).toContain("Final answer.");
 	});
 });
@@ -562,7 +552,10 @@ describe("news in the steering queue", () => {
 		const agent = new Agent({
 			initialState: { model: createModel(), systemPrompt: "", tools: [] },
 			streamFn: scriptedStreamFn(
-				[{ thinking: ["Plan one here. ", "Plan two starts ", "plan two ends. "], text: ["First answer."] }, { text: ["Saw it."] }],
+				[
+					{ thinking: ["Plan one here. ", "Plan two starts ", "plan two ends. "], text: ["First answer."] },
+					{ text: ["Saw it."] },
+				],
 				calls,
 			),
 			sessionId: "news-test",
@@ -573,7 +566,13 @@ describe("news in the steering queue", () => {
 			if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
 				thinkingDeltas++;
 				if (thinkingDeltas === 2) {
-					agent.steer({ role: "custom", customType: "runmyai-job-notice", content: "Background job finished", display: false, timestamp: 1 } as never);
+					agent.steer({
+						role: "custom",
+						customType: "runmyai-job-notice",
+						content: "Background job finished",
+						display: false,
+						timestamp: 1,
+					} as never);
 				}
 			}
 		});

@@ -355,7 +355,7 @@ void main() {
     expect(db.unreadable, hasLength(2), reason: 'a file that is removed no longer counts');
     db.close();
   });
-  test('deleting a Chat-section chat deletes its whole folder (its files and jobs too)', () {
+  test('deleting a Chat-section chat deletes its folder with its jobs, but never files that are still in it', () {
     final chatDir = Directory('${folder.path}/Chat/chat-partial')..createSync(recursive: true);
     File('${chatDir.path}/chat.jsonl').writeAsStringSync(File('test/fixtures/chat_jsonl/partial.jsonl').readAsStringSync());
     Directory('${chatDir.path}/files').createSync();
@@ -364,8 +364,24 @@ void main() {
     final db = open();
     expect([for (final c in db.chats()) c.id], ['chat-partial']);
     db.delete('chat-partial');
+    expect([for (final e in chatDir.listSync(recursive: true)) e.path], [
+      '${chatDir.path}/files',
+      '${chatDir.path}/files/a.txt',
+    ]);
+    db.close();
+  });
+
+  test('a Projects chat deleted before its file was ever read does not come back', () {
+    final db = open()..createChat(info('p1', 'P', kind: ChatKind.code), harness: true);
+    final chatDir = Directory('${folder.path}/Projects/Default/p1')..createSync(recursive: true);
+    File('${chatDir.path}/chat.jsonl').writeAsStringSync(
+        File('test/fixtures/chat_jsonl/partial.jsonl').readAsStringSync().replaceAll('chat-partial', 'p1'));
+    db.delete('p1');
     expect(chatDir.existsSync(), isFalse);
     db.close();
+    final again = open();
+    expect(again.chats(), isEmpty);
+    again.close();
   });
 
   test('deleting a Projects chat deletes only its own folder, never the shared files', () {

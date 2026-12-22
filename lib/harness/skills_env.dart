@@ -64,6 +64,8 @@ class SkillsEnv {
 
   /// Installs [packages] (specs as declared, e.g. `requests>=2`) into the env.
   /// A spec outside the name+version grammar is refused before anything runs.
+  /// When the combined install fails, each is tried alone so one bad name does
+  /// not stop the others; the combined failure is still thrown.
   Future<void> install(List<String> packages) async {
     if (packages.isEmpty) return;
     for (final spec in packages) {
@@ -72,8 +74,16 @@ class SkillsEnv {
       }
     }
     await ensure();
-    final r = await _runner(paths.uv, ['pip', 'install', '--python', python, ...packages], environment);
-    if (r.exitCode != 0) throw SkillsEnvException('uv pip install failed: ${r.stderr}');
+    Future<({int exitCode, String stderr})> pip(List<String> specs) =>
+        _runner(paths.uv, ['pip', 'install', '--python', python, ...specs], environment);
+    final r = await pip(packages);
+    if (r.exitCode == 0) return;
+    if (packages.length > 1) {
+      for (final spec in packages) {
+        await pip([spec]);
+      }
+    }
+    throw SkillsEnvException('uv pip install failed: ${r.stderr}');
   }
 
   /// Installs command-line tools with `uv tool install` into our uv tool folder

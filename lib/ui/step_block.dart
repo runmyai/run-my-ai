@@ -6,10 +6,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models.dart';
+import '../state/motion.dart';
 import '../state/thinking.dart';
 import '../theme.dart';
 import 'clicky.dart';
 import 'command_output.dart';
+import 'live_reply.dart';
 import 'markdown/md_view.dart';
 
 /// The clock the step block reads its times from; a test replaces it with a mutable fake
@@ -386,6 +388,9 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   final _openSteps = <String>{};
   var _wasOpen = false;
 
+  /// The open window is at its last line, so it stays there as words appear (a scroll up lets go).
+  var _atEnd = true;
+
   DateTime get _clock => ref.read(stepClockProvider)();
 
   ThinkingKey get _key => (chatId: widget.chatId, index: widget.index);
@@ -411,6 +416,7 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(() => _atEnd = _scroll.position.extentAfter < _followWithin);
     _now = _clock;
     _shown = _timer.decide(_candidate, _now);
   }
@@ -456,8 +462,8 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
     });
   }
 
-  void _follow() {
-    final following = !_scroll.hasClients || _scroll.position.extentAfter < _followWithin;
+  void _follow({bool force = false}) {
+    final following = force || !_scroll.hasClients || _scroll.position.extentAfter < _followWithin;
     if (!following) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -654,11 +660,18 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
                     child: child,
                   );
                 },
-                child: SingleChildScrollView(
-                  controller: _scroll,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [for (var i = 0; i < widget.steps.length; i++) _stepRow(widget.steps[i], i, c, reduce)],
+                // Words appear between updates, so the content can grow without one.
+                child: NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (_) {
+                    if (widget.live && _atEnd) _follow(force: true);
+                    return false;
+                  },
+                  child: SingleChildScrollView(
+                    controller: _scroll,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [for (var i = 0; i < widget.steps.length; i++) _stepRow(widget.steps[i], i, c, reduce)],
+                    ),
                   ),
                 ),
               ),
@@ -692,11 +705,20 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   Widget _stepRow(StepData s, int i, AppColors c, bool reduce) {
     final style = TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted);
     if (s.isThinking) {
+      final text = s.resultText.trim();
       return Padding(
         key: Key('step-thinking-$i'),
         padding: const EdgeInsets.symmetric(vertical: 3),
-        // The model's thinking is written in markdown like its reply: shown formatted (lists, bold, code), muted.
-        child: MarkdownView(text: s.resultText.trim(), style: style),
+        // The model's thinking is written in markdown like its reply: shown formatted (lists, bold, code), muted,
+        // and while it is being written its words come in like the reply's. What is already there when the block
+        // opens shows at once.
+        child: LiveReply(
+          text: text,
+          live: widget.live && s.running,
+          style: style,
+          motion: reduce ? rawMotion : ref.watch(motionProvider),
+          done: MarkdownView(text: text, style: style),
+        ),
       );
     }
     final expanded = _openSteps.contains(s.callId) ||

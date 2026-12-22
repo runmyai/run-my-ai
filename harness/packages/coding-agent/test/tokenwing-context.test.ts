@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import {
 	clearContextTokenCache,
-	contextFitToDrop,
 	countMessageTokens,
 	estimateTextTokens,
 	restoreUnfinishedReply,
@@ -118,33 +117,6 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe("context fit rule (today's ContextFit.toDrop, ported)", () => {
-	it("drops nothing when everything fits the reply room", () => {
-		const messages = [userMsg("a"), assistantMsg("b", "stop")];
-		// cost 2 * (1 + 8) = 18 <= 1000 - 125.
-		expect(contextFitToDrop(messages, [1, 1], 1000)).toBe(0);
-	});
-
-	it("drops oldest until at most three quarters of the context remains, starting at a user message", () => {
-		const messages = [
-			userMsg("u1"),
-			assistantMsg("a1", "stop"),
-			userMsg("u2"),
-			assistantMsg("a2", "stop"),
-			userMsg("u3"),
-		];
-		// 200 tokens each (+8 overhead): total 1040 > 875 budget. Target 750:
-		// start 0 cost 1040, 1: 832, 2: 624 <= 750 stop; index 2 is a user message.
-		expect(contextFitToDrop(messages, [200, 200, 200, 200, 200], 1000)).toBe(2);
-	});
-
-	it("never drops the last message, and advances past non-user starts", () => {
-		const messages = [assistantMsg("a", "stop"), userMsg("u")];
-		expect(contextFitToDrop(messages, [100000, 100000], 1000)).toBe(1);
-		expect(contextFitToDrop([userMsg("only")], [100000], 1000)).toBe(0);
-	});
-});
-
 describe("wide-rune estimator (engine-unreachable fallback)", () => {
 	it("counts narrow text at 3.6 chars per token and wide runes at one each", () => {
 		expect(estimateTextTokens("")).toBe(0);
@@ -231,76 +203,19 @@ describe("context hook: restoring the latest unfinished reply", () => {
 	});
 });
 
-describe("context hook: the fit", () => {
-	it("drops the oldest messages by /tokenize counts and caches per entry id", async () => {
-		const manager = SessionManager.inMemory(tempDir);
-		const texts = ["u1", "a1", "u2", "a2", "u3"];
-		manager.appendMessage(userMsg(texts[0].repeat(200)));
-		manager.appendMessage(assistantMsg(texts[1].repeat(200), "stop"));
-		manager.appendMessage(userMsg(texts[2].repeat(200)));
-		manager.appendMessage(assistantMsg(texts[3].repeat(200), "stop"));
-		manager.appendMessage(userMsg(texts[4].repeat(200)));
-		setTokenWingEngine(manager.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
-		const handler = captureHandler();
-		const ctx = ctxFor(manager, 1000);
-		const result = await handler({ type: "context", messages: shownMessages(manager) }, ctx);
-		const kept = result!.messages as UserMessage[];
-		// 200 tokens per message (400 chars / 2): toDrop lands on the third message.
-		expect(kept).toHaveLength(3);
-		expect(kept[0].role).toBe("user");
-		expect(JSON.stringify(kept[0].content)).toContain("u2u2");
-		const callsAfterFirst = tokenizeCalls.length;
-		expect(callsAfterFirst).toBeGreaterThan(0);
-		// Second call: counts come from the per-entry cache.
-		await handler({ type: "context", messages: shownMessages(manager) }, ctx);
-		expect(tokenizeCalls.length).toBe(callsAfterFirst);
-	});
-
-	it("drops oldest messages when thinking alone pushes the chat over the limit", async () => {
-		const manager = SessionManager.inMemory(tempDir);
-		manager.appendMessage(userMsg("u".repeat(100)));
-		manager.appendMessage(assistantMsg("ok", "stop", "t".repeat(2000)));
-		manager.appendMessage(userMsg("last question"));
-		setTokenWingEngine(manager.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
-		const handler = captureHandler();
-		const result = await handler({ type: "context", messages: shownMessages(manager) }, ctxFor(manager, 1000));
-		const kept = result!.messages as UserMessage[];
-		// Thinking is resent through the harness, so it counts: 50 + (1000 + 1) + 7 tokens
-		// plus overheads exceeds the 875 budget, and the drop lands on the last user message.
-		expect(kept).toHaveLength(1);
-		expect(JSON.stringify(kept[0].content)).toContain("last question");
-	});
-
-	it("falls back to the estimator when /tokenize is unreachable, logging once per session", async () => {
-		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-		tokenizeFails = true;
+describe("context hook: long chats and attempts", () => {
+	it("leaves no message out, however long the chat is", async () => {
 		const manager = SessionManager.inMemory(tempDir);
 		for (let i = 0; i < 5; i++) {
-			const text = `${i}`.repeat(1200);
-			if (i % 2 === 0) manager.appendMessage(userMsg(text));
-			else manager.appendMessage(assistantMsg(text, "stop"));
+			manager.appendMessage(userMsg("u".repeat(2000)));
+			manager.appendMessage(assistantMsg("a".repeat(2000), "stop"));
 		}
 		setTokenWingEngine(manager.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
-		const handler = captureHandler();
-		const ctx = ctxFor(manager, 1000);
-		const first = await handler({ type: "context", messages: shownMessages(manager) }, ctx);
-		const kept = first!.messages as UserMessage[];
-		// Estimator: 1200 / 3.6 = 334 tokens each; drop lands on the last user message.
-		expect(kept).toHaveLength(1);
-		expect(kept[0].role).toBe("user");
-		await handler({ type: "context", messages: shownMessages(manager) }, ctx);
-		expect(errorSpy.mock.calls.filter((c) => String(c[0]).includes("tokenize"))).toHaveLength(1);
-	});
-
-	it("skips counting entirely when the messages surely fit", async () => {
-		const manager = SessionManager.inMemory(tempDir);
-		manager.appendMessage(userMsg("short"));
-		manager.appendMessage(assistantMsg("reply", "stop"));
-		setTokenWingEngine(manager.getSessionId(), { baseUrl: "http://engine.test", conversationId: "chat-1" });
-		const handler = captureHandler();
-		const result = await handler({ type: "context", messages: shownMessages(manager) }, ctxFor(manager));
+		const result = await captureHandler()(
+			{ type: "context", messages: shownMessages(manager) },
+			ctxFor(manager, 1000),
+		);
 		expect(result?.messages).toBeUndefined();
-		expect(tokenizeCalls).toHaveLength(0);
 	});
 
 	it("restores only the latest attempt when the deltas start again (a resumed reply writes it whole)", () => {

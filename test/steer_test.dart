@@ -11,10 +11,13 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_file.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/data/quote_row.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/notifications.dart';
@@ -287,6 +290,46 @@ void main() {
     expect(queue?.messages.map((m) => m.text), ['unsent steer']);
     expect(state().pendingSteering, isEmpty);
     expect(state().replyingId, isNull);
+  });
+
+  const sheet = ChatAttachment(
+    id: 'x',
+    name: 'towns.csv',
+    kind: AttachmentKind.text,
+    mimeType: 'text/csv',
+    sizeBytes: 9,
+    extractedText: 'a,b',
+  );
+
+  test('a message sent into a reply takes its files along, and shows with them and its own text', () async {
+    await sendHeld();
+    expect(await chats().steer('read this', attachments: const [sheet]), isTrue);
+    expect(await chats().followUp('and again', attachments: const [sheet]), isTrue);
+    for (final s in client.sentFiles) {
+      expect(s.attachments, [sheet]);
+      expect(s.content!.map((p) => (p as HarnessTextPart).text).first, contains('towns.csv'));
+    }
+    held
+      ..add(const ReplyText('ok'))
+      ..add(const ReplyUserMessage('read this'))
+      ..add(const ReplyNextMessage())
+      ..add(const ReplyText('done'));
+    await settle();
+    final shown = state().open!.messages;
+    expect(shown.map((m) => (m.text, m.attachments.length)), [('hello', 0), ('ok', 0), ('read this', 1), ('done', 0)]);
+  });
+
+  test('Stop keeps the files and quotes of a message the model never read', () async {
+    final id = await sendHeld();
+    const row = QuoteRow(quote: 'sky', source: 'from your earlier reply', comment: 'why?');
+    await chats().steer('read this', attachments: const [sheet], rows: const [row]);
+    client.clearSteering = [client.steers.single];
+    chats().pause();
+    await settle(120);
+    final waiting = container.read(queueProvider)[id]!.messages.single;
+    expect(waiting.text, 'read this');
+    expect(waiting.attachments, [sheet]);
+    expect(waiting.rows.single.quote, 'sky');
   });
 
   test('the model-working keep-awake acquire is held during the reply and released after', () async {

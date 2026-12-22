@@ -34,6 +34,7 @@ function registerSwitchTools(pi: ExtensionAPI): void {
 		label: "After Switch",
 		description: "Tool that should be available after switching",
 		promptSnippet: "Run after the active tool set changes",
+		promptGuidelines: ["Use after_switch once the tools were switched."],
 		parameters: Type.Object({}),
 		execute: async () => ({ content: [{ type: "text", text: "after" }], details: {} }),
 	});

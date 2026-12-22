@@ -197,7 +197,7 @@ void main() {
             '<w:document><w:body><w:p><w:r><w:t>Hello &amp; Welcome</w:t></w:r></w:p>'
             '<w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:body></w:document>',
       });
-      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\nSecond line');
+      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\n\nSecond line');
 
       final xlsx = _zipOf({
         'xl/sharedStrings.xml': '<sst><si><t>Model</t></si><si><t>Score</t></si><si><t>Qwen</t></si></sst>',
@@ -326,6 +326,38 @@ void main() {
       expect(parts[1], {'type': 'text', 'text': 'Read the total'});
     });
 
+    test('the model is told where each attached file is, and none of it shows in the message', () {
+      final chats = Directory('/chats/attachments');
+      AttachmentImagePart part(String? stored) =>
+          AttachmentImagePart(mimeType: 'image/png', width: 8, height: 8, estimatedTokens: 1, storagePath: stored);
+      ChatAttachment file(String name, AttachmentKind kind, {String? path, String? text, List<String?> images = const []}) =>
+          ChatAttachment(
+            id: name, name: name, kind: kind, mimeType: '', sizeBytes: 1, sourcePath: path, extractedText: text,
+            pdfAsImages: kind == AttachmentKind.pdf, imageParts: [for (final i in images) part(i)],
+          );
+      final cases = {
+        file('a.txt', AttachmentKind.text, path: '/home/a.txt', text: 'hello'):
+            '<file name="a.txt" path="/home/a.txt">\nhello\n</file>',
+        file('b.png', AttachmentKind.image, path: '/home/b.png', images: ['c/b.png']):
+            '[Attached image "b.png"; its file: /home/b.png]',
+        file('pasted.png', AttachmentKind.image, images: ['c/p_0.png']):
+            '[Attached image "pasted.png"; its file: ${chats.path}${Platform.pathSeparator}c${Platform.pathSeparator}p_0.png]',
+        file('tall.png', AttachmentKind.image, images: ['c/t_0.png', 'c/t_1.png']):
+            '[Attached tall image "tall.png" split into 2 overlapping slices top-to-bottom]',
+        file('d.pdf', AttachmentKind.pdf, path: '/home/d.pdf', images: ['c/d_0.png']):
+            '[Attached PDF "d.pdf" rendered as 1 page image(s); its file: /home/d.pdf]',
+      };
+      cases.forEach((a, line) {
+        final content = buildOpenAiMessageContent('hi', [a], dataDir: chats) as List;
+        expect((content.first as Map)['text'], line);
+        expect(a.contributed(line), isTrue);
+        expect(a.contributed('hi'), isFalse);
+      });
+      // Sent before the model was told the place.
+      expect(cases.keys.first.contributed('<file name="a.txt">\nhello\n</file>'), isTrue);
+      expect(cases.keys.last.contributed('[Attached PDF "d.pdf" rendered as 1 page image(s)]'), isTrue);
+    });
+
     test('the vision file goes in with --mmproj-on-demand, only when there is one; the batch size is left alone', () {
       const args = ['-c', '65536', '--moe-stream', 'model'];
       expect(withVisionArgs(args, null), args);
@@ -382,11 +414,11 @@ void main() {
       expect(await backend.imageSupport(file('ling-3.0-flash')), ImageSupport.none);
 
       // What each engine is started with: Ling never gets a vision file, Qwen gets its own, loaded on demand.
-      Future<String> startedWith(String id) async {
+      Future<String> startedWith(String id, {int kvCardShare = PrefsData.defaultKvCardShare}) async {
         final args = File('${dir.path}/args');
         if (args.existsSync()) args.deleteSync();
         File('${models.path}/${file(id).parts.first}').writeAsStringSync('');
-        unawaited(backend.startEngine(file(id), const EngineRun(flags: '-c 4096', contextLength: 4096)));
+        unawaited(backend.startEngine(file(id), EngineRun(flags: '-c 4096', contextLength: 4096, kvCardShare: kvCardShare)));
         while (!args.existsSync() || args.readAsStringSync().isEmpty) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
@@ -400,6 +432,7 @@ void main() {
       // card; other models get neither.
       expect(await startedWith(qwen.id), contains('--kv-store-dir ${dir.path}/cache/kv --kv-card-share 20'));
       expect(await startedWith('ling-3.0-flash'), isNot(contains('--kv-store-dir')));
+      expect(await startedWith(qwen.id, kvCardShare: 65), contains('--kv-card-share 65'));
     }, timeout: const Timeout(Duration(minutes: 1)));
 
     test('images a model does not see are neither sent nor counted; a PDF sent as pages falls back to its text', () {
@@ -997,8 +1030,9 @@ void main() {
             '</sheetData></worksheet>',
       });
       final text = FileAttachmentExtractor.extractXlsxText(xlsx);
-      expect(text, contains('| Name |  | Score |'));
-      expect(text, contains('| 7 |  | 9 |'));
+      // (Column B is empty in every row, so it is left out.)
+      expect(text, contains('| Name | Score |'));
+      expect(text, contains('| 7 | 9 |'));
     });
   });
 

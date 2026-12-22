@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
@@ -42,6 +43,9 @@ class FakeHarnessClient extends HarnessChatClient {
 
   /// The entry ids rewound to before, in order.
   final rewinds = <String>[];
+
+  /// Those of [rewinds] that told of files the user kept.
+  final keptFiles = <String>[];
 
   /// The open turn streams, in order (the last is being written).
   final replies = <StreamController<ReplyEvent>>[];
@@ -100,6 +104,9 @@ class FakeHarnessClient extends HarnessChatClient {
 
   /// Steering/follow-up texts in the order they were sent.
   final steers = <String>[];
+
+  /// What each steer / followUp carried besides its text.
+  final sentFiles = <({List<HarnessPromptPart>? content, List<ChatAttachment> attachments})>[];
   final followUps = <String>[];
 
   /// What clearQueue answers with (tests set these for the Stop requeue path).
@@ -149,6 +156,7 @@ class FakeHarnessClient extends HarnessChatClient {
   Stream<ReplyEvent> sendPrompt({
     required String message,
     List<HarnessPromptPart>? content,
+    List<ChatAttachment> attachments = const [],
   }) {
     onPrompt?.call(message);
     promptTexts.add(message);
@@ -209,6 +217,9 @@ class FakeHarnessClient extends HarnessChatClient {
   /// How many times `compact` was called.
   int compactCalls = 0;
 
+  /// When set, [compact] answers once this completes.
+  Completer<void>? compactGate;
+
   @override
   Future<({int? tokens, int contextWindow})> getSessionStats() async => sessionStatsResult;
 
@@ -217,7 +228,10 @@ class FakeHarnessClient extends HarnessChatClient {
       contextUsage() async => contextUsageResult;
 
   @override
-  Future<void> compact() async => compactCalls++;
+  Future<void> compact() async {
+    compactCalls++;
+    await compactGate?.future;
+  }
 
   @override
   Future<void> setChatSettings({
@@ -430,9 +444,10 @@ class FakeHarnessClient extends HarnessChatClient {
   );
 
   @override
-  Future<void> rewind(String entryId) async {
+  Future<void> rewind(String entryId, {bool filesKept = false}) async {
     commands.add('rewind');
     rewinds.add(entryId);
+    if (filesKept) keptFiles.add(entryId);
   }
 
   @override
@@ -474,15 +489,24 @@ class FakeHarnessClient extends HarnessChatClient {
   }
 
   @override
-  Future<void> restoreTo({required String at, required String phase}) async {
+  Future<List<String>> restoreTo({required String at, required String phase}) async {
     restores.add((at: at, phase: phase));
     if (restoreFails) throw HarnessCommandException('A reply is in progress');
+    return restoreLeft;
   }
+
+  /// What the next put-back leaves in the folder.
+  var restoreLeft = <String>[];
 
   @override
   Future<bool> filesChangedSince(String at) async {
     filesChangedCalls.add(at);
     return filesChangedResult;
+  }
+
+  @override
+  Future<void> stopChatJobs(String chatId) async {
+    commands.add('stop_all_jobs');
   }
 
   @override
@@ -523,14 +547,16 @@ class FakeHarnessClient extends HarnessChatClient {
   }
 
   @override
-  Future<String> steer(String message, {List<HarnessPromptPart>? content}) async {
+  Future<String> steer(String message, {List<HarnessPromptPart>? content, List<ChatAttachment> attachments = const []}) async {
+    sentFiles.add((content: content, attachments: attachments));
     commands.add('steer');
     steers.add(message);
     return 'queued';
   }
 
   @override
-  Future<String> followUp(String message, {List<HarnessPromptPart>? content}) async {
+  Future<String> followUp(String message, {List<HarnessPromptPart>? content, List<ChatAttachment> attachments = const []}) async {
+    sentFiles.add((content: content, attachments: attachments));
     commands.add('follow_up');
     followUps.add(message);
     if (queueUpdates) {
@@ -550,20 +576,18 @@ class FakeHarnessClient extends HarnessChatClient {
     return (steering: clearSteering, followUp: clearFollowUp);
   }
 
-  /// The add_reply_records calls: (entryId, stats, thinkingMillis, userEntryId, attachments).
-  final replyRecords = <({String entryId, Map<String, Object?>? stats, int? thinkingMillis, String? userEntryId, List<Map<String, Object?>>? attachments, List<Map<String, Object?>>? rows})>[];
+  /// The add_reply_records calls.
+  final replyRecords = <({String entryId, Map<String, Object?>? stats, int? thinkingMillis, List<Map<String, Object?>>? rows})>[];
 
   @override
   Future<void> addReplyRecords({
     required String entryId,
     Map<String, Object?>? stats,
     int? thinkingMillis,
-    String? userEntryId,
-    List<Map<String, Object?>>? attachments,
     List<Map<String, Object?>>? rows,
   }) async {
     commands.add('add_reply_records');
-    replyRecords.add((entryId: entryId, stats: stats, thinkingMillis: thinkingMillis, userEntryId: userEntryId, attachments: attachments, rows: rows));
+    replyRecords.add((entryId: entryId, stats: stats, thinkingMillis: thinkingMillis, rows: rows));
     if (rows != null) await onRows?.call(rows);
   }
 

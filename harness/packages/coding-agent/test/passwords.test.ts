@@ -174,7 +174,9 @@ describe("passwords and secrets over the fake helper", () => {
 		const outcome = await waiting;
 		expect(outcome.status).toBe("background");
 		await waitFor(() =>
-			expect(registry.pendingNotices("sess-1").some((n) => n.text.includes("terminal helper crashed"))).toBe(true),
+			expect(registry.pendingNotices("sess-1").some((n) => n.text.includes("A problem in the app ended"))).toBe(
+				true,
+			),
 		);
 	}, 15_000);
 
@@ -188,7 +190,7 @@ describe("passwords and secrets over the fake helper", () => {
 		await waitFor(() => expect(registry.getJob(record.jobId)?.helperPid).toBe(888002));
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		expect(registry.getJob(record.jobId)?.exit).toBeUndefined();
-		expect(registry.pendingNotices("sess-1").some((n) => n.text.includes("harness restarted"))).toBe(false);
+		expect(registry.pendingNotices("sess-1").some((n) => n.text.includes("Part of the app restarted"))).toBe(false);
 	}, 15_000);
 
 	it("job_password_wait and job_waiting_input carry their session", async () => {

@@ -362,12 +362,26 @@ void main() {
     final tune = find.descendant(of: find.byKey(const Key('tune-again-m/f')), matching: find.byType(AppButton));
     bool on() => tester.widget<AppButton>(tune).onTap != null;
     expect(on(), isTrue);
+    // Delete is off while the engine has the model, and says what to stop first.
+    final delete = find.widgetWithText(AppButton, 'Delete');
+    bool deleteOn() => tester.widget<AppButton>(delete).onTap != null;
+    expect(deleteOn(), isTrue);
+    await backend.startEngine(_file, const EngineRun(flags: '', contextLength: 4096));
+    await tester.pump();
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is loaded. Unload it in a chat first.'), findsOneWidget);
     scope.read(chatsProvider.notifier).send('hello', _file);
     await tester.pump();
     expect(on(), isFalse);
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is replying. Stop the reply first.'), findsOneWidget);
     scope.read(chatsProvider.notifier).pause();
     await tester.pump();
     expect(on(), isTrue);
+    expect(deleteOn(), isFalse, reason: 'still loaded');
+    await backend.stopEngine();
+    await tester.pump();
+    expect(deleteOn(), isTrue);
   });
 
   group('the engine', () {

@@ -546,24 +546,12 @@ function sentenceEndIndex(text: string): number {
 	return match ? match.index + match[0].length : -1;
 }
 
-function thinkingTextOf(message: AssistantMessage): string {
-	return message.content.map((b) => (b.type === "thinking" ? b.thinking : "")).join("");
-}
-
-function textOfMessage(message: AgentMessage): string {
-	if (!("content" in message)) return "";
-	const content: unknown = message.content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map((block: unknown) => {
-			if (typeof block !== "object" || block === null) return "";
-			const b = block as { type?: unknown; text?: unknown; thinking?: unknown };
-			if (b.type === "text" && typeof b.text === "string") return b.text;
-			if (b.type === "thinking" && typeof b.thinking === "string") return b.thinking;
-			return "";
-		})
-		.join("\n");
+/** What the user typed in a queued message: its first text block (what files added to it follows). */
+function typedTextOf(message: AgentMessage): string {
+	if (message.role !== "user") return "";
+	if (typeof message.content === "string") return message.content;
+	const first = message.content.find((block) => block.type === "text");
+	return first?.type === "text" ? first.text : "";
 }
 
 function describeToolCall(toolCall: AgentToolCall): string {
@@ -613,7 +601,7 @@ function withSteeringNote(messages: AgentMessage[], done: string[], planned: str
 	if (messages.length === 0) return messages;
 	const [first, ...rest] = messages;
 	if (first.role !== "user") return messages;
-	const note = steeringNote(textOfMessage(first), done, planned);
+	const note = steeringNote(typedTextOf(first), done, planned);
 	if (typeof first.content === "string") {
 		return [{ ...first, content: note }, ...rest];
 	}
@@ -636,11 +624,7 @@ async function noteSteeringText(
 	originalFirst: AgentMessage | undefined,
 ): Promise<void> {
 	if (!config.onSteeringNote || !originalFirst || originalFirst.role !== "user" || noted.length === 0) return;
-	await config.onSteeringNote({ message: noted[0], userText: textOfMessage(originalFirst) });
-}
-
-function thinkingInsertText(steering: AgentMessage[]): string {
-	return steering.map((m) => `The user just said: '${textOfMessage(m)}'`).join("\n");
+	await config.onSteeringNote({ message: noted[0], original: originalFirst, userText: typedTextOf(originalFirst) });
 }
 
 function sumUsage(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): AssistantMessage["usage"] {
@@ -712,9 +696,9 @@ async function streamAssistantResponse(
 ): Promise<StreamOutcome> {
 	const injectedSteering: AgentMessage[] = [];
 	let sawSteering = false;
-	// Set when a thinking steering cut merges a partial to continue from, or by a resumed reply.
+	// Set by a resumed reply.
 	let continuationBase: AssistantMessage | null = null;
-	// Where the continuation writes on: in the thinking (a steering cut) or where the resumed reply paused.
+	// Where the resumed reply paused, so where it writes on.
 	let continueMode: "content" | "reasoning_content" = "reasoning_content";
 	if (resume) {
 		// The paused message stands in the last slot as a finished one (pi-ai's message transform drops
@@ -773,8 +757,8 @@ async function streamAssistantResponse(
 		let cutDecision: Phase | undefined;
 		let finalRaw: AssistantMessage | undefined;
 
-		const phaseText = (m: AssistantMessage): string =>
-			phase === "thinking" ? thinkingTextOf(m) : m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+		const visibleText = (m: AssistantMessage): string =>
+			m.content.map((b) => (b.type === "text" ? b.text : "")).join("");
 		const peekSteering = async (): Promise<AgentMessage[]> =>
 			config.peekSteeringMessages ? await config.peekSteeringMessages() : [];
 		// Mid-turn steering cuts are this host's pinned-"all" behaviour; other
@@ -857,9 +841,11 @@ async function streamAssistantResponse(
 					if (phase === "toolcall") {
 						// Never cut a tool call being written; the execution boundary handles it.
 					} else if (!steerSeen) {
-						steerSeen = { phase, length: phaseText(partialMessage!).length, at: Date.now() };
-					} else if (steerSeen.phase === phase) {
-						const suffix = phaseText(partialMessage!).slice(steerSeen.length);
+						steerSeen = { phase, length: visibleText(partialMessage!).length, at: Date.now() };
+					} else if (phase === "text" && steerSeen.phase === "text") {
+						// (A message that came during the thinking waits for this reply or step to end: put into the
+						// thought, the model went on with what it was doing and the message got no answer.)
+						const suffix = visibleText(partialMessage!).slice(steerSeen.length);
 						if (sentenceEndIndex(suffix) >= 0 || suffix.length > 1500 || Date.now() - steerSeen.at > 3000) {
 							cutDecision = phase;
 							child.abort();
@@ -886,65 +872,6 @@ async function streamAssistantResponse(
 				await emit({ type: "message_end", message });
 			}
 			continuationBase = null;
-			continue;
-		}
-
-		if (appliedCut === "thinking") {
-			const attemptThinking = thinkingTextOf(finalRaw);
-			const mergedThinking = `${continuationBase ? thinkingTextOf(continuationBase) : ""}${attemptThinking}`;
-			const taken = config.getSteeringMessages ? await config.getSteeringMessages() : [];
-			// Only the user's words go into the thought; anything else waiting (news) goes in at the next step.
-			const steering = taken.filter((m) => m.role === "user");
-			config.requeueSteeringMessages?.(taken.filter((m) => m.role !== "user"));
-			const insert = thinkingInsertText(steering);
-			const separator =
-				mergedThinking && !mergedThinking.endsWith("\n\n")
-					? "\n\n"
-					: mergedThinking.endsWith("\n") && !mergedThinking.endsWith("\n\n")
-						? "\n"
-						: "";
-			const merged: AssistantMessage = {
-				...finalRaw,
-				content: [
-					{
-						type: "thinking",
-						thinking: `${mergedThinking}${separator}${insert}\n`,
-						thinkingSignature:
-							finalRaw.content.find((b) => b.type === "thinking")?.type === "thinking"
-								? (finalRaw.content.find((b) => b.type === "thinking") as { thinkingSignature?: string })
-										.thinkingSignature
-								: ((
-										continuationBase?.content.find((b) => b.type === "thinking") as
-											| { thinkingSignature?: string }
-											| undefined
-									)?.thinkingSignature ?? "reasoning_content"),
-					},
-				],
-				// The slot is transient (the continuation's final message replaces it
-				// at message_end) and must not read "aborted": pi-ai's message
-				// transform drops aborted assistants before conversion.
-				stopReason: "stop",
-			};
-			if (addedPartial) {
-				context.messages[context.messages.length - 1] = merged;
-			} else {
-				context.messages.push(merged);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...merged } });
-			}
-			await emit({
-				type: "message_update",
-				assistantMessageEvent: {
-					type: "thinking_delta",
-					contentIndex: 0,
-					delta: `${separator}${insert}\n`,
-					partial: merged,
-				},
-				message: { ...merged },
-			});
-			await config.onThinkingSteer?.({ steering, assistantMessage: merged });
-			continuationBase = merged;
-			continueMode = "reasoning_content";
 			continue;
 		}
 

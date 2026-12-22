@@ -919,11 +919,17 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     // (no files changed since: nothing to ask, the rewind happens at once)
     final undoFiles = changed ? await showRewindDialog(context) : false;
     if (undoFiles == null || !mounted) return;
-    final outcome = await notifier.rewind(index, undoFiles: undoFiles);
+    final outcome = await notifier.rewind(index, undoFiles: undoFiles, filesKept: changed && !undoFiles);
     if (!mounted) return;
     if (outcome.putBackFailed) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(putFilesBackFailedText)));
       return;
+    }
+    if (outcome.left.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(leftInFolderText(outcome.left)),
+        duration: const Duration(seconds: 8),
+      ));
     }
     final message = outcome.message;
     // (after the frame: the box has switched to the rewound chat's draft by then)
@@ -2050,6 +2056,11 @@ const saveAsPromptLabel = 'Save as prompt';
 
 /// The rewind button's tooltip.
 const rewindLabel = 'Rewind to here';
+
+/// Said after a Rewind that left something the AI made: [left], as paths in the folder.
+String leftInFolderText(List<String> left) =>
+    'Still in the folder, as Rewind has no copy of it or you changed it since: '
+    '${left.take(3).join(', ')}${left.length > 3 ? ' and ${left.length - 3} more' : ''}';
 
 /// A rewind whose file put-back failed: nothing was rewound.
 const putFilesBackFailedText = "Couldn't put the files back, so nothing was rewound. Try again, or keep the files as they are.";
@@ -3691,11 +3702,13 @@ class _EngineFailureCard extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(child: SelectableText(failure.message, style: TextStyle(fontSize: FontSizes.body, height: 1.4, color: c.text))),
-              AppButton(
-                key: const Key('engine-try-again'),
-                label: 'Try again',
-                onTap: benchmarking ? null : () => unawaited(ref.read(chatsProvider.notifier).retry()),
-              ),
+              // (A paused reply goes on with the message box's own Resume.)
+              if (!failure.paused)
+                AppButton(
+                  key: const Key('engine-try-again'),
+                  label: 'Try again',
+                  onTap: benchmarking ? null : () => unawaited(ref.read(chatsProvider.notifier).retry()),
+                ),
             ],
           ),
           if (failure.log.isNotEmpty)

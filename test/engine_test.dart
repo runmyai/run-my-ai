@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
@@ -75,7 +76,7 @@ class _FlakyClient extends FakeHarnessClient {
   }
 
   @override
-  Stream<ReplyEvent> sendPrompt({required String message, List<HarnessPromptPart>? content, String? atEntryId}) {
+  Stream<ReplyEvent> sendPrompt({required String message, List<HarnessPromptPart>? content, List<ChatAttachment> attachments = const [], String? atEntryId}) {
     promptTexts.add(message);
     entryCount += 2;
     final reply = StreamController<ReplyEvent>();
@@ -385,6 +386,10 @@ void main() {
       final engine = await start(run);
       addTearDown(engine.stop);
       expect(EngineBackend.isRunning(engine, 'm', run), isTrue);
+      // Another KV cache share restarts only a model that keeps its cache partly on the drive.
+      const shared = EngineRun(flags: '-c 4096 --a', contextLength: 4096, memoryCapGiB: 20, kvCardShare: 50);
+      expect(EngineBackend.isRunning(engine, 'm', shared), isTrue);
+      expect(EngineBackend.isRunning(engine, 'm', shared, kvStore: true), isFalse);
       expect(EngineBackend.isRunning(null, 'm', run), isFalse);
       expect(EngineBackend.isRunning(engine, 'other', run), isFalse);
       // A benchmark's test flags left running are not a chat's profile.

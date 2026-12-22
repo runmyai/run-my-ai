@@ -89,7 +89,7 @@ Future<void> main() async {
     appWith(
       storage: storage,
       chatStore: chatStore,
-      backend: EngineBackend(storage),
+      backend: EngineBackend(storage)..removeKvLeftovers(),
       section: section,
       themeMode: themeMode,
       harnessManager: harnessManager,

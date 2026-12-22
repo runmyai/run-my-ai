@@ -6,9 +6,11 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_conversion.dart';
 import 'package:runmyai/data/chat_file.dart';
 import 'package:runmyai/data/models.dart';
+import 'package:runmyai/engine/engine_process.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
 
@@ -130,7 +132,7 @@ void main() {
     expect(chatIds(await c2.getEntries()), ids);
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));
 
-  test('the request carries only the chat: no system prompt, no tools, no reasoning_effort', () async {
+  test('a request carries no reasoning_effort', () async {
     final (_, c) = await start();
     await c.newSession(id: 'c2', cwd: '${tmp.path}/chats/Chat/c2/files', sessionPath: '${tmp.path}/chats/Chat/c2/chat.jsonl');
     await bind(c, 'c2');
@@ -141,8 +143,6 @@ void main() {
     final lines = File('${tmp.path}/requests.jsonl').readAsLinesSync().skip(before).where((l) => l.contains('chat/completions'));
     expect(lines, isNotEmpty);
     for (final l in lines) {
-      expect(l, isNot(contains('"role": "system"')));
-      expect(l, isNot(contains('"tools"')));
       expect(l, isNot(contains('reasoning_effort')));
     }
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
@@ -166,20 +166,61 @@ void main() {
     expect(last, contains('"max_tokens": 280'));
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
 
-  test('a long chat drops its oldest messages instead of overflowing the context', () async {
+  test('a chat that gets too long is summarized, and goes on without its oldest words', () async {
     final (_, c) = await start();
     Directory('${tmp.path}/chats/Chat/c4/files').createSync(recursive: true);
     await c.newSession(id: 'c4', cwd: '${tmp.path}/chats/Chat/c4/files', sessionPath: '${tmp.path}/chats/Chat/c4/chat.jsonl');
     await bind(c, 'c4');
     // The fake engine's context is 8192 tokens and its /tokenize counts ~1 token per 4 characters of the request.
-    final big = List.filled(9000, 'word').join(' '); // ~11k tokens by itself
-    var r = await _drain(c.sendPrompt(message: 'FIRST $big', content: [HarnessTextPart('FIRST $big')]));
+    final long = List.filled(1000, 'word').join(' '); // ~1.2k tokens
+    for (var i = 1; i <= 8; i++) {
+      final r = await _drain(c.sendPrompt(message: 'NUMBER$i $long', content: [HarnessTextPart('NUMBER$i $long')]));
+      expect(r.error, isNull);
+      expect(r.text, 'Hello from the fake engine.');
+    }
+    final asked = File('${tmp.path}/requests.jsonl').readAsLinesSync().where((l) => l.contains('chat/completions'));
+    expect(asked.where((l) => l.contains('You are writing your own notes about your chat')), isNotEmpty);
+    final last = asked.lastWhere((l) => l.contains('NUMBER8 ') && !l.contains('You are writing your own notes about your chat'));
+    expect(last, isNot(contains('NUMBER1 word')), reason: 'the oldest message is in the summary by then');
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('an engine that ends mid-reply: the reply ends at once with its words kept, and Resume goes on', () async {
+    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final own = probe.port;
+    await probe.close();
+    Future<Process> boot() async {
+      final p = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$own'], workingDirectory: tmp.path);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      return p;
+    }
+
+    var mine = await boot();
+    addTearDown(() => mine.kill());
+    final (_, c) = await start();
+    final path = '${tmp.path}/chats/Chat/c6/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/c6/files').createSync(recursive: true);
+    await c.newSession(id: 'c6', cwd: '${tmp.path}/chats/Chat/c6/files', sessionPath: path);
+    Future<void> bindOwn() async =>
+        c.setModel((await c.setEngine(baseUrl: 'http://127.0.0.1:$own', conversationId: 'c6')).models.first);
+    await bindOwn();
+    final going = _drain(c.sendPrompt(message: 'slow story', content: [const HarnessTextPart('slow story')]));
+    await Future<void>.delayed(const Duration(milliseconds: 2000));
+    final clock = Stopwatch()..start();
+    mine.kill(ProcessSignal.sigkill);
+    var r = await going;
+    expect(r.error, isA<EngineGone>());
+    expect(clock.elapsedMilliseconds, lessThan(3000), reason: 'no trying again at an address where nothing listens');
+    expect(r.text, startsWith('Hello from'));
+    final shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
+    expect((shown.last.stopped, shown.last.text), (true, r.text));
+    mine = await boot();
+    await bindOwn();
+    r = await _drain(c.resume());
     expect(r.error, isNull);
-    r = await _drain(c.sendPrompt(message: 'SECOND short', content: [const HarnessTextPart('SECOND short')]));
-    expect(r.error, isNull);
-    final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
-    expect(last, contains('SECOND short'));
-    expect(last, isNot(contains('FIRST ')), reason: 'the oldest message is left out once the chat no longer fits');
+    expect(r.text, isNotEmpty);
+    // An engine that is there and answers with an error stays an ordinary failure.
+    r = await _drain(c.sendPrompt(message: 'fail now', content: [const HarnessTextPart('fail now')]));
+    expect(r.error, allOf(isNotNull, isNot(isA<EngineGone>())));
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
 
   test('closing the app mid-reply keeps the half reply, shown as stopped after reopening', () async {
@@ -304,6 +345,39 @@ void main() {
     }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
   }
 
+  test('files on messages sent into a reply reach the model, and each message keeps its own', () async {
+    final (_, c) = await start();
+    final path = '${tmp.path}/chats/Chat/files1/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/files1/files').createSync(recursive: true);
+    await c.newSession(id: 'files1', cwd: '${tmp.path}/chats/Chat/files1/files', sessionPath: path);
+    await bind(c, 'files1');
+    await c.setSteeringMode('all');
+    await c.setFollowUpMode('all');
+    ChatAttachment file(String name) => ChatAttachment(
+        id: name, name: name, kind: AttachmentKind.text, mimeType: 'text/plain', sizeBytes: 1, extractedText: 'inside $name');
+    List<HarnessPromptPart> parts(String text, ChatAttachment a) =>
+        [HarnessTextPart(a.formattedTextBlock()!), HarnessTextPart(text)];
+
+    final (a, b, d) = (file('a.txt'), file('b.txt'), file('d.txt'));
+    final events = <ReplyEvent>[];
+    final drained = c
+        .sendPrompt(message: 'slow spaced story', content: parts('slow spaced story', a), attachments: [a])
+        .forEach(events.add);
+    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    await c.steer('read b', content: parts('read b', b), attachments: [b]);
+    await c.followUp('read d', content: parts('read d', d), attachments: [d]);
+    await drained;
+
+    expect(events.whereType<ReplyUserMessage>().map((e) => e.text), ['read b', 'read d']);
+    final last = File('${tmp.path}/requests.jsonl').readAsLinesSync().lastWhere((l) => l.contains('chat/completions'));
+    for (final f in [a, b, d]) {
+      expect(last, contains('inside ${f.name}'));
+    }
+    final users = ChatFile.parse(File(path).readAsStringSync()).path.messages.where((m) => m.role == Role.user);
+    expect(users.map((m) => (m.text, m.attachments.single.name)),
+        [('slow spaced story', 'a.txt'), ('read b', 'b.txt'), ('read d', 'd.txt')]);
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
   test('the folder-moved entry folds into the next call and never shows as the user text', () async {
     final (_, c) = await start();
     final path = '${tmp.path}/chats/Chat/cfolder/chat.jsonl';
@@ -325,10 +399,12 @@ void main() {
     var shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
     expect(shown.where((m) => m.role == Role.user).single.text, 'where am I now?');
 
-    // Once: the next call does not fold it again.
+    // The next call has it at the same place, once: what the engine has read stays valid.
+    final told = lastRequest().split('"where am I now?"').first;
     r = await _drain(c.sendPrompt(message: 'and now?', content: const [HarnessTextPart('and now?')]));
     expect(r.error, isNull);
-    expect(lastRequest(), isNot(contains('Files from the old folder may be missing.')));
+    expect(lastRequest(), startsWith(told));
+    expect('Files from the old folder may be missing.'.allMatches(lastRequest()), hasLength(1));
     shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
     expect(shown.where((m) => m.role == Role.user).map((m) => m.text), ['where am I now?', 'and now?']);
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));

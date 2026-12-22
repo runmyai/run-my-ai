@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,13 +6,12 @@ import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import {
 	buildMenuItems,
-	keptOpenedNames,
+	findMenuItems,
 	type MenuItem,
 	makeToolLine,
 	menuBudgetTokens,
-	pickMenuLines,
 } from "../src/extensions/tokenwing/menu.ts";
-import { getSkillCatalog, setDisabledSkills } from "../src/extensions/tokenwing/skills.ts";
+import { setDisabledSkills } from "../src/extensions/tokenwing/skills.ts";
 
 /** The registered ability tool's execute, as the fake extension captures it. */
 type AbilityExecute = (
@@ -66,6 +65,7 @@ function fakeCtx(entries: unknown[], cwd: string, executeTool?: unknown) {
 		sessionManager: {
 			getEntries: () => entries,
 			buildContextEntries: () => entries,
+			getBranch: () => entries,
 			getCwd: () => cwd,
 			getSessionId: () => "sess-1",
 		},
@@ -100,22 +100,21 @@ describe("menu lines and picker", () => {
 		expect(menuBudgetTokens(undefined)).toBe(1000);
 	});
 
-	it("picks by word match, keeps directions whole, and drops overflow lines whole", () => {
-		const items: MenuItem[] = [
-			{
-				kind: "skill",
-				name: "cv-writer",
-				line: "- cv-writer [skill]: Write a CV",
-				searchText: "cv resume job application",
-			},
-			{ kind: "tool", name: "weather", line: "- weather(place): forecast", searchText: "weather forecast place" },
-			{ kind: "tool", name: "mail", line: "- mail(to): send mail", searchText: "email inbox send message" },
+	it("finds by word match, whole lines only, inside the budget", () => {
+		const item = (kind: "skill" | "tool", name: string, line: string, searchText: string): MenuItem => ({
+			kind,
+			name,
+			line,
+			shortLine: line,
+			searchText,
+		});
+		const items = [
+			item("skill", "cv-writer", "- cv-writer: Write a CV", "cv resume job application"),
+			item("tool", "weather", "- weather(place): forecast", "weather forecast place"),
+			item("tool", "mail", "- mail(to): send mail", "email inbox send message"),
 		];
-		const picked = pickMenuLines(items, "help with my resume please", { budgetTokens: 10000, openedNames: [] });
-		expect(picked.map((i) => i.name)).toEqual(["cv-writer"]);
-		const tight = pickMenuLines(items, "weather mail resume", { budgetTokens: 12, openedNames: [] });
-		// Whole lines only: nothing cut mid-line, and the total stays within a line or two of budget.
-		for (const item of tight) expect(item.line).not.toContain("...");
+		expect(findMenuItems(items, "help with my resume please", 10000).map((i) => i.name)).toEqual(["cv-writer"]);
+		expect(findMenuItems(items, "weather mail resume", 9)).toHaveLength(1);
 	});
 
 	it("collapses a group of more than 12 abilities to one line", () => {
@@ -134,88 +133,6 @@ describe("menu lines and picker", () => {
 		expect(items).toHaveLength(1);
 		expect(items[0]!.kind).toBe("group");
 		expect(items[0]!.line).toContain('(13 abilities for: issue): call ability with name "github" to see them');
-	});
-
-	it("kept-after-compaction set: last-10 window, 3+ uses, at most 5", () => {
-		const user = (id: string) => ({ id, type: "message", message: { role: "user", content: id, timestamp: 0 } });
-		const abilityCall = (id: string, name: string) => ({
-			id,
-			type: "message",
-			message: {
-				role: "assistant",
-				content: [{ type: "toolCall", id: `tc-${id}`, name: "ability", arguments: { name } }],
-				timestamp: 0,
-			},
-		});
-		const open = (id: string, name: string) => ({
-			id,
-			type: "custom",
-			customType: "runmyai-skill",
-			data: { name, at: "u0" },
-		});
-		const entries: unknown[] = [user("u0")];
-		// old-but-thrice-used stays; old-once drops out.
-		for (let i = 0; i < 3; i++) entries.push(abilityCall(`b${i}`, "skill-b"));
-		entries.push(abilityCall("d0", "skill-d"));
-		for (let i = 1; i <= 11; i++) entries.push(user(`u${i}`));
-		// Six recent single uses: only the five most recent are kept.
-		for (let i = 0; i < 6; i++) {
-			entries.push(open(`o${i}`, `skill-r${i}`));
-			entries.push(user(`ur${i}`));
-		}
-		const kept = keptOpenedNames(entries as never);
-		expect(kept).toEqual(["skill-r5", "skill-r4", "skill-r3", "skill-r2", "skill-r1"]);
-		expect(kept).not.toContain("skill-r0");
-		expect(kept).not.toContain("skill-d");
-		// skill-b is 3+ uses but outside the five most recent keeps when the recents are absent.
-		const withoutRecents = entries.filter(
-			(e) => JSON.stringify(e).includes("skill-b") || (e as { type?: string }).type === "message",
-		);
-		expect(keptOpenedNames(withoutRecents as never)).toContain("skill-b");
-	});
-
-	it("picker check: 20 questions over 10 / 100 / 1,000 synthetic skills", () => {
-		const topics = [
-			"invoice",
-			"photo",
-			"music",
-			"garden",
-			"travel",
-			"budget",
-			"legal",
-			"medical",
-			"recipe",
-			"video",
-			"podcast",
-			"translation",
-			"spreadsheet",
-			"calendar",
-			"password",
-			"backup",
-			"invoice2",
-			"photo2",
-			"garden2",
-			"travel2",
-		];
-		for (const total of [10, 100, 1000]) {
-			const items: MenuItem[] = Array.from({ length: total }, (_, i) => ({
-				kind: "skill" as const,
-				name: `skill-${i}`,
-				line: `- skill-${i} [skill]: Handles ${topics[i % topics.length]}_and_${i} tasks`,
-				searchText: `${topics[i % topics.length]}_and_${i} helper skill-${i}`,
-			}));
-			let hits = 0;
-			for (let q = 0; q < 20; q++) {
-				const topic = topics[q % topics.length];
-				const expected = `skill-${q < total ? q : q % total}`;
-				const picked = pickMenuLines(items, `please help with ${topic}_and_${q} work`, {
-					budgetTokens: 1966,
-					openedNames: [],
-				});
-				if (picked.some((i) => i.name === expected)) hits++;
-			}
-			expect(hits, `at ${total} items`).toBeGreaterThanOrEqual(19);
-		}
 	});
 });
 
@@ -367,24 +284,24 @@ describe("ability tool and menu injection", { timeout: 60000 }, () => {
 		expect(JSON.stringify(found.content)).toContain("weather_forecast");
 	});
 
-	it("injects the matched menu after the notes system message in context_with_system", async () => {
-		const { handlers } = fakeExtension();
+	it("lists every installed skill in the opening, whatever the message says", async () => {
+		const { handlers, appended } = fakeExtension();
 		const handler = handlers.get("context_with_system") as (e: unknown, c: unknown) => unknown;
-		const entries = entriesWith("please write my cv", project);
+		const entries = entriesWith("hello", project);
 		const messages = [
-			{ role: "system", content: "base prompt", timestamp: 0 },
-			{ role: "user", content: "please write my cv", timestamp: 0 },
+			{ role: "system", content: "", sections: { rules: "RULES", cwd: "CWD" }, timestamp: 0 },
+			{ role: "user", content: "hello", timestamp: 0 },
 		];
 		const out = (await handler({ messages }, fakeCtx(entries, project))) as {
-			messages: Array<Record<string, unknown>>;
+			messages: Array<{ role: string; sections?: Record<string, string> }>;
 		};
-		const texts = out.messages.map((m) => String((m as { content?: unknown }).content ?? ""));
-		const menuAt = texts.findIndex((t) => t.includes("Your installed abilities"));
-		expect(menuAt).toBeGreaterThanOrEqual(0);
-		expect(texts[menuAt]).toContain("cv-writer [skill]: Write or improve a CV or resume.");
-		expect(menuAt).toBeLessThan(out.messages.findIndex((m) => m.role === "user"));
-		expect(existsSync(join(ours, "cv-writer", "SKILL.md"))).toBe(true);
-		expect(getSkillCatalog({ projectDir: project, oursDir: ours }).length).toBeGreaterThanOrEqual(1);
+		const { sections } = out.messages[0]!;
+		expect(Object.keys(sections!)).toEqual(["rules", "skills", "cwd"]);
+		expect(sections!.skills).toContain(
+			"Your installed skills. To use one, call ability with its name first, then follow its instructions:\n- cv-writer: Write or improve a CV or resume. Use whenever the user wants a CV.",
+		);
+		expect(out.messages.filter((m) => m.role === "system")).toHaveLength(1);
+		expect(appended.map((a) => a.type)).toContain("runmyai-opening");
 	});
 
 	it("expands /skill: labels anywhere in the input text", async () => {

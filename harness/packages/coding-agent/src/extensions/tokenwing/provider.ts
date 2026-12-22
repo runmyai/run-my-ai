@@ -1,5 +1,6 @@
 import {
 	type Api,
+	type AssistantMessageEventStream,
 	createAssistantMessageEventStream,
 	type Model,
 	type Provider,
@@ -115,6 +116,57 @@ function toTokenWingModel(
 		// (see createEngineFetch), not by this field.
 		maxTokens: contextWindow,
 	};
+}
+
+/** The error text of a reply cut because the engine's program is gone (the app knows it by this text). */
+export const ENGINE_GONE = "The engine stopped.";
+
+/**
+ * Whether nothing listens at the engine's address any more: its program ended. Asked a few times, as a connection can
+ * break a moment before the program is gone (Windows takes about 2 s to refuse); an engine that is only busy or answers
+ * with an error is there.
+ */
+async function engineGone(settings: TokenWingEngineSettings, fetchFn: typeof globalThis.fetch): Promise<boolean> {
+	for (let i = 0; i < 3; i++) {
+		if (i > 0) await new Promise((resolve) => setTimeout(resolve, 150));
+		try {
+			const answer = await fetchFn(engineUrl(settings.baseUrl, "/health"), { signal: AbortSignal.timeout(5_000) });
+			await answer.body?.cancel();
+		} catch (error) {
+			const cause = (error as { cause?: { code?: string } }).cause;
+			if (cause?.code === "ECONNREFUSED") return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * A reply of [stream] that failed because the engine is gone ends as a stopped one: its words stay, asking the same
+ * address again is pointless, and Resume goes on from there once the engine runs again. Only the failure is held back
+ * until that is known; everything before it passes as it comes.
+ */
+function stoppedWhenEngineGone(
+	stream: AssistantMessageEventStream,
+	settings: TokenWingEngineSettings,
+	fetchFn: typeof globalThis.fetch,
+): AssistantMessageEventStream {
+	const push = stream.push.bind(stream);
+	const end = stream.end.bind(stream);
+	let failed: Promise<void> | undefined;
+	stream.push = (event) => {
+		if (event.type !== "error" || event.reason !== "error") return push(event);
+		failed = engineGone(settings, fetchFn).then((gone) => {
+			if (!gone) return push(event);
+			event.error.stopReason = "aborted";
+			event.error.errorMessage = ENGINE_GONE;
+			push({ ...event, reason: "aborted" });
+		});
+	};
+	stream.end = (result) => {
+		if (failed) void failed.then(() => end(result));
+		else end(result);
+	};
+	return stream;
 }
 
 /** Tell the engine to stop its work on this chat at once (its stream DELETE). */
@@ -344,14 +396,15 @@ export function createTokenWingProvider(): Provider {
 			// An earlier request of this chat that was aborted (a Pause, a Stop) keeps sending the stop for a while; it
 			// ends here and this request waits for its last stop to land, so that stop cannot cancel this request.
 			const previousStopEnded = endStopOfChat.get(settings.conversationId)?.();
+			// one-off calls (compaction's summaries, ours too, mark themselves cacheRetention "none")
+			const sideRequest = isTokenWingSideRequest(options) || options?.cacheRetention === "none";
 			const engineFetch = createEngineFetch(
 				baseFetch,
 				settings,
 				tokenwingModel,
 				sessionId ?? "",
-				// one-off calls (compaction's summaries, ours too, mark themselves cacheRetention "none") never save
-				// their state over the chat's own
-				isTokenWingSideRequest(options) || options?.cacheRetention === "none",
+				// (it never saves its state over the chat's own)
+				sideRequest,
 				emitTimings,
 				resolveTapDone,
 				options?.continueFinalMessage,
@@ -442,7 +495,7 @@ export function createTokenWingProvider(): Provider {
 						sendStopDelete();
 					}
 				});
-			return result;
+			return sideRequest ? result : stoppedWhenEngineGone(result, settings, baseFetch);
 		}) as StreamFunction<TApi>;
 	};
 

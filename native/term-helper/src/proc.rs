@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -341,6 +341,34 @@ impl Platform {
         }
     }
 
+    /// Bytes the job's living programs have read from and written to disk so far (quiet detector).
+    /// None when unavailable. It drops when one of them ends: only its rises say something.
+    pub fn disk_bytes(&self, job: &crate::jobs::Job) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut total = None;
+            for pid in self.members(job) {
+                let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) else { continue };
+                for line in io.lines() {
+                    let bytes = line.strip_prefix("read_bytes: ").or_else(|| line.strip_prefix("write_bytes: "));
+                    if let Some(n) = bytes.and_then(|b| b.trim().parse::<u64>().ok()) {
+                        total = Some(total.unwrap_or(0) + n);
+                    }
+                }
+            }
+            total
+        }
+        #[cfg(windows)]
+        {
+            self.windows_disk_bytes(job)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = job;
+            None
+        }
+    }
+
     /// Lower CPU priority for a fresh job leader (design section 9).
     /// Best effort: a job must never fail to start over priority.
     pub fn apply_priority(&self, pid: u32) {
@@ -375,6 +403,28 @@ impl Platform {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn windows_disk_bytes(&self, job: &crate::jobs::Job) -> Option<u64> {
+        use windows_sys::Win32::System::Threading::{
+            GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_INFORMATION,
+        };
+        let mut total = None;
+        for pid in self.windows_members(job) {
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+                if h.is_null() {
+                    continue;
+                }
+                let mut io: IO_COUNTERS = std::mem::zeroed();
+                if GetProcessIoCounters(h, &mut io) != 0 {
+                    total = Some(total.unwrap_or(0) + io.ReadTransferCount + io.WriteTransferCount);
+                }
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+        }
+        total
     }
 
     #[cfg(windows)]

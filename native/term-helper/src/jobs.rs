@@ -45,6 +45,8 @@ pub struct JobShared {
     /// detector; snapshots report it so the registry's quiet reminders can
     /// quote it without asking the helper again.
     pub cpu_percent: Mutex<f64>,
+    /// Bytes read from and written to disk over the last minute.
+    pub disk_bytes: Mutex<u64>,
 }
 
 impl JobShared {
@@ -61,6 +63,7 @@ impl JobShared {
             census_pids: Mutex::new(Vec::new()),
             last_output_at_ms: Mutex::new(now_ms()),
             cpu_percent: Mutex::new(0.0),
+            disk_bytes: Mutex::new(0),
         }
     }
 
@@ -256,6 +259,7 @@ impl Job {
             listening_ports: self.shared.listening_ports.lock().unwrap().clone(),
             last_output_at_ms: *self.shared.last_output_at_ms.lock().unwrap(),
             cpu_percent: *self.shared.cpu_percent.lock().unwrap(),
+            disk_bytes: *self.shared.disk_bytes.lock().unwrap(),
             waiting: *self.shared.waiting_fired.lock().unwrap()
                 || !*self.shared.echo_on.lock().unwrap(),
         }

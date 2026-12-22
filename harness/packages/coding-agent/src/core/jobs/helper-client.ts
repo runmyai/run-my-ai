@@ -26,6 +26,8 @@ export interface HelperJobInfo {
 	listeningPorts: number[];
 	lastOutputAtMs?: number;
 	cpuPercent?: number;
+	/** Bytes read from and written to disk over the last minute. */
+	diskBytes?: number;
 	waiting?: boolean;
 }
 

@@ -34,6 +34,7 @@ export interface UndoNoticeMarker {
 }
 
 export interface UndoNotice {
+	/** Empty when there is nothing to tell (files a rewind put back): the marker is still to be saved. */
 	content: string;
 	marker: UndoNoticeMarker;
 }
@@ -137,13 +138,16 @@ export function computeUndoNotice(input: {
 		.map(([p]) => p);
 
 	const undoneFiles: string[] = [];
+	const toldFiles: string[] = [];
 	const pendingUndoIds: string[] = [];
 	for (const entry of allEntries) {
 		if (entry.type !== "custom" || entry.customType !== "runmyai-undo" || reportedUndoIds.has(entry.id)) continue;
 		const data = entry.data as Record<string, unknown> | undefined;
 		if (!data || !Array.isArray(data.files)) continue;
 		for (const f of data.files as unknown[]) {
-			if (typeof f === "string" && !undoneFiles.includes(f)) undoneFiles.push(f);
+			if (typeof f !== "string") continue;
+			if (!undoneFiles.includes(f)) undoneFiles.push(f);
+			if (data.told !== false && !toldFiles.includes(f)) toldFiles.push(f);
 		}
 		pendingUndoIds.push(entry.id);
 	}
@@ -153,7 +157,7 @@ export function computeUndoNotice(input: {
 	const outsideToReport = pendingOutside.filter((path) => !undoneFiles.includes(path));
 	if (outsideToReport.length === 0 && pendingUndoIds.length === 0) return undefined;
 	const lines: string[] = [];
-	if (undoneFiles.length > 0) lines.push(undoLine(undoneFiles));
+	if (toldFiles.length > 0) lines.push(undoLine(toldFiles));
 	if (outsideToReport.length > 0) lines.push(outsideLine(outsideToReport));
 	return {
 		content: lines.join(" "),

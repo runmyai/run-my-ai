@@ -19,13 +19,23 @@ class ProfilesNotifier extends Notifier<Map<String, ModelProfiles>> {
 
   EngineProfile active(ModelFile file) => activeProfile(ref.read(backendProvider), state, file);
 
-  EngineRun runFor(ModelFile file, int contextLength) =>
-      runSettingsFor(ref.read(backendProvider), state, file, contextLength, ref.read(prefsProvider).vramHeadroomSetting);
+  EngineRun runFor(ModelFile file, int contextLength) {
+    final prefs = ref.read(prefsProvider);
+    return runSettingsFor(
+      ref.read(backendProvider),
+      state,
+      file,
+      contextLength,
+      prefs.vramHeadroomSetting,
+      kvCardShare: prefs.kvCardShare,
+    );
+  }
 
   /// How to run [file] at [contextLength] with the profile [id].
   EngineRun runWith(ModelFile file, String id, int contextLength) {
     final profile = all(file).where((p) => p.id == id).firstOrNull ?? auto(file);
-    return runWithProfile(state, file, profile, contextLength, ref.read(prefsProvider).vramHeadroomSetting);
+    final prefs = ref.read(prefsProvider);
+    return runWithProfile(state, file, profile, contextLength, prefs.vramHeadroomSetting, kvCardShare: prefs.kvCardShare);
   }
 
   void setActive(ModelFile file, String id) => _put(file, active: id);

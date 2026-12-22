@@ -20,6 +20,11 @@ class EngineStopped extends EngineFailure {
   const EngineStopped() : super('The engine was stopped while it loaded the model.');
 }
 
+/// The engine ended while it wrote a reply: the reply's words stay, as in a paused one.
+class EngineGone extends EngineFailure {
+  const EngineGone() : super('The engine stopped unexpectedly.');
+}
+
 /// Why the engine ended by itself, in words for the user, from its exit code and its last lines of output: out of memory
 /// when either says so, a crash, or [otherwise]. (Its last ordinary line is not the reason: it is only what came before.)
 String engineStopReason(int? exitCode, List<String> log, {String otherwise = 'The engine stopped unexpectedly.'}) {

@@ -3,10 +3,16 @@ import 'dart:convert';
 
 import '../dev/event_note.dart';
 import '../backend/backend.dart';
+import '../data/attachments.dart';
 import '../data/models.dart';
 import '../engine/engine_process.dart';
 import '../engine/live_speed.dart';
 import 'harness_process.dart';
+
+/// Shown when a message does not fit in the context, compacted or not (the engine's own words are for programmers).
+const contextTooSmallText =
+    "This doesn't fit in the context, even after compacting. Send less at once, start a new chat or choose a longer "
+    'context length.';
 
 /// One skill as `get_commands` reports it (Settings -> Skills reads these; the `/` box will too).
 /// Wrong-typed fields read as absent.
@@ -622,8 +628,8 @@ class HarnessChatClient {
 
   /// Goes back to before the user message [entryId]: it and everything after it leave the chat (the files are put
   /// back separately, by [restoreTo]).
-  Future<void> rewind(String entryId) async {
-    _dataOf(await _command('rewind', {'entryId': entryId}));
+  Future<void> rewind(String entryId, {bool filesKept = false}) async {
+    _dataOf(await _command('rewind', {'entryId': entryId, if (filesKept) 'filesKept': true}));
   }
 
   /// Binds the open session to the app's engine: where it answers, under which conversation id, thinking on or
@@ -691,9 +697,11 @@ class HarnessChatClient {
   }
 
   /// Puts the chat's files back to one point of the turn at [at]: `before-turn` (going back) or
-  /// `after-turn` (a version flip). Throws [HarnessCommandException] when refused.
-  Future<void> restoreTo({required String at, required String phase}) async {
-    _dataOf(await _command('restore_to', {'at': at, 'phase': phase}));
+  /// `after-turn` (a version flip). Answers what the AI made that stays, as paths in the folder: there is no copy of
+  /// it, or the user changed it since. Throws [HarnessCommandException] when refused.
+  Future<List<String>> restoreTo({required String at, required String phase}) async {
+    final left = _dataOf(await _command('restore_to', {'at': at, 'phase': phase}))['left'];
+    return [for (final p in left is List ? left : const []) if (p is String) p];
   }
 
   /// The current session's context anchor (`get_session_stats`): tokens in context now
@@ -726,9 +734,10 @@ class HarnessChatClient {
     );
   }
 
-  /// Compacts the current session's context now. Throws [HarnessCommandException] when refused.
+  /// Compacts the current session's context: now, or at the next pause of its running reply, which then goes on.
+  /// Returns when it is done. Throws [HarnessCommandException] when refused.
   Future<void> compact() async {
-    _dataOf(await _command('compact', {}));
+    _dataOf(await _command('compact', {'atNextPause': true}));
   }
 
   /// Whether any snapshot or outside backup changed after the message at [at] (the going-back ask).
@@ -737,7 +746,13 @@ class HarnessChatClient {
     return data['changed'] == true;
   }
 
-  /// Deletes one (closed) chat's undo stores in the harness (its shadow repos and backups).
+  /// Stops one chat's background tasks and its terminal; done once they have ended.
+  Future<void> stopChatJobs(String chatId) async {
+    _dataOf(await _command('stop_all_jobs', {'chatId': chatId}));
+  }
+
+  /// Deletes one (closed) chat's undo stores in the harness (its shadow repos and backups) and stops its background
+  /// tasks and terminal; done once they have ended.
   Future<void> deleteChatFiles(String chatId) async {
     _dataOf(await _command('delete_chat_files', {'chatId': chatId}));
   }
@@ -777,11 +792,13 @@ class HarnessChatClient {
     ];
   }
 
-  /// The words of each user message of the session, by its entry id: the text parts of its content.
+  /// The words of each user message of the session, by its entry id: the text parts of its content (and what was
+  /// typed, for a message the model got as a note about it).
   Future<Map<String, List<String>>> userTexts() async {
     final data = _dataOf(await _command('get_entries', {}));
-    return {
-      for (final e in data['entries'] as List? ?? const [])
+    final entries = data['entries'] as List? ?? const [];
+    final texts = <String, List<String>>{
+      for (final e in entries)
         if (e is Map && e['id'] is String && e['message'] is Map && (e['message'] as Map)['role'] == 'user')
           e['id'] as String: switch ((e['message'] as Map)['content']) {
             final String text => [text],
@@ -789,28 +806,29 @@ class HarnessChatClient {
                 for (final p in parts)
                   if (p is Map && p['type'] == 'text' && p['text'] is String) p['text'] as String,
               ],
-            _ => const <String>[],
+            _ => <String>[],
           },
     };
+    for (final e in entries) {
+      if (e case {'customType': 'runmyai-steer-text', 'data': {'entryId': final String id, 'text': final String text}}) {
+        texts[id]?.add(text);
+      }
+    }
+    return texts;
   }
 
   /// Keeps what the app knows of a finished reply in the chat file: its [stats] and [thinkingMillis] (on the
-  /// assistant message [entryId]), the [attachments] records of the user message [userEntryId] and the quoted [rows]
-  /// of user messages (each `{entryId, rows}`).
+  /// assistant message [entryId]) and the quoted [rows] of user messages (each `{entryId, rows}`).
   Future<void> addReplyRecords({
     required String entryId,
     Map<String, Object?>? stats,
     int? thinkingMillis,
-    String? userEntryId,
-    List<Map<String, Object?>>? attachments,
     List<Map<String, Object?>>? rows,
   }) async {
     _dataOf(await _command('add_reply_records', {
       'entryId': entryId,
       'stats': ?stats,
       'thinkingMillis': ?thinkingMillis,
-      'userEntryId': ?userEntryId,
-      'attachments': ?attachments,
       'rows': ?rows,
     }));
   }
@@ -818,19 +836,35 @@ class HarnessChatClient {
   /// Stops the reply in progress.
   Future<void> abort() => _command('abort', {});
 
+  /// What a message is sent as: its text, and with files its parts ([content]) and the files' records, which the
+  /// harness keeps in the chat file with the message.
+  static Map<String, Object?> _sentAs(
+    String message,
+    List<HarnessPromptPart>? content,
+    List<ChatAttachment> attachments,
+  ) => {
+    'message': message,
+    if (content != null) 'content': [for (final p in content) p.toJson()],
+    if (attachments.isNotEmpty) 'attachments': [for (final a in attachments) a.toJson()],
+  };
+
   /// Queues [message] to be read mid-reply (Enter while it works); answers its disposition.
-  Future<String> steer(String message, {List<HarnessPromptPart>? content}) async {
-    final data = _dataOf(
-      await _command('steer', {'message': message, if (content != null) 'content': [for (final p in content) p.toJson()]}),
-    );
+  Future<String> steer(
+    String message, {
+    List<HarnessPromptPart>? content,
+    List<ChatAttachment> attachments = const [],
+  }) async {
+    final data = _dataOf(await _command('steer', _sentAs(message, content, attachments)));
     return data['disposition'] is String ? data['disposition'] as String : 'queued';
   }
 
   /// Queues [message] to run after the reply in progress ends (Ctrl+Enter); answers its disposition.
-  Future<String> followUp(String message, {List<HarnessPromptPart>? content}) async {
-    final data = _dataOf(
-      await _command('follow_up', {'message': message, if (content != null) 'content': [for (final p in content) p.toJson()]}),
-    );
+  Future<String> followUp(
+    String message, {
+    List<HarnessPromptPart>? content,
+    List<ChatAttachment> attachments = const [],
+  }) async {
+    final data = _dataOf(await _command('follow_up', _sentAs(message, content, attachments)));
     return data['disposition'] is String ? data['disposition'] as String : 'queued';
   }
 
@@ -853,10 +887,8 @@ class HarnessChatClient {
   Stream<ReplyEvent> sendPrompt({
     required String message,
     List<HarnessPromptPart>? content,
-  }) => _startTurn('prompt', {
-    'message': message,
-    if (content != null) 'content': [for (final p in content) p.toJson()],
-  });
+    List<ChatAttachment> attachments = const [],
+  }) => _startTurn('prompt', _sentAs(message, content, attachments));
 
   /// Re-asks after a failed reply at [entryId], in its conversation; answers once the turn has started.
   Stream<ReplyEvent> retry(String entryId) =>
@@ -1299,12 +1331,14 @@ class _Turn {
         _fail(
           EngineFailure(
             text is String && text.isNotEmpty
-                ? text
+                ? (text.contains('exceeds the available context size') ? contextTooSmallText : text)
                 : 'The engine could not answer.',
             log: _client._logTail(),
           ),
         );
       case 'aborted':
+        // (The harness names a reply cut by the engine's end with this text.)
+        if (lastAssistant['errorMessage'] == 'The engine stopped.') return _fail(const EngineGone());
         // Stopped on purpose (see abort): the stream simply ends, with no done (as a cancelled direct reply).
         _close();
       case 'stop' || 'length':

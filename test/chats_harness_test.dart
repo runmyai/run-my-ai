@@ -178,6 +178,24 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
+  test('the engine ends mid-reply: the words stay as a paused reply with the reason, and Resume goes on', () async {
+    await chats().send('hello', file);
+    await settle(100);
+    client.replies.last
+      ..add(const ReplyText('Half an ans'))
+      ..addError(const EngineGone());
+    await client.replies.last.close();
+    await settle(100);
+    expect(state().replyingId, isNull);
+    expect((state().open!.messages.last.text, state().open!.messages.last.stopped), ('Half an ans', true));
+    expect((state().failure?.message, state().failure?.paused), ('The engine stopped unexpectedly.', true));
+    expect(state().openPaused, isTrue, reason: 'Resume is offered beside the reason');
+    chats().resume(file);
+    await settle(100);
+    expect(client.resumes, 1);
+    expect(state().failure, isNull);
+  });
+
   test('a send opens the harness on the new chat, binds the engine, and streams the reply', () async {
     expect(await chats().send('hello', file), isTrue);
     await settle(100);
@@ -352,7 +370,7 @@ void main() {
     final reply = client.replies.last;
     reply.add(const ReplyProgress(processed: 900, total: 1000, cached: 900));
     await settle();
-    expect(state().readPercent, 0.0, reason: 'the cached 90 % is not read again');
+    expect(state().readPercent, isNull, reason: 'the cached 90 % is not read again, and nothing new is read yet');
     reply.add(const ReplyProgress(processed: 950, total: 1000, cached: 900));
     await settle();
     expect(state().readPercent, 50.0);

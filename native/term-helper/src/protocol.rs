@@ -548,6 +548,8 @@ pub struct JobInfo {
     pub last_output_at_ms: i64,
     /// CPU use over the last minute (percent of one core).
     pub cpu_percent: f64,
+    /// Bytes read from and written to disk over the last minute.
+    pub disk_bytes: u64,
     /// Waiting for input or a password right now (detector state).
     pub waiting: bool,
 }
@@ -570,6 +572,7 @@ impl JobInfo {
             ),
             ("lastOutputAtMs".to_string(), Value::Num(self.last_output_at_ms as f64)),
             ("cpuPercent".to_string(), Value::Num(self.cpu_percent)),
+            ("diskBytes".to_string(), Value::Num(self.disk_bytes as f64)),
             ("waiting".to_string(), Value::Bool(self.waiting)),
         ];
         if let Some(session_id) = self.session_id {
@@ -711,6 +714,7 @@ mod tests {
             listening_ports: vec![8080],
             last_output_at_ms: 456,
             cpu_percent: 12.5,
+            disk_bytes: 4096,
             waiting: true,
         };
         let v = info.to_json();

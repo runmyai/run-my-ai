@@ -99,10 +99,6 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
   /// The engine option that gives a model's KV store its folder on the drive.
   static const _kvStoreFlag = '--kv-store-dir';
 
-  /// The percent of a drive-backed KV cache kept on the card (the engine reads the rest from the drive when a step
-  /// needs it).
-  static const kvCardShare = 20;
-
   /// [local]'s vision file: next to the model file, else in a folder models are read from; null when it has none.
   String? _visionPath(_LocalModel local) {
     final name = local.model.visionFile;
@@ -725,7 +721,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
   ) async {
     EngineProcess? engine;
     try {
-      final loaded = isRunning(_engine, local.model.files.first.id, run);
+      final loaded = isRunning(_engine, local.model.files.first.id, run, kvStore: local.model.kvStore);
       if (!loaded) out.add(ReplyLoading(local.model.name));
       engine = await _engineFor(local, run);
       if (!loaded && !turn.cancelled) out.add(const ReplyLoaded());
@@ -741,6 +737,9 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
       await out.close();
     }
   }
+
+  /// Why the engine that ran last ended, for the reply it was writing.
+  Future<EngineFailure> whyEnded() => _broken(_lastEngine);
 
   /// The failure to report when the connection to [engine] broke.
   static Future<EngineFailure> _broken(EngineProcess? engine) async {
@@ -854,18 +853,19 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
   /// How [run] starts an engine: an engine already running is the one asked for only if it was started with the
   /// same flags, memory cap and graphics card headroom.
   @visibleForTesting
-  static String startedWith(EngineRun run) =>
-      '${run.memoryCapGiB}\n${run.vramHeadroom.key}\n${run.flags}\n${run.addedFlags}';
+  static String startedWith(EngineRun run, {bool kvStore = false}) =>
+      '${run.memoryCapGiB}\n${run.vramHeadroom.key}\n${run.flags}\n${run.addedFlags}'
+      '${kvStore ? '\n${run.kvCardShare}' : ''}';
 
   /// Whether [engine] is the one asked for: running the model [modelId] at the length [run] says, started with its
   /// flags and memory cap. One started another way (a benchmark's test flags left running) is started again.
   @visibleForTesting
-  static bool isRunning(EngineProcess? engine, String modelId, EngineRun run) =>
+  static bool isRunning(EngineProcess? engine, String modelId, EngineRun run, {bool kvStore = false}) =>
       engine != null &&
       engine.running &&
       engine.modelId == modelId &&
       engine.contextLength == run.contextLength &&
-      engine.startedWith == startedWith(run);
+      engine.startedWith == startedWith(run, kvStore: kvStore);
 
   /// What of [messages] the model is sent: all of them, or without the oldest when they do not fit its context.
   Future<List<ChatMessage>> _fit(
@@ -933,7 +933,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
       if (stops != _stops) throw const EngineStopped();
       final id = local.model.files.first.id;
       final current = _engine;
-      if (isRunning(current, id, run)) return current!;
+      if (isRunning(current, id, run, kvStore: local.model.kvStore)) return current!;
       _engine = null;
       await current?.stop();
       if (stops != _stops) throw const EngineStopped();
@@ -1034,7 +1034,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
           // No snapshots of a chat's memory at earlier places: a chat goes forward without them, and going back
           // (Try again, an edited message, another version) reads the chat again. Kept only once it is worth its RAM
           // and disk.
-          if (kvStore) ...[_kvStoreFlag, '$states${Platform.pathSeparator}kv', '--kv-card-share', '$kvCardShare'],
+          if (kvStore) ...[_kvStoreFlag, '$states${Platform.pathSeparator}kv', '--kv-card-share', '${run.kvCardShare}'],
           '--ctx-checkpoints',
           '0',
           '--host',
@@ -1047,7 +1047,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
         contextLength: run.contextLength,
         port: port,
         // (Never the engine a chat would reuse: it answers only to its key.)
-        startedWith: serve == null ? startedWith(run) : 'serve\n${startedWith(run)}',
+        startedWith: '${serve == null ? '' : 'serve\n'}${startedWith(run, kvStore: local.model.kvStore)}',
         environment: {
           ...(hosting?.environment ?? flags.environment),
           ...launcherEnvironment(installIdIn(_storage.dir), prefs.shareBenchmarks),
@@ -1058,6 +1058,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
       _lastEngine = engine;
       if (vision != null) _withVision[engine] = true;
       _logChanged.notify();
+      if (kvStore) unawaited(engine.exited.then((_) => removeKvLeftovers()));
     } on ProcessException catch (e) {
       throw EngineFailure('The engine could not start: ${e.message}');
     }
@@ -1068,6 +1069,24 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
       if (identical(_loadingEngine, engine)) _loadingEngine = null;
     }
     return engine;
+  }
+
+  /// Removes what engines that crashed left of their context caches on the drive (`kv/<process id>-<number>`): an engine
+  /// that ends properly removes its own. Nothing while an engine runs.
+  Future<void> removeKvLeftovers() async {
+    if ((_engine?.running ?? false) || _loadingEngine != null) return;
+    try {
+      final folder = Directory('$_activeStateFolder${Platform.pathSeparator}kv');
+      if (!await folder.exists()) return;
+      await for (final e in folder.list(followLinks: false)) {
+        final pid = RegExp(r'[\\/](\d+)-\d+$').firstMatch(e.path)?[1];
+        // (Another copy of the app may run its own engine on this folder.)
+        if (e is! Directory || pid == null || Directory('/proc/$pid').existsSync()) continue;
+        await e.delete(recursive: true);
+      }
+    } on FileSystemException {
+      // Still in use, or already gone: looked at again next time.
+    }
   }
 
   /// What tells the engine which program started it: the app, this install's random name (for the engine's own daily

@@ -34,6 +34,7 @@ export class FakeHelper {
 	/** Reported as lastOutputAtMs in hello/snapshot job info (0 = omit-ish now). */
 	lastOutputAtMs = 0;
 	cpuPercent = 0;
+	diskBytes = 0;
 	private server: Server | undefined;
 	private sockets = new Set<Socket>();
 	private seq = 9000;
@@ -92,6 +93,7 @@ export class FakeHelper {
 							listeningPorts: j.listeningPorts ?? [],
 							lastOutputAtMs: this.lastOutputAtMs || Date.now(),
 							cpuPercent: this.cpuPercent,
+							diskBytes: this.diskBytes,
 							waiting: j.waiting ?? false,
 						})),
 				});
@@ -188,6 +190,7 @@ export class FakeHelper {
 						listeningPorts: job.listeningPorts ?? [],
 						lastOutputAtMs: this.lastOutputAtMs || Date.now(),
 						cpuPercent: this.cpuPercent,
+						diskBytes: this.diskBytes,
 						waiting: job.waiting ?? false,
 					},
 				});
@@ -207,6 +210,7 @@ export class FakeHelper {
 						listeningPorts: j.listeningPorts ?? [],
 						lastOutputAtMs: this.lastOutputAtMs || Date.now(),
 						cpuPercent: this.cpuPercent,
+						diskBytes: this.diskBytes,
 						waiting: j.waiting ?? false,
 					})),
 				});

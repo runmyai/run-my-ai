@@ -135,7 +135,6 @@ export interface AgentOptions {
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
-	onThinkingSteer?: AgentLoopConfig["onThinkingSteer"];
 	onSteeringTextCut?: AgentLoopConfig["onSteeringTextCut"];
 	onSteeringNote?: AgentLoopConfig["onSteeringNote"];
 	sessionId?: string;
@@ -225,7 +224,6 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
-	public onThinkingSteer?: AgentLoopConfig["onThinkingSteer"];
 	public onSteeringTextCut?: AgentLoopConfig["onSteeringTextCut"];
 	public onSteeringNote?: AgentLoopConfig["onSteeringNote"];
 	private activeRun?: ActiveRun;
@@ -259,7 +257,6 @@ export class Agent {
 		this.prepareRequest = runtimeOptions.prepareRequest;
 		this.prepareNextTurn = runtimeOptions.prepareNextTurn;
 		this.prepareNextTurnWithContext = runtimeOptions.prepareNextTurnWithContext;
-		this.onThinkingSteer = runtimeOptions.onThinkingSteer;
 		this.onSteeringTextCut = runtimeOptions.onSteeringTextCut;
 		this.onSteeringNote = runtimeOptions.onSteeringNote;
 		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time");
@@ -547,11 +544,7 @@ export class Agent {
 			// Only the user's own messages cut a sentence or a thought, or end a command's wait; other queued messages
 			// (news of a background task) go in at the next step.
 			peekSteeringMessages: async () => this.steeringQueue.peek().filter((m) => m.role === "user"),
-			requeueSteeringMessages: (messages) => {
-				for (const m of messages) this.steeringQueue.enqueue(m);
-			},
 			steeringMode: this.steeringMode,
-			onThinkingSteer: this.onThinkingSteer,
 			onSteeringTextCut: this.onSteeringTextCut,
 			onSteeringNote: this.onSteeringNote,
 			getSteeringMessages: async () => {

@@ -1,6 +1,7 @@
 // The app's reader for a chat.jsonl (lib/data/chat_file.dart): Pi's header and entries plus the hidden runmyai-*
 // custom entries become the shapes the chat list and chat screen use today (ChatInfo, ChatMessage, ChatPath).
 // Run: flutter test test/chat_file_test.dart
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -31,8 +32,8 @@ void main() {
       );
       expect(
         info.updatedAt.millisecondsSinceEpoch,
-        DateTime.utc(2026, 1, 1, 10, 0, 7).millisecondsSinceEpoch,
-        reason: 'the newest entry time, satellites included',
+        DateTime.utc(2026, 1, 1, 10, 0, 5).millisecondsSinceEpoch,
+        reason: 'the newest message, not the rename and the records after it',
       );
       expect(info.kind, ChatKind.chat);
       expect(chat.pin, 2);
@@ -256,7 +257,7 @@ void main() {
       expect(chat.info.contextLength, 64000);
       expect(
         chat.info.updatedAt.millisecondsSinceEpoch,
-        DateTime.utc(2026, 1, 1, 10, 0, 11).millisecondsSinceEpoch,
+        DateTime.utc(2026, 1, 1, 10, 0, 10).millisecondsSinceEpoch,
       );
     });
   });
@@ -533,6 +534,26 @@ void main() {
       final steps = chat.turnSteps.values.single;
       expect(stepDoneLine(steps), startsWith('Worked for 12 s'));
     });
+  });
+
+  test('a chat is as old as its newest message: a rename, pin or move does not count, an unarchiving does', () {
+    Map<String, Object?> entry(String type, int day, [Map<String, Object?> more = const {}]) =>
+        {'type': type, 'id': 'e$day', 'timestamp': '2026-11-${'$day'.padLeft(2, '0')}T10:00:00.000Z', ...more};
+    Map<String, Object?> meta(int day, Map<String, Object?> data) =>
+        entry('custom', day, {'customType': 'runmyai-chat', 'data': {'kind': 'chat', ...data}});
+    int dayOf(List<Map<String, Object?>> entries) =>
+        ChatFile.parse(entries.map(jsonEncode).join('\n')).info.updatedAt.toUtc().day;
+    final chat = [
+      entry('session', 1, {'id': 'x'}),
+      entry('message', 2, {'message': {'role': 'user', 'content': 'hi'}}),
+      entry('session_info', 3, {'name': 'New name'}),
+      meta(4, {'pin': 0}),
+      meta(5, {'sort': 2.0}),
+      meta(6, {'archivedAt': '2026-11-06T10:00:00.000Z'}),
+    ];
+    expect(dayOf(chat), 2);
+    expect(dayOf([...chat, meta(7, {'archivedAt': null})]), 7);
+    expect(dayOf([...chat, meta(7, {'archivedAt': null}), meta(8, {'pin': 1})]), 7);
   });
 }
 

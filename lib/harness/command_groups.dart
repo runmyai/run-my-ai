@@ -112,7 +112,8 @@ Future<int> cleanupRecordedCommandGroups(
   // lock file). Only survivors of the grace get KILL.
   for (final r in targets) {
     try {
-      await run('/bin/kill', ['-TERM', '-${r.pid}']);
+      // (`--`: without it the kill of Ubuntu 22.04 and Debian 11 ends our own group instead)
+      await run('/bin/kill', ['-TERM', '--', '-${r.pid}']);
     } on ProcessException {
       // The kill itself failed to run; the KILL phase below still tries.
     }
@@ -134,7 +135,7 @@ Future<int> cleanupRecordedCommandGroups(
   }
   for (final r in survivors) {
     try {
-      final result = await run('/bin/kill', ['-KILL', '-${r.pid}']);
+      final result = await run('/bin/kill', ['-KILL', '--', '-${r.pid}']);
       if (result.exitCode == 0) {
         ended++;
         handled.add(r.pid);

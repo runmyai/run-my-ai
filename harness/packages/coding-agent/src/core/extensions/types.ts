@@ -1547,6 +1547,13 @@ export interface SessionBeforeForkResult {
 export interface SessionBeforeCompactResult {
 	cancel?: boolean;
 	compaction?: CompactionResult;
+	/**
+	 * Earlier messages to shorten in the model's context, by entry ID; their entries stay whole. Given without
+	 * `compaction`, shortening them is the whole compaction: no summary is written.
+	 */
+	edits?: ReadonlyMap<string, ContextEditEntry["replacement"]>;
+	/** Why no summary could be written, with `edits`: they stay in place and the work goes on. */
+	failure?: string;
 }
 
 export interface SessionBeforeTreeResult {

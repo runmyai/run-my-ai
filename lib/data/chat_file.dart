@@ -70,8 +70,9 @@ class ChatFile {
   /// The `runmyai-header` format version this reader supports.
   static const supportedFormatVersion = 1;
 
-  /// The chat as the list shows it: title from the latest `session_info`, created from the header, updated the
-  /// newest entry time in the file, and kind / archived / sort / model / context from the latest `runmyai-chat`
+  /// The chat as the list shows it: title from the latest `session_info`, created from the header, updated the time
+  /// of the newest message (or of a later unarchiving, which counts as a use; a rename, pin, archive or move in the
+  /// list does not), and kind / archived / sort / model / context from the latest `runmyai-chat`
   /// snapshot (all of its fields absent in a file with no snapshot).
   final ChatInfo info;
 
@@ -197,11 +198,19 @@ class ChatFile {
         : null;
     var created = timeOf(header);
     var updated = created ?? 0;
+    var archived = false;
+    // (A chat without a message, converted from an old one: its newest entry.)
+    final empty = !entries.any((e) => e['type'] == 'message');
     for (final e in entries) {
       final t = timeOf(e);
-      if (t == null) continue;
       created ??= t;
-      if (t > updated) updated = t;
+      var used = empty || e['type'] == 'message';
+      if (isCustom(e, 'runmyai-chat')) {
+        final now = dataOf(e)?['archivedAt'] != null;
+        used = empty || archived && !now;
+        archived = now;
+      }
+      if (used && t != null && t > updated) updated = t;
     }
     created ??= 0;
     if (updated < created) updated = created;
@@ -532,24 +541,11 @@ class ChatFile {
           attachments = attachmentsFor(id, imageParts);
           // The text an attachment contributed (its file block, its tall/PDF marker) is not the message's text:
           // what the user wrote is what is left, in the order it was sent (attachments first, the text last).
-          final contributed = <String>{
-            for (final a in attachments) ...[
-              if (a.sendsImages &&
-                  a.kind == AttachmentKind.pdf &&
-                  a.imageParts.isNotEmpty)
-                '[Attached PDF "${a.name}" rendered as ${a.imageParts.length} page image(s)]',
-              if (a.sendsImages &&
-                  a.kind != AttachmentKind.pdf &&
-                  a.imageParts.length > 1)
-                '[Attached tall image "${a.name}" split into ${a.imageParts.length} overlapping slices top-to-bottom]',
-              ?a.formattedTextBlock(),
-            ],
-          };
           text = [
             for (final p in parts)
               if (p['type'] == 'text' &&
                   p['text'] is String &&
-                  !contributed.contains(p['text']))
+                  !attachments.any((a) => a.contributed(p['text'] as String)))
                 p['text'] as String,
           ].join();
         } else {

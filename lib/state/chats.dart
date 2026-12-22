@@ -13,11 +13,13 @@ import '../backend/engine_backend.dart';
 import '../data/attachments.dart';
 import '../data/chat_file.dart';
 import '../data/chat_store.dart';
+import '../data/kept_files.dart';
 import '../data/models.dart';
 import '../data/quote_row.dart';
 import '../data/reply_stats.dart';
 import '../engine/engine_process.dart';
 import '../harness/harness_chat_client.dart';
+import '../system/open_files.dart';
 import '../system/open_target.dart';
 import '../harness/harness_process.dart' show HarnessPhase, HarnessState;
 import '../system/install_id.dart';
@@ -72,10 +74,14 @@ class ReplyFailure {
     required this.thinking,
     this.effort,
     required this.run,
+    this.paused = false,
   });
 
   final String chatId;
   final String message;
+
+  /// The reply's words are kept as a paused reply's: Resume goes on from there (no writing it again).
+  final bool paused;
 
   /// The engine's last lines of output.
   final List<String> log;
@@ -211,7 +217,7 @@ class ChatsState {
         last.role == Role.assistant &&
         last.stopped &&
         replyingId == null &&
-        (failure == null || failure!.chatId != openId);
+        (failure == null || failure!.chatId != openId || failure!.paused);
   }
 
   /// The chats of the section shown ([kind]), but the archived ones.
@@ -321,6 +327,9 @@ Future<void> deleteChatUndoFiles({
     }
   } catch (_) {}
 }
+
+/// Why a deleted chat's files can't be moved to the kept files: a file that is open, else the system's reason.
+typedef KeepFilesProblem = ({OpenFile? open, String reason});
 
 /// The chat list, the open chat and the reply being written; every change is saved to the chats database.
 /// Only the open chat's messages (and those of the chat being replied to) are kept in memory.
@@ -466,6 +475,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// The messages of the turn being written that carry quoted rows: what was sent to the model (its rows and its
   /// text) and the rows, to be recorded in the chat file when the turn ends.
   var _turnRows = <({String text, List<QuoteRow> rows})>[];
+
+  /// The messages sent into the reply being written that are not in the chat yet, as the user sent them: the harness
+  /// names one only by the text it was given, and its files and quotes are found here.
+  List<ChatMessage> _undelivered = [];
+
+  /// Takes the message that was sent as [modelText] out of [from]; null when it is not there.
+  static ChatMessage? _takeSent(List<ChatMessage> from, String modelText) {
+    final at = from.indexWhere((m) => m.modelText == modelText);
+    return at < 0 ? null : from.removeAt(at);
+  }
 
   /// Texts dismissed from the above-the-box list with their ✕ (local only).
   final _dismissedPending = <String>{};
@@ -830,15 +849,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
 
     list((raw) => [...raw, sent.modelText]);
+    // (Before the harness is asked: it may put the message in the chat before it answers.)
+    _undelivered.add(sent);
     try {
       if (_reply == null) {
         _heldQuiet = [..._heldQuiet, (chatId: state.replyingId!, sent: sent, parts: parts, followUp: followUp)];
       } else if (followUp) {
-        await client.followUp(sent.modelText, content: parts);
+        await client.followUp(sent.modelText, content: parts, attachments: attachments);
       } else {
-        await client.steer(sent.modelText, content: parts);
+        await client.steer(sent.modelText, content: parts, attachments: attachments);
       }
     } catch (_) {
+      _undelivered.remove(sent);
       // Not taken: off the list again (one of it).
       if (ref.mounted) list((raw) => [...raw]..remove(sent.modelText));
       return false;
@@ -907,7 +929,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final store = ref.read(chatStoreProvider);
     final history = chat.messages.sublist(0, chat.messages.length - 1);
     final thinking = _thinkingOf(model);
-    var info = state.byId(chat.id) ?? chat.info;
+    var info = state.byId(chat.id) ?? chat.newInfo;
     if (isNew) info = _takeNewChatChoices(info);
     // `@` picks in this message become read allowances for the chat (canonical paths, deduped),
     // carried in its snapshot from here on.
@@ -989,7 +1011,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
           }
         }
       }
-      return client.sendPrompt(message: sent?.modelText ?? '', content: promptContent);
+      return client.sendPrompt(
+          message: sent?.modelText ?? '', content: promptContent, attachments: sent?.attachments ?? const []);
     }));
   }
 
@@ -1056,19 +1079,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
     }
   }
 
-  /// Puts the files back to before the turn of the message at [node]; false when the harness refuses
-  /// (nothing was sent then, and the caller keeps the user's message unsent).
-  Future<bool> _restoreFilesBeforeTurn(String chatId, int node) async {
+  /// Puts the files back to before the turn of the message at [node]; what of the AI's stays in the folder, or null when
+  /// the harness refuses (nothing was sent then, and the caller keeps the user's message unsent).
+  Future<List<String>?> _restoreFilesBeforeTurn(String chatId, int node) async {
     final client = _harness;
-    if (client == null || _harnessChatId != chatId) return false;
+    if (client == null || _harnessChatId != chatId) return null;
     final entryId = await _entryIdOf(chatId, node);
-    if (entryId == null) return false;
+    if (entryId == null) return null;
     try {
-      await client.restoreTo(at: entryId, phase: 'before-turn');
-      return true;
+      return await client.restoreTo(at: entryId, phase: 'before-turn');
     } catch (e) {
       debugPrint('Run My AI: the files could not be put back: $e');
-      return false;
+      return null;
     }
   }
 
@@ -1156,9 +1178,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Rewinds the open chat to before its user message at [index]: that message and everything after it leave the
   /// chat, and [undoFiles] puts the files back the way they were before it (a refused put-back rewinds nothing).
-  /// Answers the message (for the message box) once done; null when refused. Not while a reply or a benchmark runs.
-  Future<({ChatMessage? message, bool putBackFailed})> rewind(int index, {required bool undoFiles}) async {
-    const refused = (message: null, putBackFailed: false);
+  /// Answers the message (for the message box) once done, and what of the AI's stays in the folder; null when refused. Not while a reply or a benchmark runs.
+  /// [filesKept]: files changed since that message and the user kept them; the model is told.
+  Future<({ChatMessage? message, bool putBackFailed, List<String> left})> rewind(int index,
+      {required bool undoFiles, bool filesKept = false}) async {
+    const refused = (message: null, putBackFailed: false, left: <String>[]);
     final chat = state.open;
     if (chat == null || state.replyingId != null || _benchmarking || index < 0 || index >= chat.messages.length) {
       return refused;
@@ -1168,16 +1192,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final node = message.node;
     final client = _harness;
     if (message.role != Role.user || node == null || client == null) return refused;
-    if (_harnessChatId != chat.id && !await _ensureHarnessOnChat(chat.info)) return refused;
+    final listed = state.byId(chat.id);
+    if (listed == null || _harnessChatId != chat.id && !await _ensureHarnessOnChat(listed)) return refused;
     bool still() => ref.mounted && state.open?.id == chat.id && state.replyingId == null;
     final entryId = await _entryIdOf(chat.id, node);
-    if (entryId == null || !still()) return refused;
-    if (undoFiles && _undoAvailable && !await _restoreFilesBeforeTurn(chat.id, node)) {
-      return (message: null, putBackFailed: true);
-    }
+    if (!still()) return refused;
+    if (entryId == null) return await _takeBackUnsent(chat, index) ? (message: message, putBackFailed: false, left: <String>[]) : refused;
+    final left = undoFiles && _undoAvailable ? await _restoreFilesBeforeTurn(chat.id, node) : const <String>[];
+    if (left == null) return (message: null, putBackFailed: true, left: const <String>[]);
     if (!still()) return refused;
     try {
-      await client.rewind(entryId);
+      await client.rewind(entryId, filesKept: filesKept);
     } catch (e) {
       debugPrint('Run My AI: the chat ${chat.id} could not be rewound: $e');
       return refused;
@@ -1189,7 +1214,31 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (ref.mounted && path != null && info != null && state.openId == chat.id) {
       _showPath(chat.id, await _withFileExtras(info, path));
     }
-    return (message: message, putBackFailed: false);
+    return (message: message, putBackFailed: false, left: left);
+  }
+
+  /// Takes the sent message at [index] back when the harness never got it (stopped while the model was loading): only
+  /// the app has it, and nothing came after it but its own unwritten reply. False when the harness does have it, or
+  /// can't say.
+  Future<bool> _takeBackUnsent(Chat chat, int index) async {
+    final node = chat.messages[index].node!;
+    final int sent;
+    try {
+      final entries = await _harness!.getEntries();
+      sent = entries.where((e) => e.type == 'message' && (e.role == 'user' || e.role == 'assistant')).length;
+    } catch (e) {
+      debugPrint('Run My AI: the entries of chat ${chat.id} could not be read: $e');
+      return false;
+    }
+    if (node < sent || !ref.mounted || state.open?.id != chat.id || state.replyingId != null) return false;
+    ref.read(chatStoreProvider).removeMessage(chat.id, node);
+    _failures.remove(chat.id);
+    state = state.copyWith(
+      open: () => chat.copyWith(messages: chat.messages.sublist(0, index), nextNode: node),
+      failure: () => null,
+    );
+    ref.read(queueProvider.notifier).release(chat.id, only: QueueHold.failed);
+    return true;
   }
 
   /// Writes [chat]'s last reply through the harness: the engine is loaded and bound to it, the harness is
@@ -1217,8 +1266,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (!current()) return;
       await _ensureEngine(model, run);
       if (!current()) return;
-      final info = state.byId(chat.id) ?? chat.info;
-      if (!await _ensureHarnessOnChat(info)) {
+      final info = state.byId(chat.id);
+      if (info == null || !await _ensureHarnessOnChat(info)) {
         if (current()) {
           final cause = _openFailure;
           _onTurnError(
@@ -1256,6 +1305,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       unawaited(stream.listen(null).cancel());
       return;
     }
+    var engineGone = false;
     _reply = stream.listen(
       (event) {
         if (!current()) return;
@@ -1263,6 +1313,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
       },
       onError: (Object error) {
         if (!current()) return;
+        if (error is EngineGone) {
+          engineGone = true;
+          unawaited(_onEngineGone(current, chat, model, thinking, effort, run));
+          return;
+        }
         _onTurnError(
           error is EngineFailure ? error : EngineFailure('$error', log: _harnessLogTail()),
           chat,
@@ -1273,7 +1328,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         );
       },
       onDone: () {
-        if (current()) _finish(finished: true);
+        if (current() && !engineGone) _finish(finished: true);
       },
     );
     unawaited(_handOverHeld(client));
@@ -1438,6 +1493,30 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
   }
 
+  /// The engine ended while it wrote the reply: what was written stays as a paused reply, with why it ended above the
+  /// message box; Resume starts the engine and goes on.
+  Future<void> _onEngineGone(
+      bool Function() current, Chat chat, ModelFile model, bool thinking, String? effort, EngineRun run) async {
+    final backend = ref.read(backendProvider);
+    final why = backend is EngineBackend ? await backend.whyEnded() : const EngineGone();
+    if (!current()) return;
+    ref.read(queueProvider.notifier).hold(chat.id, QueueHold.failed);
+    _finish(paused: true);
+    ref.read(chimeProvider).replyDone();
+    state = state.copyWith(
+      failure: () => _failures[chat.id] = ReplyFailure(
+        chatId: chat.id,
+        message: why.message,
+        log: why.log,
+        model: model,
+        thinking: thinking,
+        effort: effort,
+        run: run,
+        paused: true,
+      ),
+    );
+  }
+
   List<String> _harnessLogTail() => _harness?.logTail ?? const [];
 
   /// The model [name] starts loading, or (null) the loading ended: the reply's time stands still while it loads, so
@@ -1589,8 +1668,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // their chat file (a Default chat made when they shared one folder moves to its own here).
       final main = info.kind == ChatKind.code ? info.mainFolder : null;
       if (File(path).existsSync()) {
-        final own = main == null && info.kind == ChatKind.code ? (Directory(_filesDirOf(info))..createSync(recursive: true)).path : null;
-        if (own != null) createProjectNotesFile(own);
+        // Its files/ where the chat is now: the file names the place it was made in, gone once the chats folder moved.
+        final own = main == null ? (Directory(_filesDirOf(info))..createSync(recursive: true)).path : null;
+        if (own != null && info.kind == ChatKind.code) createProjectNotesFile(own);
         final opened = await client.openSession(path, cwd: main ?? own);
         if (opened.cancelled) return false;
       } else {
@@ -1878,7 +1958,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
         open.messages.isNotEmpty && open.messages.last.role == Role.assistant ? open.messages.last : null;
     final stored = _failedReply?.chatId == open.id ? _failedReply : null;
     final failedNode = failedInOpen?.node ?? stored?.node;
-    final info = state.byId(open.id) ?? open.info;
+    final info = state.byId(open.id);
+    if (info == null) return;
     // The failed reply's entry, read with the harness on this chat (a lookup from another chat finds nothing).
     final entryId = failedNode == null || !await _ensureHarnessOnChat(info) ? null : await _entryIdOf(open.id, failedNode);
     if (!ref.mounted || state.replyingId != null || state.failure != failure) return;
@@ -1952,9 +2033,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (id != null) ref.read(queueProvider.notifier).hold(id, QueueHold.stopped);
     // Unread steering goes back on the branch the paused reply is on.
     final branch = lastShownNode(_replying?.messages ?? const []);
+    final undelivered = _undelivered;
     _abortDone = _reply?.cancel();
     _finish(paused: true);
-    unawaited(_requeueUnreadSteering(id, branch));
+    unawaited(_requeueUnreadSteering(id, branch, undelivered));
   }
 
   /// Continues the open chat's paused reply from where it stopped: the new words are written on in the same
@@ -2014,9 +2096,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     return true;
   }
 
-  /// After Stop: steering/follow-up texts the harness never read go back into
-  /// this chat's on-hold queue (not sent by itself; Send next lets them out).
-  Future<void> _requeueUnreadSteering(String? id, int? branch) async {
+  /// After Stop: the messages the harness never read go back into this chat's on-hold queue as they were [sent],
+  /// with their files and quotes (not sent by itself; Send next lets them out).
+  Future<void> _requeueUnreadSteering(String? id, int? branch, List<ChatMessage> sent) async {
     if (id == null) return;
     final client = _harness;
     if (client == null) return;
@@ -2024,7 +2106,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       final queued = await client.clearQueue();
       final queue = ref.read(queueProvider.notifier);
       for (final text in [...queued.steering, ...queued.followUp]) {
-        queue.add(id, text, after: branch);
+        final m = _takeSent(sent, text);
+        queue.add(id, m?.text ?? text,
+            attachments: m?.attachments ?? const [], rows: m?.rows ?? const [], after: branch);
       }
       // (The hold from stop() only sticks once the queue has messages.)
       if (queued.steering.isNotEmpty || queued.followUp.isNotEmpty) {
@@ -2263,25 +2347,51 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _syncHarnessMeta(ids);
   }
 
-  /// Deletes the chat and its messages. A reply being written in it is stopped first; if it was open, a new chat
-  /// opens.
+  /// Before the chat [id] is deleted: moves the files in its own folder to the kept files. Null once that is done, or
+  /// when there are none. Else why not, with nothing moved; the chat stays then. A program that has one of the files
+  /// open is asked about first, before the chat's reply and tasks are stopped for the move.
+  Future<KeepFilesProblem?> keepFilesOf(String id) async {
+    final info = state.byId(id);
+    if (info == null) return null;
+    final files = Directory(_filesDirOf(info));
+    try {
+      if (!holdsFiles(files)) return null;
+      final open = await openFileUnder(files.path);
+      if (open != null) return (open: open, reason: '');
+      if (state.replyingId == id) pause();
+      await _abortDone;
+      try {
+        await _harness?.stopChatJobs(id);
+      } catch (e) {
+        // (A task that runs on and holds a file: the move says so.)
+        debugPrint('Run My AI: the tasks of the chat $id could not be stopped: $e');
+      }
+      keepFiles(files, chatsFolder: ref.read(foldersProvider).chats, title: info.title);
+      return null;
+    } on FileSystemException catch (e) {
+      debugPrint('Run My AI: the files of the chat $id could not be moved: $e');
+      return (open: null, reason: e.osError?.message ?? e.message);
+    }
+  }
+
+  /// Deletes the chat and its messages (its files are moved away first: [keepFilesOf]). A reply being written in it is stopped first, and so are its background
+  /// tasks and its terminal; if it was open, a new chat opens.
   void delete(String id) {
-    if (state.byId(id) == null) return;
+    final info = state.byId(id);
+    if (info == null) return;
     if (state.replyingId == id) {
-      _reply?.cancel();
+      _abortDone = _reply?.cancel();
       _forgetReply();
     }
-    if (_harnessChatId == id) {
-      // The harness moves off the deleted chat's file before it goes.
+    final wasThere = _harnessChatId == id;
+    if (wasThere) {
       _harnessChatId = null;
       _entryIds.remove(id);
       _pendingCwd.remove(id);
       _pendingFolderNote.remove(id);
-      final client = _harness;
-      if (client != null) unawaited(client.newSession().catchError((_) => true));
     }
     ref.read(chatStoreProvider).delete(id);
-    unawaited(_deleteUndoFiles(id));
+    unawaited(_deleteInHarness(info, wasThere: wasThere));
     // The deleted chat's safety cards and mode entry go with it; the jobs
     // state watches the safety sessions and drops the deleted chat's job rows itself.
     ref.read(chatSettingsProvider.notifier).forgetChat(id);
@@ -2304,19 +2414,37 @@ class ChatsNotifier extends Notifier<ChatsState> {
     );
   }
 
-  /// Removes a deleted chat's undo stores: through the harness when it is up (it refuses the open
-  /// chat, and [delete] has already moved the harness off this chat's file), else directly.
-  Future<void> _deleteUndoFiles(String id) async {
+  /// The harness's part of deleting a chat: it moves off the chat (once the chat's stopped reply has ended, and in turn
+  /// with the chats being opened), stops the chat's tasks and removes its undo stores. Then what is left goes
+  /// directly: the undo stores when the harness is down, and what a task wrote or still used in the chat's folder.
+  Future<void> _deleteInHarness(ChatInfo info, {required bool wasThere}) async {
+    final id = info.id;
     final folders = ref.read(foldersProvider);
+    final folder = File(_chatPathOf(info)).parent;
     final client = _harness;
     if (client != null) {
       try {
+        final left = (_ensureChain ?? Future<void>.value()).then((_) async {
+          await _abortDone;
+          // (Another chat opened meanwhile is not touched; this one may have opened only now.)
+          final there = _harnessChatId == id || (wasThere && _harnessChatId == null);
+          if (!there) return;
+          _harnessChatId = null;
+          await client.newSession();
+        }).timeout(const Duration(seconds: 30));
+        _ensureChain = left.then((_) {}, onError: (_) {});
+        await left;
         await client.deleteChatFiles(id);
-      } catch (_) {
-        // The harness is down or refused: delete the same folders directly below.
+      } catch (e) {
+        debugPrint('Run My AI: the harness could not clean up the deleted chat $id: $e');
       }
     }
     await deleteChatUndoFiles(mainFolder: folders.main, chatsFolder: folders.chats, chatId: id);
+    try {
+      removeChatFolder(folder);
+    } on FileSystemException catch (e) {
+      debugPrint('Run My AI: the folder of the deleted chat $id could not be removed: $e');
+    }
   }
 
   void _setPins(List<String> pins) {
@@ -2516,6 +2644,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
   void _onUserMessageInRun(String text) {
     final chat = _replying;
     if (chat == null) return;
+    final sent = _takeSent(_undelivered, text);
+    ChatMessage shown(int node, String? conv) => ChatMessage(Role.user, sent?.text ?? text,
+        node: node, conv: conv, attachments: sent?.attachments ?? const [], rows: sent?.rows ?? const []);
     // (A steering message now in the chat: no longer shown as unread.)
     if (_steerInFlight.contains(text)) {
       _steerInFlight = [..._steerInFlight]..remove(text);
@@ -2538,13 +2669,13 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!_awaitingNextAssistant) {
       final last = msgs.last;
       final base = last.node ?? msgs.length - 1;
-      msgs.add(ChatMessage(Role.user, text, node: base + 1, conv: last.conv));
+      msgs.add(shown(base + 1, last.conv));
       msgs.add(ChatMessage(Role.assistant, '', node: base + 2, conv: last.conv));
     } else {
       // A second user break before the next reply starts: it goes before the empty placeholder.
       final placeholder = msgs.removeLast();
       final base = placeholder.node ?? msgs.length;
-      msgs.add(ChatMessage(Role.user, text, node: base, conv: placeholder.conv));
+      msgs.add(shown(base, placeholder.conv));
       msgs.add(ChatMessage(Role.assistant, '', node: base + 1, conv: placeholder.conv));
     }
     _awaitingNextAssistant = true;
@@ -2585,7 +2716,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (pp == null) return;
     final next = readingPercent(processed: pp.processed, total: pp.total, cached: _readCached, pass: _readPass);
     final before = state.readPercent;
-    if (next == null || (before != null && next <= before)) return;
+    // (A short read is one piece to the engine: with nothing to tell on the way, "Reading" has no number.)
+    if (next == null || next <= (before ?? 0) || (before == null && next >= 100)) return;
     state = state.copyWith(readPercent: () => next);
   }
 
@@ -2671,7 +2803,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       [for (final e in entries) if (e.type == 'message' && (e.role == 'user' || e.role == 'assistant')) e];
 
   /// After a turn in [chatId]: writes what only the app knows (the reply's [stats] and [thinkingMillis], the
-  /// user message's [attachments]) into the file through the harness, then rebuilds the index and the open
+  /// quoted rows of [sentRows]) into the file through the harness, then rebuilds the index and the open
   /// chat from the file. [entryBase] is the file's message count when the turn started (null: the turn never
   /// reached the harness, nothing is written).
   Future<void> _syncFromFile(
@@ -2679,7 +2811,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
     int? entryBase, {
     ReplyStats? stats,
     int? thinkingMillis,
-    List<ChatAttachment> attachments = const [],
     List<({String text, List<QuoteRow> rows})> sentRows = const [],
   }) async {
     final client = _harness;
@@ -2693,8 +2824,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
         // user's message and the failure, is kept as it is; Try again sends the message again.
         if (turn.isEmpty) return;
         final reply = turn.where((e) => e.role == 'assistant').lastOrNull;
-        final user = turn.where((e) => e.role == 'user').firstOrNull;
-        final records = [for (final a in attachments) a.toJson()];
         // Each message of the turn that carried rows: found among the turn's user entries by the words the model
         // was sent (its rows and its text), each entry used once.
         final rowRecords = <Map<String, Object?>>[];
@@ -2707,14 +2836,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
             rowRecords.add({'entryId': e.id, 'rows': [for (final r in waiting.removeAt(at).rows) r.toJson()]});
           }
         }
-        if (reply != null &&
-            (stats != null || thinkingMillis != null || (user != null && records.isNotEmpty) || rowRecords.isNotEmpty)) {
+        if (reply != null && (stats != null || thinkingMillis != null || rowRecords.isNotEmpty)) {
           await client.addReplyRecords(
             entryId: reply.id,
             stats: stats?.toJson(),
             thinkingMillis: thinkingMillis,
-            userEntryId: records.isEmpty ? null : user?.id,
-            attachments: user == null || records.isEmpty ? null : records,
             rows: rowRecords.isEmpty ? null : rowRecords,
           );
         }
@@ -2742,9 +2868,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       final h = _heldQuiet.first;
       try {
         if (h.followUp) {
-          await client.followUp(h.sent.modelText, content: h.parts);
+          await client.followUp(h.sent.modelText, content: h.parts, attachments: h.sent.attachments);
         } else {
-          await client.steer(h.sent.modelText, content: h.parts);
+          await client.steer(h.sent.modelText, content: h.parts, attachments: h.sent.attachments);
         }
       } catch (_) {
         return; // not taken: _forgetReply puts the rest in the chat's queue
@@ -2763,6 +2889,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       ref.read(queueProvider.notifier).add(h.chatId, h.sent.text, attachments: h.sent.attachments, rows: h.sent.rows);
     }
     _heldQuiet = [];
+    _undelivered = [];
     _turnSeq++;
     // The PC may sleep again (also when the reply ends without _finish: a chat deleted while it replied).
     final keepAwakeAcquire = _keepAwakeAcquire;
@@ -2921,13 +3048,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
     // The file is the chat: the turn's records go into it, then the index and the open chat are rebuilt from
     // it (a tool turn's assistant messages, their steps, the stopped mark, node numbers equal to the file's).
     // What needs entry ids runs after that.
-    final userMessage = [for (final m in chat.messages) if (m.role == Role.user) m].lastOrNull;
     _fileSync[chat.id] = _syncFromFile(
       chat.id,
       entryBase,
       stats: keep ? stats : null,
       thinkingMillis: keep ? message.thinkingMillis : null,
-      attachments: userMessage?.attachments ?? const [],
       sentRows: sentRows,
     ).then((_) async {
       await _applyPendingCwd(chat.id);

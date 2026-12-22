@@ -28,9 +28,18 @@ export type RpcCommand =
 			streamingBehavior?: "steer" | "followUp";
 			/** Verbatim user content parts (order preserved); takes precedence over message/images. */
 			content?: RpcPromptContentPart[];
+			/** The app's records of the attached files, kept in the chat file with the message. */
+			attachments?: Record<string, unknown>[];
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "steer" | "follow_up";
+			message: string;
+			images?: ImageContent[];
+			/** The message's parts (the typed text and what its files add), instead of message + images. */
+			content?: RpcPromptContentPart[];
+			attachments?: Record<string, unknown>[];
+	  }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
 	| {
@@ -53,15 +62,13 @@ export type RpcCommand =
 			entryId: string;
 			stats?: Record<string, unknown> | null;
 			thinkingMillis?: number | null;
-			/** The user message entry the attachments were sent with. */
-			userEntryId?: string;
-			attachments?: Record<string, unknown>[];
 			/** The passages of replies quoted with user messages, one item per message entry. */
 			rows?: { entryId: string; rows: Record<string, unknown>[] }[];
 	  }
 	| { id?: string; type: "get_chat_meta" }
 	/** Back to before this user message: it and everything after it leave the chat (the files: restore_to). */
-	| { id?: string; type: "rewind"; entryId: string }
+	/** filesKept: files changed since then and the user kept them (the model is told with the next message). */
+	| { id?: string; type: "rewind"; entryId: string; filesKept?: boolean }
 	| { id?: string; type: "retry"; entryId: string }
 	/** Continue the open chat's paused reply from where it stopped (refused when the last reply is not paused). */
 	| { id?: string; type: "resume" }
@@ -89,7 +96,8 @@ export type RpcCommand =
 	| { id?: string; type: "set_follow_up_mode"; mode: "all" | "one-at-a-time" }
 
 	// Compaction
-	| { id?: string; type: "compact"; customInstructions?: string }
+	/** `atNextPause`: a running reply is not stopped; it compacts between two of its steps and goes on. */
+	| { id?: string; type: "compact"; customInstructions?: string; atNextPause?: boolean }
 	| { id?: string; type: "set_auto_compaction"; enabled: boolean }
 
 	// Retry
@@ -162,7 +170,7 @@ export type RpcCommand =
 	// notices, tell the harness which chat is on screen, drive the Terminal tab.
 	| { id?: string; type: "get_jobs" }
 	| { id?: string; type: "stop_job"; jobId: string; graceMs?: number }
-	| { id?: string; type: "stop_all_jobs"; appClosing?: boolean }
+	| { id?: string; type: "stop_all_jobs"; appClosing?: boolean; chatId?: string }
 	| { id?: string; type: "get_job_notices"; sessionId?: string }
 	| { id?: string; type: "deliver_notices"; sessionId?: string }
 	/** The chat's running background commands stop waking the model when they finish (they keep running). */
@@ -409,7 +417,7 @@ export type RpcResponse =
 			data: { changes: RpcFileChange[] };
 	  }
 	| { id?: string; type: "response"; command: "undo_file"; success: true }
-	| { id?: string; type: "response"; command: "restore_to"; success: true }
+	| { id?: string; type: "response"; command: "restore_to"; success: true; data: { left: string[] } }
 	| {
 			id?: string;
 			type: "response";
@@ -467,7 +475,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "set_follow_up_mode"; success: true }
 
 	// Compaction
-	| { id?: string; type: "response"; command: "compact"; success: true; data: CompactionResult }
+	| { id?: string; type: "response"; command: "compact"; success: true; data?: CompactionResult }
 	| { id?: string; type: "response"; command: "set_auto_compaction"; success: true }
 
 	// Retry

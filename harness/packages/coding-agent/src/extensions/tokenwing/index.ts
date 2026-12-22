@@ -1,44 +1,38 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
+import { appNote } from "../../core/app-note.ts";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
+import { estimateTokens } from "../../core/compaction/compaction.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
 import { SAVE_SECRET_TOOL_DESCRIPTION, SAVE_SECRET_TOOL_RESULT } from "../../core/jobs/secret-texts.ts";
-import { type CustomMessage, createCustomMessage } from "../../core/messages.ts";
-import type { SessionEntry } from "../../core/session-manager.ts";
+import type { CustomMessage } from "../../core/messages.ts";
+import type { SessionEntry, SessionProjection } from "../../core/session-manager.ts";
 import { undoSafeChatId } from "../../core/undo/snapshots.ts";
-import {
-	compactStreakOf,
-	latestCompactDetails,
-	renderArchive,
-	runOurCompaction,
-	type Summarizer,
-	stopSwitchText,
-} from "./compaction.ts";
-import { applyContextFit, restoreUnfinishedReply, stripSecretPicks } from "./context-fit.ts";
+import { CHAT_SEARCH_TOOL_NAME, createChatSearchTool } from "./chat-search.ts";
+import { type CompactDetails, compactSteps, latestNotes, type Summarizer } from "./compaction.ts";
+import { estimateTextTokens, restoreUnfinishedReply, stripSecretPicks } from "./context-fit.ts";
 import { insertDateLines } from "./date-line.ts";
-import { getTokenWingEngine } from "./engine-state.ts";
 import {
-	buildMenuBlock,
 	buildMenuItems,
 	CORE_TOOL_NAMES,
+	findMenuItems,
 	findNoMatchText,
-	keptOpenedNames,
 	type MenuItem,
 	menuBudgetTokens,
 	nothingInstalledText,
-	openedNamesFromEntries,
-	pickMenuLines,
 	toolInstructions,
 	turnedOffLine,
 	turnedOffSkillNames,
 	youHaveText,
 } from "./menu.ts";
-import { assembleProjectNotesText, folderMovedNoticeText, insertProjectNotes, notesReserveTokens } from "./notes.ts";
+import { insertUserNews, projectNotes, touchedFiles } from "./notes.ts";
 import { createOpenToolDefinition } from "./open-tool.ts";
+import { openingEntryType, withOpening } from "./opening.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import {
 	getSkillCatalog,
@@ -49,55 +43,23 @@ import {
 	skillsNodeModulesFor,
 	skillsPythonPathFor,
 } from "./skills.ts";
+import { cutNoteRefusedText, hasCutNote, messagesTokens, shortenChat, shortenNewest, withEdits } from "./trim.ts";
 import { computeUndoNotice } from "./undo-notice.ts";
 
 /**
- * The entry ids aligned with the hook's messages, when the zip between the
- * context entries and the messages holds (same length, same messages);
- * otherwise undefined and callers count uncached by content.
+ * The entry ids of the hook's [messages], when they are the messages of [projection]; undefined when they are not
+ * (a message still on its way into the chat file), and nothing can be told about where each one came from.
  */
-function alignedEntryIds(
-	contextEntries: readonly SessionEntry[],
-	messages: readonly AgentMessage[],
-): string[] | undefined {
-	const messageEntries = contextEntries.filter(
-		(e): e is Extract<SessionEntry, { type: "message" }> | Extract<SessionEntry, { type: "custom_message" }> =>
-			(e.type === "message" && e.message.role !== "system") || e.type === "custom_message",
+function alignedEntryIds(projection: SessionProjection, messages: readonly AgentMessage[]): string[] | undefined {
+	const shown = projection.entries.flatMap(({ sourceEntry, messages: own }) =>
+		own.filter((m) => m.role !== "system").map((message) => ({ id: sourceEntry.id, message })),
 	);
-	if (messageEntries.length !== messages.length) return undefined;
-	for (let i = 0; i < messages.length; i++) {
-		const entry = messageEntries[i]!;
-		const expected =
-			entry.type === "custom_message"
-				? createCustomMessage(entry.customType, entry.content ?? [], entry.display, entry.details, entry.timestamp)
-				: entry.message;
-		if (JSON.stringify(expected) !== JSON.stringify(messages[i])) return undefined;
-	}
-	return messageEntries.map((e) => e.id);
-}
-
-/** Text of one message (string content, or its text blocks joined). */
-function messageText(message: AgentMessage): string {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content;
-	if (Array.isArray(content)) {
-		return content
-			.filter(
-				(b): b is { type: "text"; text: string } =>
-					typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text",
-			)
-			.map((b) => b.text)
-			.join("\n");
-	}
-	return "";
-}
-
-/** The latest user message's text in [messages], or "" when there is none. */
-function latestUserText(messages: readonly AgentMessage[]): string {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === "user") return messageText(messages[i]);
-	}
-	return "";
+	const same =
+		shown.length === messages.length &&
+		shown.every(
+			({ message }, i) => message.role === messages[i]!.role && message.timestamp === messages[i]!.timestamp,
+		);
+	return same ? shown.map(({ id }) => id) : undefined;
 }
 
 /** The text blocks of one assistant message, joined (the pick answer is its first line). */
@@ -113,6 +75,10 @@ function assistantText(message: unknown): string {
 		.map((b) => b.text)
 		.join("\n");
 }
+
+/** Shown when a reply filled the context even after compacting. */
+const contextFullText =
+	"The context filled up before the reply was finished, even after compacting. Start a new chat or choose a longer context length.";
 
 export default function tokenWingExtension(pi: ExtensionAPI): void {
 	// The hidden pick's answer: the model's next reply in this session is
@@ -137,6 +103,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 
 	pi.registerProvider(createTokenWingProvider());
 	pi.registerTool(createOpenToolDefinition());
+	pi.registerTool(createChatSearchTool());
 
 	// The save-secret tool: offers the user the save pop-up (the app
 	// answers through the registry; the outcome reaches the model as a
@@ -264,7 +231,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		name: "ability",
 		label: "ability",
 		description:
-			'Runs one of your installed abilities (listed in the conversation), for example name "weather_forecast" with args {"place": "Paris"}. Leave out args to get an ability\'s full instructions first.',
+			"Runs one of your installed skills by its name from the list of installed skills. Leave out args to get the skill's full instructions first.",
 		parameters: Type.Object({
 			name: Type.String(),
 			args: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
@@ -306,10 +273,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			if (name === "find") {
 				const query =
 					typeof args?.query === "string" ? args.query : typeof args?.text === "string" ? args.text : "";
-				const picked = pickMenuLines(items, query, {
-					budgetTokens: menuBudgetTokens(ctx.model?.contextWindow),
-					openedNames: [],
-				});
+				const picked = findMenuItems(items, query, menuBudgetTokens(ctx.model?.contextWindow));
 				if (picked.length === 0) {
 					return textResult(
 						query ? findNoMatchText(query, availableNames(items)) : youHaveText(availableNames(items)),
@@ -342,6 +306,16 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 
 			return textResult(`There is no ability "${name}". You have: ${availableNames(items)}`, true);
 		},
+	});
+
+	// A note that stands for cut text must never end up in a file: the model saw it in place of what an earlier
+	// step wrote, and copied it.
+	pi.on("tool_call", async (event) => {
+		if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
+		const input = event.input as { content?: unknown; edits?: { newText?: unknown }[] };
+		const texts = [input.content, ...(Array.isArray(input.edits) ? input.edits.map((e) => e?.newText) : [])];
+		if (!texts.some((text) => typeof text === "string" && hasCutNote(text))) return undefined;
+		return { block: true, reason: cutNoteRefusedText };
 	});
 
 	// /skill:name labels anywhere in the sent text expand to the opened skill;
@@ -398,9 +372,8 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		return { action: "transform" as const, text: out };
 	});
 
-	// Before each LLM call: put the latest unfinished reply back from its
-	// partial deltas, then drop the oldest messages until the rest fits the
-	// model's context (engine-counted, estimator only when unreachable).
+	// Before each LLM call: put the latest unfinished reply back from its partial deltas, and leave out the finished
+	// secret picks (question and answer). Nothing else is ever left out here: a chat that gets too long is compacted.
 	pi.on("context", async (event, ctx) => {
 		const manager = ctx.sessionManager;
 		let entries: ReturnType<typeof manager.getEntries>;
@@ -409,131 +382,81 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		} catch {
 			return undefined;
 		}
-		const contextEntries = manager.buildContextEntries();
-		const entryIds = alignedEntryIds(contextEntries, event.messages);
+		const entryIds = alignedEntryIds(manager.buildSessionProjection(), event.messages);
 		const restored = restoreUnfinishedReply(event.messages, entries, entryIds, ctx.model);
-		const restoreChanged = restored !== event.messages;
-
-		// Finished secret picks leave the context (question and answer);
-		// the prefix before them is untouched for the cached prefix.
-		const stripped = stripSecretPicks(restored, entries);
-		const stripChanged = stripped !== restored;
-
-		let messages = stripped;
-		let fitChanged = false;
-		const settings = getTokenWingEngine(manager.getSessionId());
-		const contextLength = ctx.model?.contextWindow;
-		if (settings && contextLength) {
-			// The project notes are added after this fit (context_with_system
-			// below): assemble them first (cheap; file reads are cached) and
-			// reserve their estimated size, so fitted history plus the notes
-			// stays under the real context length — and a chat with no notes
-			// reserves nothing and fits exactly as before.
-			const meta = chatMetaFromEntries(entries);
-			const reserve = notesReserveTokens({
-				mainFolder: meta.mainFolder,
-				kind: meta.kind,
-				cwd: manager.getCwd(),
-				entries: contextEntries,
-				contextWindow: contextLength,
-			});
-			const fitted = await applyContextFit(
-				messages,
-				restoreChanged ? undefined : entryIds,
-				reserve > 0 && reserve < contextLength ? contextLength - reserve : contextLength,
-				manager.getSessionId(),
-				settings.baseUrl,
-			);
-			if (fitted !== messages) {
-				messages = fitted;
-				fitChanged = true;
-			}
-		}
-		return restoreChanged || stripChanged || fitChanged ? { messages } : undefined;
+		const messages = stripSecretPicks(restored, entries);
+		return messages !== event.messages ? { messages } : undefined;
 	});
 
-	// After the fit, with the full transcript: the project notes as one
-	// system message right after the existing system messages. Pi's own
-	// loader never loads notes for our sessions (--no-context-files); this
-	// extension is the only notes source, rebuilt per call from disk. The
-	// same handler folds in the after-undo / changed-outside notice (one
-	// custom message, reported once via its persisted marker entry).
+	// Then, with the full transcript: the opening's own parts (installed skills, project notes), the date lines, and
+	// the news of this call. Pi's own loader never loads notes or skills for our sessions (--no-context-files,
+	// --no-skills); this extension is their only source.
 	pi.on("context_with_system", async (event, ctx) => {
 		const manager = ctx.sessionManager;
 		let entries: ReturnType<typeof manager.getEntries>;
+		let branch: ReturnType<typeof manager.getBranch>;
 		let contextEntries: ReturnType<typeof manager.buildContextEntries>;
 		try {
 			entries = manager.getEntries();
+			branch = manager.getBranch();
 			contextEntries = manager.buildContextEntries();
 		} catch {
 			return undefined;
 		}
-		let messages = insertDateLines(event.messages, entries);
-		let changed = messages.length !== event.messages.length;
 		const meta = chatMetaFromEntries(entries);
-		if (meta.mainFolder || meta.kind === "code") {
-			const text = assembleProjectNotesText({
-				mainFolder: meta.mainFolder,
-				kind: meta.kind,
-				cwd: manager.getCwd(),
-				entries: contextEntries,
-				contextWindow: ctx.model?.contextWindow,
-			});
-			if (text) {
-				messages = insertProjectNotes(messages, text);
-				changed = true;
-			}
-		}
-		// A folder-moved line the app left for the next call (its custom entry stands just
-		// before that prompt): told once, here, never as part of the user's own message.
-		const moved = folderMovedNoticeText(entries);
-		if (moved) {
-			messages = insertProjectNotes(messages, moved);
-			changed = true;
-		}
-
-		// The lazy menu: one matched block right after the notes, recomputed
-		// per call from the latest user message. After a compaction the
-		// kept-after-compaction names take the opened set's place.
-		try {
-			const compacted = contextEntries.some((e) => e.type === "compaction");
-			const catalog = getSkillCatalog(skillSourcesFor(ctx));
-			const block = await buildMenuBlock({
-				items: menuItemsFor(ctx, catalog),
-				userText: latestUserText(messages),
-				contextWindow: ctx.model?.contextWindow,
-				openedNames: compacted ? keptOpenedNames(entries) : openedNamesFromEntries(entries),
-				needsOptions: {
-					pythonPath: skillsPythonPath(),
-					nodeModulesDir: skillsNodeModules(),
-					installedSkillNames: [...new Set(catalog.filter((e) => !e.shadowed && !e.disabled).map((e) => e.name))],
-				},
-			});
-			if (block) {
-				messages = insertProjectNotes(messages, block);
-				changed = true;
-			}
-		} catch {}
 
 		// Turned off mid-task: opened skills now switched off get one line,
 		// once (persisted marker), folded into the undo/outside notice when
 		// both fire so they ride a single custom message.
-		const turnedOff = turnedOffSkillNames(entries, sessionIdOf(ctx));
+		// (A paused reply that goes on must stay the last message: all news waits for the call after it.)
+		const goesOn = event.messages.at(-1)?.role === "assistant";
+		const turnedOff = goesOn ? [] : turnedOffSkillNames(entries, sessionIdOf(ctx));
 		const turnedText = turnedOff.map((n) => turnedOffLine(n)).join(" ");
+
+		let messages = event.messages;
+		try {
+			const cwd = manager.getCwd();
+			messages = withOpening({
+				messages,
+				branch,
+				items: menuItemsFor(ctx, getSkillCatalog(skillSourcesFor(ctx))),
+				notes: projectNotes({
+					mainFolder: meta.mainFolder,
+					kind: meta.kind,
+					cwd,
+					entries: contextEntries,
+					contextWindow: ctx.model?.contextWindow,
+				}),
+				exists: existsSync,
+				touchedSince: (index) => new Set(touchedFiles(branch.slice(index), cwd).map((f) => f.path)),
+				reported: turnedOff,
+				contextWindow: ctx.model?.contextWindow,
+				save: (record) => pi.appendEntry(openingEntryType, record),
+			});
+		} catch {}
+		messages = insertDateLines(insertUserNews(messages, branch), entries);
+		let changed =
+			messages.length !== event.messages.length || messages.some((message, i) => message !== event.messages[i]);
+
 		if (turnedOff.length > 0) {
 			pi.appendEntry("runmyai-skill-off", { names: turnedOff });
 		}
 
-		const notice = computeUndoNotice({
-			allEntries: entries,
-			contextEntries,
-			cwd: manager.getCwd(),
-			meta,
-			undoRoot: join(dirname(dirname(getAgentDir())), "undo", undoSafeChatId(manager.getSessionId())),
-		});
+		const notice = goesOn
+			? undefined
+			: computeUndoNotice({
+					allEntries: entries,
+					contextEntries,
+					cwd: manager.getCwd(),
+					meta,
+					undoRoot: join(dirname(dirname(getAgentDir())), "undo", undoSafeChatId(manager.getSessionId())),
+				});
 		if (notice) {
 			pi.appendEntry("runmyai-outside", notice.marker);
-			const content = turnedText ? `${notice.content} ${turnedText}` : notice.content;
+		}
+		const news = [notice?.content, turnedText].filter(Boolean).join(" ");
+		if (notice?.content) {
+			const content = appNote(news);
 			const message: CustomMessage = {
 				role: "custom",
 				customType: notice.marker.files.length > 0 ? "runmyai-outside" : "runmyai-undo",
@@ -556,7 +479,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			const message: CustomMessage = {
 				role: "custom",
 				customType: "runmyai-skill-off",
-				content: turnedText,
+				content: appNote(turnedText),
 				display: false,
 				details: { names: turnedOff },
 				timestamp: Date.now(),
@@ -565,7 +488,12 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			changed = true;
 			try {
 				pi.sendMessage(
-					{ customType: "runmyai-skill-off", content: turnedText, display: false, details: { names: turnedOff } },
+					{
+						customType: "runmyai-skill-off",
+						content: appNote(turnedText),
+						display: false,
+						details: { names: turnedOff },
+					},
 					{ triggerTurn: false },
 				);
 			} catch {}
@@ -574,12 +502,23 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 	});
 
 	// --- Our own compaction, through Pi's hook ------------------------------
-	// Pi owns the cut, the entry append and the events; the compaction module
-	// owns the trim, the summary, the check and the carried part. Triggers:
-	// the Compact button (manual), 80% at agent end, 95% at turn end. Pi's own
-	// automatic compaction stays off (the app binds with it disabled).
-	let compactingNow = false;
-	let stopSwitchFired = false;
+	// Pi decides when (see _compactionSettings in agent-session.ts), writes the entries and sends the events; the
+	// compaction module owns the trim, the summary, the check and the carried part.
+	/** The chat's size after the last failed summary; undefined once one worked. */
+	let sizeAtFailure: number | undefined;
+
+	/** From the first compaction on, the model can look things up in the original chat. */
+	const offerChatSearch = (): void => {
+		const active = pi.getActiveTools();
+		if (!active.includes(CHAT_SEARCH_TOOL_NAME)) pi.setActiveTools([...active, CHAT_SEARCH_TOOL_NAME]);
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		const compacted = ctx.sessionManager
+			.buildContextEntries()
+			.some((e) => e.type === "compaction" || (e.type === "context_edit" && e.replacement !== null));
+		if (compacted) offerChatSearch();
+	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		const fail = (reason: string) => {
@@ -588,20 +527,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		};
 		const model = ctx.model;
 		if (!model) return fail("no model is selected");
-		if (stopSwitchFired) return fail(stopSwitchText);
-		const previousDetails = latestCompactDetails(event.branchEntries);
-		const streak = compactStreakOf(event.branchEntries);
-		if (streak >= 3) {
-			stopSwitchFired = true;
-			// One line for one event (I-5): the stop entry only, no failure twin.
-			pi.appendEntry("runmyai-compact-stop", { reason: stopSwitchText });
-			return { cancel: true };
-		}
-		// The archive lives in the session cwd (a root the read tool may enter
-		// even for Chat-kind chats, whose session dir sits outside files/) —
-		// I-4b. Look-back is read/rg over this file.
-		const archivePath = join(ctx.cwd, "archive.md");
-		const summarize: Summarizer = async (system, userText, signal) => {
+		const summarize: Summarizer = async (system, userText) => {
 			const response = await ctx.modelRegistry
 				.streamSimple(
 					model,
@@ -615,9 +541,10 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 							} as never,
 						],
 					},
-					{ signal: signal ?? event.signal, sessionId: sessionIdOf(ctx), cacheRetention: "none" },
+					{ signal: event.signal, sessionId: sessionIdOf(ctx), cacheRetention: "none" },
 				)
 				.result();
+			event.signal.throwIfAborted();
 			if (response.stopReason === "error") throw new Error(response.errorMessage ?? "model error");
 			if (response.stopReason === "length") throw new Error("the summary hit the length cap and is incomplete");
 			if (response.content.some((b) => b.type === "toolCall")) throw new Error("the model tried to call a tool");
@@ -627,77 +554,76 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 				.join("\n");
 			return { text, usage: response.usage };
 		};
-		compactingNow = true;
+		const projection = ctx.sessionManager.buildSessionProjection();
+		const chat = shortenChat(projection);
+		// (what every request carries besides the messages: the instructions, the tools and the compacted part)
+		const system = getCurrentSystemMessage(projection.messages);
+		const fixed = (system ? estimateTokens(system) : 0) + estimateTextTokens(event.preparation.previousSummary ?? "");
+		const size = fixed + messagesTokens(withEdits(chat.items, chat.edits).map((item) => item.message));
+		// After a failed summary the next automatic try waits until the chat has grown again: the shortened steps do
+		// for now, and trying at every step would hold up the task.
+		const failedJustNow =
+			event.reason === "threshold" &&
+			sizeAtFailure !== undefined &&
+			size < sizeAtFailure + model.contextWindow * 0.1;
+		if (chat.enough || chat.kept === 0 || failedJustNow) {
+			shortenNewest(chat, 0, fixed, model.contextWindow);
+			if (chat.edits.size > 0) offerChatSearch();
+			return { edits: chat.edits };
+		}
 		try {
-			const outcome = await runOurCompaction({
-				preparation: event.preparation,
-				previousDetails,
+			const { summary, notes, usage } = await compactSteps({
+				messages: withEdits(chat.items.slice(0, chat.kept), chat.edits).map((item) => item.message),
+				previousNotes: latestNotes(event.branchEntries),
 				previousSummary: event.preparation.previousSummary,
-				archivePath,
 				contextWindow: model.contextWindow,
+				userWroteLater: chat.items.slice(chat.kept).some((item) => item.message.role === "user"),
 				signal: event.signal,
 				summarize,
 			});
-			if (outcome.cancelled) return fail(outcome.reason);
-			// Stop switch bookkeeping: a compaction whose summary alone is at
-			// least three quarters of what was there before barely helped.
-			const after = outcome.result.estimatedTokensAfter ?? 0;
-			const ineffective = after >= event.preparation.tokensBefore * 0.75;
-			outcome.result.details!.ineffectiveStreak = ineffective ? streak + 1 : 0;
-			if (outcome.result.details!.ineffectiveStreak >= 3) {
-				stopSwitchFired = true;
-				pi.appendEntry("runmyai-compact-stop", { reason: stopSwitchText });
-			}
-			// The look-back archive: whole branch as text, §§ by user turn.
-			try {
-				mkdirSync(dirname(archivePath), { recursive: true });
-				const tmp = `${archivePath}.tmp`;
-				writeFileSync(tmp, renderArchive(event.branchEntries));
-				renameSync(tmp, archivePath);
-			} catch (e) {
-				console.error(`[compaction] archive write failed: ${e instanceof Error ? e.message : String(e)}`);
-			}
-			return { compaction: outcome.result };
+			sizeAtFailure = undefined;
+			offerChatSearch();
+			const summaryTokens = estimateTextTokens(summary);
+			shortenNewest(
+				chat,
+				chat.kept,
+				system ? estimateTokens(system) + summaryTokens : summaryTokens,
+				model.contextWindow,
+			);
+			const keptIds = new Set(chat.items.slice(chat.kept).map((item) => item.id));
+			const details: CompactDetails = { version: 2, notes };
+			return {
+				// (the summarised messages are gone from the model's context: only what stays beside it is edited)
+				edits: new Map([...chat.edits].filter(([id]) => keptIds.has(id))),
+				compaction: {
+					summary,
+					firstKeptEntryId: chat.items[chat.kept]!.id,
+					tokensBefore: event.preparation.tokensBefore,
+					estimatedTokensAfter: summaryTokens,
+					usage,
+					details,
+				},
+			};
 		} catch (e) {
-			return fail(e instanceof Error ? e.message : String(e));
-		} finally {
-			compactingNow = false;
+			if (event.signal.aborted) return { cancel: true };
+			const failure = e instanceof Error ? e.message : String(e);
+			sizeAtFailure = size;
+			pi.appendEntry("runmyai-compact-failed", { reason: failure });
+			shortenNewest(chat, 0, fixed, model.contextWindow);
+			if (chat.edits.size > 0) offerChatSearch();
+			return { edits: chat.edits, failure };
 		}
 	});
 
-	const maybeTrigger = (ctx: ExtensionContext, fraction: number): void => {
-		if (compactingNow || stopSwitchFired) return;
-		try {
-			const tokens = ctx.getContextUsage()?.tokens;
-			const window = ctx.model?.contextWindow;
-			if (tokens && window && tokens >= window * fraction) {
-				// Claim the slot before Pi queues the compaction (I-6): a second
-				// trigger between here and the hook must not double-fire. The
-				// hook's finally and the compact/failed events release it; a
-				// synchronous throw here releases it immediately (I-2 residue).
-				compactingNow = true;
-				try {
-					ctx.compact();
-				} catch {
-					compactingNow = false;
-				}
+	// A reply cut off because the context filled up, again after compacting: said in the chat, under what was written.
+	pi.on("agent_settled", async (_event, ctx) => {
+		for (const entry of ctx.sessionManager.getBranch().toReversed()) {
+			if (entry.type === "custom" && entry.customType === "runmyai-compact-stop") return;
+			if (entry.type !== "message") continue;
+			if (entry.message.role === "assistant" && entry.message.stopReason === "length") {
+				pi.appendEntry("runmyai-compact-stop", { reason: contextFullText });
 			}
-		} catch {}
-	};
-
-	pi.on("session_compact", async () => {
-		compactingNow = false;
-	});
-
-	pi.on("session_compact_failed", async () => {
-		compactingNow = false;
-	});
-
-	pi.on("agent_end", async (_event, ctx) => {
-		maybeTrigger(ctx, 0.8);
-	});
-
-	pi.on("turn_end", async (_event, ctx) => {
-		maybeTrigger(ctx, 0.95);
+			return;
+		}
 	});
 }

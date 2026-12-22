@@ -1,6 +1,8 @@
 // The context ring (lib/state/context_ring.dart, lib/ui/context_ring.dart): anchor/live/fallback token derivation, compaction queueing, ring
 // colours at the settled thresholds, and the card's settled lines.
 // Run: flutter test test/context_ring_test.dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -145,6 +147,18 @@ void main() {
     expect(ring().tokens, 24950);
   });
 
+  test('an engine started again at another context size shows in the ring during the reply', () async {
+    setUpRig(chatsState());
+    client.sessionStatsResult = (tokens: 5000, contextWindow: 65536);
+    container.read(contextRingProvider);
+    await settle();
+    expect(ring().window, 65536);
+    client.sessionStatsResult = (tokens: 5000, contextWindow: 1048576);
+    stub.set(chatsState(replyingId: 'cA', promptProgress: (processed: 1000, total: 6000)));
+    await settle();
+    expect((ring().tokens, ring().window), (1000, 1048576));
+  });
+
   test('after compaction the anchor drops and the breakdown total takes over', () async {
     setUpRig(chatsState(lastPromptTokens: 3000, lastReplyTokens: 500));
     client.sessionStatsResult = (tokens: null, contextWindow: 65536);
@@ -204,8 +218,27 @@ void main() {
     expect(ring().rows?.chat, 1000);
   });
 
-  test('Compact now while replying queues and runs at the turn end', () async {
+  test("Compact now during this chat's reply goes to the harness at once, and only once", () async {
     setUpRig(chatsState(replyingId: 'cA'));
+    client.sessionStatsResult = (tokens: 5000, contextWindow: 65536);
+    client.compactGate = Completer<void>();
+    final notifier = container.read(contextRingProvider.notifier);
+    await settle();
+    unawaited(notifier.requestCompact());
+    unawaited(notifier.requestCompact());
+    await settle();
+    expect(client.compactCalls, 1);
+    expect(ring().compactQueued, isTrue);
+    stub.set(chatsState());
+    await settle(60);
+    expect(client.compactCalls, 1);
+    client.compactGate!.complete();
+    await settle();
+    expect(ring().compactQueued, isFalse);
+  });
+
+  test("Compact now during another chat's reply waits for that reply to end", () async {
+    setUpRig(chatsState(replyingId: 'cB'));
     client.sessionStatsResult = (tokens: 5000, contextWindow: 65536);
     final notifier = container.read(contextRingProvider.notifier);
     await settle();

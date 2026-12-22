@@ -32,9 +32,7 @@ const jobSchema = Type.Object({
 			description: "What to do with a background job",
 		},
 	),
-	job_id: Type.Optional(
-		Type.String({ description: "The background job (from the run-command tool's result or a notice)" }),
-	),
+	job_id: Type.Optional(Type.String({ description: "The background job (from bash's result or a notice)" })),
 	text: Type.Optional(Type.String({ description: "Text to type into the job (write)" })),
 	secret_name: Type.Optional(
 		Type.String({
@@ -73,7 +71,7 @@ export function createJobToolDefinition(
 		name: "job",
 		label: "Job",
 		description:
-			'Work with a background job started by the run-command tool. `output` shows a job\'s recent output, `write` types into it (for answering questions and prompts), `stop` ends it politely, `list` shows the jobs that are still running. You are told on your own when a job finishes, fails, or waits for input — use this tool when you need to check, answer, or stop one, not to poll. remind: Set when to be reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
+			'Work with a background job started by bash. `output` shows its recent output, `write` types into it (for answering questions and prompts), `stop` ends it politely, `list` shows the jobs that are still running. `remind` sets when you are reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
 		promptSnippet: jobToolSystemPromptContribution.snippet,
 		promptGuidelines: jobToolSystemPromptContribution.guidelines.length
 			? [...jobToolSystemPromptContribution.guidelines]

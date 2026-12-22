@@ -84,17 +84,24 @@ String skillsCantLoadText(List<String> diagnostics) => "Can't load: ${diagnostic
 
 /// One line item of a skill's Needs line, with its installed/missing state.
 class SkillNeedDisplay {
-  const SkillNeedDisplay({required this.label, required this.missing, this.installLine, this.keyName});
+  const SkillNeedDisplay({
+    required this.label,
+    required this.missing,
+    this.installing = false,
+    this.installLine,
+    this.keyName,
+  });
 
   final String label;
   final bool missing;
+  final bool installing;
   final String? installLine;
   final String? keyName;
 }
 
 /// Every need a skill declares or has detected (programs, Python, Node,
 /// referenced skills, repo files and keys), each marked installed or missing.
-List<SkillNeedDisplay> skillNeedsDisplay(SkillCommand skill) {
+List<SkillNeedDisplay> skillNeedsDisplay(SkillCommand skill, {bool installing = false}) {
   final out = <SkillNeedDisplay>[];
   for (final p in skill.needsPrograms) {
     final line = skill.needsProgramLines.where((l) => l.program == p).firstOrNull?.line;
@@ -107,11 +114,11 @@ List<SkillNeedDisplay> skillNeedsDisplay(SkillCommand skill) {
   for (final n in skill.needsPython) {
     final label = n.package == n.module ? 'Python library ${n.package}' : 'Python library ${n.package} (import ${n.module})';
     final missing = skill.needsMissingPython.any((m) => m.module == n.module && m.package == n.package);
-    out.add(SkillNeedDisplay(label: label, missing: missing));
+    out.add(SkillNeedDisplay(label: label, missing: missing, installing: installing && missing));
   }
   for (final n in skill.needsNode) {
     final missing = skill.needsMissingNode.any((m) => m.name == n.name);
-    out.add(SkillNeedDisplay(label: 'Node library ${n.name}', missing: missing));
+    out.add(SkillNeedDisplay(label: 'Node library ${n.name}', missing: missing, installing: installing && missing));
   }
   for (final r in skill.needsReferencedSkills) {
     out.add(SkillNeedDisplay(label: 'skill $r', missing: skill.needsMissingReferencedSkills.contains(r)));
@@ -127,17 +134,22 @@ List<SkillNeedDisplay> skillNeedsDisplay(SkillCommand skill) {
 }
 
 /// The Needs line's items, without the leading "Needs: ".
-String skillsNeedsValue(SkillCommand skill) => [
-  for (final item in skillNeedsDisplay(skill))
-    item.missing && item.installLine != null
-        ? '${item.label} (missing: ${item.installLine})'
-        : '${item.label} (${item.missing ? 'missing' : 'installed'})',
+String skillsNeedsValue(SkillCommand skill, {bool installing = false}) => [
+  for (final item in skillNeedsDisplay(skill, installing: installing))
+    if (item.missing && item.installing)
+      '${item.label} (Installing…)'
+    else if (item.missing && item.installLine != null)
+      '${item.label} (missing: ${item.installLine})'
+    else
+      '${item.label} (${item.missing ? 'missing' : 'installed'})',
 ].join(', ');
 
-/// The settled "needs" line: every need marked installed or missing.
-String skillsNeedsText(SkillCommand skill) => 'Needs: ${skillsNeedsValue(skill)}';
+/// The settled "needs" line: every need marked installed, installing or missing.
+String skillsNeedsText(SkillCommand skill, {bool installing = false}) =>
+    'Needs: ${skillsNeedsValue(skill, installing: installing)}';
 
-bool skillHasMissingNeeds(SkillCommand skill) => skillNeedsDisplay(skill).any((i) => i.missing);
+bool skillHasMissingNeeds(SkillCommand skill, {bool installing = false}) =>
+    skillNeedsDisplay(skill, installing: installing).any((i) => i.missing && !i.installing);
 
 
 /// The skill name declared in a SKILL.md's frontmatter, or null.
@@ -1882,6 +1894,7 @@ class _SkillsSectionState extends ConsumerState<SkillsSection> {
     super.initState();
     _load();
     ref.listenManual(installedSkillsProvider, (_, _) => _load());
+    ref.listenManual(skillInstallingProvider, (_, _) => _load());
   }
 
   @override
@@ -2265,9 +2278,10 @@ class _SkillsSectionState extends ConsumerState<SkillsSection> {
     final source = isOurs ? '' : _basename(folder!);
     final effectiveOrigin = _effectiveOrigin(skill);
     final standing = _standing(skill);
-    final needsItems = skillNeedsDisplay(skill);
+    final installing = ref.watch(skillInstallingProvider).contains(skillFolderKey(File(skill.skillPath).parent.path));
+    final needsItems = skillNeedsDisplay(skill, installing: installing);
     final hasNeeds = needsItems.isNotEmpty;
-    final hasMissing = skillHasMissingNeeds(skill);
+    final hasMissing = skillHasMissingNeeds(skill, installing: installing);
     final busyInstall = _installing.contains(skill.name);
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -2339,7 +2353,7 @@ class _SkillsSectionState extends ConsumerState<SkillsSection> {
                     if (hasNeeds) ...[
                       const SizedBox(height: 6),
                       Text(
-                        skillsNeedsText(skill),
+                        skillsNeedsText(skill, installing: installing),
                         key: Key('skill-needs-${skill.name}-$suffix'),
                         style: TextStyle(fontSize: FontSizes.small, color: hasMissing ? c.danger : c.textMuted),
                       ),
@@ -2366,12 +2380,12 @@ class _SkillsSectionState extends ConsumerState<SkillsSection> {
                 dense: true,
                 onTap: () => openTargetForTap(File(skill.skillPath).parent.path),
               ),
-              if (skill.needsMissingPython.isNotEmpty || skill.needsMissingNode.isNotEmpty)
+              if (installing || busyInstall || skill.needsMissingPython.isNotEmpty || skill.needsMissingNode.isNotEmpty)
                 AppButton(
                   key: Key('skill-install-${skill.name}-$suffix'),
-                  label: busyInstall ? skillsInstallingLabel : skillsInstallLabel,
+                  label: installing || busyInstall ? skillsInstallingLabel : skillsInstallLabel,
                   dense: true,
-                  onTap: busyInstall ? null : () => _install(skill),
+                  onTap: installing || busyInstall ? null : () => _install(skill),
                 ),
               for (final keyName in skill.needsMissingKeys)
                 AppButton(

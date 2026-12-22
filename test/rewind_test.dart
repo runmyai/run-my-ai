@@ -16,6 +16,7 @@ import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/watch.dart';
+import 'package:runmyai/ui/pages/chat_page.dart' show leftInFolderText;
 
 import 'fake_harness_client.dart';
 
@@ -43,7 +44,10 @@ class _Backend implements Backend, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {}
+  Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) => loading?.future ?? Future.value();
+
+  /// While set, the model is still loading.
+  Completer<void>? loading;
   @override
   Future<void> stopEngine() async {}
   @override
@@ -162,11 +166,46 @@ void main() {
       final ok = await chats().rewind(2, undoFiles: true);
       expect(ok.message?.text, 'two');
       expect(client.restores, [(at: 'e2', phase: 'before-turn')]);
+      expect(ok.left, isEmpty);
       client.restoreFails = true;
       final refused = await chats().rewind(0, undoFiles: true);
       expect(refused.putBackFailed, isTrue);
       expect(refused.message, isNull);
       expect(client.rewinds, ['e2'], reason: 'the refused one was not rewound');
+    });
+
+    test('files the user kept are told to the harness', () async {
+      await threeExchanges();
+      await chats().rewind(2, undoFiles: false, filesKept: true);
+      expect(client.keptFiles, ['e2']);
+    });
+
+    test('a message stopped while the model was loading (the harness never got it) comes back too', () async {
+      await exchange('one', 'A1');
+      final loading = backend.loading = Completer<void>();
+      chats().send('two', file);
+      await settle();
+      chats().pause();
+      await settle();
+      final at = state().open!.messages.indexWhere((m) => m.text == 'two');
+      expect(at, 2);
+      final outcome = await chats().rewind(at, undoFiles: false);
+      expect(outcome.message?.text, 'two');
+      expect(client.rewinds, isEmpty, reason: 'the harness has nothing to go back from');
+      expect([for (final m in state().open!.messages) m.text], ['one', 'A1']);
+      backend.loading = null;
+      loading.complete();
+      await settle();
+      await exchange('three', 'A3');
+      expect([for (final m in state().open!.messages) m.text], ['one', 'A1', 'three', 'A3']);
+    });
+
+    test('what stays in the folder is handed on, to be said', () async {
+      await threeExchanges();
+      client.restoreLeft = ['a/dist', 'a/.env', 'b', 'c'];
+      final ok = await chats().rewind(2, undoFiles: true);
+      expect(ok.left, client.restoreLeft);
+      expect(leftInFolderText(ok.left), endsWith('since: a/dist, a/.env, b and 1 more'));
     });
 
     test('only a sent message, and not while a reply or a benchmark runs', () async {

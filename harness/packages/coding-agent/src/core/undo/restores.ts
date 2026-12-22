@@ -1,17 +1,19 @@
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
+	existsSync,
 	lstatSync,
 	mkdirSync,
 	readdirSync,
+	rmdirSync,
 	rmSync,
 	statSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { type ShadowSnapshots, SNAPSHOT_MAX_FILE_BYTES } from "./snapshots.ts";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { isKeptOut, parentFolders, type ShadowSnapshots, SNAPSHOT_MAX_FILE_BYTES } from "./snapshots.ts";
 
 /** The git blob id of [content] (what a snapshot tree stores for the path). */
 export function gitBlobSha1(content: Buffer): string {
@@ -155,6 +157,83 @@ export function restoreSnapshotPath(
 	if (current === "refused" || current.size > SNAPSHOT_MAX_FILE_BYTES) return "refused";
 	unlinkSync(full);
 	return "deleted";
+}
+
+/** A folder's state at one copy: its commit, and what `ShadowSnapshots.snapshot` found without a copy. */
+export interface FolderState {
+	commit: string;
+	excluded: readonly string[];
+	/** Absent on copies from before folders were recorded. */
+	dirs?: readonly string[];
+}
+
+/** Folders made by installers and caches: always made again by a command, never the user's own work. */
+const DOWNLOADED =
+	/^(node_modules|\.?venv|__pycache__|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|.*\.egg-info)$/;
+/** Folders without a copy that a command makes, but the user can work in too: they go only when untouched since. */
+const MADE = /^(build.*|target|\.git)$/;
+
+/** Whether nothing in [path] was changed after [time] (ms). */
+function untouchedSince(path: string, time: number): boolean {
+	try {
+		const st = lstatSync(path);
+		if (st.mtimeMs > time) return false;
+		return !st.isDirectory() || readdirSync(path).every((name) => untouchedSince(join(path, name), time));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The second half of going back, after the files: the folders the undone [turns] made (there after a turn, not before
+ * it, and not at [target]) go when they are empty, and with them what installers and builds put there. Nothing else
+ * without a copy is ever deleted. Answers what the turns made that stays.
+ */
+export function removeMadeFolders(
+	repo: ShadowSnapshots,
+	target: FolderState,
+	turns: readonly { before: FolderState; after: FolderState; endedAt: number }[],
+): string[] {
+	const foldersAt = (s: FolderState): Set<string> =>
+		new Set([
+			...parentFolders([...repo.treeFiles(s.commit).keys(), ...s.excluded.map((x) => x.replace(/\/$/, ""))]),
+			...(s.dirs ?? []),
+		]);
+	const known = foldersAt(target);
+	const keptOut = new Set(target.excluded);
+	const made = new Set<string>();
+	const left: string[] = [];
+	for (const { before, after, endedAt } of turns) {
+		if (!target.dirs || !before.dirs || !after.dirs) continue;
+		const had = foldersAt(before);
+		for (const dir of foldersAt(after)) if (!had.has(dir) && !known.has(dir)) made.add(dir);
+		const hadOut = new Set(before.excluded);
+		for (const entry of after.excluded) {
+			const rel = entry.replace(/\/$/, "");
+			const full = join(repo.workTree, ...rel.split("/"));
+			if (isKeptOut(hadOut, entry) || isKeptOut(keptOut, entry) || had.has(rel) || known.has(rel)) continue;
+			if (!existsSync(full)) continue;
+			const name = basename(rel);
+			const gone =
+				entry.endsWith("/") &&
+				!hasSymlinkParent(repo.workTree, full) &&
+				!lstatSync(full).isSymbolicLink() &&
+				(DOWNLOADED.test(name) ||
+					existsSync(join(full, "pyvenv.cfg")) ||
+					(MADE.test(name) && untouchedSince(full, endedAt)));
+			if (gone) rmSync(full, { recursive: true, force: true });
+			else left.push(rel);
+		}
+	}
+	// (the deepest first; a folder with anything in it stays)
+	for (const dir of [...made].sort((a, b) => b.length - a.length)) {
+		const full = join(repo.workTree, ...dir.split("/"));
+		if (hasSymlinkParent(repo.workTree, full)) continue;
+		try {
+			rmdirSync(full);
+		} catch {}
+	}
+	return [...new Set(left)];
 }
 
 export interface UndoChatStore {

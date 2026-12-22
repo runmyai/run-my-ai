@@ -1,19 +1,13 @@
 import type { ToolInfo } from "../../core/extensions/types.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { CHAT_SEARCH_TOOL_NAME } from "./chat-search.ts";
 import { estimateTextTokens } from "./context-fit.ts";
-import {
-	checkSkillNeeds,
-	formatMissingNeed,
-	isSkillDisabled,
-	type SkillCatalogEntry,
-	type SkillNeedsOptions,
-} from "./skills.ts";
+import { isSkillDisabled, type SkillCatalogEntry } from "./skills.ts";
 
 /**
- * The lazy menu: one short line per skill / package ability / connector,
- * made from the item's own description and argument schema, picked per
- * message by word match under a shared budget. The line-making and the
- * budget rules were measured against real models: the menu gets 3 % of the context, with a ~1,000-token floor.
+ * What is installed, as short lines: one per skill, package ability or big connector, made from the item's own
+ * description and argument schema. The opening lists them all in at most 3 % of the context (~1,000 tokens at
+ * least); the full instructions of one come only when the model asks for them with the ability tool.
  */
 
 /** Tools always declared to the model (the core set the ability tool never hides). */
@@ -26,15 +20,13 @@ export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"ability",
 	"open",
 	"save_secret",
+	CHAT_SEARCH_TOOL_NAME,
 ]);
-
-export const MENU_HEADING = "Your installed abilities (run them with the ability tool):";
 
 /**
  * Model-facing strings, kept behind these constants so changing them is a
  * one-line change each.
  */
-export const menuNeedsMarker = (needs: string): string => `(needs ${needs})`;
 export const findNoMatchText = (query: string, names: string): string =>
 	`No ability matches "${query}". You have: ${names}`;
 export const youHaveText = (names: string): string => `You have: ${names}`;
@@ -44,6 +36,8 @@ export interface MenuItem {
 	kind: "skill" | "tool" | "group";
 	name: string;
 	line: string;
+	/** [line] with only the start of the description, for a list that has little room. */
+	shortLine: string;
 	searchText: string;
 	skill?: SkillCatalogEntry;
 	tool?: ToolInfo;
@@ -122,7 +116,8 @@ export function buildMenuItems(input: {
 		items.push({
 			kind: "skill",
 			name: skill.name,
-			line: `- ${skill.name} [skill]: ${skill.description} -> call ability with name "${skill.name}" first and follow what it says`,
+			line: `- ${skill.name}: ${skill.description}`,
+			shortLine: `- ${skill.name}: ${firstSentences(skill.description)}`,
 			searchText: `${skill.name} ${skill.description}`,
 			skill,
 		});
@@ -146,6 +141,7 @@ export function buildMenuItems(input: {
 			kind: "tool",
 			name: tool.name,
 			line: makeToolLine(tool),
+			shortLine: makeToolLine(tool),
 			searchText: `${tool.name} ${tool.description ?? ""}`,
 			tool,
 		});
@@ -157,6 +153,7 @@ export function buildMenuItems(input: {
 					kind: "tool",
 					name: tool.name,
 					line: makeToolLine(tool),
+					shortLine: makeToolLine(tool),
 					searchText: `${tool.name} ${tool.description ?? ""}`,
 					tool,
 				});
@@ -167,6 +164,7 @@ export function buildMenuItems(input: {
 			kind: "tool" as const,
 			name: tool.name,
 			line: makeToolLine(tool),
+			shortLine: makeToolLine(tool),
 			searchText: `${tool.name} ${tool.description ?? ""}`,
 			tool,
 		}));
@@ -174,6 +172,7 @@ export function buildMenuItems(input: {
 			kind: "group",
 			name: group,
 			line: `- ${group} (${members.length} abilities for: ${groupTopics(members, group)}): call ability with name "${group}" to see them`,
+			shortLine: `- ${group} (${members.length} abilities): call ability with name "${group}" to see them`,
 			searchText: `${group} ${groupTopics(members, group)} ${members.map((m) => m.name).join(" ")}`,
 			members: memberItems,
 		});
@@ -190,40 +189,21 @@ function scoreWords(text: string, words: string[]): number {
 	return score;
 }
 
-/**
- * Pick the menu lines for one user message: already-opened items first
- * (most recent first), then word-match hits by score, whole lines only,
- * within the token budget.
- */
-export function pickMenuLines(
-	items: readonly MenuItem[],
-	userText: string,
-	options: { budgetTokens: number; openedNames: readonly string[] },
-): MenuItem[] {
-	const words = userText
+/** The items whose name or description holds words of [query], the most words first, within the token budget. */
+export function findMenuItems(items: readonly MenuItem[], query: string, budgetTokens: number): MenuItem[] {
+	const words = query
 		.toLowerCase()
 		.split(/\W+/)
 		.filter((w) => w.length > 2);
-	const openedRank = new Map(options.openedNames.map((name, i) => [name, i] as const));
 	const scored = items
 		.map((item) => ({ item, score: scoreWords(item.searchText, words) }))
-		.filter(({ item, score }) => score > 0 || openedRank.has(item.name));
-	scored.sort((a, b) => {
-		const ra = openedRank.get(a.item.name);
-		const rb = openedRank.get(b.item.name);
-		if (ra !== undefined || rb !== undefined) {
-			if (ra === undefined) return 1;
-			if (rb === undefined) return -1;
-			return ra - rb;
-		}
-		if (b.score !== a.score) return b.score - a.score;
-		return a.item.name.localeCompare(b.item.name);
-	});
+		.filter(({ score }) => score > 0)
+		.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
 	const picked: MenuItem[] = [];
-	let spent = estimateTextTokens(MENU_HEADING);
+	let spent = 0;
 	for (const { item } of scored) {
 		const cost = estimateTextTokens(item.line) + 1;
-		if (spent + cost > options.budgetTokens) continue;
+		if (spent + cost > budgetTokens) continue;
 		spent += cost;
 		picked.push(item);
 	}
@@ -240,84 +220,22 @@ export function turnedOffLine(name: string): string {
 	return `The skill "${name}" was turned off. Carry on without it, or ask the user to turn it back on in Settings.`;
 }
 
-interface AbilityUse {
-	name: string;
-	/** User-message count when the use happened (1-based). */
-	turn: number;
-	/** Global use order. */
-	order: number;
-}
-
-/**
- * Skill opens (`runmyai-skill` entries) and ability calls in [entries], in
- * order. Shared by the kept-after-compaction set and the turned-off scan.
- */
-function abilityUses(entries: readonly SessionEntry[]): AbilityUse[] {
-	const uses: AbilityUse[] = [];
-	let turn = 0;
-	let order = 0;
+/** Every skill or ability name used in [entries], most recent first. */
+function usedNames(entries: readonly SessionEntry[]): string[] {
+	const names: string[] = [];
 	for (const entry of entries) {
-		if (entry.type === "message" && entry.message.role === "user") {
-			turn++;
-			continue;
-		}
 		if (entry.type === "custom" && entry.customType === "runmyai-skill") {
 			const name = (entry.data as { name?: unknown } | undefined)?.name;
-			if (typeof name === "string" && name) uses.push({ name, turn, order: order++ });
-			continue;
+			if (typeof name === "string" && name) names.push(name);
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			for (const block of entry.message.content) {
+				if (block.type !== "toolCall" || block.name !== "ability") continue;
+				const name = (block.arguments as { name?: unknown } | undefined)?.name;
+				if (typeof name === "string" && name && name !== "find") names.push(name);
+			}
 		}
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		for (const block of entry.message.content) {
-			if (block.type !== "toolCall" || block.name !== "ability") continue;
-			const name = (block.arguments as { name?: unknown } | undefined)?.name;
-			if (typeof name === "string" && name && name !== "find") uses.push({ name, turn, order: order++ });
-		}
 	}
-	return uses;
-}
-
-/** Every opened/used ability name in [entries], most recent first (the picker's always-keep set). */
-export function openedNamesFromEntries(entries: readonly SessionEntry[]): string[] {
-	const seen = new Set<string>();
-	const names: string[] = [];
-	for (const use of abilityUses(entries).reverse()) {
-		if (seen.has(use.name)) continue;
-		seen.add(use.name);
-		names.push(use.name);
-	}
-	return names;
-}
-
-/** A name stays after compaction when used within the last 10 user messages or 3+ times. */
-const KEPT_WINDOW_USER_MESSAGES = 10;
-const KEPT_MIN_USES = 3;
-/** At most this many kept names return after a compaction, most recent first. */
-const KEPT_MAX = 5;
-
-/**
- * The kept-after-compaction names (design §5.3): opened/used within the
- * last 10 user messages or 3+ times, at most 5, most recent first.
- * Computed from the full entry list, so names survive even when the
- * shown (post-compaction) path no longer carries the opens.
- */
-export function keptOpenedNames(entries: readonly SessionEntry[]): string[] {
-	let currentTurn = 0;
-	for (const entry of entries) {
-		if (entry.type === "message" && entry.message.role === "user") currentTurn++;
-	}
-	const byName = new Map<string, { uses: number; lastTurn: number; lastOrder: number }>();
-	for (const use of abilityUses(entries)) {
-		const agg = byName.get(use.name) ?? { uses: 0, lastTurn: use.turn, lastOrder: use.order };
-		agg.uses++;
-		agg.lastTurn = use.turn;
-		agg.lastOrder = use.order;
-		byName.set(use.name, agg);
-	}
-	return [...byName.entries()]
-		.filter(([, agg]) => agg.uses >= KEPT_MIN_USES || currentTurn - agg.lastTurn < KEPT_WINDOW_USER_MESSAGES)
-		.sort((a, b) => b[1].lastOrder - a[1].lastOrder)
-		.slice(0, KEPT_MAX)
-		.map(([name]) => name);
+	return [...new Set(names.reverse())];
 }
 
 /**
@@ -334,7 +252,7 @@ export function turnedOffSkillNames(entries: readonly SessionEntry[], sessionId?
 			for (const n of names) if (typeof n === "string") reported.add(n);
 		}
 	}
-	return openedNamesFromEntries(entries).filter(
+	return usedNames(entries).filter(
 		(name) =>
 			!reported.has(name) &&
 			isSkillDisabled(name, sessionId) &&
@@ -345,51 +263,4 @@ export function turnedOffSkillNames(entries: readonly SessionEntry[], sessionId?
 					(e.data as { name?: unknown } | undefined)?.name === name,
 			),
 	);
-}
-
-export type MenuNeedsOptions = SkillNeedsOptions;
-
-/**
- * The menu block for one message, or undefined when nothing matches.
- * Skill lines gain a needs marker when something they need is missing;
- * the budget (heading included) is rechecked with markers on.
- */
-export async function buildMenuBlock(input: {
-	items: readonly MenuItem[];
-	userText: string;
-	contextWindow: number | undefined;
-	openedNames: readonly string[];
-	needsOptions: MenuNeedsOptions;
-}): Promise<string | undefined> {
-	const budget = menuBudgetTokens(input.contextWindow);
-	const picked = pickMenuLines(input.items, input.userText, {
-		budgetTokens: budget,
-		openedNames: input.openedNames,
-	});
-	if (picked.length === 0) return undefined;
-	const lines: string[] = [];
-	let spent = estimateTextTokens(MENU_HEADING);
-	for (const item of picked) {
-		let line = item.line;
-		if (item.kind === "skill" && item.skill) {
-			const check = await checkSkillNeeds(item.skill.needs, {
-				...input.needsOptions,
-				baseDir: item.skill.baseDir,
-			});
-			const missing = [
-				...check.missingPrograms,
-				...check.missingPython.map(formatMissingNeed),
-				...check.missingNode.map((n) => `Node library ${n.name}`),
-				...check.missingKeys.map((k) => `key ${k}`),
-				...check.missingFiles.map((f) => `file ${f.from}`),
-			];
-			if (missing.length > 0) line = `${line} ${menuNeedsMarker(missing.join(", "))}`;
-		}
-		const cost = estimateTextTokens(line) + 1;
-		if (spent + cost > budget) continue;
-		spent += cost;
-		lines.push(line);
-	}
-	if (lines.length === 0) return undefined;
-	return `${MENU_HEADING}\n${lines.join("\n")}`;
 }

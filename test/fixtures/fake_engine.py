@@ -14,7 +14,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/tokenize'): self._json({"tokens":[1]*max(1,len(json.dumps(body))//4)}); return
         users=[m for m in body.get('messages',[]) if m.get('role')=='user']
         last=json.dumps(users[-1:])
-        if 'fail' in last: self._json({"error":{"code":500,"message":"fake engine failure","type":"server_error"}},500); return
+        if 'fail now' in last: self._json({"error":{"code":500,"message":"fake engine failure","type":"server_error"}},500); return
         self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
         def ev(d): self.wfile.write(b'data: '+json.dumps(d).encode()+b'\n\n'); self.wfile.flush()
         # Scripted tool call: a user text "runbash: <command>" (before any tool

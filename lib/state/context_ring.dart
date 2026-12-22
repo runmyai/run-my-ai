@@ -39,7 +39,7 @@ class ContextRingState {
 
   final ContextRows? rows;
 
-  /// A Compact-now tap is waiting for the current turn to end (decided: it waits).
+  /// A Compact-now tap is waiting: for the reply's next pause, or for another chat's reply to end.
   final bool compactQueued;
   final bool cardOpen;
   final bool breakdownLoading;
@@ -58,8 +58,8 @@ class ContextRingState {
 /// The ring's numbers (design section 7): the anchor is the harness session stats'
 /// context usage; while reading the ring follows the prompt progress, while writing it
 /// advances by the predicted count, and after a compaction the anchor is dropped until
-/// the exact breakdown re-counts the new context. Compact now binds first, then runs —
-/// immediately when idle, queued to the turn end while a reply is being written.
+/// the exact breakdown re-counts the new context. Compact now binds first, then runs:
+/// at once when idle, at the next pause of this chat's reply, after another chat's.
 class ContextRingNotifier extends Notifier<ContextRingState> {
   HarnessChatClient? _client;
   String? _openId;
@@ -69,6 +69,9 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
   var _wasCompacting = false;
   var _identityStale = false;
   var _compactQueued = false;
+
+  /// The waiting compaction is already with the harness (it runs it at the reply's next pause).
+  var _compactSent = false;
   var _cardOpen = false;
   var _breakdownLoading = false;
 
@@ -93,6 +96,7 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
       _breakdown = null;
       _identityStale = false;
       _compactQueued = false;
+      _compactSent = false;
       _cardOpen = false;
       _wasCompacting = next.compacting;
       unawaited(_refreshAnchor());
@@ -106,6 +110,10 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
         unawaited(fetchBreakdown());
       }
       _wasCompacting = next.compacting;
+      // A request begins: the engine may have been started again at another context size since the last count.
+      if (next.replyingId == openId && prev?.promptProgress == null && next.promptProgress != null) {
+        unawaited(_refreshAnchor());
+      }
       // While the card is open its rows follow the reply too: counted again after each of its requests.
       if (_cardOpen && next.replyingId == openId && next.contextAt != prev?.contextAt) {
         final pp = next.promptProgress;
@@ -118,7 +126,7 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
         if (at != null && at.chatId == openId) _anchorTokens = at.tokens;
         unawaited(_refreshAnchor());
         if (_cardOpen) unawaited(fetchBreakdown());
-        if (_compactQueued) {
+        if (_compactQueued && !_compactSent) {
           _compactQueued = false;
           unawaited(_runCompact());
         }
@@ -251,17 +259,21 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
     if (_cardOpen) unawaited(fetchBreakdown());
   }
 
-  /// Compact now: runs at once when idle, waits for the turn end while a reply is
-  /// being written (decided), and never acts on another chat's session.
+  /// Compact now: runs at once when idle and at the next pause of this chat's reply (the harness waits for it and
+  /// the reply goes on); another chat's reply is waited for. Never acts on another chat's session.
   Future<void> requestCompact() async {
     final chats = ref.read(chatsProvider);
-    if (chats.openId == null || chats.compacting) return;
-    if (chats.replyingId != null) {
-      _compactQueued = true;
-      _publish();
-      return;
-    }
+    final openId = chats.openId;
+    if (openId == null || chats.compacting || _compactQueued) return;
+    if (chats.replyingId == null) return _runCompact();
+    _compactQueued = true;
+    _publish();
+    if (chats.replyingId != openId || !_boundToOpen) return;
+    _compactSent = true;
     await _runCompact();
+    if (!ref.mounted || ref.read(chatsProvider).openId != openId) return;
+    _compactQueued = _compactSent = false;
+    _publish();
   }
 
   Future<void> _runCompact() async {

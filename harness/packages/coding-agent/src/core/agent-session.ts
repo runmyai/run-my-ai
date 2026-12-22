@@ -62,12 +62,14 @@ import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+import { appNote } from "./app-note.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
+	type CompactionSettings,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
@@ -227,6 +229,7 @@ export type AgentSessionEvent =
 	| {
 			type: "compaction_end";
 			reason: "manual" | "threshold" | "overflow";
+			/** The summary written; undefined when there is none (failed, aborted, or shortening the messages was enough). */
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -325,6 +328,19 @@ export interface ExtensionBindings {
 export type QueuedInputDisposition = "handled" | "queued";
 export type PromptDisposition = QueuedInputDisposition | "started";
 
+/** The app's records of a message's attached files, as its chat file keeps them. */
+type AttachmentRecords = Record<string, unknown>[];
+
+/** Options for AgentSession.steer() and followUp() */
+export interface QueuedInputOptions {
+	/** Input source; defaults to interactive */
+	source?: InputSource;
+	/** The message's parts (the typed text and what its files add), instead of text + images. */
+	content?: (TextContent | ImageContent)[];
+	/** Records of the attached files, kept in the chat file with the message. */
+	attachments?: AttachmentRecords;
+}
+
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
 	/** Whether to dispatch extension commands and expand skill commands and prompt templates (default: true) */
@@ -333,6 +349,8 @@ export interface PromptOptions {
 	images?: ImageContent[];
 	/** Verbatim user content parts (order preserved); takes precedence over text+images when handlers leave them untouched. */
 	content?: (TextContent | ImageContent)[];
+	/** Records of the attached files, kept in the chat file with the message. */
+	attachments?: AttachmentRecords;
 	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
@@ -452,6 +470,10 @@ export class AgentSession {
 	private _followUpMessages: string[] = [];
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+	/** What the user typed in each queued message (its content may also hold the text of attached files). */
+	private _queuedTexts = new WeakMap<AgentMessage, string>();
+	/** The app's records of a user message's attached files, written to the file right after the message. */
+	private _attachmentRecords = new WeakMap<AgentMessage, AttachmentRecords>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -461,14 +483,12 @@ export class AgentSession {
 	private _stuck = new StuckDetector();
 	/** Stop decided by the stuck detector, waiting for rpc-mode to report it after agent_end. */
 	private _stuckStop: StuckStop | undefined;
-	/** Thinking-steered batches whose display entry lands after the assistant entry persists. */
-	private _pendingSteerDisplays: string[][] = [];
 	/** Note-carrying steering messages -> what the user typed, recorded as runmyai-steer-text when it persists. */
 	private _pendingSteerTexts = new Map<AgentMessage, string>();
 
-	/** What the user typed for a note-carrying steering message not yet persisted (undefined for any other). */
+	/** What the user typed for a queued message being delivered (undefined for any other). */
 	steeringTextOf(message: AgentMessage): string | undefined {
-		return this._pendingSteerTexts.get(message);
+		return this._pendingSteerTexts.get(message) ?? this._queuedTexts.get(message);
 	}
 	/** Tool args by call id, remembered from tool_execution_start for the stuck detector. */
 	private _stuckToolArgs = new Map<string, unknown>();
@@ -477,6 +497,8 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	/** A compaction asked for while a reply runs, done at its next pause. */
+	private _requestedCompaction: PromiseWithResolvers<void> | undefined = undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -862,25 +884,42 @@ export class AgentSession {
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
+	/** Compaction limits for `model`; `goodPause` when the work is at a good place to be interrupted. */
+	private _compactionSettings(model: Model<any> | undefined, goodPause = true): CompactionSettings {
+		const settings = this.settingsManager.getCompactionSettings(model);
+		if (model?.provider !== "tokenwing") return settings;
+		// Our own engine's context is small and a reply can run for long: compact at 85 % where the work pauses, at 95 %
+		// between any two steps. The compaction hook decides what stays, so everything before the newest step is offered.
+		const reserveTokens = Math.floor(model.contextWindow * (goodPause ? 0.15 : 0.05));
+		return { ...settings, reserveTokens, keepRecentTokens: 1 };
+	}
+
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
-	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection, goodPause?: boolean): boolean {
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
 			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
 			model.contextWindow,
-			this.settingsManager.getCompactionSettings(this.model),
+			this._compactionSettings(this.model, goodPause),
 		);
 	}
 
-	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
+	private async _compactBeforeNextAssistantResponse(turn: PrepareNextTurnContext): Promise<AgentContext> {
 		const projection = this.sessionManager.buildSessionProjection();
+		const compacted = { ...turn.context, messages: projection.messages };
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
-			return { ...context, messages: projection.messages };
+		if (this._requestedCompaction) {
+			await this._runAutoCompaction("manual", false);
+		} else {
+			// A step that ends with words for the user is a good place to pause.
+			const goodPause = contentText(turn.message.content, "").trim() !== "";
+			if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection, goodPause)) {
+				return compacted;
+			}
+			await this._runAutoCompaction("threshold", false);
 		}
-		await this._runAutoCompaction("threshold", false);
-		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
+		return { ...turn.context, messages: this.sessionManager.buildSessionProjection().messages };
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -1003,7 +1042,7 @@ export class AgentSession {
 			const messages = notes.map((text) => ({
 				role: "custom" as const,
 				customType: "runmyai-stuck",
-				content: text,
+				content: appNote(text),
 				display: true,
 				details: {},
 				timestamp: Date.now(),
@@ -1013,18 +1052,16 @@ export class AgentSession {
 	}
 
 	private _installSteeringBookkeeping(): void {
-		this.agent.onThinkingSteer = async ({ steering }) => {
-			const texts = steering.map((m) => (m.role === "user" ? contentText(m.content, "") : ""));
-			this._pendingSteerDisplays.push(texts);
-			// Taken into the thinking: no user message starts for it, so it leaves the waiting list here.
-			this._takeFromSteeringQueue(texts);
-		};
 		this.agent.onSteeringTextCut = async (message) => {
 			const entryId = this._entryIdsByMessage.get(message);
 			this.sessionManager.appendCustomEntry("runmyai-interrupted", { entryId });
 		};
-		this.agent.onSteeringNote = async ({ message, userText }) => {
+		this.agent.onSteeringNote = async ({ message, original, userText }) => {
 			this._pendingSteerTexts.set(message, userText);
+			// The noted message is a new object: what is kept by the queued one goes with it.
+			if (this._queuedMessagesWithImages.has(original)) this._queuedMessagesWithImages.add(message);
+			const records = this._attachmentRecords.get(original);
+			if (records) this._attachmentRecords.set(message, records);
 			// Its delivered text carries the note, so the user message's start would not match the typed words.
 			this._takeFromSteeringQueue([userText]);
 		};
@@ -1056,7 +1093,7 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const context = await this._compactBeforeNextAssistantResponse(turn.context);
+			const context = await this._compactBeforeNextAssistantResponse(turn);
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
 			const nextContext = previousSnapshot?.context ?? context;
 			const runOptions = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
@@ -1279,7 +1316,7 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = contentText(event.message.content, "");
+			const messageText = this._queuedTexts.get(event.message) ?? contentText(event.message.content, "");
 			// Check steering queue first
 			const steeringIndex = this._steeringMessages.indexOf(messageText);
 			if (steeringIndex !== -1) {
@@ -1343,15 +1380,8 @@ export class AgentSession {
 					this._pendingSteerTexts.delete(event.message);
 					this.sessionManager.appendCustomEntry("runmyai-steer-text", { entryId, text: typed });
 				}
-			}
-			// Thinking-steered turns: the display-only steering entry lands right
-			// after the persisted assistant entry (leaf is there now).
-			if (entryId && event.message.role === "assistant" && this._pendingSteerDisplays.length > 0) {
-				for (const texts of this._pendingSteerDisplays.splice(0)) {
-					this.sessionManager.appendCustomMessageEntry("runmyai-steer", texts.join("\n\n"), true, {
-						steeringCount: texts.length,
-					});
-				}
+				const attachments = this._attachmentRecords.get(event.message);
+				if (attachments) this.sessionManager.appendCustomEntry("runmyai-attachments", { entryId, attachments });
 			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
@@ -2093,12 +2123,16 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		attachments?: AttachmentRecords,
+	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, attachments);
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -2146,7 +2180,10 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(
+		trigger: BeforeAgentStartTrigger,
+		attachments?: AttachmentRecords,
+	): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2179,22 +2216,22 @@ export class AgentSession {
 				part.type === "image" ? (normalized.images[imageIndex++] ?? part) : part,
 			);
 			if (normalized.hints.length > 0) content.push({ type: "text", text: normalized.hints.join("\n") });
-			messages.push({
-				role: "user",
-				content,
-				timestamp: Date.now(),
-			});
+			const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+			if (attachments?.length) this._attachmentRecords.set(message, attachments);
+			messages.push(message);
 		} else {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
+			const message: AgentMessage = {
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
 				timestamp: Date.now(),
-			});
+			};
+			if (attachments?.length) this._attachmentRecords.set(message, attachments);
+			messages.push(message);
 		}
 		for (const msg of result.messages) {
 			messages.push({
@@ -2245,6 +2282,7 @@ export class AgentSession {
 		if (await this._checkCompaction(message)) {
 			return !this._agentRunAbortRequested;
 		}
+		if (this._requestedCompaction) await this._runAutoCompaction("manual", false);
 
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
@@ -2397,6 +2435,7 @@ export class AgentSession {
 		await this._startRun(
 			{ messageType: "user", prompt: prepared.text, images: prepared.images, content: effectiveContent },
 			() => preflightResult?.("started"),
+			options?.attachments,
 		);
 	}
 
@@ -2519,9 +2558,9 @@ export class AgentSession {
 			);
 		}
 		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
+			await this._queueFollowUp(text, images, options.attachments);
 		} else {
-			await this._queueSteer(text, images);
+			await this._queueSteer(text, images, options.attachments);
 		}
 		options.preflightResult?.("queued");
 	}
@@ -2590,16 +2629,17 @@ export class AgentSession {
 		text: string,
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
-		source: InputSource,
+		options: QueuedInputOptions | undefined,
 	): Promise<QueuedInputDisposition> {
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
 		}
 
+		const contentImages = options?.content?.filter((p): p is ImageContent => p.type === "image") ?? images;
 		const processedInput = await this._runInputHandlers(
 			text,
-			images,
-			source,
+			contentImages,
+			options?.source ?? "interactive",
 			this.isStreaming ? behavior : undefined,
 		);
 		if (!processedInput) return "handled";
@@ -2607,10 +2647,20 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
+		// The typed text goes first (the queue and the steering note are about it), then the files as they were sent.
+		let files: (TextContent | ImageContent)[] | undefined = processedInput.images;
+		if (options?.content) {
+			const typedAt = options.content.findLastIndex((p) => p.type === "text" && p.text === text);
+			const parts = options.content.filter((_, i) => i !== typedAt);
+			files =
+				processedInput.images === contentImages
+					? parts
+					: [...parts.filter((p) => p.type === "text"), ...(processedInput.images ?? [])];
+		}
 		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
+			await this._queueSteer(expandedText, files, options?.attachments);
 		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
+			await this._queueFollowUp(expandedText, files, options?.attachments);
 		}
 		return "queued";
 	}
@@ -2624,12 +2674,8 @@ export class AgentSession {
 	 * @param options Input source; defaults to interactive
 	 * @throws Error if text is an extension command
 	 */
-	async steer(
-		text: string,
-		images?: ImageContent[],
-		options?: { source?: InputSource },
-	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+	async steer(text: string, images?: ImageContent[], options?: QueuedInputOptions): Promise<QueuedInputDisposition> {
+		return this._queueUserInput(text, images, "steer", options);
 	}
 
 	/**
@@ -2643,39 +2689,52 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: QueuedInputOptions,
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+		return this._queueUserInput(text, images, "followUp", options);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueSteer(
+		text: string,
+		files?: (TextContent | ImageContent)[],
+		attachments?: AttachmentRecords,
+	): Promise<void> {
 		this._steeringMessages.push(text);
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
-		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this.agent.steer(message);
+		this.agent.steer(this._queuedMessage(text, files, attachments));
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueFollowUp(
+		text: string,
+		files?: (TextContent | ImageContent)[],
+		attachments?: AttachmentRecords,
+	): Promise<void> {
 		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
-		}
-		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this.agent.followUp(message);
+		this.agent.followUp(this._queuedMessage(text, files, attachments));
+	}
+
+	/** A message to queue: its typed text first, then its [files] (their text and pictures). */
+	private _queuedMessage(
+		text: string,
+		files: (TextContent | ImageContent)[] | undefined,
+		attachments: AttachmentRecords | undefined,
+	): AgentMessage {
+		const message: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text }, ...(files ?? [])],
+			timestamp: Date.now(),
+		};
+		this._queuedTexts.set(message, text);
+		if (files?.some((p) => p.type === "image")) this._queuedMessagesWithImages.add(message);
+		if (attachments?.length) this._attachmentRecords.set(message, attachments);
+		return message;
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2683,14 +2742,23 @@ export class AgentSession {
 		if (typeof message.content === "string") return;
 		const [first, ...rest] = message.content;
 		if (first?.type !== "text") return;
-		const images = rest.filter((block): block is ImageContent => block.type === "image");
-		const normalized = await this._normalizePromptImages(images);
-		const text = normalized.hints.length > 0 ? `${first.text}\n\n${normalized.hints.join("\n")}` : first.text;
-		message.content = [
-			{ type: "text", text },
-			...rest.filter((block) => block.type !== "image"),
-			...normalized.images,
-		];
+		// Each picture stays where it is: the line naming its file is right before it.
+		const blocks: typeof rest = [];
+		const hints: string[] = [];
+		for (const block of rest) {
+			if (block.type !== "image") {
+				blocks.push(block);
+				continue;
+			}
+			const normalized = await this._normalizePromptImages([block]);
+			blocks.push(...normalized.images);
+			hints.push(...normalized.hints);
+		}
+		const text = hints.length > 0 ? `${first.text}\n\n${hints.join("\n")}` : first.text;
+		// (The hints are for the model: the screen shows what was typed.)
+		const typed = this._queuedTexts.get(message);
+		if (hints.length > 0 && typed !== undefined) this._pendingSteerTexts.set(message, typed);
+		message.content = [{ type: "text", text }, ...blocks];
 	}
 
 	/**
@@ -3166,6 +3234,19 @@ export class AgentSession {
 		);
 	}
 
+	/** Puts a compaction hook's shortened messages into the model's context; returns what that left. */
+	private _shortenMessages(edits: NonNullable<SessionBeforeCompactResult["edits"]>, tokensBefore: number) {
+		for (const [entryId, replacement] of edits) this.sessionManager.appendContextEdit(entryId, replacement);
+		this._refreshFinalizedContext();
+		const result: CompactionResult = {
+			summary: "",
+			firstKeptEntryId: "",
+			tokensBefore,
+			estimatedTokensAfter: estimateMessagesTokens(this.agent.state.messages),
+		};
+		return result;
+	}
+
 	private _clearManualCompactionState(): void {
 		this._compactionAbortController = undefined;
 		this._resolveIdleWaitIfIdle();
@@ -3199,7 +3280,7 @@ export class AgentSession {
 				throw new Error(formatNoModelSelectedMessage());
 			}
 
-			const settings = this.settingsManager.getCompactionSettings(model);
+			const settings = this._compactionSettings(model);
 			const pathEntries = this.sessionManager.getBranch();
 
 			const preparation = prepareCompaction(pathEntries, settings);
@@ -3228,6 +3309,23 @@ export class AgentSession {
 				if (result?.cancel) {
 					cancelledByExtension = true;
 					throw new Error("Compaction cancelled");
+				}
+
+				if (result?.edits) {
+					if (this._compactionAbortController.signal.aborted) throw new Error("Compaction cancelled");
+					const trimmed = this._shortenMessages(result.edits, preparation.tokensBefore);
+					if (result.failure) throw new Error(result.failure);
+					if (!result.compaction) {
+						this._clearManualCompactionState();
+						this._emit({
+							type: "compaction_end",
+							reason: "manual",
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+						});
+						return trimmed;
+					}
 				}
 
 				if (result?.compaction) {
@@ -3334,6 +3432,21 @@ export class AgentSession {
 	}
 
 	/**
+	 * Compact at the next pause of the running reply, which then goes on (or at once when none runs). Unlike
+	 * `compact()`, it never stops the reply.
+	 */
+	async compactAtNextPause(): Promise<void> {
+		while (this.isStreaming) {
+			this._requestedCompaction ??= Promise.withResolvers();
+			const { promise } = this._requestedCompaction;
+			const done = await Promise.race([promise.then(() => true), this.waitForIdle().then(() => false)]);
+			if (done) return;
+		}
+		this._requestedCompaction = undefined;
+		await this.compact();
+	}
+
+	/**
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
@@ -3370,7 +3483,7 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
-		const settings = this.settingsManager.getCompactionSettings(this.model);
+		const settings = this._compactionSettings(this.model);
 		if (!settings.enabled) return false;
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
@@ -3511,13 +3624,13 @@ export class AgentSession {
 	 * function imported from `./compaction/index.ts` after preparation and extension
 	 * interception.
 	 *
-	 * @param reason Automatic trigger selected by `_checkCompaction()`
+	 * @param reason Automatic trigger selected by `_checkCompaction()`, or "manual" for one asked for during the reply
 	 * @param willRetry Whether to continue the interrupted turn after overflow compaction
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(reason: "manual" | "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
 		const model = this.model;
-		const settings = this.settingsManager.getCompactionSettings(model);
+		const settings = this._compactionSettings(model);
 		let abortController: AbortController | undefined;
 		let started = false;
 		let fromExtension = false;
@@ -3556,6 +3669,33 @@ export class AgentSession {
 				if (extensionResult?.cancel) {
 					cancelledByExtension = true;
 					throw new Error("Compaction cancelled");
+				}
+
+				if (extensionResult?.edits) {
+					abortController.signal.throwIfAborted();
+					this._shortenMessages(extensionResult.edits, preparation.tokensBefore);
+					if (!extensionResult.compaction) {
+						const { failure } = extensionResult;
+						const errorMessage = failure === undefined ? undefined : `Auto-compaction failed: ${failure}`;
+						this._emit({
+							type: "compaction_end",
+							reason,
+							result: undefined,
+							aborted: false,
+							willRetry,
+							errorMessage,
+						});
+						if (errorMessage !== undefined) {
+							await this._emitSessionCompactFailed({
+								reason,
+								errorMessage,
+								aborted: false,
+								willRetry,
+								fromExtension: true,
+							});
+						}
+						return willRetry || this.agent.hasQueuedMessages();
+					}
 				}
 
 				if (extensionResult?.compaction) {
@@ -3660,6 +3800,9 @@ export class AgentSession {
 			if (this._autoCompactionAbortController === abortController) {
 				this._autoCompactionAbortController = undefined;
 			}
+			// (whatever started it, a compaction asked for meanwhile is done with this one)
+			this._requestedCompaction?.resolve();
+			this._requestedCompaction = undefined;
 			this._resolveIdleWaitIfIdle();
 		}
 	}

@@ -18,6 +18,7 @@ import {
 	detectKeyNames,
 	detectNodeNeeds,
 	detectProgramLines,
+	detectSkillNeeds,
 	getSkillCatalog,
 	isSkillDisabled,
 	openSkill,
@@ -160,6 +161,30 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		expect(entry.needs.python.map((n) => n.module)).not.toContain("helper");
 	});
 
+	it("reads Python imports like Python: ignores strings, docstrings and comments", () => {
+		const dir = join(ours, "py-strings");
+		mkdirSync(join(dir, "scripts"), { recursive: true });
+		writeFileSync(
+			join(dir, "SKILL.md"),
+			'---\nname: py-strings\ndescription: Python strings\n---\n\n```python\n"""from an earlier render"""\n```\n',
+		);
+		writeFileSync(
+			join(dir, "scripts", "legacy.py"),
+			`"""\nfrom an earlier render\nimport fake_in_docstring\n"""\nmessage = "from an earlier render"\nmsg2 = 'import ghost'\n# import from_comment\nimport os, sys\nimport numpy as np\nfrom cv2 import imread\nfrom localmod import thing\nx = 1; import semicolon_pkg\n`,
+		);
+		writeFileSync(join(dir, "scripts", "localmod.py"), "x = 1\n");
+		const entry = getSkillCatalog({ projectDir: null, oursDir: ours }).find((e) => e.name === "py-strings")!;
+		const modules = entry.needs.python.map((p) => p.module);
+		expect(modules).toEqual(expect.arrayContaining(["numpy", "cv2", "semicolon_pkg"]));
+		expect(modules).not.toContain("an");
+		expect(modules).not.toContain("ghost");
+		expect(modules).not.toContain("fake_in_docstring");
+		expect(modules).not.toContain("from_comment");
+		expect(modules).not.toContain("os");
+		expect(modules).not.toContain("sys");
+		expect(modules).not.toContain("localmod");
+	});
+
 	it("maps import names to install packages via the vendored pipreqs mapping", () => {
 		expect(packageForImport("cv2")).toBe("opencv-python");
 		expect(packageForImport("yaml")).toBe("PyYAML");
@@ -178,8 +203,18 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		// Cached per interpreter: the same Set comes back.
 		expect(pythonStdlibNames("python3")).toBe(fromEnv);
 		const fallback = pythonStdlibNames(null);
-		expect(fallback.has("os")).toBe(true);
-		expect(fallback.size).toBeLessThan(200);
+		for (const name of fromEnv) expect(fallback.has(name), name).toBe(true);
+		expect(fallback.has("distutils")).toBe(true);
+	});
+
+	it("takes a skill's own folders and files as local, not as libraries", () => {
+		const file = writeSkill(ours, "own", "body");
+		const dir = join(ours, "own");
+		mkdirSync(join(dir, "office", "helpers"), { recursive: true });
+		writeFileSync(join(dir, "office", "helpers", "merge.py"), "x = 1\n");
+		writeFileSync(join(dir, "main.py"), "from office.helpers import merge\nimport helpers\nimport shlex, openpyxl\n");
+		const needs = detectSkillNeeds({ baseDir: dir, filePath: file }, "body");
+		expect(needs.python.map((n) => n.module)).toEqual(["openpyxl"]);
 	});
 
 	it("checks program and python needs against the environment", async () => {
@@ -233,7 +268,9 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		const result = await openSkill(entry, "", { contextWindow: 100000, pathDirs: [] });
 		expect(result.text).toContain(`Instructions of the plain skill (its files are in ${join(ours, "plain")}):`);
 		expect(result.text).toContain("Do the thing.");
-		expect(result.text).toContain("Missing: definitely-not-a-program-xyz.");
+		expect(result.text).toContain(
+			"Not found: definitely-not-a-program-xyz. If you need them, install them (for a project, inside the project). If that fails, tell the user what's missing.",
+		);
 		expect(result.cut).toBe(false);
 	});
 

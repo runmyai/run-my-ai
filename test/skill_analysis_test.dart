@@ -115,6 +115,79 @@ sudo apt-get install -y jq
     });
   });
 
+
+  group('Python imports', () {
+    test('reads only real import lines and ignores strings, docstrings and comments', () {
+      const code = r'''
+"""
+from an earlier render
+import fake_in_docstring
+"""
+msg = "from an earlier render"
+msg2 = 'import ghost'
+# import from_comment
+import os, sys
+import numpy as np
+from cv2 import imread
+from localmod import thing
+x = 1; import semicolon_pkg
+''';
+      final imports = pythonImportsInCode(code, local: {'localmod'});
+      expect(imports, containsAll(['numpy', 'cv2', 'semicolon_pkg']));
+      expect(imports, isNot(contains('an')));
+      expect(imports, isNot(contains('ghost')));
+      expect(imports, isNot(contains('fake_in_docstring')));
+      expect(imports, isNot(contains('from_comment')));
+      expect(imports, isNot(contains('os')));
+      expect(imports, isNot(contains('sys')));
+      expect(imports, isNot(contains('localmod')));
+    });
+
+    test('detects package specs from metadata, requirements, scripts and fenced blocks', () {
+      final dir = Directory.systemTemp.createTempSync('runmyai-python-needs-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      File('${dir.path}/SKILL.md').writeAsStringSync(r'''
+---
+name: py-skill
+description: Python.
+metadata:
+  runmyai.needs-python: "requests>=2"
+---
+```python
+from yaml import safe_load
+```
+''');
+      File('${dir.path}/requirements.txt').writeAsStringSync('numpy>=2\n# comment\n-r other.txt\n');
+      File('${dir.path}/script.py').writeAsStringSync(r'''
+"""
+from an earlier render
+"""
+message = "from an earlier render"
+import os
+import openpyxl
+''');
+      File('${dir.path}/localmod.py').writeAsStringSync('x = 1\n');
+      final specs = pythonPackageSpecsInFolder(dir);
+      expect(specs, containsAll(['requests>=2', 'PyYAML', 'numpy>=2', 'openpyxl']));
+      expect(specs.any((s) => s == 'an'), isFalse);
+      expect(specs.any((s) => s.startsWith('os')), isFalse);
+      expect(specs.any((s) => s.startsWith('localmod')), isFalse);
+      expect(specs.where((s) => s.startsWith('requests')).length, 1);
+    });
+
+    test("a skill's own folders and standard modules are not libraries", () {
+      final dir = Directory.systemTemp.createTempSync('runmyai-python-local-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      File('${dir.path}/office/helpers/merge.py')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('x = 1\n');
+      File('${dir.path}/main.py').writeAsStringSync(
+        'from office.helpers import merge\nimport helpers\nimport shlex, stat, posixpath, wave, builtins, distutils\nimport openpyxl\n',
+      );
+      expect(pythonPackageSpecsInFolder(dir), ['openpyxl']);
+    });
+  });
+
   group('compatibility', () {
     String fm(String value) => '---\nname: x\ndescription: d\ncompatibility: $value\n---\nBody\n';
 

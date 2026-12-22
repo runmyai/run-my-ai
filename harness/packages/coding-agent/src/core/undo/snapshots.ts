@@ -74,6 +74,12 @@ export function snapshotRepoName(folder: string): string {
 	return `f-${hash}`;
 }
 
+/** Whether [folder] is the chat [chatId]'s own files folder (`<chat id>/files`), wherever the chats folder is. */
+export function isOwnFilesFolder(folder: string, chatId: string): boolean {
+	const parts = folder.split(/[\\/]+/).filter(Boolean);
+	return parts.at(-1) === "files" && parts.at(-2) === chatId;
+}
+
 /**
  * A chat id made safe to join into a path: session ids come from the wire,
  * so anything outside `[A-Za-z0-9._-]` folds to `_` (and a bare `.`/`..`
@@ -113,6 +119,31 @@ export function undoTrackedFolders(input: {
 	return folders;
 }
 
+/** git's name for a file with nothing in it. */
+const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/** Every folder above [paths] ("a/b/c.txt": "a/b" and "a"). */
+export function parentFolders(paths: Iterable<string>): Set<string> {
+	const out = new Set<string>();
+	for (const path of paths) {
+		for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) {
+			const dir = path.slice(0, at);
+			if (out.has(dir)) break;
+			out.add(dir);
+		}
+	}
+	return out;
+}
+
+/** Whether [rel] was kept out of a copy: named in its `excluded`, itself or a folder it is in ("node_modules/"). */
+export function isKeptOut(excluded: ReadonlySet<string>, rel: string): boolean {
+	if (excluded.has(rel)) return true;
+	for (let at = rel.indexOf("/"); at >= 0; at = rel.indexOf("/", at + 1)) {
+		if (excluded.has(rel.slice(0, at + 1))) return true;
+	}
+	return false;
+}
+
 /** The app user's extra skip patterns (Settings), added to the shipped patterns at the next snapshot. */
 let userSkipPatterns: string[] = [];
 let userSkipVersion = 0;
@@ -143,9 +174,11 @@ export interface SnapshotResult {
 	 * Work-tree-relative paths present on disk but kept out of this snapshot
 	 * (oversized, Python environments, skip patterns, the app data folder,
 	 * git-ignored) — recorded so a later restore never reads "absent in the
-	 * snapshot" as "created later" for these. Capped; see `snapshot()`.
+	 * snapshot" as "created later" for these. A folder kept out whole is one entry, "node_modules/".
 	 */
 	excluded: string[];
+	/** The other folders that hold no copied file (see `withoutCopy`); absent when they could not be listed. */
+	dirs?: string[];
 }
 
 /**
@@ -179,8 +212,8 @@ export class ShadowSnapshots {
 	private readonly excludeDirs: string[];
 	private excludeReady = false;
 	private skipVersionApplied = -1;
-	/** The excluded paths of this process's last whole-folder snapshot (a one-file snapshot carries them on). */
-	private lastExcluded: string[] | undefined;
+	/** What this process's last whole-folder snapshot found without a copy (a one-file snapshot carries it on). */
+	private lastWithoutCopy: { excluded: string[]; dirs?: string[] } | undefined;
 
 	constructor(repoDir: string, workTree: string, excludeDirs: readonly string[] = []) {
 		this.repoDir = repoDir;
@@ -478,17 +511,45 @@ export class ShadowSnapshots {
 		return false;
 	}
 
-	/** Present-but-ignored paths (capped): recorded on the snapshot so restores can tell "excluded then" from "created later". */
-	private ignoredPresent(): string[] {
-		try {
-			const out = this.gitRaw(["ls-files", "-z", "-o", "-i", "--exclude-standard"]);
-			return out
+	/**
+	 * What is in the folder without a copy, after a whole snapshot: `excluded`, the paths kept out ([drop] and the
+	 * ignored ones; a folder kept out whole is one entry, "node_modules/"), so a restore can tell "excluded then" from
+	 * "created later"; `dirs`, the other folders that hold no copied file (empty, or with only kept-out paths in them),
+	 * which a tree of files does not name.
+	 */
+	private withoutCopy(drop: readonly string[]): { excluded: string[]; dirs?: string[] } {
+		const list = (...args: string[]) =>
+			this.gitRaw(["ls-files", "-z", "-o", ...args, "--exclude-standard", "--directory"])
 				.split("\0")
-				.filter((x) => x.length > 0)
-				.slice(0, 2000);
-		} catch {
-			return [];
+				.filter((x) => x.length > 0);
+		const plain = list().filter((x) => x.endsWith("/"));
+		// (git names a folder with only ignored folders in it as ignored too)
+		const excluded = new Set(list("-i").filter((x) => !plain.includes(x)));
+		for (const rel of drop) {
+			let isDir = false;
+			try {
+				isDir = statSync(join(this.workTree, rel)).isDirectory();
+			} catch {}
+			excluded.add(isDir ? `${rel}/` : rel);
 		}
+		const dirs: string[] = [];
+		const walk = (rel: string): void => {
+			if (excluded.has(`${rel}/`)) return;
+			dirs.push(rel);
+			try {
+				for (const e of readdirSync(join(this.workTree, rel), { withFileTypes: true })) {
+					if (e.isDirectory()) walk(`${rel}/${e.name}`);
+				}
+			} catch {}
+		};
+		for (const top of plain) walk(top.slice(0, -1));
+		// (git never names a repository's own folder)
+		const copied = this.gitRaw(["ls-files", "-z"]).split("\0");
+		for (const dir of ["", ...parentFolders(copied), ...dirs]) {
+			const repo = dir ? `${dir}/.git` : ".git";
+			if (existsSync(join(this.workTree, repo))) excluded.add(`${repo}/`);
+		}
+		return { excluded: [...excluded].sort(), dirs };
 	}
 
 	/**
@@ -532,17 +593,17 @@ export class ShadowSnapshots {
 			if (savedExclude !== undefined) writeFileSync(excludeFile, savedExclude);
 		}
 		const tree = this.git(["write-tree"]);
-		const present = [...new Set([...drop, ...this.ignoredPresent()])].sort();
-		this.lastExcluded = present;
+		const present = this.withoutCopy(drop);
+		this.lastWithoutCopy = present;
 		const prev = this.lastCommit();
 		if (prev && this.treeOf(prev) === tree) {
-			return { commit: prev, tree, deduped: true, excluded: present };
+			return { commit: prev, tree, deduped: true, ...present };
 		}
 		const args = ["commit-tree", tree, "-m", label];
 		if (prev) args.push("-p", prev);
 		const commit = this.git(args);
 		this.git(["update-ref", "HEAD", commit]);
-		return { commit, tree, deduped: false, excluded: present };
+		return { commit, tree, deduped: false, ...present };
 	}
 
 	/**
@@ -554,10 +615,10 @@ export class ShadowSnapshots {
 	snapshotPaths(label: string, relPaths: readonly string[]): SnapshotResult {
 		this.init();
 		const prev = this.lastCommit();
-		if (!prev || this.lastExcluded === undefined || this.skipVersionApplied !== userSkipVersion) {
+		if (!prev || this.lastWithoutCopy === undefined || this.skipVersionApplied !== userSkipVersion) {
 			return this.snapshot(label);
 		}
-		const excluded = this.lastExcluded;
+		const without = this.lastWithoutCopy;
 		const keep = relPaths.filter((rel) => {
 			if (!rel || rel.startsWith("..") || rel.split("/").some((seg) => PRUNED_DIR_NAMES.has(seg))) return false;
 			const full = join(this.workTree, rel);
@@ -601,10 +662,10 @@ export class ShadowSnapshots {
 		const add = keep.filter((rel) => !ignored.has(rel));
 		if (add.length > 0) this.gitMany(["add", "-A", "--"], add);
 		const tree = this.git(["write-tree"]);
-		if (this.treeOf(prev) === tree) return { commit: prev, tree, deduped: true, excluded };
+		if (this.treeOf(prev) === tree) return { commit: prev, tree, deduped: true, ...without };
 		const commit = this.git(["commit-tree", tree, "-m", label, "-p", prev]);
 		this.git(["update-ref", "HEAD", commit]);
-		return { commit, tree, deduped: false, excluded };
+		return { commit, tree, deduped: false, ...without };
 	}
 
 	/** Packs the store's loose copies when git thinks there are enough of them (cheap when there are not). */
@@ -627,10 +688,23 @@ export class ShadowSnapshots {
 	 * change to record.
 	 */
 	private excludedCandidates(): string[] {
-		const out = this.gitRaw(["ls-files", "-z", "-m", "-o", "--exclude-standard"]);
-		const changed = [...new Set(out.split("\0").filter((p) => p.length > 0))];
+		const list = () =>
+			this.gitRaw(["ls-files", "-z", "-m", "-o", "--exclude-standard"])
+				.split("\0")
+				.filter((p) => p.length > 0);
+		let changed = list();
+		// A project in the folder with a git repository of its own (`cargo new`, `create-next-app`) is one unreadable entry
+		// ("app/") to git, unless a path inside it is already known: each gets a stand-in path, which the add drops again.
+		for (let depth = 0; depth < 14; depth++) {
+			const nested = changed.filter((p) => p.endsWith("/"));
+			if (nested.length === 0) break;
+			for (const rel of nested) {
+				this.git(["update-index", "--add", "--cacheinfo", `100644,${EMPTY_BLOB},${rel}.runmyai-stand-in`]);
+			}
+			changed = list();
+		}
 		const drop = new Set<string>();
-		for (const rel of changed) {
+		for (const rel of new Set(changed)) {
 			const full = join(this.workTree, rel);
 			let st: ReturnType<typeof statSync>;
 			try {

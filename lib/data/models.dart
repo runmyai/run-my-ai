@@ -561,7 +561,9 @@ class Chat {
   /// the chat's own id before any new version was made.
   String get conversationId => messages.isEmpty ? id : messages.last.conv ?? id;
 
-  ChatInfo get info => ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind);
+  /// The list's record of a chat that is not in the list yet: no folder, model or pin. A chat already there has its
+  /// own ([ChatsState.byId]).
+  ChatInfo get newInfo => ChatInfo(id: id, title: title, createdAt: createdAt, updatedAt: updatedAt, kind: kind);
 
   factory Chat.of(
     ChatInfo info,

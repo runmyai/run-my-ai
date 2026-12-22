@@ -466,7 +466,9 @@ function classifyPath(path: string, cwd: string, shown: string, opts: OpenPlatfo
 }
 
 const openSchema = Type.Object({
-	path: Type.String({ description: "The file, folder or local address to open for the user" }),
+	path: Type.String({
+		description: "The file, folder or web address to open for the user (a website, or a page running on this PC)",
+	}),
 });
 
 /** The approved tool description (harness texts, section 4), word for word. */

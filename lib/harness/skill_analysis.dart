@@ -5,6 +5,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'pipreqs_mapping.dart';
+
 /// Repo-relative paths copied beside a skill under `_repo/`.
 class RepoFileMapping {
   const RepoFileMapping({required this.from, required this.path});
@@ -432,4 +434,243 @@ List<SkillInstallLine> detectInstallLines(String body) {
     }
   }
   return out;
+}
+
+
+/// Python 3.14's `sys.stdlib_module_names`, plus the modules removed in recent
+/// releases that an older script may still import: none of these is a library to install.
+const _pythonStdlibFallback = <String>{
+  '__future__', '_abc', '_aix_support', '_android_support', '_apple_support', '_ast', '_ast_unparse', '_asyncio',
+  '_bisect', '_blake2', '_bz2', '_codecs', '_codecs_cn', '_codecs_hk', '_codecs_iso2022', '_codecs_jp',
+  '_codecs_kr', '_codecs_tw', '_collections', '_collections_abc', '_colorize', '_compat_pickle', '_contextvars',
+  '_csv', '_ctypes', '_curses', '_curses_panel', '_datetime', '_dbm', '_decimal', '_elementtree',
+  '_frozen_importlib', '_frozen_importlib_external', '_functools', '_gdbm', '_hashlib', '_heapq', '_hmac', '_imp',
+  '_interpchannels', '_interpqueues', '_interpreters', '_io', '_ios_support', '_json', '_locale', '_lsprof',
+  '_lzma', '_markupbase', '_md5', '_multibytecodec', '_multiprocessing', '_opcode', '_opcode_metadata', '_operator',
+  '_osx_support', '_overlapped', '_pickle', '_posixshmem', '_posixsubprocess', '_py_abc', '_py_warnings',
+  '_pydatetime', '_pydecimal', '_pyio', '_pylong', '_pyrepl', '_queue', '_random', '_remote_debugging', '_scproxy',
+  '_sha1', '_sha2', '_sha3', '_signal', '_sitebuiltins', '_socket', '_sqlite3', '_sre', '_ssl', '_stat',
+  '_statistics', '_string', '_strptime', '_struct', '_suggestions', '_symtable', '_sysconfig', '_thread',
+  '_threading_local', '_tkinter', '_tokenize', '_tracemalloc', '_types', '_typing', '_uuid', '_warnings',
+  '_weakref', '_weakrefset', '_winapi', '_wmi', '_zoneinfo', '_zstd', 'abc', 'aifc', 'annotationlib', 'antigravity',
+  'argparse', 'array', 'ast', 'asynchat', 'asyncio', 'asyncore', 'atexit', 'audioop', 'base64', 'bdb', 'binascii',
+  'binhex', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cgi', 'cgitb', 'chunk', 'cmath', 'cmd', 'code',
+  'codecs', 'codeop', 'collections', 'colorsys', 'compileall', 'compression', 'concurrent', 'configparser',
+  'contextlib', 'contextvars', 'copy', 'copyreg', 'crypt', 'csv', 'ctypes', 'curses', 'dataclasses', 'datetime',
+  'dbm', 'decimal', 'difflib', 'dis', 'distutils', 'doctest', 'email', 'encodings', 'ensurepip', 'enum', 'errno',
+  'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch', 'formatter', 'fractions', 'ftplib', 'functools', 'gc',
+  'genericpath', 'getopt', 'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib', 'heapq', 'hmac',
+  'html', 'http', 'idlelib', 'imaplib', 'imghdr', 'imp', 'importlib', 'inspect', 'io', 'ipaddress', 'itertools',
+  'json', 'keyword', 'lib2to3', 'linecache', 'locale', 'logging', 'lzma', 'mailbox', 'mailcap', 'marshal', 'math',
+  'mimetypes', 'mmap', 'modulefinder', 'msilib', 'msvcrt', 'multiprocessing', 'netrc', 'nis', 'nntplib', 'nt',
+  'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os', 'ossaudiodev', 'parser', 'pathlib',
+  'pdb', 'pickle', 'pickletools', 'pipes', 'pkgutil', 'platform', 'plistlib', 'poplib', 'posix', 'posixpath',
+  'pprint', 'profile', 'pstats', 'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc', 'pydoc_data', 'pyexpat', 'queue',
+  'quopri', 'random', 're', 'readline', 'reprlib', 'resource', 'rlcompleter', 'runpy', 'sched', 'secrets', 'select',
+  'selectors', 'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtpd', 'smtplib', 'sndhdr', 'socket',
+  'socketserver', 'spwd', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse', 'ssl', 'stat', 'statistics',
+  'string', 'stringprep', 'struct', 'subprocess', 'sunau', 'symbol', 'symtable', 'sys', 'sysconfig', 'syslog',
+  'tabnanny', 'tarfile', 'telnetlib', 'tempfile', 'termios', 'textwrap', 'this', 'threading', 'time', 'timeit',
+  'tkinter', 'token', 'tokenize', 'tomllib', 'trace', 'traceback', 'tracemalloc', 'tty', 'turtle', 'turtledemo',
+  'types', 'typing', 'unicodedata', 'unittest', 'urllib', 'uu', 'uuid', 'venv', 'warnings', 'wave', 'weakref',
+  'webbrowser', 'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc', 'zipapp', 'zipfile', 'zipimport',
+  'zlib', 'zoneinfo',
+};
+
+/// Replace Python strings and comments with spaces (keeping newlines), so only
+/// real code is seen by the import reader.
+String stripPythonStringsAndComments(String source) {
+  final out = List<int>.filled(source.length, 32);
+  void blank(int from, int to) {
+    for (var k = from; k < to; k++) {
+      final c = source.codeUnitAt(k);
+      out[k] = (c == 10 || c == 13) ? c : 32;
+    }
+  }
+
+  var i = 0;
+  while (i < source.length) {
+    final ch = source.codeUnitAt(i);
+    if (ch == 35) {
+      // #
+      var j = i;
+      while (j < source.length && source.codeUnitAt(j) != 10) {
+        j++;
+      }
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    if (ch == 34 || ch == 39) {
+      // " or '
+      final quote = source[i];
+      final triple = source.startsWith(quote * 3, i);
+      final start = i;
+      i += triple ? 3 : 1;
+      while (i < source.length) {
+        if (source.codeUnitAt(i) == 92) {
+          // backslash escapes the next char inside a string
+          i += 2;
+          continue;
+        }
+        if (triple) {
+          if (source.startsWith(quote * 3, i)) {
+            i += 3;
+            break;
+          }
+          i++;
+        } else {
+          if (source.codeUnitAt(i) == ch) {
+            i++;
+            break;
+          }
+          if (source.codeUnitAt(i) == 10) break;
+          i++;
+        }
+      }
+      if (i > source.length) i = source.length;
+      blank(start, i);
+      continue;
+    }
+    out[i] = ch;
+    i++;
+  }
+  return String.fromCharCodes(out);
+}
+
+List<String> pythonImportsInCode(
+  String code, {
+  Set<String> local = const {},
+  Set<String> stdlib = _pythonStdlibFallback,
+}) {
+  final clean = stripPythonStringsAndComments(code);
+  final found = <String>{};
+  void add(String? dotted) {
+    if (dotted == null) return;
+    final top = dotted.split('.').first;
+    if (top.isNotEmpty && !stdlib.contains(top) && !local.contains(top)) found.add(top);
+  }
+
+  final stmtRe = RegExp(r'(?:^|[;\n])[ \t]*(import|from)[ \t]+');
+  for (final m in stmtRe.allMatches(clean)) {
+    final keyword = m.group(1)!;
+    final rest = clean.substring(m.end);
+    if (keyword == 'from') {
+      final mod = RegExp(r'^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)').firstMatch(rest);
+      add(mod?.group(1));
+    } else {
+      final lineEnd = rest.indexOf(RegExp(r'[\n;]'));
+      final line = lineEnd < 0 ? rest : rest.substring(0, lineEnd);
+      for (final part in line.split(',')) {
+        final mod = RegExp(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)').firstMatch(part);
+        add(mod?.group(1));
+      }
+    }
+  }
+  return found.toList();
+}
+
+String _pythonSpecKey(String spec) {
+  final base = spec.split(RegExp(r'[\[<>=!~ ;]')).first.toLowerCase();
+  return base.replaceAll(RegExp(r'[-_.]+'), '_');
+}
+
+String? _frontmatterOf(String content) {
+  final text = content.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  if (!text.startsWith('---')) return null;
+  final end = text.indexOf('\n---', 3);
+  return end < 0 ? null : text.substring(4, end);
+}
+
+/// Python package specs a skill needs, found the app side so installation
+/// works even when the harness is not running: declared metadata, requirements,
+/// real imports in .py files and fenced python blocks (never text in strings).
+List<String> pythonPackageSpecsInFolder(Directory folder) {
+  final byPackage = <String, String>{};
+  void addSpec(String raw) {
+    final spec = raw.trim();
+    if (spec.isEmpty || !isValidPythonSpecDart(spec)) return;
+    byPackage.putIfAbsent(_pythonSpecKey(spec), () => spec);
+  }
+
+  String? skillBody;
+  try {
+    final skillFile = File('${folder.path}${Platform.pathSeparator}SKILL.md');
+    if (skillFile.existsSync()) {
+      final content = skillFile.readAsStringSync();
+      final fm = _frontmatterOf(content);
+      if (fm != null) {
+        final m = RegExp(r'^\s*runmyai\.needs-python\s*:\s*(.*)$', multiLine: true).firstMatch(fm);
+        if (m != null) {
+          var value = m.group(1)!.trim();
+          if (value.length >= 2 &&
+              ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+            value = value.substring(1, value.length - 1);
+          }
+          for (final spec in value.split(',')) {
+            addSpec(spec);
+          }
+        }
+      }
+      skillBody = stripSkillFrontmatter(content);
+    }
+  } on Object {
+    // Unreadable SKILL.md: still scan scripts/requirements.
+  }
+
+  try {
+    final reqs = File('${folder.path}${Platform.pathSeparator}requirements.txt');
+    if (reqs.existsSync()) {
+      for (final raw in reqs.readAsStringSync().split(RegExp(r'\r?\n'))) {
+        final spec = raw.split('#').first.trim();
+        if (spec.isEmpty || spec.startsWith('-')) continue;
+        addSpec(spec);
+      }
+    }
+  } on Object {
+    // Unreadable requirements.txt: skip it.
+  }
+
+  final pyFiles = <File>[];
+  // The skill's own modules and packages (any folder holding .py files): never libraries.
+  final local = <String>{};
+  void walk(Directory dir, int depth, List<String> parents) {
+    if (depth > 6) return;
+    try {
+      for (final e in dir.listSync(followLinks: false)) {
+        final name = e.uri.pathSegments.where((s) => s.isNotEmpty).lastOrNull ?? '';
+        if (e is Directory) {
+          if (name.startsWith('.') || name == 'node_modules') continue;
+          walk(e, depth + 1, [...parents, name]);
+        } else if (e is File && name.endsWith('.py')) {
+          pyFiles.add(e);
+          local.addAll(parents);
+          local.add(name.substring(0, name.length - 3));
+        }
+      }
+    } on Object {
+      // Skip unreadable folders.
+    }
+  }
+
+  walk(folder, 0, const []);
+  void addImports(String code) {
+    for (final module in pythonImportsInCode(code, local: local)) {
+      addSpec(pipreqsMapping[module] ?? module);
+    }
+  }
+
+  for (final file in pyFiles) {
+    try {
+      addImports(file.readAsStringSync());
+    } on Object {
+      // Skip unreadable scripts.
+    }
+  }
+  if (skillBody != null) {
+    for (final block in RegExp(r'```python\n([\s\S]*?)```').allMatches(skillBody)) {
+      if (block.group(1) != null) addImports(block.group(1)!);
+    }
+  }
+  return byPackage.values.toList();
 }

@@ -105,6 +105,9 @@ while IFS= read -r line; do
             *failturn*)
               echo '{"type":"agent_end","messages":[{"role":"user","content":"failturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"engine died"}]}'
               echo '{"type":"agent_settled"}' ;;
+            *toolongturn*)
+              echo '{"type":"agent_end","messages":[{"role":"user","content":"toolongturn"},{"role":"assistant","content":[],"stopReason":"error","errorMessage":"400: request (70000 tokens) exceeds the available context size (65536 tokens), try increasing it"}]}'
+              echo '{"type":"agent_settled"}' ;;
             *)
               echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
               echo '{"type":"engine_timings_partial","provider":"tokenwing","model":"standin-model","sessionId":"sess-1","timings":{"predicted_n":5,"predicted_ms":250,"predicted_per_second":20}}'

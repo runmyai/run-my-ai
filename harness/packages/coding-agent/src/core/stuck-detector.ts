@@ -1,7 +1,5 @@
+import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-
-/** The progress question injected by the fix-and-test rule and every ~30 steps. */
-export const STUCK_PROGRESS_QUESTION = "Are you making progress, or stuck in a loop?";
 
 /** User-facing line when a reply is stopped for repeating its own text. */
 export const STUCK_STOP_TEXT_TEXT = "Stopped: the reply repeated the same text over and over.";
@@ -29,13 +27,19 @@ function stableStringify(value: unknown): string {
 	return JSON.stringify(value) ?? "undefined";
 }
 
-function normalizeForSignature(text: string): string {
+function plainText(text: string): string {
 	return text
 		.replace(/\x1b\[[0-9;]*m/g, "")
 		.replace(/\s+/g, " ")
-		.trim()
-		.replace(/\d+(\.\d+)?/g, "#")
-		.slice(0, 500);
+		.trim();
+}
+
+/** The whole result; only clock times and durations are left out (they differ in every run of the same step). */
+function resultSignature(text: string): string {
+	const timeless = plainText(text)
+		.replace(/\b\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\b/g, "#")
+		.replace(/\b\d+(\.\d+)?\s?(ms|s|secs?|seconds?|m|mins?|minutes?)\b/g, "#");
+	return createHash("sha256").update(timeless).digest("hex");
 }
 
 function shortDetail(args: unknown): string {
@@ -57,17 +61,9 @@ function describeStep(toolName: string, args: unknown): string {
 	return detail ? `${toolName} ${detail}` : toolName;
 }
 
-interface FixTestEntry {
-	count: number;
-	errorSig: string;
-	failedCount: number | null;
-	lastStepIndex: number;
-}
-
 /**
  * The stuck detector: watches one run's tool executions and streamed text and
- * queues notes for the model (pattern repeats, fix-and-test loops, every-30-
- * steps) or stops the run (repeated reply text mid-reply). Repeated steps
+ * queues a note for the model (the same steps again and again) or stops the run (repeated reply text mid-reply). Repeated steps
  * are only ever noted, never stopped: some loops are real work.
  * Pure observation: the session layer delivers notes at turn boundaries and
  * acts on stops.
@@ -75,9 +71,7 @@ interface FixTestEntry {
 export class StuckDetector {
 	private signatures: string[] = [];
 	private descriptions: string[] = [];
-	private notes: Array<{ kind: "pattern" | "question"; text: string }> = [];
-	private fixTest = new Map<string, FixTestEntry>();
-	private stepCount = 0;
+	private notes: string[] = [];
 	private _stopReason: StuckStopReason | undefined;
 
 	/** Start a new run: all counters and queued notes reset. */
@@ -85,8 +79,6 @@ export class StuckDetector {
 		this.signatures = [];
 		this.descriptions = [];
 		this.notes = [];
-		this.fixTest.clear();
-		this.stepCount = 0;
 		this._stopReason = undefined;
 	}
 
@@ -104,7 +96,7 @@ export class StuckDetector {
 
 	/** Drain queued notes (model-facing texts) in order. */
 	takeNotes(): string[] {
-		const texts = this.notes.map((n) => n.text);
+		const texts = this.notes;
 		this.notes = [];
 		return texts;
 	}
@@ -112,24 +104,13 @@ export class StuckDetector {
 	private queuePatternNote(repeats: number, cycleLength: number): void {
 		const steps = this.descriptions.slice(-cycleLength).join(" then ");
 		const noun = cycleLength === 1 ? "step" : "steps";
-		const text =
-			repeats === 5
-				? `Note: you have run the same ${noun} ${repeats} times in a row with the same result (${steps}). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.`
-				: `Note: the same ${noun} ${cycleLength === 1 ? "has" : "have"} now run ${repeats} times in a row with the same result (${steps}). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.`;
-		// A pattern warning replaces any progress question queued this turn.
-		this.notes = this.notes.filter((n) => n.kind !== "question");
-		this.notes.push({ kind: "pattern", text });
-	}
-
-	private queueQuestion(): void {
-		if (this.notes.some((n) => n.kind === "pattern")) return;
-		if (this.notes.some((n) => n.kind === "question")) return;
-		this.notes.push({ kind: "question", text: STUCK_PROGRESS_QUESTION });
+		this.notes.push(
+			`You have run the same ${noun} ${repeats} times in a row with the same result (${steps}). If that is intended, carry on. If not, try a different approach, or tell the user you are stuck.`,
+		);
 	}
 
 	observeToolEnd(obs: ObservedToolEnd): void {
-		this.stepCount++;
-		const signature = `${obs.toolName}|${stableStringify(obs.args)}|${normalizeForSignature(obs.resultText)}|${obs.isError ? 1 : 0}`;
+		const signature = `${obs.toolName}|${stableStringify(obs.args)}|${resultSignature(obs.resultText)}|${obs.isError ? 1 : 0}`;
 		this.signatures.push(signature);
 		this.descriptions.push(describeStep(obs.toolName, obs.args));
 
@@ -147,41 +128,6 @@ export class StuckDetector {
 				break;
 			}
 		}
-
-		this.observeFixTest(obs);
-		if (this.stepCount % 30 === 0) this.queueQuestion();
-	}
-
-	private observeFixTest(obs: ObservedToolEnd): void {
-		if (obs.toolName !== "bash") return;
-		const command = shortDetail(obs.args);
-		if (!command) return;
-		const key = command;
-		if (!obs.isError) {
-			this.fixTest.delete(key);
-			return;
-		}
-		const lines = obs.resultText
-			.split("\n")
-			.map((l) => l.trim())
-			.filter(Boolean);
-		const lastLine = lines.length > 0 ? normalizeForSignature(lines[lines.length - 1]) : "";
-		const exitMatch = /exit code[:\s]*(-?\d+)/i.exec(obs.resultText);
-		const errorSig = `${exitMatch ? exitMatch[1] : ""}|${lastLine}`;
-		const failedMatch = /(\d+)\s+(?:failed|errors?)\b/.exec(obs.resultText.slice(-2000));
-		const failedCount = failedMatch ? Number(failedMatch[1]) : null;
-		const prev = this.fixTest.get(key);
-		const interveningChange = prev !== undefined && this.stepCount > prev.lastStepIndex + 1;
-		let count: number;
-		if (prev && prev.errorSig === errorSig && interveningChange) {
-			// Fewer failures than last time is progress: start the count over.
-			count =
-				failedCount !== null && prev.failedCount !== null && failedCount < prev.failedCount ? 1 : prev.count + 1;
-		} else {
-			count = 1;
-		}
-		this.fixTest.set(key, { count, errorSig, failedCount, lastStepIndex: this.stepCount });
-		if (count === 5 || count === 10) this.queueQuestion();
 	}
 
 	/**

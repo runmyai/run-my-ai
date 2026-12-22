@@ -151,7 +151,7 @@ describe("job tool", () => {
 		const jobId = await spawnBackgrounded("sleep 30");
 		const tool = createJobToolDefinition(tmp);
 		expect(tool.description).toContain(
-			'remind: Set when to be reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
+			'`remind` sets when you are reminded about a quiet job: `after` (for example "45m", "3h"), or "never" for a job meant to run quietly for a long time.',
 		);
 
 		const in45 = await tool.execute(

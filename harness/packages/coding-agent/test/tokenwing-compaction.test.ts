@@ -1,421 +1,344 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import type { CompactionPreparation } from "../src/core/compaction/compaction.ts";
+import type { SessionEntry } from "../src/core/session-manager.ts";
 import {
-	type CompactDetails,
-	cheapTrimMessages,
-	checkSummary,
-	extractInstructions,
-	mechanicalSummary,
-	renderArchive,
-	runOurCompaction,
+	COMPACTION_TASK_TEXT,
+	compactedHeaderText,
+	compactSteps,
+	currentRequestText,
+	EARLIER_NOTES_TEXT,
+	latestNotes,
+	mergeNotes,
+	NOTES_FORMAT_TEXT,
+	type Note,
+	newerMessagesText,
+	notesFromOlder,
+	parseNotes,
+	renderNotes,
+	SHORTENING_TASK_TEXT,
 	type Summarizer,
+	shortenNotes,
+	splitBetweenSteps,
 } from "../src/extensions/tokenwing/compaction.ts";
 
-function user(text: string): AgentMessage {
-	return { role: "user", content: [{ type: "text", text }], timestamp: 1 } as AgentMessage;
-}
-function assistant(
-	text: string,
-	toolCalls: { id: string; name: string; args: Record<string, unknown> }[] = [],
-): AgentMessage {
-	return {
-		role: "assistant",
-		content: [
-			{ type: "text", text },
-			...toolCalls.map((c) => ({ type: "toolCall", id: c.id, name: c.name, arguments: c.args })),
-		],
-		api: "openai-completions",
-		provider: "tokenwing",
-		model: "m",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 2,
-	} as AgentMessage;
-}
-function result(callId: string, text: string, isError = false): AgentMessage {
-	return {
+const user = (text: string): AgentMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+const step = (id: string, output: string): AgentMessage[] => [
+	fauxAssistantMessage(fauxToolCall("bash", { command: `run ${id}` }, { id }), { stopReason: "toolUse" }),
+	{
 		role: "toolResult",
-		toolCallId: callId,
+		toolCallId: id,
 		toolName: "bash",
-		content: [{ type: "text", text }],
-		isError,
+		content: [{ type: "text", text: output }],
+		isError: false,
 		timestamp: 3,
-	} as unknown as AgentMessage;
-}
-function blockText(message: AgentMessage): string {
-	return ((message as { content?: unknown }).content as Array<{ text: string }>)[0]!.text;
-}
+	},
+];
+const H = compactedHeaderText;
+const chat = [user("Deploy the site, never on a Friday"), ...step("a", "built fine"), ...step("b", "deployed")];
 
-function prep(messages: AgentMessage[]): CompactionPreparation {
-	return {
-		firstKeptEntryId: "kept-1",
-		messagesToSummarize: messages,
-		turnPrefixMessages: [],
-		isSplitTurn: false,
-		tokensBefore: 10000,
-		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-		settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-	} as CompactionPreparation;
-}
-
-const longOutput = Array.from({ length: 60 }, (_, i) => `line ${i} filler`).join("\n");
-
-function baseMessages(): AgentMessage[] {
-	return [
-		user("always deploy on Fridays after noon"),
-		assistant("ok", [{ id: "c1", name: "bash", args: { command: "make build" } }]),
-		result("c1", "built fine"),
-		assistant("finished the build step"),
-	];
+/** A model that gives [answers] in turn (an Error is thrown) and records what it was asked. */
+function scripted(...answers: (string | Error)[]): { summarize: Summarizer; asked: string[] } {
+	const asked: string[] = [];
+	const summarize: Summarizer = async (_system, userText) => {
+		asked.push(userText);
+		const answer = answers[asked.length - 1];
+		if (answer === undefined) throw new Error("asked too often");
+		if (typeof answer !== "string") throw answer;
+		return { text: answer };
+	};
+	return { summarize, asked };
 }
 
-describe("cheap trim", () => {
-	it("keeps head, tail and later-used lines of a long output, with the cut marker", () => {
-		const messages = [
-			user("please look at the specialtripline in the output"),
-			assistant("running", [{ id: "c1", name: "bash", args: { command: "x" } }]),
-			result("c1", longOutput.replace("line 30 filler", "the specialtripline is here")),
-			assistant("done"),
-		];
-		const trimmed = cheapTrimMessages(messages);
-		const text = blockText(trimmed[2]!);
-		expect(text).toContain("line 0 filler");
-		expect(text).toContain("line 59 filler");
-		expect(text).toContain("the specialtripline is here");
-		expect(text).toContain("lines cut, full output in the archive");
-		expect(text.split("\n").length).toBeLessThan(20);
-	});
+const compactWith = (
+	model: { summarize: Summarizer },
+	rest: Partial<Omit<Parameters<typeof compactSteps>[0], "summarize">> = {},
+) => compactSteps({ messages: chat, contextWindow: 100_000, ...rest, summarize: model.summarize });
 
-	it("shortens writes and edits, collapses repeats, drops thinking and images", () => {
-		const messages = [
-			user("do it"),
-			assistant("working", [{ id: "w1", name: "write", args: { path: "a.ts" } }]),
-			result("w1", "ok"),
-			assistant("again", [{ id: "w2", name: "write", args: { path: "a.ts" } }]),
-			result("w2", "ok"),
-			{
-				role: "assistant",
-				content: [
-					{ type: "thinking", thinking: "secret reasoning" },
-					{ type: "text", text: "hi" },
-				],
-				api: "openai-completions",
-				provider: "tokenwing",
-				model: "m",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				timestamp: 4,
-			} as AgentMessage,
-			{
-				role: "user",
-				content: [{ type: "image", data: "zzz", mimeType: "image/png" }],
-				timestamp: 5,
-			} as unknown as AgentMessage,
-		];
-		const trimmed = cheapTrimMessages(messages);
-		expect(blockText(trimmed[2]!)).toBe("wrote a.ts (1 line)");
-		expect(blockText(trimmed[4]!)).toContain("Same as before");
-		const thinkingMsg = trimmed[5]!;
-		expect(JSON.stringify(thinkingMsg)).not.toContain("secret reasoning");
-		const imgMsg = trimmed[6]!;
-		expect(JSON.stringify(imgMsg)).toContain("[image in the archive]");
-	});
-});
+const note = (number: number, text: string, isUser = false): Note => ({ number, text, user: isUser });
+const wrote = (text: string, isUser = false, replaces: number[] = []) => ({ text, user: isUser, replaces });
 
-describe("stop rule (mechanical summary, no model call)", () => {
-	it("uses the mechanical summary when the trim already shrank the part past 70%", async () => {
-		let calls = 0;
-		const summarize: Summarizer = async () => {
-			calls++;
-			return { text: "should not be called" };
-		};
-		const messages = [
-			user("always keep the file in src/app.ts"),
-			assistant("writing", [{ id: "w1", name: "write", args: { path: "src/app.ts" } }]),
-			result("w1", longOutput),
-			assistant("done"),
-		];
-		const outcome = await runOurCompaction({
-			preparation: prep(messages),
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize,
-		});
-		expect(calls).toBe(0);
-		expect(outcome.cancelled).toBe(false);
-		if (!outcome.cancelled) {
-			expect(outcome.result.summary).toContain("always keep the file in src/app.ts");
-			expect(outcome.result.summary).toContain("§1");
-			expect(outcome.result.details!.items.some((i) => i.kind === "instruction")).toBe(true);
-			expect(outcome.result.details!.chapters).toHaveLength(1);
-		}
-	});
-});
-
-describe("summary call + details check", () => {
-	it("accepts a summary that carries the instruction and kept items verbatim", async () => {
-		const summarize: Summarizer = async () =>
-			({
-				text: [
-					"## Kept",
-					"ITEM instruction always deploy on Fridays after noon",
-					"ITEM decision Build with make build because plain npm fails in the box",
-					"",
-					"## §1 First task",
-					"## Open",
-					"- deploy on Friday",
-				].join("\n"),
-			}) as never;
-		const outcome = await runOurCompaction({
-			preparation: prep(baseMessages()),
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(outcome.cancelled).toBe(false);
-		if (!outcome.cancelled) {
-			expect(outcome.result.summary).toContain("The earlier part of this chat was compacted");
-			expect(outcome.result.details!.items.map((i) => i.kind)).toContain("decision");
-			expect(outcome.result.firstKeptEntryId).toBe("kept-1");
-		}
-	});
-
-	it("retries once with the missing list, then cancels", async () => {
-		let calls = 0;
-		const summarize: Summarizer = async (_s, userText) => {
-			calls++;
-			if (calls === 1) return { text: "## §1 x\nnothing kept" } as never;
-			expect(userText).toContain("instruction missing");
-			return { text: "## Kept\nITEM instruction always deploy on Fridays after noon\n\n## §1 x" } as never;
-		};
-		const outcome = await runOurCompaction({
-			preparation: prep(baseMessages()),
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(calls).toBe(2);
-		expect(outcome.cancelled).toBe(false);
-	});
-
-	it("cancels after two bad summaries", async () => {
-		const summarize: Summarizer = async () => ({ text: "nope" }) as never;
-		const outcome = await runOurCompaction({
-			preparation: prep(baseMessages()),
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(outcome.cancelled).toBe(true);
-	});
-});
-
-describe("condensing", () => {
-	it("keeps the previous carried part when condensing drops an in-force item", async () => {
-		const previousDetails: CompactDetails = {
-			version: 1,
-			items: [{ id: "K1", kind: "instruction", text: "always deploy on Fridays after noon", inForce: true }],
-			chapters: [{ id: "§1", heading: "h" }],
-			nextItem: 2,
-			nextChapter: 2,
-			ineffectiveStreak: 0,
-		};
-		const seen: string[] = [];
-		const summarize: Summarizer = async (_s, userText) => {
-			seen.push(userText);
-			if (userText.includes("Shrink these compacting notes")) return { text: "## §1 g" } as never;
-			return { text: "## Kept\nITEM instruction always deploy on Fridays after noon\n\n## §2 x" } as never;
-		};
-		const outcome = await runOurCompaction({
-			preparation: { ...prep(baseMessages()), previousSummary: `PREV ${"x".repeat(120000)}` },
-			previousDetails,
-			previousSummary: `PREV ${"x".repeat(120000)}`,
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(outcome.cancelled).toBe(false);
-		// The condensing call saw only the carried part, never the raw messages.
-		expect(seen[0]).toContain("PREV");
-		expect(seen[0]).not.toContain("built fine");
-		if (!outcome.cancelled) {
-			expect(outcome.result.details!.items[0]!.text).toBe("always deploy on Fridays after noon");
-		}
-	});
-});
-
-describe("helpers", () => {
-	it("extracts standing instructions only", () => {
-		const found = extractInstructions([
-			user("hello there, how are you today?"),
-			user("always run the tests before pushing, please"),
+describe("the notes a model writes", () => {
+	it("are one per line, whatever marks it puts around them", () => {
+		const answer = [
+			"Here are the notes:",
+			"",
+			"USER: never deploy on a Friday",
+			"- **USER:** keep the code in TypeScript",
+			"* The port is 8080",
+			"REPLACES 4: store.py uses SQLite",
+			"- **REPLACES 5, 6**: the login page is finished",
+			"REPLACES 7 and 8: USER: use Postgres",
+			"USER: REPLACES 9: no Google login",
+			"REPLACES 19/21: the tests pass",
+			"REPLACES 5-7, 12: all pages are built",
+			"REPLACES 10 (rules in the database): USER: the rules are in rules.json",
+			"300 sensors were read",
+			"(none)",
+		].join("\n");
+		expect(parseNotes(answer)).toEqual([
+			wrote("never deploy on a Friday", true),
+			wrote("keep the code in TypeScript", true),
+			wrote("The port is 8080"),
+			wrote("store.py uses SQLite", false, [4]),
+			wrote("the login page is finished", false, [5, 6]),
+			wrote("use Postgres", true, [7, 8]),
+			wrote("no Google login", true, [9]),
+			wrote("the tests pass", false, [19, 21]),
+			wrote("all pages are built", false, [5, 6, 7, 12]),
+			wrote("the rules are in rules.json", true, [10]),
+			wrote("300 sensors were read"),
 		]);
-		expect(found).toEqual(["always run the tests before pushing, please"]);
 	});
 
-	it("checks verbatim presence", () => {
-		expect(
-			checkSummary({ summary: "has always deploy here", instructions: ["always deploy"], items: [], chapters: [] }),
-		).toEqual([]);
-		expect(
-			checkSummary({
-				summary: "nope",
-				instructions: ["always deploy"],
-				items: [],
-				chapters: [{ id: "§9", heading: "h" }],
-			}).length,
-		).toBe(2);
+	it("count when a mark stands inside the line or lacks its colon", () => {
+		const answer = [
+			"USER: wants to edit the rules by hand → **REPLACES 20**: the rules are in rules.json again",
+			"The site is live (REPLACES 7)",
+			"**USER constraints**: only the standard library",
+			"This replaces 3 files",
+			"USER: use SQLite. (Supersedes the JSON store design of notes 21–23.)",
+			"This replaces the JSON decision (old note 6, and what store.py does in notes 15 and 16)",
+			"The user's folder is ~/budget",
+		].join("\n");
+		expect(parseNotes(answer)).toEqual([
+			wrote("wants to edit the rules by hand: the rules are in rules.json again", true, [20]),
+			wrote("The site is live", false, [7]),
+			wrote("**USER constraints**: only the standard library", true),
+			wrote("This replaces 3 files"),
+			wrote("use SQLite. (Supersedes the JSON store design of notes 21–23.)", true, [21, 22, 23]),
+			wrote(
+				"This replaces the JSON decision (old note 6, and what store.py does in notes 15 and 16)",
+				false,
+				[6, 15, 16],
+			),
+			wrote("The user's folder is ~/budget"),
+		]);
 	});
 
-	it("mechanical summary numbers chapters from the given start", () => {
-		const { text, chapters } = mechanicalSummary({
-			trimmed: [user("first ask"), assistant("answer one")],
-			instructions: [],
-			headerLine: "HDR",
-			firstChapter: 5,
-		});
-		expect(chapters).toEqual([{ id: "§5", heading: "first ask" }]);
-		expect(text).toContain("## §5 first ask");
+	it("of a list under a line about what the user wants are the user's too, until the list ends", () => {
+		const answer = [
+			"USER: hard constraints (still in force):",
+			"- only the standard library",
+			"- amounts as integer cents",
+			"The sample file:",
+			"- 40 rows",
+			"**User's preferences:**",
+			"- short answers",
+			"The script is finished.",
+			"- it is tested",
+		].join("\n");
+		expect(parseNotes(answer).map((n) => n.user)).toEqual([
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			true,
+			false,
+			false,
+		]);
 	});
 
-	it("renders the archive with § headings per user turn", () => {
-		const entries = [
-			{ type: "message", id: "e1", parentId: null, timestamp: "t", message: user("first question") },
-			{ type: "message", id: "e2", parentId: "e1", timestamp: "t", message: assistant("first answer") },
-			{ type: "message", id: "e3", parentId: "e2", timestamp: "t", message: user("second question") },
-		] as never;
-		const text = renderArchive(entries);
-		expect(text).toContain("## §1 first question");
-		expect(text).toContain("## §2 second question");
-		expect(text).toContain("[Assistant]: first answer");
+	it("under a point are notes of their own, so that each can be replaced", () => {
+		const answer = [
+			"- Decisions so far:",
+			"  - rules in the database",
+			"  - USER: the limit is 300 EUR",
+			"- USER preferences:",
+			"  1. short answers",
+			"- The script works:",
+			"  tested twice",
+		].join("\n");
+		expect(parseNotes(answer)).toEqual([
+			wrote("Decisions so far:"),
+			wrote("rules in the database"),
+			wrote("the limit is 300 EUR", true),
+			wrote("USER preferences:", true),
+			wrote("1. short answers", true),
+			wrote("The script works:\n  tested twice"),
+		]);
+	});
+
+	it("lose the numbers the model gives them, and go on over indented lines and code", () => {
+		const answer =
+			"1 USER: only email\n2 The page works:\n  tested twice\n3. The command:\n```\nnpm run dev\n- x\n```\n4 Done";
+		expect(parseNotes(answer)).toEqual([
+			wrote("only email", true),
+			wrote("The page works:\n  tested twice"),
+			wrote("The command:\n```\nnpm run dev\n- x\n```"),
+			wrote("Done"),
+		]);
+	});
+
+	it("keep a heading as a point of its own, not one that only says that these are notes", () => {
+		expect(parseNotes("## Notes\n## Login page\n- it works")).toEqual([wrote("Login page:"), wrote("it works")]);
 	});
 });
 
-describe("audit round I fixes", () => {
-	const shrinkable = () => [
-		user("always deploy on Fridays after noon"),
-		assistant("writing", [{ id: "w1", name: "write", args: { path: "src/app.ts" } }]),
-		result("w1", longOutput),
-		assistant("done"),
+describe("joining newer notes", () => {
+	const saved = [note(1, "never on a Friday", true), note(2, "files live at data/<name>.json"), note(3, "port 8080")];
+
+	it("keeps what is saved, gives new ones the next numbers and doubles nothing", () => {
+		expect(mergeNotes(saved, [wrote("Port 8080."), wrote("restart it")])).toEqual([...saved, note(4, "restart it")]);
+	});
+
+	it("takes an outdated note out for the one that replaces it", () => {
+		const merged = mergeNotes(saved, parseNotes("REPLACES 2: store.py uses SQLite (data/store.db), not JSON files"));
+		expect(renderNotes(merged)).toBe(
+			"1 USER: never on a Friday\n3 port 8080\n4 store.py uses SQLite (data/store.db), not JSON files",
+		);
+	});
+
+	it("replaces what the user wants only by something the user wants", () => {
+		expect(mergeNotes(saved, [wrote("deploy any day", false, [1])])).toEqual([...saved, note(4, "deploy any day")]);
+		expect(mergeNotes(saved, [wrote("Fridays are fine now", true, [1])]).map((n) => n.number)).toEqual([2, 3, 4]);
+	});
+
+	it("keeps a note that names a number that is not there", () => {
+		expect(mergeNotes(saved, [wrote("the site is built", false, [12])])).toEqual([
+			...saved,
+			note(4, "the site is built"),
+		]);
+	});
+});
+
+describe("making long notes shorter", () => {
+	const saved = [
+		note(1, "never on a Friday", true),
+		note(2, "built the login page"),
+		note(3, "tested the login page"),
 	];
 
-	it("I-1: the stop-rule path carries the previous part forward (and fires on repeats)", async () => {
-		let calls = 0;
-		const summarize: Summarizer = async () => {
-			calls++;
-			return { text: "unused" } as never;
-		};
-		const previousDetails: CompactDetails = {
-			version: 1,
-			items: [
-				{ id: "K7", kind: "decision", text: "Build with make build because npm fails in the box", inForce: true },
-			],
-			chapters: [{ id: "§1", heading: "old" }],
-			nextItem: 8,
-			nextChapter: 2,
-			ineffectiveStreak: 0,
-		};
-		const outcome = await runOurCompaction({
-			preparation: prep(shrinkable()),
-			previousDetails,
-			previousSummary:
-				"## Kept\nITEM decision Build with make build because npm fails in the box\n\n## §1 old\nolder gist",
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(calls).toBe(0); // stop rule must fire without a model call
-		expect(outcome.cancelled).toBe(false);
-		if (!outcome.cancelled) {
-			expect(outcome.result.summary).toContain("Build with make build because npm fails in the box");
-			expect(outcome.result.summary).toContain("older gist");
-			const kept = outcome.result.details!.items.find((i) => i.id === "K7");
-			expect(kept?.inForce).toBe(true);
-		}
+	it("joins the named notes and leaves every other one, and what the user wants, as it is", () => {
+		const shorter = shortenNotes(
+			saved,
+			parseNotes("REPLACES 2, 3: login page built, tested\nREPLACES 1: Fridays\nnew"),
+		);
+		expect(shorter).toEqual([saved[0], note(2, "login page built, tested")]);
+		expect(shortenNotes(saved, parseNotes("I can not do that."))).toEqual(saved);
+		// (longer than what it stands for: not taken)
+		expect(shortenNotes(saved, [wrote("x".repeat(200), false, [2])])).toEqual(saved);
 	});
 
-	it("I-2: a summary dropping a previous decision fails the check and cancels after retry", async () => {
-		const previousDetails: CompactDetails = {
-			version: 1,
-			items: [
-				{ id: "K3", kind: "decision", text: "Build with make build because npm fails in the box", inForce: true },
-			],
-			chapters: [],
-			nextItem: 4,
-			nextChapter: 1,
-			ineffectiveStreak: 0,
-		};
-		const summarize: Summarizer = async () =>
-			({ text: "## Kept\nITEM instruction always deploy on Fridays after noon\n\n## §1 x" }) as never;
-		const outcome = await runOurCompaction({
-			preparation: prep(baseMessages()),
-			previousDetails,
-			previousSummary: "## Kept\nITEM decision Build with make build because npm fails in the box",
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(outcome.cancelled).toBe(true);
+	it("happens before the new steps are read, once the notes are long", async () => {
+		const story = "word ".repeat(20_000).trim();
+		const model = scripted("REPLACES 1: Short.", "Built.");
+		const { summary } = await compactWith(model, { previousNotes: [note(1, story)] });
+		expect(model.asked[0]).toContain(SHORTENING_TASK_TEXT);
+		expect(model.asked[0]).not.toContain("<conversation>");
+		expect(model.asked[1]).not.toContain(story);
+		expect(summary).toBe(`${H}\n\n1 Short.\n2 Built.`);
 	});
 
-	it("I-3: a replaced decision flips the old item out of force", async () => {
-		const previousDetails: CompactDetails = {
-			version: 1,
-			items: [
-				{ id: "K3", kind: "decision", text: "Build with make build because npm fails in the box", inForce: true },
-			],
-			chapters: [],
-			nextItem: 4,
-			nextChapter: 1,
-			ineffectiveStreak: 0,
-		};
-		const summarize: Summarizer = async () =>
-			({
-				text: [
-					"## Kept",
-					"ITEM instruction always deploy on Fridays after noon",
-					"ITEM decision replaced: Build with make build because npm fails in the box — use npm now that the box works",
-					"",
-					"## §1 x",
-				].join("\n"),
-			}) as never;
-		const outcome = await runOurCompaction({
-			preparation: prep(baseMessages()),
-			previousDetails,
-			previousSummary: "## Kept\nITEM decision Build with make build because npm fails in the box",
-			archivePath: "/chat/archive.md",
-			contextWindow: 100000,
-			summarize: summarize as Summarizer,
-		});
-		expect(outcome.cancelled).toBe(false);
-		if (!outcome.cancelled) {
-			const old = outcome.result.details!.items.find((i) => i.id === "K3");
-			expect(old?.inForce).toBe(false);
-		}
+	it("that fails leaves them as long as they were; what the user wants alone never starts it", async () => {
+		const story = "word ".repeat(20_000).trim();
+		const failing = scripted(new Error("engine gone"), "Built.");
+		expect((await compactWith(failing, { previousNotes: [note(1, story)] })).summary).toContain(story);
+		const model = scripted("Built.");
+		expect((await compactWith(model, { previousNotes: [note(1, story, true)] })).notes).toHaveLength(2);
 	});
+});
 
-	it("I-4a: weak markers and long pastes are not promoted to instructions", () => {
-		const found = extractInstructions([
-			user("keep the tests passing please, they are important"),
-			user("only the admins can see this dashboard page"),
-			user("never push straight to main"),
-			user(`long paste ${"word ".repeat(200)}only here`),
+describe("chats compacted before", () => {
+	it("bring their items, sections and open tasks along as notes", () => {
+		const older =
+			"HEADER\n\n## Kept\nITEM instruction never on Friday\nITEM fact port 8080\nreplaced: MySQL — Postgres\n\n## §1 Setup\nInstalled it.\nStarted it.\n\n## Open\n- write tests";
+		expect(notesFromOlder(older)).toEqual([
+			note(1, "never on Friday", true),
+			note(2, "port 8080"),
+			note(3, "replaced: MySQL — Postgres"),
+			note(4, "Setup:\n  Installed it.\n  Started it."),
+			note(5, "Still to do: write tests"),
 		]);
-		expect(found).toEqual(["never push straight to main"]);
+		expect(notesFromOlder("It built the site.")).toEqual([note(1, "It built the site.")]);
+		expect(notesFromOlder("")).toEqual([]);
+	});
+
+	it("give no notes of the new form, only the latest compaction counts", () => {
+		const compaction = (details: unknown) => ({ type: "compaction", details }) as unknown as SessionEntry;
+		const notes = [note(1, "a")];
+		expect(latestNotes([compaction({ version: 2, notes })])).toEqual(notes);
+		expect(latestNotes([compaction({ version: 2, notes }), compaction({ version: 1, items: [] })])).toBeUndefined();
+		expect(latestNotes([])).toBeUndefined();
+	});
+});
+
+describe("writing the notes", () => {
+	it("tells the model what it saved, and keeps that whatever the model leaves out", async () => {
+		const model = scripted("Built and deployed.\nStill to do: check it");
+		const { summary, notes } = await compactWith(model, { previousNotes: [note(3, "never on a Friday", true)] });
+		expect(summary).toBe(`${H}\n\n3 USER: never on a Friday\n4 Built and deployed.\n5 Still to do: check it`);
+		expect(notes).toHaveLength(3);
+		const asked = model.asked[0]!;
+		expect(asked).toContain("[Tool result]: built fine");
+		expect(asked).toContain("<notes>\n3 USER: never on a Friday\n</notes>");
+		expect(asked.endsWith(`${currentRequestText}\n\n${NOTES_FORMAT_TEXT}\n\n${EARLIER_NOTES_TEXT}`)).toBe(true);
+	});
+
+	it("says nothing about earlier notes when there are none", async () => {
+		const model = scripted("Built.");
+		await compactWith(model);
+		expect(model.asked[0]).toContain(COMPACTION_TASK_TEXT);
+		expect(model.asked[0]).not.toContain("REPLACES");
+		expect(model.asked[0]).not.toContain("<notes>");
+	});
+
+	it("tries a second time, then gives up with the reason", async () => {
+		expect((await compactWith(scripted(new Error("engine gone"), "Done."))).summary).toContain("1 Done.");
+		await expect(compactWith(scripted("", "  "))).rejects.toThrow("the model returned nothing");
+	});
+
+	it("does not try again once it was stopped", async () => {
+		const stop = new AbortController();
+		const asked: string[] = [];
+		const summarize: Summarizer = async (_system, text) => {
+			asked.push(text);
+			stop.abort();
+			throw new Error("stopped");
+		};
+		const run = compactSteps({ messages: chat, contextWindow: 100_000, signal: stop.signal, summarize });
+		await expect(run).rejects.toThrow("stopped");
+		expect(asked).toHaveLength(1);
+	});
+
+	it("reads more than half a context in two halves, the second knowing the notes on the first", async () => {
+		const messages = [user("go"), ...step("a", "alpha ".repeat(700)), ...step("b", "beta ".repeat(800))];
+		const model = scripted("Alpha is read.\nStill to do: b", "REPLACES 2: b is read too");
+		const { summary } = await compactWith(model, { messages, contextWindow: 3200 });
+		expect(model.asked).toHaveLength(2);
+		expect(model.asked[0]).not.toContain("beta");
+		expect(model.asked[1]).not.toContain("alpha alpha");
+		expect(model.asked[1]).toContain("<notes>\n1 Alpha is read.\n2 Still to do: b\n</notes>");
+		expect(summary).toBe(`${H}\n\n1 Alpha is read.\n3 b is read too`);
+	});
+
+	it("names the current request only where no newer message of the user follows", async () => {
+		const ask = async (messages: AgentMessage[], userWroteLater: boolean, contextWindow: number) => {
+			const model = scripted("A.", "B.");
+			await compactSteps({ messages, contextWindow, userWroteLater, summarize: model.summarize });
+			return model.asked.map((text) => [text.includes(currentRequestText), text.includes(newerMessagesText)]);
+		};
+		const a = step("a", "alpha ".repeat(700));
+		const b = step("b", "beta ".repeat(800));
+		expect(await ask(chat, false, 100_000)).toEqual([[true, false]]);
+		expect(await ask(chat, true, 100_000)).toEqual([[false, true]]);
+		// (in two halves: asked in the first one, or asked anew in the second one)
+		expect(await ask([user("go"), ...a, ...b], false, 3200)).toEqual([
+			[true, false],
+			[false, false],
+		]);
+		expect(await ask([user("go"), ...a, user("and"), ...b], false, 3200)).toEqual([
+			[false, true],
+			[true, false],
+		]);
+	});
+
+	it("never cuts between a call and its results", () => {
+		const messages = [user("go"), ...step("a", "x".repeat(9000)), ...step("b", "y"), ...step("c", "z")];
+		const parts = splitBetweenSteps(messages, 2);
+		expect(parts.map((p) => p.length)).toEqual([3, 4]);
+		expect(splitBetweenSteps([user("only one")], 2)).toHaveLength(1);
 	});
 });

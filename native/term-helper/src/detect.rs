@@ -182,6 +182,9 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
     let mut seen_ports: HashSet<u16> = HashSet::new();
     // Rolling CPU-usage samples (last ~65 s) for the shared cpu_percent.
     let mut cpu_samples: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::new();
+    // What was read from and written to disk between two looks, over the last minute.
+    let mut disk_moves: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::new();
+    let mut disk_total: Option<u64> = None;
     let mut tick_count: u64 = 0;
 
     loop {
@@ -253,6 +256,22 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
                     *job.shared.cpu_percent.lock().unwrap() =
                         (((*last_us - *first_us) as f64 / span_us as f64) * 1000.0).round() / 10.0;
                 }
+            }
+        }
+
+        // Disk use over the last minute (shared.disk_bytes), looked at about once a second.
+        if tick_count % 4 == 0 {
+            if let Some(total) = platform.disk_bytes(&job) {
+                let now = Instant::now();
+                let moved = total.saturating_sub(disk_total.unwrap_or(total));
+                disk_total = Some(total);
+                if moved > 0 {
+                    disk_moves.push_back((now, moved));
+                }
+                while disk_moves.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(65)) {
+                    disk_moves.pop_front();
+                }
+                *job.shared.disk_bytes.lock().unwrap() = disk_moves.iter().map(|(_, bytes)| bytes).sum();
             }
         }
 

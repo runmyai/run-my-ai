@@ -184,6 +184,14 @@ void main() {
       );
     });
 
+    test("a chat that does not fit any more says so in plain words, not the engine's", () async {
+      final f = await _fake();
+      await expectLater(
+        f.client.sendPrompt(message: 'toolongturn').toList(),
+        throwsA(isA<EngineFailure>().having((e) => e.message, 'message', contextTooSmallText)),
+      );
+    });
+
     test('steer and follow_up send their commands and answer queued', () async {
       final f = await _fake();
       expect(await f.client.steer('change course'), 'queued');

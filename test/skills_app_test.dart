@@ -12,10 +12,12 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/installed.dart';
 import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/chat_settings.dart';
 import 'package:runmyai/theme.dart';
+import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/settings/skills_section.dart';
 
 import 'fake_harness_client.dart';
@@ -311,6 +313,33 @@ void main() {
       expect(find.byKey(const Key('skill-install-cv-writer-ours')), findsNothing);
     });
 
+
+
+    testWidgets('needs being installed show Installing…, then missing only after a failure', (tester) async {
+      client.skillsFixture = ({folder, includeDisabled = false}) => [
+        skill(
+          name: 'needy-py',
+          description: 'Needs Python.',
+          skillPath: '/data/skills/needy-py/SKILL.md',
+          missingPython: [(module: 'yaml', package: 'PyYAML')],
+        ),
+      ];
+      await pumpSection(tester);
+      container.read(skillInstallingProvider.notifier).begin(['/data/skills/needy-py']);
+      await tester.pump();
+      expect(find.textContaining('Python library PyYAML (import yaml) (Installing…)'), findsOneWidget);
+      expect(find.textContaining('(missing)'), findsNothing);
+      final installButton = find.byKey(const Key('skill-install-needy-py-ours'));
+      expect(installButton, findsOneWidget);
+      expect(tester.widget<AppButton>(installButton).label, 'Installing…');
+      expect(tester.widget<AppButton>(installButton).onTap, isNull);
+
+      container.read(skillInstallingProvider.notifier).end(['/data/skills/needy-py']);
+      await tester.pump();
+      expect(find.textContaining('Python library PyYAML (import yaml) (missing)'), findsOneWidget);
+      expect(tester.widget<AppButton>(installButton).label, 'Install');
+      expect(tester.widget<AppButton>(installButton).onTap, isNotNull);
+    });
 
     testWidgets('Needs shows every category installed/missing; Add key opens the key dialog', (tester) async {
       client.skillsFixture = ({folder, includeDisabled = false}) => [

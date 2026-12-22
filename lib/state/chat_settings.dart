@@ -7,7 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'chats.dart';
-import 'prefs.dart' show prefsProvider, skillsDisabledField, undoSettingsFields;
+import '../data/storage.dart' show PrefsData;
+import 'prefs.dart' show prefsProvider, skillsDisabledField;
 
 class ChatSettingsState {
   const ChatSettingsState({this.chatBySession = const {}});
@@ -92,11 +93,11 @@ class ChatSettingsNotifier extends Notifier<ChatSettingsState> {
     }
     try {
       final prefs = ref.read(prefsProvider);
-      final undo = undoSettingsFields(prefs);
       await client.setChatSettings(
         sessionId: named,
-        undoLimitBytes: undo.undoLimitBytes,
-        undoSkipPatterns: undo.undoSkipPatterns,
+        // The undo limit is fixed; the built-in skips are the harness's own.
+        undoLimitBytes: PrefsData.defaultUndoLimitBytes,
+        undoSkipPatterns: const [],
         skillsDisabled: skillsDisabledField(prefs, _mainFolderForChat(chatId)),
       );
     } catch (e) {

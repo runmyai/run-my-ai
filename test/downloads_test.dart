@@ -76,6 +76,12 @@ class _Hub {
   /// How many requests to the file server get 429 (too many requests).
   var busy = 0;
 
+  /// Requests whose path starts with this are taken and never answered.
+  String? silentAt;
+
+  /// Whether every request gets a web page, as from a WiFi that wants a sign-in first.
+  var signInPage = false;
+
   late HttpServer _server;
 
   Uri get uri => Uri.parse('http://127.0.0.1:${_server.port}');
@@ -90,6 +96,11 @@ class _Hub {
   Future<void> _answer(HttpRequest request) async {
     final response = request.response;
     final path = request.uri.path;
+    if (silentAt case final start? when path.startsWith(start)) return;
+    if (signInPage) {
+      response.write('<html>Sign in</html>');
+      return response.close();
+    }
     for (final MapEntry(key: repo, value: files) in repos.entries) {
       if (path == '/api/models/$repo/tree/main') {
         response.write(
@@ -400,6 +411,28 @@ void main() {
       expect(weightsAsked(), ['m.gguf 0-19999', 'm.gguf 10000-19999', 'm.gguf 15000-19999']);
     },
   );
+
+  test('a server that takes a request and never answers is given up on, at each of the requests', () async {
+    for (final silentAt in ['/api/', '/o/m/resolve/', '/cdn/']) {
+      hub.silentAt = silentAt;
+      final going = download(idleTimeout: const Duration(milliseconds: 50), partBytes: 5000).run();
+      await expectLater(
+        going.timeout(const Duration(seconds: 10)),
+        throwsA(isA<DownloadFailure>().having((e) => e.message, 'message', contains('Check the internet connection'))),
+        reason: silentAt,
+      );
+    }
+    hub.silentAt = null;
+    expect(await download(partBytes: 5000).run(), isTrue);
+  });
+
+  test('a web page in place of the file list (a WiFi sign-in page) is said in plain words', () async {
+    hub.signInPage = true;
+    await expectLater(
+      download().run(),
+      throwsA(isA<DownloadFailure>().having((e) => e.message, 'message', contains('sign-in page'))),
+    );
+  });
 
   test('paused half way, Resume continues with one request from the last byte; the progress never goes back', () async {
     final seen = await stoppedHalfWay();

@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -87,6 +88,8 @@ function sseText(text: string): string {
 
 const captured: CapturedRequest[] = [];
 let failMode = false;
+/** The context size the fake engine reports (it can restart at another one). */
+let engineContext = 65536;
 let hold: Promise<void> | null = null;
 let chunkPlan: string[] | null = null;
 let toolCallPlan: { name: string; args: string } | null = null;
@@ -249,7 +252,7 @@ function fakeFetch(): typeof globalThis.fetch {
 		if (url.includes("/v1/models")) {
 			return Response.json({
 				object: "list",
-				data: [{ id: "flint-40b", capabilities: ["vision"], meta: { n_ctx: 65536, n_ctx_train: 262144 } }],
+				data: [{ id: "flint-40b", capabilities: ["vision"], meta: { n_ctx: engineContext, n_ctx_train: 262144 } }],
 			});
 		}
 		if (url.includes("/tokenize")) {
@@ -466,6 +469,7 @@ beforeEach(() => {
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 	originalFetch = globalThis.fetch;
+	engineContext = 65536;
 	globalThis.fetch = fakeFetch();
 	tempDir = mkdtempSync(join(tmpdir(), "pi-rpc-chat-files-"));
 });
@@ -562,6 +566,28 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const texts = (msgs.data.messages as ParsedLine[]).map((m) => (m.content as ParsedLine[])[0]?.text);
 		expect(texts).toContain("recovered question");
 		expect(texts).toContain("recovered answer");
+	});
+
+	it("set_model takes a restarted engine's context size without a model-change entry", async () => {
+		await makeHost();
+		let n = 0;
+		const select = async (context: number) => {
+			engineContext = context;
+			const id = `${++n}`;
+			send({ id: `se${id}`, type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-c" });
+			expect((await waitResponse(`se${id}`)).success).toBe(true);
+			send({ id: `sm${id}`, type: "set_model", provider: "tokenwing", modelId: "flint-40b" });
+			expect((await waitResponse(`sm${id}`)).success).toBe(true);
+			send({ id: `gs${id}`, type: "get_state" });
+			return (await waitResponse(`gs${id}`)).data.model.contextWindow;
+		};
+		const modelChanges = async () => (await entries()).filter((e) => e.type === "model_change").length;
+
+		expect(await select(65536)).toBe(65536);
+		const changes = await modelChanges();
+		expect(await select(1048576)).toBe(1048576);
+		expect(await select(32768)).toBe(32768);
+		expect(await modelChanges()).toBe(changes);
 	});
 
 	it("set_chat_meta / get_chat_meta round-trip with pin clear and bookmark", async () => {
@@ -684,7 +710,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(got.data.chat.allowedReads).toEqual([]);
 	});
 
-	it("add_reply_records keeps the reply's stats and thinking time and the user message's attachments in the file", async () => {
+	it("add_reply_records keeps the reply's stats and thinking time in the file", async () => {
 		await makeHost();
 		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
 		await waitResponse("se1");
@@ -693,28 +719,16 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const u1 = ents.find((e) => e.type === "message" && e.message.role === "user")!.id as string;
 		const a1 = ents.find((e) => e.type === "message" && e.message.role === "assistant")!.id as string;
 		const stats = { promptTokens: 12, replyTokens: 3 };
-		const attachments = [{ id: "x", name: "photo.png", kind: "image" }];
-		send({
-			id: "ar1",
-			type: "add_reply_records",
-			entryId: a1,
-			stats,
-			thinkingMillis: 900.4,
-			userEntryId: u1,
-			attachments,
-		});
+		send({ id: "ar1", type: "add_reply_records", entryId: a1, stats, thinkingMillis: 900.4 });
 		const ok = await waitResponse("ar1");
 		expect(ok.success, JSON.stringify(ok)).toBe(true);
-		expect(ok.data.written).toBe(2);
+		expect(ok.data.written).toBe(1);
 		ents = await entries();
 		const statsEntry = ents.find((e) => e.customType === "runmyai-reply-stats")!;
 		expect(statsEntry.data).toEqual({ entryId: a1, stats, thinkingMillis: 900 });
-		expect(ents.find((e) => e.customType === "runmyai-attachments")!.data).toEqual({ entryId: u1, attachments });
 		// The records name real entries of the right role.
 		send({ id: "ar2", type: "add_reply_records", entryId: u1, stats });
 		expect((await waitResponse("ar2")).success).toBe(false);
-		send({ id: "ar3", type: "add_reply_records", entryId: a1, userEntryId: a1, attachments });
-		expect((await waitResponse("ar3")).success).toBe(false);
 	});
 
 	it("add_reply_records keeps the quoted rows of a user message in the file", async () => {
@@ -1140,9 +1154,15 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const posts = sentMessages();
 		expect(posts.length).toBeGreaterThanOrEqual(2);
 		const hasSubNotes = (messages: ParsedLine[]) =>
-			messages.some((m) => m.role === "system" && String(m.content).includes("sub-notes-marker"));
+			messages.some(
+				(m) =>
+					JSON.stringify(m.content).includes("[App note] Project notes in") &&
+					JSON.stringify(m.content).includes("sub-notes-marker"),
+			);
 		expect(hasSubNotes(posts[0])).toBe(false);
 		expect(hasSubNotes(posts.at(-1)!)).toBe(true);
+		// What the engine has read stays as it was: the notes come after it.
+		expect(posts.at(-1)!.slice(0, posts[0].length)).toEqual(posts[0]);
 	});
 
 	async function toolTurn(id: string, message: string, name: string, args: Record<string, unknown>): Promise<string> {
@@ -1461,6 +1481,42 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		await waitSettledSince(before);
 	});
 
+	it("a chat opened after the chats folder moved: going back still puts its files back", async () => {
+		if (!undoGitAvailable()) return;
+		await makeHost({ withTools: true });
+		const from = join(tempDir, "chats", "Chat", "chat-m");
+		mkdirSync(join(from, "files"), { recursive: true });
+		writeFileSync(join(from, "files", "a.txt"), "v1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-m",
+			cwd: join(from, "files"),
+			sessionPath: join(from, "chat.jsonl"),
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-m" });
+		await waitResponse("se1");
+		const at1 = await toolTurn("p1", "one", "bash", { command: "printf v2 > a.txt" });
+		send({ id: "ns2", type: "new_session" });
+		expect((await waitResponse("ns2")).success).toBe(true);
+
+		const to = join(tempDir, "elsewhere", "Chat", "chat-m");
+		mkdirSync(join(tempDir, "elsewhere", "Chat"), { recursive: true });
+		renameSync(from, to);
+		send({ id: "os1", type: "open_session", path: join(to, "chat.jsonl"), cwd: join(to, "files") });
+		const opened = await waitResponse("os1");
+		expect(opened.success, JSON.stringify(opened)).toBe(true);
+		send({ id: "fc1", type: "files_changed_since", at: at1 });
+		expect((await waitResponse("fc1")).data.changed).toBe(true);
+		send({ id: "rt1", type: "restore_to", at: at1, phase: "before-turn" });
+		const restored = await waitResponse("rt1");
+		expect(restored.success, JSON.stringify(restored)).toBe(true);
+		expect(readFileSync(join(to, "files", "a.txt"), "utf8")).toBe("v1\n");
+		expect(existsSync(from)).toBe(false);
+	});
+
 	it("going back two turns restores only this chat's changes; the user's own edit stays", async () => {
 		if (!undoGitAvailable()) return;
 		const { chatPath } = await makeHost({ withTools: true });
@@ -1579,6 +1635,84 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		send({ id: "rt1", type: "restore_to", at: at1, phase: "before-turn" });
 		expect((await waitResponse("rt1")).success).toBe(true);
 		expect(readFileSync(big, "utf8")).toBe("small-now\n");
+	});
+
+	/** A chat in the project folder, with files there from before it; answers how a turn runs one command there. */
+	async function projectChat(before: string) {
+		const { chatPath } = await makeHost({ withTools: true });
+		const dir = join(tempDir, "project");
+		spawnSync("sh", ["-c", before], { cwd: dir });
+		const open = { sessionId: "chat-1", cwd: dir, sessionPath: chatPath, pcId: "pc-1" };
+		send({ id: "ns1", type: "new_session", ...open });
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const tree = () =>
+			spawnSync("find", [".", "-mindepth", "1"], { cwd: dir, encoding: "utf8" }).stdout.split("\n").sort();
+		const run = (id: string, command: string) => toolTurn(id, id, "bash", { command });
+		const back = async (at: string): Promise<string[]> => {
+			send({ id: `fc-${at}`, type: "files_changed_since", at });
+			expect((await waitResponse(`fc-${at}`)).data.changed).toBe(true);
+			send({ id: `rt-${at}`, type: "restore_to", at, phase: "before-turn" });
+			const res = await waitResponse(`rt-${at}`);
+			expect(res.success, JSON.stringify(res)).toBe(true);
+			return res.data.left;
+		};
+		return { dir, tree, run, back };
+	}
+
+	it.each(["true", "git init -q", "git init -q && git add -A && git -c user.name=a -c user.email=a@b.c commit -qm x"])(
+		"going back leaves the folder as it was: made folders, installs and nested projects go (%s)",
+		async (git) => {
+			if (!undoGitAvailable()) return;
+			const chat = await projectChat(
+				"mkdir -p mine/empty node_modules/old lib && echo x > node_modules/old/i.js && echo 1 > lib/a.txt",
+			);
+			const was = chat.tree();
+			const at = await chat.run(
+				"p1",
+				`mkdir -p app/src/deep app/docs lib/more mine/app && echo a > app/src/a.ts && echo b > mine/app/b.ts && cd app && printf 'node_modules\\n' > .gitignore && ${git}`,
+			);
+			await chat.run(
+				"p2",
+				"mkdir -p app/node_modules/z app/build app/.venv && echo z > app/node_modules/z/i.js && echo o > app/build/o",
+			);
+			await chat.run(
+				"p3",
+				"echo c > app/src/c.ts && mkdir -p node_modules/extra && echo e > node_modules/extra/i.js",
+			);
+			expect(await chat.back(at)).toEqual([]);
+			// (a node_modules from before stays as it is, with what was added to it)
+			expect(chat.tree()).toEqual([...was, "./node_modules/extra", "./node_modules/extra/i.js"].sort());
+		},
+	);
+
+	it("going back never deletes what could be the user's, and says what of the AI's stays", async () => {
+		if (!undoGitAvailable()) return;
+		const chat = await projectChat("printf 'dist\\n.env\\n' > .gitignore && mkdir later");
+		const at = await chat.run(
+			"p1",
+			"mkdir -p app/dist app/build app/src && echo o > app/dist/o.js && echo K=1 > app/.env && echo a > app/src/a.ts && echo b > app/src/b.ts && echo m > app/build/m && head -c 6000000 /dev/zero > app/big.bin",
+		);
+		// The user since: a build folder worked in, a file edited, a folder and an install of their own.
+		const soon = new Date(Date.now() + 60_000);
+		writeFileSync(join(chat.dir, "app/build/m"), "mine\n");
+		utimesSync(join(chat.dir, "app/build/m"), soon, soon);
+		writeFileSync(join(chat.dir, "app/src/b.ts"), "mine\n");
+		mkdirSync(join(chat.dir, "own/node_modules/q"), { recursive: true });
+		await chat.run("p2", "echo c > app/src/c.ts");
+		expect((await chat.back(at)).sort()).toEqual([
+			"app/.env",
+			"app/big.bin",
+			"app/build",
+			"app/dist",
+			"app/src/b.ts",
+		]);
+		expect(readFileSync(join(chat.dir, "app/src/b.ts"), "utf8")).toBe("mine\n");
+		expect(existsSync(join(chat.dir, "app/src/a.ts"))).toBe(false);
+		for (const kept of ["later", "own/node_modules/q", "app/build/m", "app/dist/o.js"]) {
+			expect(existsSync(join(chat.dir, kept)), kept).toBe(true);
+		}
 	});
 
 	it("restore_to refuses instead of half-restoring when one folder's snapshot is gone", async () => {
@@ -1775,6 +1909,48 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("Changed outside this chat")),
 		).toHaveLength(2);
+	});
+
+	it("a rewind that put the files back tells the model nothing; one that kept them tells it once", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		writeFileSync(join(projectDir, "a.txt"), "a1\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		await waitResponse("ns1");
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		await waitResponse("mc1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const texts = () => JSON.stringify(sentMessages().at(-1)!);
+		const keptLine = "The user went back to an earlier point in this chat but kept the newer files.";
+
+		await toolTurn("p1", "read a", "read", { path: "a.txt" });
+		const changed = await toolTurn("p2", "change a", "bash", { command: "printf a2 > a.txt" });
+		send({ id: "rt1", type: "restore_to", at: changed, phase: "before-turn" });
+		expect((await waitResponse("rt1")).success).toBe(true);
+		send({ id: "rw1", type: "rewind", entryId: changed });
+		expect((await waitResponse("rw1")).success).toBe(true);
+		expect(readFileSync(join(projectDir, "a.txt"), "utf8")).toBe("a1\n");
+		await promptAndSettle("p3", "go on");
+		expect(texts()).not.toContain("undid some file changes");
+		expect(texts()).not.toContain("Changed outside this chat");
+
+		const again = await toolTurn("p4", "change a again", "bash", { command: "printf a3 > a.txt" });
+		send({ id: "rw2", type: "rewind", entryId: again, filesKept: true });
+		expect((await waitResponse("rw2")).success).toBe(true);
+		await promptAndSettle("p5", "and now");
+		expect(texts().split(`[App note] ${keptLine}`)).toHaveLength(2);
+		expect(texts().indexOf(keptLine)).toBeLessThan(texts().indexOf("and now"));
+		await promptAndSettle("p6", "further");
+		expect(texts().split(keptLine)).toHaveLength(2);
 	});
 
 	it("set_chat_settings' undoLimitBytes prunes the oldest chats' stores, never the open chat's; delete_chat_files removes a chat's stores", async () => {

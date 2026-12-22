@@ -41,6 +41,10 @@ jobs:
         working-directory: harness
         run: npm ci
 
+      - name: Build (the checks and tests read the packages' built types)
+        working-directory: harness
+        run: npm run build
+
       - name: Check (format, imports, types)
         working-directory: harness
         run: npm run check

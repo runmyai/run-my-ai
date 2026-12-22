@@ -1,13 +1,19 @@
 // Collection installs (companion skills, _repo files), shared Node env,
 // automatic install lines, and safe replacement with the node_modules link.
 // Run: flutter test test/skill_collection_test.dart
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/runtime_install.dart';
+import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/installed.dart';
+import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/harness/skill_automation.dart';
 import 'package:runmyai/harness/skill_collection.dart';
 import 'package:runmyai/harness/skills_env.dart';
@@ -167,4 +173,62 @@ brew install ffmpeg
       expect(File('${node.nodeModules}/.bin').existsSync(), isFalse);
     });
   });
+  group('Python auto-install', () {
+    test('finisher installs Python needs without a harness client and marks Installing until done', () async {
+      final root = Directory.systemTemp.createTempSync('runmyai-py-finisher-');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final paths = RuntimePaths('${root.path}/runtime', 'linux');
+      final folder = Directory('${root.path}/skills/py-skill')..createSync(recursive: true);
+      File('${folder.path}/SKILL.md').writeAsStringSync(r'''
+---
+name: py-skill
+description: Python skill.
+---
+```python
+from yaml import safe_load
+```
+''');
+      final gate = Completer<void>();
+      final installs = <List<String>>[];
+      Future<({int exitCode, String stderr})> runner(String exe, List<String> args, Map<String, String> env) async {
+        if (args.isNotEmpty && args.first == 'venv') {
+          File(paths.skillsPython).parent.createSync(recursive: true);
+          File(paths.skillsPython).writeAsStringSync('');
+        }
+        if (args.length > 1 && args[1] == 'install') {
+          installs.add([...args.skip(4)]);
+          await gate.future;
+        }
+        return (exitCode: 0, stderr: '');
+      }
+
+      final container = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(root)),
+          skillsEnvProvider.overrideWithValue(SkillsEnv(paths, runner: runner)),
+          skillsNodeEnvProvider.overrideWithValue(SkillsNodeEnv(paths, runner: runner)),
+          harnessChatClientProvider.overrideWithValue(null),
+        ],
+      );
+      addTearDown(container.dispose);
+      final part = SkillInstalledPart(
+        folderPath: folder.path,
+        folderName: 'py-skill',
+        repoPath: null,
+        companion: false,
+        repoFiles: const [],
+      );
+      final finishing = container.read(skillInstallFinisherProvider).finish([part]);
+      for (var i = 0; i < 50 && installs.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(container.read(skillInstallingProvider), contains(skillFolderKey(folder.path)));
+      expect(installs.single, contains('PyYAML'));
+      expect(installs.single.any((s) => s == 'an'), isFalse);
+      gate.complete();
+      await finishing;
+      expect(container.read(skillInstallingProvider), isEmpty);
+    });
+  });
+
 }

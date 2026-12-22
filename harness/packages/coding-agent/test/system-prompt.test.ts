@@ -1,6 +1,9 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, test } from "vitest";
-import { getAgentDir, getDocsPath } from "../src/config.ts";
+import { describe, expect, test, vi } from "vitest";
+import { getAgentDir } from "../src/config.ts";
+import { skillFormatText } from "../src/core/skill-format.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
@@ -16,17 +19,6 @@ const testSkill: Skill = {
 
 describe("buildSystemPrompt", () => {
 	describe("empty tools", () => {
-		test("shows (none) for empty tools list", () => {
-			const prompt = buildSystemPrompt({
-				selectedTools: [],
-				contextFiles: [],
-				skills: [],
-				cwd: process.cwd(),
-			});
-
-			expect(prompt).toContain("<tools>\n(none)\n");
-		});
-
 		test("shows file paths guideline even with no tools", () => {
 			const prompt = buildSystemPrompt({
 				selectedTools: [],
@@ -79,25 +71,6 @@ describe("buildSystemPrompt", () => {
 	});
 
 	describe("default tools", () => {
-		test("includes all default tools when snippets are provided", () => {
-			const prompt = buildSystemPrompt({
-				toolSnippets: {
-					read: "Read file contents",
-					bash: "Execute bash commands",
-					edit: "Make surgical edits",
-					write: "Create or overwrite files",
-				},
-				contextFiles: [],
-				skills: [],
-				cwd: process.cwd(),
-			});
-
-			expect(prompt).toContain("- read:");
-			expect(prompt).toContain("- bash:");
-			expect(prompt).toContain("- edit:");
-			expect(prompt).toContain("- write:");
-		});
-
 		test.each([
 			[["powershell"], "Use PowerShell for file operations"],
 			[["bash", "powershell"], "Use bash or PowerShell for file operations"],
@@ -119,7 +92,7 @@ describe("buildSystemPrompt", () => {
 				cwd: process.cwd(),
 			});
 
-			expect(prompt).toContain(`- The skill format: ${join(getDocsPath(), "skills.md")}`);
+			expect(prompt).toContain(`- The skill format: ${join(getAgentDir(), "docs", "skill-format.md")}`);
 			expect(prompt).toContain(`- New skills go in: ${join(dirname(dirname(getAgentDir())), "skills")}`);
 			expect(prompt).not.toContain("Pi documentation");
 			expect(prompt).toContain(
@@ -128,31 +101,39 @@ describe("buildSystemPrompt", () => {
 		});
 	});
 
-	describe("custom tool snippets", () => {
-		test("includes custom tools in available tools section when promptSnippet is provided", () => {
-			const prompt = buildSystemPrompt({
-				selectedTools: ["read", "dynamic_tool"],
-				toolSnippets: {
-					dynamic_tool: "Run dynamic test behavior",
-				},
-				contextFiles: [],
-				skills: [],
-				cwd: process.cwd(),
-			});
+	test("the skill format's page is written to the app's data folder", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-skill-format-"));
+		vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+		try {
+			const page = join(dir, "docs", "skill-format.md");
+			expect(buildSystemPrompt({ cwd: "/tmp" })).toContain(`- The skill format: ${page}`);
+			expect(readFileSync(page, "utf8")).toBe(skillFormatText);
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(dir, { recursive: true });
+		}
+	});
 
-			expect(prompt).toContain("- dynamic_tool: Run dynamic test behavior");
+	test("lists no tools: every request declares them in full", () => {
+		const prompt = buildSystemPrompt({
+			selectedTools: ["read", "bash"],
+			toolSnippets: { read: "Read files", bash: "Run commands" },
+			cwd: "/tmp",
 		});
 
-		test("omits custom tools from available tools section when promptSnippet is not provided", () => {
-			const prompt = buildSystemPrompt({
-				selectedTools: ["read", "dynamic_tool"],
-				contextFiles: [],
-				skills: [],
-				cwd: process.cwd(),
-			});
+		expect(prompt).not.toContain("Read files");
+		expect(prompt).not.toContain("Additional tools");
+	});
 
-			expect(prompt).not.toContain("dynamic_tool");
-		});
+	test("says who writes the app's notes, and to ask before a delete outside the working folder", () => {
+		const prompt = buildSystemPrompt({ cwd: "/tmp" });
+
+		expect(prompt).toContain(
+			"- Messages that start with [App note] are written by the app, not by the user. They tell you what happened\n",
+		);
+		expect(prompt).toContain(
+			"- If you need to delete something outside the current working folder, ask the user first, unless the user already told you to delete it\n",
+		);
 	});
 
 	describe("prompt guidelines", () => {
@@ -221,18 +202,15 @@ describe("buildSystemPrompt", () => {
 			buildSystemPrompt({
 				selectedTools: ["read", "bash", "run"],
 				hiddenTools,
-				toolSnippets: { read: "Read files", bash: "Run commands", run: "Run a task" },
 				toolGuidelines: { read: ["Use read for files."], run: ["Prefer run."] },
 				contextFiles: [],
 				skills: [testSkill],
 				cwd: process.cwd(),
 			});
 
-		test("leaves hidden tools out of the tool list and rules", () => {
+		test("leaves hidden tools out of the rules", () => {
 			const prompt = build(["read", "bash"]);
 
-			expect(prompt).toContain("<tools>\n- run: Run a task\n");
-			expect(prompt).not.toContain("- read: ");
 			expect(prompt).not.toContain("Use read for files.");
 			expect(prompt).not.toContain("Use bash for file operations");
 			expect(prompt).toContain("- Prefer run.");
