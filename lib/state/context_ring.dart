@@ -128,7 +128,9 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
         if (_cardOpen) unawaited(fetchBreakdown());
         if (_compactQueued && !_compactSent) {
           _compactQueued = false;
-          unawaited(_runCompact());
+          // (this chat's reply paused: the waiting compaction goes with it)
+          final paused = prev.replyingId == openId && (next.open?.messages.lastOrNull?.stopped ?? false);
+          if (!paused) unawaited(_runCompact());
         }
       }
     }

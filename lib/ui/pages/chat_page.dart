@@ -398,6 +398,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           s.compacting,
           s.retrying,
           s.replyStartedAt,
+          s.wordsSince,
+          s.draftSince,
           s.loadingSince,
         )));
     final model = ref.watch(shownModelProvider);
@@ -621,6 +623,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 compacting: live && chatsNow.compacting,
                 retrying: live ? chatsNow.retrying : null,
                 startedAt: live ? chatsNow.replyStartedAt : null,
+                wordsSince: live ? chatsNow.wordsSince : null,
+                draftSince: live ? chatsNow.draftSince : null,
                 heldAt: live ? chatsNow.loadingSince : null,
                 stepMaxHeight: stepCap,
                 stepDetailBuilder: stepDetailBuilder,
@@ -1217,6 +1221,8 @@ class _Message extends StatelessWidget {
     this.toolDraft,
     this.promptPercent,
     this.startedAt,
+    this.wordsSince,
+    this.draftSince,
     this.heldAt,
     this.compacting = false,
     this.retrying,
@@ -1285,6 +1291,10 @@ class _Message extends StatelessWidget {
 
   /// When the reply being written started counting (see ChatsState.replyStartedAt).
   final DateTime? startedAt;
+
+  /// Since when the words after its latest work, or the step after them, are being written (see ChatsState).
+  final DateTime? wordsSince;
+  final DateTime? draftSince;
 
   /// While the model loads: since when (the time shown stands still).
   final DateTime? heldAt;
@@ -1357,8 +1367,9 @@ class _Message extends StatelessWidget {
           );
     if (message.role == Role.assistant) {
       // A reply breaks only where the model wrote an answer: while it is written, each answer so far sits under
-      // the closed block of the work before it, and the newest work is the live block (the answer being written
-      // under it); finished, each answer is its own message with its block (see the chat file's steps).
+      // the closed block of the work before it, and the live block (what the model does now) is always the last
+      // thing, under the answer being written too; finished, each answer is its own message with its block (see the
+      // chat file's steps).
       final liveList = liveSteps;
       final showLiveBlock = live && liveList != null;
       final closed = <({List<StepData> steps, String text})>[];
@@ -1378,9 +1389,34 @@ class _Message extends StatelessWidget {
       final currentSegment = message.text.substring(showLiveBlock ? segAt : 0);
       final firstKey = blockNode ?? message.node ?? index;
       final closedBlocks = closed.where((p) => p.steps.isNotEmpty).length;
-      // The reply being written has its block (Loading, Reading, Thinking, steps...) until it answers after its
-      // last work: then the answer goes on under the closed block above it.
-      final liveBlockShown = showLiveBlock && (liveGroup.isNotEmpty || closedBlocks == 0 || currentSegment.isEmpty);
+      // Words are being written: the work before them is closed above them, and the live block is new, under them.
+      final wordsLast = showLiveBlock && currentSegment.isNotEmpty;
+      final liveOrdinal = closedBlocks + (wordsLast && liveGroup.isNotEmpty ? 1 : 0);
+      Widget liveBlock() => StepBlock(
+            key: ValueKey('block-$liveOrdinal'),
+            chatId: chatId,
+            // (By the message's number, so each version of a reply has its own block.)
+            index: blockKey(firstKey, liveOrdinal)!,
+            steps: wordsLast ? const [] : liveGroup,
+            live: true,
+            waitingQuestion: waitingQuestion,
+            promptPercent: promptPercent,
+            // (the reply's first block counts from Enter; one under words from those, or from the step being written
+            // after them; any other from its own first step)
+            startedAt: wordsLast
+                ? (toolDraft == null ? wordsSince : draftSince ?? wordsSince)
+                : (closedBlocks == 0 ? startedAt : null),
+            heldAt: heldAt,
+            compacting: compacting,
+            writing: wordsLast,
+            drafting: toolDraft,
+            loadingModel: loading,
+            // (until the first token: the image is read, the vision file loaded with the first image)
+            readingImage: readingImage && message.text.isEmpty && message.thinking.isEmpty,
+            retrying: retrying,
+            maxOpenHeight: stepMaxHeight,
+            detailBuilder: stepDetailBuilder,
+          );
       return Align(
         alignment: Alignment.centerLeft,
         child: Column(
@@ -1391,6 +1427,7 @@ class _Message extends StatelessWidget {
               for (final (k, part) in closed.indexed) ...[
                 if (part.steps.isNotEmpty)
                   StepBlock(
+                    key: ValueKey('block-${closed.sublist(0, k).where((p) => p.steps.isNotEmpty).length}'),
                     chatId: chatId,
                     index: blockKey(firstKey, closed.sublist(0, k).where((p) => p.steps.isNotEmpty).length)!,
                     steps: part.steps,
@@ -1400,27 +1437,29 @@ class _Message extends StatelessWidget {
                   ),
                 if (part.text.isNotEmpty) MarkdownView(text: part.text, style: style, linkBasePath: linkBasePath),
               ],
-              if (liveBlockShown) StepBlock(
-                chatId: chatId,
-                // (By the message's number, so each version of a reply has its own block.)
-                index: blockKey(firstKey, closedBlocks)!,
-                steps: liveGroup,
-                live: true,
-                waitingQuestion: waitingQuestion,
-                promptPercent: promptPercent,
-                // (the reply's first block counts from Enter; a later one from its own first step)
-                startedAt: closedBlocks == 0 ? startedAt : null,
-                heldAt: heldAt,
-                compacting: compacting,
-                writing: currentSegment.isNotEmpty,
-                drafting: toolDraft,
-                loadingModel: loading,
-                // (until the first token: the image is read, the vision file loaded with the first image)
-                readingImage: readingImage && message.text.isEmpty && message.thinking.isEmpty,
-                retrying: retrying,
-                maxOpenHeight: stepMaxHeight,
-                detailBuilder: stepDetailBuilder,
-              ),
+              if (!wordsLast)
+                liveBlock()
+              else if (liveGroup.isNotEmpty)
+                StepBlock(
+                  key: ValueKey('block-$closedBlocks'),
+                  chatId: chatId,
+                  index: blockKey(firstKey, closedBlocks)!,
+                  steps: liveGroup,
+                  live: false,
+                  maxOpenHeight: stepMaxHeight,
+                  detailBuilder: stepDetailBuilder,
+                )
+              // (words with no work before them: the time until the first one, as the finished reply has its time there)
+              else if (closed.isEmpty && wordsSince != null && startedAt != null)
+                StepBlock(
+                  key: const ValueKey('block-before-words'),
+                  chatId: chatId,
+                  index: blockKey(firstKey, 999)!,
+                  steps: const [],
+                  live: false,
+                  workedMillis: max(0, wordsSince!.difference(startedAt!).inMilliseconds).toDouble(),
+                  maxOpenHeight: stepMaxHeight,
+                ),
             ] else if ((steps != null && steps!.isNotEmpty) ||
                 (!midReply && firstBlock && message.stats?.workedMillis != null))
               // A done line for the work before each answer ("Worked for 3 s", or "Paused after" for a paused
@@ -1455,6 +1494,7 @@ class _Message extends StatelessWidget {
               if (currentSegment.isNotEmpty) MarkdownView(text: currentSegment, style: style, linkBasePath: linkBasePath),
             ] else
               text,
+            if (wordsLast) liveBlock(),
             if (message.interrupted && !live)
               Text('Interrupted', key: Key('reply-interrupted-${message.node}'), style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
             if (lastReply) _ReplySpeedLine(node: message.node),

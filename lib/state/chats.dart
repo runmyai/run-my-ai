@@ -115,6 +115,8 @@ class ChatsState {
     this.toolDraft,
     this.readPercent,
     this.replyStartedAt,
+    this.wordsSince,
+    this.draftSince,
     this.waitingQuestion,
     this.compacting = false,
     this.retrying,
@@ -192,6 +194,12 @@ class ChatsState {
   /// When the reply being written started counting: the moment its message was sent, moved back by the time it
   /// already worked before a Pause (a Resume goes on counting). Null when no reply is written.
   final DateTime? replyStartedAt;
+
+  /// Since when the words after the reply's latest work are being written; null before any and once new work began.
+  final DateTime? wordsSince;
+
+  /// Since when [toolDraft] is being written.
+  final DateTime? draftSince;
 
   /// The question a waiting moment is asking right now (a password prompt's tail, a stuck
   /// note's text); null when nothing is waiting.
@@ -271,6 +279,8 @@ class ChatsState {
     ({String name, String argsJson})? Function()? toolDraft,
     double? Function()? readPercent,
     DateTime? Function()? replyStartedAt,
+    DateTime? Function()? wordsSince,
+    DateTime? Function()? draftSince,
     String? Function()? waitingQuestion,
     bool? compacting,
     ({int attempt, int max})? Function()? retrying,
@@ -297,6 +307,8 @@ class ChatsState {
         toolDraft: toolDraft != null ? toolDraft() : this.toolDraft,
         readPercent: readPercent != null ? readPercent() : this.readPercent,
         replyStartedAt: replyStartedAt != null ? replyStartedAt() : this.replyStartedAt,
+        wordsSince: wordsSince != null ? wordsSince() : this.wordsSince,
+        draftSince: draftSince != null ? draftSince() : this.draftSince,
         waitingQuestion: waitingQuestion != null ? waitingQuestion() : this.waitingQuestion,
         compacting: compacting ?? this.compacting,
         retrying: retrying != null ? retrying() : this.retrying,
@@ -986,6 +998,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // (A Resume goes on from the time the paused reply already worked.)
       replyStartedAt: () => now.subtract(Duration(
           milliseconds: resume ? (chat.messages.last.stats?.workedMillis ?? 0).round() : 0)),
+      // (a reply paused in its words goes on under them)
+      wordsSince: () => resume && chat.messages.last.text.isNotEmpty ? now : null,
+      draftSince: () => null,
       waitingQuestion: () => null,
       compacting: false,
     );
@@ -1529,10 +1544,12 @@ class ChatsNotifier extends Notifier<ChatsState> {
       return;
     }
     final start = state.replyStartedAt;
+    final words = state.wordsSince;
     state = state.copyWith(
       loadingModel: () => null,
       loadingSince: () => null,
       replyStartedAt: since != null && start != null ? () => start.add(now.difference(since)) : null,
+      wordsSince: since != null && words != null ? () => words.add(now.difference(since)) : null,
     );
   }
 
@@ -2512,20 +2529,29 @@ class ChatsNotifier extends Notifier<ChatsState> {
       case ReplyContext(:final tokens):
         _setContextAt(tokens);
       case ReplyToolDraft(:final name, :final argsJson):
+        if ((name == null) != (state.toolDraft == null)) {
+          final since = name == null ? null : DateTime.now();
+          state = state.copyWith(draftSince: () => since);
+        }
         state = state.copyWith(toolDraft: () => name == null ? null : (name: name, argsJson: argsJson));
       case ReplyUserMessage(:final text):
         _onUserMessageInRun(text);
       case ReplyNextMessage(:final interrupted):
         _onNextMessageInRun(interrupted);
       case ReplyThinking(:final text):
+        if (state.wordsSince != null) state = state.copyWith(wordsSince: () => null);
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
         _growThinkingStep(text);
       case ReplyText(:final text):
+        if (state.wordsSince == null) {
+          final since = DateTime.now();
+          state = state.copyWith(wordsSince: () => since);
+        }
         _closeThinkingStep();
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
       case ReplyToolStart(:final callId, :final name, :final label, :final argsText, :final args):
-        if (state.toolDraft != null) state = state.copyWith(toolDraft: () => null);
+        state = state.copyWith(toolDraft: () => null, draftSince: () => null, wordsSince: () => null);
         _closeThinkingStep();
         _turnSteps = [
           ..._turnSteps,
@@ -2968,6 +2994,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       readPercent: () => null,
       retrying: () => null,
         replyStartedAt: () => null,
+        wordsSince: () => null,
+        draftSince: () => null,
         waitingQuestion: () => null,
         compacting: false,
       );
@@ -3022,6 +3050,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       readPercent: () => null,
       retrying: () => null,
       replyStartedAt: () => null,
+      wordsSince: () => null,
+      draftSince: () => null,
       waitingQuestion: () => null,
       compacting: false,
       open: state.openId == chat.id && !away ? () => done : null,

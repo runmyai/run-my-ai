@@ -949,7 +949,10 @@ class _Turn {
   // The breaks inside one run: the first user message is the prompt; a user message after it (steering
   // delivered / a follow-up) is buffered until the next assistant starts, then emitted with that start,
   // so a thinking-steer (no new assistant message) never breaks the bubble it continues.
-  var _sawUserInRun = false;
+
+  /// The reply's own message has passed: any later one was sent into it. A reply that goes on (Resume), is tried
+  /// again or brings a task's news has no message of its own.
+  late var _sawOwnMessage = _command != 'prompt';
   var _assistantStarts = 0;
   final _pendingUserTexts = <String>[];
   String? _lastAssistantStop;
@@ -1042,15 +1045,13 @@ class _Turn {
       case 'agent_start':
         _text = '';
         _thinking = '';
-        _sawUserInRun = false;
         _assistantStarts = 0;
-        _pendingUserTexts.clear();
         _lastAssistantStop = null;
       case 'message_start':
         final m = msg['message'];
         if (m is Map && m['role'] == 'assistant') {
           _assistantStarts++;
-          if (_assistantStarts > 1) {
+          if (_assistantStarts > 1 || _pendingUserTexts.isNotEmpty) {
             for (final text in _pendingUserTexts) {
               _out.add(ReplyUserMessage(text));
             }
@@ -1061,12 +1062,12 @@ class _Turn {
           _text = '';
           _thinking = '';
         } else if (m is Map && m['role'] == 'user') {
-          if (_sawUserInRun) {
+          if (_sawOwnMessage) {
             // (a steering message's own words: the model reads them inside a note the screen never shows)
             final typed = msg['userText'];
             _pendingUserTexts.add(typed is String ? typed : _messageText(m));
           } else {
-            _sawUserInRun = true;
+            _sawOwnMessage = true;
           }
         }
       case 'message_end':

@@ -365,6 +365,8 @@ export class JobRegistry {
 	/** Jobs whose spawn is in flight: their helper events queue until registered. */
 	private readonly spawningJobs = new Set<string>();
 	private readonly spawnQueues = new Map<string, HelperEvent[]>();
+	/** A command's output from before its call waits for it (a quick one can even have ended): handed over then. */
+	private readonly earlyOutput = new Map<string, Buffer[]>();
 	/** The first welcome ran the restart takeover; later ones only resync. */
 	private takeoverDone = false;
 
@@ -880,6 +882,11 @@ export class JobRegistry {
 		record.backgrounded = true;
 		this.appendLine(this.jobsLogPath, { jobId, backgrounded: true });
 		this.rpcEvent({ type: "job_backgrounded", jobId, sessionId: record.sessionId });
+		// What came before it was a background job, and nobody was told.
+		const early = this.earlyOutput.get(jobId);
+		this.earlyOutput.delete(jobId);
+		if (early) this.noticeReadyText(record, toModelText(Buffer.concat(early)));
+		for (const port of record.listeningPorts ?? []) this.noticeListening(record, port);
 		this.scheduleQuiet(record);
 	}
 
@@ -1015,6 +1022,9 @@ export class JobRegistry {
 		} = {},
 	): Promise<WaitOutcome> {
 		const record = this.jobs.get(jobId);
+		const early = this.earlyOutput.get(jobId) ?? [];
+		this.earlyOutput.delete(jobId);
+		for (const chunk of early) opts.onData?.(chunk);
 		if (record?.exit) {
 			const exit = record.exit;
 			// Consume a foreground exit that raced ahead of any waiter
@@ -1565,6 +1575,29 @@ export class JobRegistry {
 		return this.notices.filter((n) => sessionId === undefined || n.sessionId === sessionId);
 	}
 
+	private noticeReadyText(record: JobRecord, text: string): void {
+		if (!record.readyText || !text.includes(record.readyText)) return;
+		const key = `${record.jobId}:${record.readyText}`;
+		if (this.readySeen.has(key)) return;
+		this.readySeen.add(key);
+		this.createNotice(
+			record.sessionId,
+			"ready_text",
+			readyTextNoticeText(record.jobId, record.command, record.readyText),
+			record.jobId,
+		);
+	}
+
+	private noticeListening(record: JobRecord, port: number): void {
+		if (record.exit) return;
+		this.createNotice(
+			record.sessionId,
+			"listening",
+			listeningNoticeText(record.jobId, record.command, port),
+			record.jobId,
+		);
+	}
+
 	createNotice(sessionId: string, kind: string, text: string, jobId?: string): PendingNotice {
 		const notice: PendingNotice = {
 			noticeId: this.mintNoticeId(),
@@ -1715,19 +1748,13 @@ export class JobRegistry {
 				const text = toModelText(chunk);
 				const lines = text.split("\n").filter((l) => l.length > 0);
 				if (lines.length) record.newestLine = lines[lines.length - 1];
-				this.waiters.get(event.jobId)?.onData?.(chunk);
-				if (record.readyText && !this.waiters.has(event.jobId)) {
-					const key = `${event.jobId}:${record.readyText}`;
-					if (!this.readySeen.has(key) && text.includes(record.readyText)) {
-						this.readySeen.add(key);
-						this.createNotice(
-							record.sessionId,
-							"ready_text",
-							readyTextNoticeText(event.jobId, record.command, record.readyText),
-							event.jobId,
-						);
-					}
-				}
+				const waiter = this.waiters.get(event.jobId);
+				if (waiter) waiter.onData?.(chunk);
+				else if (!record.backgrounded && record.kind !== "terminal") {
+					const early = this.earlyOutput.get(event.jobId) ?? [];
+					early.push(chunk);
+					this.earlyOutput.set(event.jobId, early);
+				} else this.noticeReadyText(record, text);
 				if (!this.waiters.has(event.jobId) && record.kind !== "terminal") {
 					const now = this.now();
 					if (now - (this.updatedAt.get(event.jobId) ?? 0) >= 500) {
@@ -1787,6 +1814,7 @@ export class JobRegistry {
 							const oldest = this.recentExits.keys().next().value;
 							if (oldest === undefined) break;
 							this.recentExits.delete(oldest);
+							this.earlyOutput.delete(oldest);
 						}
 					}
 					this.dropForegroundRecord(record);
@@ -1891,12 +1919,8 @@ export class JobRegistry {
 				record.listeningPorts ??= [];
 				if (!record.listeningPorts.includes(event.port)) record.listeningPorts.push(event.port);
 				this.scheduleQuiet(record); // servers never get quiet reminders
-				this.createNotice(
-					record.sessionId,
-					"listening",
-					listeningNoticeText(event.jobId, record.command, event.port),
-					event.jobId,
-				);
+				// (a command still in its call may end any moment: told only if it goes on in the background)
+				if (record.backgrounded) this.noticeListening(record, event.port);
 				break;
 			}
 			case "quiet": {

@@ -1,8 +1,8 @@
 // The step block (lib/ui/step_block.dart): the settled pair timing rule (a pair stays its
 // reading time, a new phase may take over after 0.6 s), state words and detail lines, the
-// done line, reduce motion, the 40% cap on the open window, and the running command opening
-// itself. Pure decider tests use explicit times; widget tests run on the fake async clock.
+// done line, reduce motion, the 40% cap on the open window, and that only a tap opens it. Pure decider tests use explicit times; widget tests run on the fake async clock.
 // Run: flutter test test/step_block_test.dart
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -432,16 +432,67 @@ void main() {
       expect(find.text('Worked for 10 s · read 2 files, edited 1, ran 2 commands, 1 failed'), findsOneWidget);
     });
 
-    testWidgets('a running command opens itself and closes when it ends', (tester) async {
+    testWidgets('a running command does not open the block; opened, it shows the output', (tester) async {
       final running = [step('bash', argsText: 'sleep 30', running: true, startSec: 0)];
       await pumpBlock(tester, running, live: true);
       await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byKey(const Key('step-open-window')), findsOneWidget, reason: 'auto-opened while running');
+      expect(find.byKey(const Key('step-open-window')), findsNothing);
+      await tester.tap(find.byKey(const Key('step-title')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('step-open-window')), findsOneWidget);
+    });
 
-      final ended = [step('bash', argsText: 'sleep 30', startSec: 0, endSec: 3, isError: true)];
-      await pumpBlock(tester, ended, live: true);
+    testWidgets('a long block opens at its end with only the steps in view built, and stays there as steps come',
+        (tester) async {
+      List<StepData> thoughts(int n) => [
+            for (var i = 0; i < n; i++)
+              StepData(
+                  callId: 't$i', name: 'thinking', label: 'Thinking', resultText: 'thought $i. ' * 40,
+                  startedAt: at(0), endedAt: at(1)),
+          ];
+      await pumpBlock(tester, thoughts(60), live: true);
+      await tester.tap(find.byKey(const Key('step-title')));
       await tester.pump();
-      expect(find.byKey(const Key('step-open-window')), findsNothing, reason: 'closed after it ended');
+      // (the opening's animation: closed, the window takes no pointer)
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      double end(int i) => tester.getBottomLeft(find.byKey(Key('step-thinking-$i'))).dy;
+      final window = tester.getBottomLeft(find.byKey(const Key('step-open-window'))).dy;
+      expect(end(59), closeTo(window, 1));
+      expect(find.byKey(const Key('step-thinking-0')), findsNothing);
+      await pumpBlock(tester, thoughts(63), live: true);
+      await tester.pump();
+      await tester.pump();
+      expect(end(62), closeTo(window, 1));
+      // Scrolled up, it stays put.
+      // (in a touchpad's small steps)
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      final middle = tester.getCenter(find.byKey(const Key('step-open-window')));
+      await pad.panZoomStart(middle);
+      for (var i = 1; i <= 100; i++) {
+        await pad.panZoomUpdate(middle, pan: Offset(0, i * 4));
+        await tester.pump();
+        await tester.pump();
+      }
+      await pad.panZoomEnd();
+      await tester.pump(const Duration(seconds: 1));
+      Map<int, double> shown() => {
+            for (var i = 0; i < 66; i++)
+              if (find.byKey(Key('step-thinking-$i')).evaluate().isNotEmpty)
+                i: tester.getTopLeft(find.byKey(Key('step-thinking-$i'))).dy,
+          };
+      final place = shown();
+      expect(place.keys, isNot(contains(62)), reason: '$place');
+      await pumpBlock(tester, thoughts(66), live: true);
+      await tester.pump();
+      final after = shown();
+      for (final MapEntry(:key, :value) in place.entries) {
+        expect(after[key], closeTo(value, 1), reason: '$place $after');
+      }
+      // ... up to the first one.
+      await tester.drag(find.byKey(const Key('step-open-window')), const Offset(0, 50000));
+      await tester.pump();
+      expect(find.byKey(const Key('step-thinking-0')), findsOneWidget);
     });
 
     testWidgets('reduce motion: no shimmer sweep on the title', (tester) async {

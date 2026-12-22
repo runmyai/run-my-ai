@@ -53,9 +53,10 @@ ChatsState chatsState({
   int? lastPromptTokens,
   int? lastReplyTokens,
   ({String chatId, int tokens, int written})? contextAt,
+  bool paused = false,
 }) {
   final messages = lastPromptTokens == null
-      ? const <ChatMessage>[]
+      ? [if (paused) const ChatMessage(Role.assistant, 'half', stopped: true)]
       : [
           ChatMessage(
             Role.assistant,
@@ -248,6 +249,20 @@ void main() {
     stub.set(chatsState());
     await settle(60);
     expect(client.compactCalls, 1);
+    expect(ring().compactQueued, isFalse);
+  });
+
+  test("a waiting Compact now goes with this chat's reply when that is paused before it had started", () async {
+    setUpRig(chatsState(replyingId: 'cA'));
+    stub.harness = null;
+    final notifier = container.read(contextRingProvider.notifier);
+    await settle();
+    await notifier.requestCompact();
+    expect(ring().compactQueued, isTrue);
+    expect(client.compactCalls, 0);
+    stub.set(chatsState(paused: true));
+    await settle(60);
+    expect(client.compactCalls, 0);
     expect(ring().compactQueued, isFalse);
   });
 

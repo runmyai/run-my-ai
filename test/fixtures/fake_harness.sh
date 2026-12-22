@@ -19,6 +19,18 @@ while IFS= read -r line; do
       resp new_session ',"data":{"cancelled":false}' ;;
     *'"type":"set_chat_meta"'*|*'"type":"get_chat_meta"'*)
       resp set_chat_meta ',"data":{"chat":{"title":"A chat","createdAt":"2026-01-01T10:00:00.000Z","updatedAt":"2026-01-02T10:00:00.000Z","kind":"code","pin":3,"archivedAt":null,"sort":1.5,"modelFileId":"model-y","contextLength":64000}}' ;;
+    *'"type":"resume"'*)
+      resp resume ',"data":{"disposition":"started"}'
+      echo '{"type":"agent_start"}'
+      echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+      echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"more work. "}}'
+      echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"more work. "}],"stopReason":"toolUse"}}'
+      echo '{"type":"message_start","userText":"mouse and keyboard","message":{"role":"user","content":[{"type":"text","text":"a note with it"}]}}'
+      echo '{"type":"message_start","message":{"role":"assistant","content":[]}}'
+      echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Got it"}}'
+      echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Got it"}],"stopReason":"stop"}}'
+      echo '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Got it"}],"stopReason":"stop"}]}'
+      echo '{"type":"agent_settled"}' ;;
     *'"type":"rewind"'*)
       resp rewind ',"data":{"leafId":"m1"}' ;;
     *'"type":"set_engine"'*)

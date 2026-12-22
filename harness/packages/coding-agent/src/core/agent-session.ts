@@ -2938,6 +2938,9 @@ export class AgentSession {
 		}
 		this.abortRetry();
 		this.abortCompaction();
+		// (a compaction asked for and still waiting for the reply's next pause goes with it)
+		this._requestedCompaction?.resolve();
+		this._requestedCompaction = undefined;
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();

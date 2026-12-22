@@ -20,6 +20,7 @@ import '../theme.dart';
 import 'buttons.dart';
 import 'chat_list.dart';
 import 'clicky.dart';
+import 'cut_text.dart';
 import 'look.dart';
 import 'marked_text.dart';
 import 'title_bar.dart';
@@ -629,6 +630,7 @@ class _HitRow extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               CutTitle(
+                place: rightOfRow,
                 TextSpan(
                   style: titleStyle,
                   children: markedSpans(

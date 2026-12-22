@@ -190,6 +190,26 @@ describe("when a chat compacts", () => {
 		await harness.session.compactAtNextPause();
 		expect(reasons(harness)).toEqual(["manual", "manual"]);
 	});
+
+	it("is dropped when the reply is paused before that pause came", async () => {
+		const harness = await chat(100_000);
+		let asked: Promise<void> | undefined;
+		harness.setResponses([
+			step(0.3),
+			async (_context: Context, options: { signal?: AbortSignal } | undefined) => {
+				asked = harness.session.compactAtNextPause();
+				void harness.session.abort();
+				await new Promise<void>((resolve) => {
+					if (options?.signal?.aborted) resolve();
+					else options?.signal?.addEventListener("abort", () => resolve());
+				});
+				return fauxAssistantMessage("Cut", { stopReason: "aborted" });
+			},
+		] as never);
+		await harness.session.prompt("a task");
+		await asked;
+		expect(reasons(harness)).toEqual([]);
+	});
 });
 
 describe("a summary", () => {

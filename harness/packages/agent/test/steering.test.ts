@@ -312,7 +312,7 @@ describe("steering during visible text", () => {
 				textOf(m).startsWith("The user sent a new message while you were working: 'change course'."),
 		);
 		expect(steerIdx).toBeGreaterThan(messages.indexOf(aborted!));
-		expect(textOf(messages[steerIdx])).toContain("Already done before it arrived: nothing.");
+		expect(textOf(messages[steerIdx])).not.toContain("Already done");
 		expect(textOf(messages[steerIdx])).toContain("Planned but not run yet: nothing.");
 		// The session layer is told the user's own words for the note-carrying entry (its persisted text
 		// stays the note; the screen shows what was typed, recorded separately).
@@ -415,6 +415,13 @@ describe("held tool calls", () => {
 			toolCalls: [{ id: "e2", name: "edit", arguments: { run_held: "h1" } }],
 		});
 		expect(seen.filter((s) => s.startsWith("edit:"))).toEqual(['edit:{"path":"b.py","content":"new"}']);
+	});
+
+	it("runs an ordinary call whose run_held names no held step ('true')", async () => {
+		const { seen } = await heldScenario({
+			toolCalls: [{ id: "e2", name: "edit", arguments: { path: "c.py", content: "x", run_held: "true" } }],
+		});
+		expect(seen.filter((s) => s.startsWith("edit:"))).toEqual(['edit:{"path":"c.py","content":"x"}']);
 	});
 
 	it("reports an unknown held id without executing anything", async () => {

@@ -16,6 +16,7 @@ import '../state/secrets.dart';
 import '../state/today.dart';
 import '../theme.dart';
 import 'buttons.dart';
+import 'cut_text.dart';
 import 'shortcuts.dart' show TakesTyping;
 
 /// The panel at its remembered width, with a drag handle on its left edge.
@@ -68,6 +69,13 @@ double _tabsWidth(BuildContext context) {
   }
   return width.ceilToDouble() + 1;
 }
+
+/// A row's line; cut, the card has all of it, but never a page of it.
+Widget _cutLine(String text, TextStyle style) => CutTitle(
+      TextSpan(text: text.replaceAll('\n', ' ')),
+      full: text.length <= 2000 ? text : '${text.substring(0, 2000)}…',
+      style: style,
+    );
 
 /// The notices bar above the message box: finished background tasks are
 /// waiting unreported in this chat; the button hands them to the model.
@@ -346,23 +354,16 @@ class _TasksTabState extends ConsumerState<_TasksTab> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                job.command,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: FontSizes.ui, color: c.text),
-                              ),
+                              _cutLine(job.command, TextStyle(fontSize: FontSizes.ui, color: c.text)),
                               const SizedBox(height: 2),
-                              Text(
+                              _cutLine(
                                 job.running
                                     ? (passwordAsks.contains(job.jobId)
                                         ? 'A command is waiting for a password.'
                                         : (job.waiting ? 'waiting for input' : (job.newestLine ?? 'running')))
                                     : '${job.signal != null ? 'killed by ${job.signal}' : 'exit code ${job.exitCode ?? "?"}'}'
                                         ' · ${_span(job, today)}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: FontSizes.small, color: c.sideMuted),
+                                TextStyle(fontSize: FontSizes.small, color: c.sideMuted),
                               ),
                             ],
                           ),
