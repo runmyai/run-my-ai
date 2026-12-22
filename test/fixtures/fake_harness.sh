@@ -1,4 +1,6 @@
 echo fake-stderr-marker >&2
+# (Ubuntu's sh would turn the \n inside a line into a line break)
+echo() { printf '%s\n' "$*"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$FAKE_LOG"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -n 1)

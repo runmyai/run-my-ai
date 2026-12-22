@@ -678,7 +678,8 @@ describe("job registry", () => {
 				env: { PATH: "/usr/bin:/bin" },
 				cwd: tmp,
 			});
-			expect(String(fake.spawnEnvs.get(commandJob.jobId)?.PATH)).toBe(`${rgDir}:/usr/bin:/bin`);
+			// (the user's own program folders may follow)
+			expect(String(fake.spawnEnvs.get(commandJob.jobId)?.PATH).startsWith(`${rgDir}:/usr/bin:/bin`)).toBe(true);
 
 			const userJob = await registry.spawnJob({
 				sessionId: "user",

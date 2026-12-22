@@ -296,7 +296,7 @@ describe("ability tool and menu injection", { timeout: 60000 }, () => {
 			messages: Array<{ role: string; sections?: Record<string, string> }>;
 		};
 		const { sections } = out.messages[0]!;
-		expect(Object.keys(sections!)).toEqual(["rules", "skills", "cwd"]);
+		expect(Object.keys(sections!)).toEqual(["rules", "skills", "project_notes", "cwd"]);
 		expect(sections!.skills).toContain(
 			"Your installed skills. To use one, call ability with its name first, then follow its instructions:\n- cv-writer: Write or improve a CV or resume. Use whenever the user wants a CV.",
 		);
