@@ -627,7 +627,10 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
                   overflow: TextOverflow.ellipsis,
                   style: style.copyWith(
                     fontSize: FontSizes.ui,
-                    color: pair.outputKind == null ? null : outputLineColor(pair.outputKind!, c),
+                    // (a passed line keeps the line's own grey here; the open window has its colour)
+                    color: pair.outputKind == null || pair.outputKind == OutputLineKind.pass
+                        ? null
+                        : outputLineColor(pair.outputKind!, c),
                   ),
                 ),
               ),

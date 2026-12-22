@@ -432,6 +432,19 @@ void main() {
       expect(find.text('Worked for 10 s · read 2 files, edited 1, ran 2 commands, 1 failed'), findsOneWidget);
     });
 
+    testWidgets('closed, a passed output line has the grey of the other lines, an error its red', (tester) async {
+      Future<Color?> colorOf(String line) async {
+        await tester.pumpWidget(const SizedBox()); // (a new block: a shown line keeps its place a moment by the real clock)
+        await pumpBlock(tester, [step('bash', argsText: 'npm run build', resultText: line, running: true)], live: true);
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump(const Duration(milliseconds: 400));
+        return tester.widget<Text>(find.text(line)).style!.color;
+      }
+
+      expect(await colorOf('✓ built in 881ms'), AppColors.light.textMuted);
+      expect(await colorOf('Error: no such file'), AppColors.light.outError);
+    });
+
     testWidgets('a running command does not open the block; opened, it shows the output', (tester) async {
       final running = [step('bash', argsText: 'sleep 30', running: true, startSec: 0)];
       await pumpBlock(tester, running, live: true);
