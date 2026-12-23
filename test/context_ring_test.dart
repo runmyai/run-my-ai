@@ -2,18 +2,23 @@
 // colours at the settled thresholds, and the card's settled lines.
 // Run: flutter test test/context_ring_test.dart
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/reply_stats.dart';
+import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/context_ring.dart';
 import 'package:runmyai/state/library.dart';
+import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/context_ring.dart';
+import 'package:runmyai/ui/model_picker.dart';
 
 import 'fake_harness_client.dart';
 
@@ -398,6 +403,45 @@ void main() {
         expect(button.onTap != null, enabled);
       });
     }
+
+    testWidgets('a context length the chat would fill to where it is compacted cannot be picked, its own stays', (tester) async {
+      setUpRig(chatsState());
+      final dir = Directory.systemTemp.createTempSync('runmyai-lengths-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      const file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
+      const model = CatalogModel(id: 'm', name: 'M', lab: 'L', madeBy: '', country: '', released: '', type: '', input: '', output: '', maxContext: '', parameters: '1B', activeParameters: '1B', files: [file]);
+      Future<Map<int, bool>> pickable(int? tokens, int value) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [
+              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: value))),
+              shownContextProvider.overrideWithValue((options: const [32768, 65536, 131072], value: value)),
+              shownModelProvider.overrideWithValue(const (model: model, file: file)),
+              catalogFilesProvider.overrideWithValue(const {}),
+              backendProvider.overrideWithValue(DummyBackend()),
+              storageProvider.overrideWithValue(Storage(dir)),
+              chatsProvider.overrideWith(() => _StubChats(chatsState())),
+            ],
+            child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: ModelPicker())),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('context-picker')));
+        await tester.pumpAndSettle();
+        return {
+          for (final n in const [32768, 65536, 131072])
+            n: tester.widget<MenuItemButton>(find.byKey(Key('context-$n'))).onPressed != null,
+        };
+      }
+
+      expect(await pickable(null, 65536), {32768: true, 65536: true, 131072: true});
+      expect(await pickable(27852, 65536), {32768: true, 65536: true, 131072: true});
+      expect(await pickable(27853, 65536), {32768: false, 65536: true, 131072: true});
+      expect(find.byTooltip('This chat is too long for 32k. Compact it first.'), findsOneWidget);
+      expect(await pickable(60000, 65536), {32768: false, 65536: true, 131072: true});
+      expect(await pickable(60000, 131072), {32768: false, 65536: false, 131072: true});
+    });
 
     Future<void> pumpCardExact(WidgetTester tester, bool exact) => tester.pumpWidget(
           ProviderScope(

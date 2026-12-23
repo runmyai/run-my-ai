@@ -5,6 +5,7 @@ import '../backend/backend.dart';
 import '../engine/commands.dart';
 import '../state/benchmark.dart';
 import '../state/chats.dart';
+import '../state/context_ring.dart';
 import '../state/library.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
@@ -124,6 +125,9 @@ class _ContextPicker extends ConsumerWidget {
     final c = context.colors;
     final shown = ref.watch(shownContextProvider);
     if (shown == null) return const SizedBox.shrink();
+    final tokens = ref.watch(contextRingProvider.select((r) => r.tokens)) ?? 0;
+    // (the chat's own length stays: it is compacted there)
+    bool tooLong(int length) => length != shown.value && tokens >= length * compactsAtShare;
     return MenuAnchor(
       style: bareMenuStyle,
       clipBehavior: Clip.none,
@@ -136,13 +140,19 @@ class _ContextPicker extends ConsumerWidget {
           padding: const EdgeInsets.symmetric(vertical: 8),
           children: [
             for (final length in shown.options)
-              MenuItemButton(
-                key: Key('context-$length'),
-                onPressed: () => ref.read(chatsProvider.notifier).pickContext(length),
-                trailingIcon: length == shown.value ? Icon(Icons.check, size: 16, color: c.text) : null,
-                child: SizedBox(
-                  width: 56,
-                  child: Text(contextLabel(length), style: TextStyle(fontSize: FontSizes.body, color: c.text)),
+              Tooltip(
+                message: tooLong(length) ? 'This chat is too long for ${contextLabel(length)}. Compact it first.' : '',
+                child: MenuItemButton(
+                  key: Key('context-$length'),
+                  onPressed: tooLong(length) ? null : () => ref.read(chatsProvider.notifier).pickContext(length),
+                  trailingIcon: length == shown.value ? Icon(Icons.check, size: 16, color: c.text) : null,
+                  child: SizedBox(
+                    width: 56,
+                    child: Text(
+                      contextLabel(length),
+                      style: TextStyle(fontSize: FontSizes.body, color: tooLong(length) ? c.textMuted : c.text),
+                    ),
+                  ),
                 ),
               ),
           ],

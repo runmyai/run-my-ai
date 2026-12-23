@@ -10,6 +10,10 @@ import 'chats.dart';
 /// Compact now works once the chat fills this much of its context; below it the button is greyed out.
 const compactFromShare = 0.1;
 
+/// A chat that fills this much of its context is compacted by itself (the harness's own limit): a context length it
+/// would fill this far cannot be picked.
+const compactsAtShare = 0.85;
+
 /// The breakdown rows as the card shows them (earlier null until a compaction exists).
 typedef ContextRows = ({int instructions, int? earlier, int chat, int files});
 
