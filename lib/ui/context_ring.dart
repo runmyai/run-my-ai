@@ -216,7 +216,7 @@ class ContextCard extends ConsumerWidget {
                       : 'Compacts after the other chat'),
               dense: true,
               // (greyed out while the chat is too short for a compaction to help)
-              onTap: (compacting || ring.compactQueued || tokens < compactFromTokens)
+              onTap: (compacting || ring.compactQueued || tokens < window * compactFromShare)
                   ? null
                   : () => ref.read(contextRingProvider.notifier).requestCompact(),
             ),

@@ -398,6 +398,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           s.readPercent,
           s.waitingQuestion,
           s.compacting,
+          s.idleCompacting,
           s.retrying,
           s.replyStartedAt,
           s.wordsSince,
@@ -624,7 +625,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 waitingQuestion: live ? chatsNow.waitingQuestion : null,
                 toolDraft: live ? chatsNow.toolDraft : null,
                 promptPercent: live && chatsNow.promptProgress != null ? chatsNow.readPercent : null,
-                compacting: live && chatsNow.compacting,
+                compacting: live && chatsNow.compactingHere,
                 retrying: live ? chatsNow.retrying : null,
                 startedAt: live ? chatsNow.answerStartedAt ?? chatsNow.replyStartedAt : null,
                 wordsSince: live ? chatsNow.wordsSince : null,
@@ -669,7 +670,10 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
         ...?notesAt[index],
       ];
       final unread = index == messages.length - 1 ? steeringHere : const <String>[];
-      if (rows.isEmpty && noteRows.isEmpty && unread.isEmpty) return bubble;
+      final compacting = index == messages.length - 1 && !writingShown && chatsNow.idleCompacting?.chatId == chat.id
+          ? chatsNow.idleCompacting
+          : null;
+      if (rows.isEmpty && noteRows.isEmpty && unread.isEmpty && compacting == null) return bubble;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -713,6 +717,28 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                     note.text,
                     key: const Key('chat-note'),
                     style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
+                  ),
+                ),
+              ),
+            ),
+          // Compact now with nothing replying: the line a reply has at its end.
+          if (compacting != null)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: StepBlock(
+                      key: const Key('idle-compacting'),
+                      chatId: chat.id,
+                      index: -1,
+                      steps: const [],
+                      live: true,
+                      startedAt: compacting.since,
+                      compacting: true,
+                    ),
                   ),
                 ),
               ),

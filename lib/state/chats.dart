@@ -121,6 +121,7 @@ class ChatsState {
     this.draftSince,
     this.waitingQuestion,
     this.compacting = false,
+    this.idleCompacting,
     this.retrying,
     this.newChatFolders = const (main: null, extras: <String>[]),
   });
@@ -217,6 +218,12 @@ class ChatsState {
   /// A compaction (automatic or manual) is running for the reply being written.
   final bool compacting;
 
+  /// The chat whose Compact now runs while nothing replies, and since when.
+  final ({String chatId, DateTime since})? idleCompacting;
+
+  /// The open chat is being compacted, in a reply or not.
+  bool get compactingHere => compacting || (openId != null && idleCompacting?.chatId == openId);
+
   /// The reply failed and is being tried again by itself: which try of how many.
   final ({int attempt, int max})? retrying;
 
@@ -294,6 +301,7 @@ class ChatsState {
     DateTime? Function()? draftSince,
     String? Function()? waitingQuestion,
     bool? compacting,
+    ({String chatId, DateTime since})? Function()? idleCompacting,
     ({int attempt, int max})? Function()? retrying,
     ({String? main, List<String> extras})? newChatFolders,
   }) =>
@@ -324,6 +332,7 @@ class ChatsState {
         draftSince: draftSince != null ? draftSince() : this.draftSince,
         waitingQuestion: waitingQuestion != null ? waitingQuestion() : this.waitingQuestion,
         compacting: compacting ?? this.compacting,
+        idleCompacting: idleCompacting != null ? idleCompacting() : this.idleCompacting,
         retrying: retrying != null ? retrying() : this.retrying,
         newChatFolders: newChatFolders ?? this.newChatFolders,
       );
@@ -919,6 +928,29 @@ class ChatsNotifier extends Notifier<ChatsState> {
     return info != null && await _ensureHarnessOnChat(info);
   }
 
+  /// The Compact now that runs while nothing replies: a turn begun meanwhile waits for it.
+  Future<void>? _idleCompact;
+
+  /// Compacts [chatId]'s context while nothing replies. Throws when the harness could not do it.
+  Future<void> compactIdle(String chatId) {
+    state = state.copyWith(idleCompacting: () => (chatId: chatId, since: DateTime.now()));
+    return _idleCompact = () async {
+      try {
+        // (the chat may have been switched while the harness opened it: only the chat still open is compacted)
+        if (await ensureHarnessOnChat(chatId) && ref.mounted && state.openId == chatId) {
+          await ref.read(harnessChatClientProvider)?.compact();
+        }
+      } finally {
+        _idleCompact = null;
+        if (ref.mounted) {
+          state = state.copyWith(idleCompacting: () => null);
+          // (its note in the chat: the summary, or why there is none)
+          unawaited(reloadFromFile(chatId));
+        }
+      }
+    }();
+  }
+
   /// Where [chatId]'s session works (its relative links and `@` paths resolve there);
   /// null for an unknown chat.
   String? cwdOf(String chatId) {
@@ -1291,6 +1323,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // this turn's numbers follow it.
       await _abortDone;
       await _fileSync[chat.id];
+      await _idleCompact?.catchError((Object _) {});
       if (!current()) return;
       await _ensureEngine(model, run);
       if (!current()) return;
@@ -1715,6 +1748,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       await _syncMeta(info);
       return true;
     }
+    // (opening another chat would end the compaction)
+    if ((state.idleCompacting?.chatId ?? info.id) != info.id) return false;
     try {
       final path = _chatPathOf(info);
       // A Projects chat with a main folder works in it; Chat chats and Default ones in their own files/ beside
@@ -2944,6 +2979,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
         debugPrint('Run My AI: the reply records of chat $chatId could not be written: $e');
       }
     }
+    await reloadFromFile(chatId);
+  }
+
+  /// Reads [chatId]'s file again, for the screen too when the chat is open and no reply is written in it.
+  Future<void> reloadFromFile(String chatId) async {
     final path = await ref.read(chatStoreProvider).refreshFromFile(chatId);
     if (!ref.mounted) return;
     _entryIds.remove(chatId);

@@ -7,9 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../harness/harness_chat_client.dart';
 import 'chats.dart';
 
-/// Compact now works from this many tokens in the chat; below it the button is greyed out (a shorter chat has
-/// nothing worth compacting).
-const compactFromTokens = 25000;
+/// Compact now works once the chat fills this much of its context; below it the button is greyed out.
+const compactFromShare = 0.1;
 
 /// The breakdown rows as the card shows them (earlier null until a compaction exists).
 typedef ContextRows = ({int instructions, int? earlier, int chat, int files});
@@ -80,7 +79,7 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
     _client = ref.read(harnessChatClientProvider);
     final chats = ref.read(chatsProvider);
     _openId = chats.openId;
-    _wasCompacting = chats.compacting;
+    _wasCompacting = chats.compactingHere;
     ref.listen(chatsProvider, _onChats);
 
     unawaited(_refreshAnchor());
@@ -98,10 +97,10 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
       _compactQueued = false;
       _compactSent = false;
       _cardOpen = false;
-      _wasCompacting = next.compacting;
+      _wasCompacting = next.compactingHere;
       unawaited(_refreshAnchor());
     } else {
-      if (!next.compacting && _wasCompacting) {
+      if (!next.compactingHere && _wasCompacting) {
         // A compaction just landed: the old anchor (and the last reply's identity) describe
         // the pre-compaction context — drop both and re-count exactly.
         _anchorTokens = null;
@@ -109,7 +108,7 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
         unawaited(_refreshAnchor());
         unawaited(fetchBreakdown());
       }
-      _wasCompacting = next.compacting;
+      _wasCompacting = next.compactingHere;
       // A request begins: the engine may have been started again at another context size since the last count.
       if (next.replyingId == openId && prev?.promptProgress == null && next.promptProgress != null) {
         unawaited(_refreshAnchor());
@@ -180,7 +179,8 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
       exact: _breakdown?.exact ?? false,
       rows: _breakdown?.rows,
       compactQueued: _compactQueued,
-      compacting: chats.compacting,
+      // (another chat's too: the harness does one at a time)
+      compacting: chats.compacting || chats.idleCompacting != null,
       cardOpen: _cardOpen,
       breakdownLoading: _breakdownLoading,
     );
@@ -266,7 +266,7 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
   Future<void> requestCompact() async {
     final chats = ref.read(chatsProvider);
     final openId = chats.openId;
-    if (openId == null || chats.compacting || _compactQueued) return;
+    if (openId == null || chats.compacting || chats.idleCompacting != null || _compactQueued) return;
     if (chats.replyingId == null) return _runCompact();
     _compactQueued = true;
     _publish();
@@ -280,14 +280,15 @@ class ContextRingNotifier extends Notifier<ContextRingState> {
 
   Future<void> _runCompact() async {
     final client = _client;
-    final openId = ref.read(chatsProvider).openId;
+    final chats = ref.read(chatsProvider);
+    final openId = chats.openId;
     if (client == null || openId == null) return;
     try {
-      final notifier = ref.read(chatsProvider.notifier);
-      if (notifier.harnessChatId != openId && !await notifier.ensureHarnessOnChat(openId)) return;
-      // The chat may have switched while binding: compact only the chat still open.
-      if (!ref.mounted || ref.read(chatsProvider).openId != openId) return;
-      await client.compact();
+      if (chats.replyingId == null) {
+        await ref.read(chatsProvider.notifier).compactIdle(openId);
+      } else {
+        await client.compact();
+      }
     } catch (e) {
       debugPrint('Run My AI: the context could not be compacted: $e');
     }

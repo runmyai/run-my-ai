@@ -77,6 +77,9 @@ function assistantText(message: unknown): string {
 }
 
 /** Shown when a reply filled the context even after compacting. */
+/** A chat that fills no more of the context than this once it is shortened needs no summary. */
+const SHORT_ENOUGH = 0.35;
+
 const contextFullText =
 	"The context filled up before the reply was finished, even after compacting. Start a new chat or choose a longer context length.";
 
@@ -560,13 +563,16 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		const system = getCurrentSystemMessage(projection.messages);
 		const fixed = (system ? estimateTokens(system) : 0) + estimateTextTokens(event.preparation.previousSummary ?? "");
 		const size = fixed + messagesTokens(withEdits(chat.items, chat.edits).map((item) => item.message));
+		// (in the engine's own count where there is one: the estimate can be far off, as for Chinese or Hindi)
+		const before = fixed + messagesTokens(chat.items.map((item) => item.message));
+		const tokens = event.preparation.tokensBefore * (size / before);
 		// After a failed summary the next automatic try waits until the chat has grown again: the shortened steps do
 		// for now, and trying at every step would hold up the task.
 		const failedJustNow =
 			event.reason === "threshold" &&
 			sizeAtFailure !== undefined &&
 			size < sizeAtFailure + model.contextWindow * 0.1;
-		if (chat.enough || chat.kept === 0 || failedJustNow) {
+		if (tokens <= model.contextWindow * SHORT_ENOUGH || chat.kept === 0 || failedJustNow) {
 			shortenNewest(chat, 0, fixed, model.contextWindow);
 			if (chat.edits.size > 0) offerChatSearch();
 			return { edits: chat.edits };

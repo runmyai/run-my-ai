@@ -562,6 +562,38 @@ void main() {
       });
     }
 
+    testWidgets('Compact now with nothing replying has its line at the end of the chat while it runs', (tester) async {
+      await pumpApp(tester);
+      Future<void> wait() async {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      final notifier = container.read(chatsProvider.notifier);
+      unawaited(notifier.send('make a game', container.read(catalogFilesProvider)['dummy/test']!.file));
+      for (var i = 0; i < 30 && client.replies.isEmpty; i++) {
+        await wait();
+      }
+      client.replies.single
+        ..add(const ReplyText('Done.'))
+        ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await client.replies.single.close();
+      for (var i = 0; i < 6; i++) {
+        await wait();
+      }
+      client.compactGate = Completer<void>();
+      unawaited(notifier.compactIdle(container.read(chatsProvider).openId!));
+      await wait();
+      await wait();
+      expect(find.byKey(const Key('idle-compacting')), findsOneWidget);
+      expect(find.textContaining('Compacting', findRichText: true), findsWidgets);
+      client.compactGate!.complete();
+      await wait();
+      await wait();
+      expect(find.byKey(const Key('idle-compacting')), findsNothing);
+      await tester.pump(const Duration(milliseconds: 600));
+    });
+
     testWidgets('the work before a message sent mid-task is drawn above it, never inside the answer under it', (tester) async {
       await pumpApp(tester);
       final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;

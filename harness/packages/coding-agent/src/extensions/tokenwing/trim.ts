@@ -267,28 +267,20 @@ export function withEdits(items: readonly ContextItem[], edits: ContextEdits): C
 	});
 }
 
-/** Shortened older steps this small (a share of what they were) make a summary needless. */
-const ENOUGH_SHARE = 0.35;
-
 export interface ShortenedChat {
 	items: ContextItem[];
 	/** Where the newest step, and the part kept beside a summary, start in [items]. */
 	newest: number;
 	kept: number;
 	edits: ContextEdits;
-	/** The shortening alone made enough room. */
-	enough: boolean;
 }
 
-/** Shortens the steps of a chat before the newest one and measures once what that brought. */
+/** Shortens the steps of a chat before the newest one. */
 export function shortenChat(projection: SessionProjection): ShortenedChat {
 	const items = contextItems(projection);
 	const { newest, kept } = stepBounds(items);
 	const edits = trimOlderSteps(items, newest);
-	const older = items.slice(0, newest);
-	const before = messagesTokens(older.map((item) => item.message));
-	const after = messagesTokens(withEdits(older, edits).map((item) => item.message));
-	return { items, newest, kept, edits, enough: before > 0 && after <= before * ENOUGH_SHARE };
+	return { items, newest, kept, edits };
 }
 
 /**

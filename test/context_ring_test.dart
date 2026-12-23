@@ -31,6 +31,9 @@ class _StubChats extends ChatsNotifier {
 
   void set(ChatsState s) => state = s;
 
+  @override
+  Future<void> reloadFromFile(String chatId) async {}
+
   /// The chats the harness was asked to open.
   final opened = <String>[];
 
@@ -238,6 +241,24 @@ void main() {
     expect(ring().compactQueued, isFalse);
   });
 
+  test('Compact now with nothing replying shows while it runs, cannot be started twice, and is counted after', () async {
+    setUpRig(chatsState());
+    client.sessionStatsResult = (tokens: 50000, contextWindow: 65536);
+    client.compactGate = Completer<void>();
+    final notifier = container.read(contextRingProvider.notifier);
+    await settle();
+    unawaited(notifier.requestCompact());
+    unawaited(notifier.requestCompact());
+    await settle();
+    expect(client.compactCalls, 1);
+    expect(ring().compacting, isTrue);
+    client.sessionStatsResult = (tokens: 9000, contextWindow: 65536);
+    client.compactGate!.complete();
+    await settle(60);
+    expect(ring().compacting, isFalse);
+    expect(ring().tokens, 9000);
+  });
+
   test("Compact now during another chat's reply waits for that reply to end", () async {
     setUpRig(chatsState(replyingId: 'cB'));
     client.sessionStatsResult = (tokens: 5000, contextWindow: 65536);
@@ -362,12 +383,12 @@ void main() {
       expect(find.byType(ContextCard), findsNothing);
     });
 
-    for (final (tokens, enabled) in [(24999, false), (25000, true)]) {
-      testWidgets('Compact now at $tokens tokens is ${enabled ? 'on' : 'greyed out'}', (tester) async {
+    for (final (tokens, window, enabled) in [(6553, 65536, false), (6554, 65536, true), (99999, 1000000, false), (100000, 1000000, true)]) {
+      testWidgets('Compact now at $tokens of $window tokens is ${enabled ? 'on' : 'greyed out'}', (tester) async {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
-              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: 65536))),
+              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: window))),
             ],
             child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: ContextCard())),
           ),

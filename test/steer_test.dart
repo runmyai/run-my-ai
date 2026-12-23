@@ -388,6 +388,32 @@ void main() {
     expect(client.followUps, isEmpty);
   });
 
+  test('a message sent while the chat is compacted waits for that, and goes out then', () async {
+    expect(await chats().send('one', file), isTrue);
+    await settle(100);
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(150);
+    final chatId = state().openId!;
+    client.compactGate = Completer<void>();
+    unawaited(chats().compactIdle(chatId));
+    await settle(30);
+    expect(state().idleCompacting?.chatId, chatId);
+    final before = client.replies.length;
+    held = StreamController<ReplyEvent>();
+    unawaited(chats().send('two', file));
+    await settle(150);
+    expect(client.replies, hasLength(before));
+    expect(state().compactingHere, isTrue);
+    client.compactGate!.complete();
+    await settle(150);
+    expect(client.replies, hasLength(before + 1));
+    expect(state().compactingHere, isFalse);
+    client.replies.last.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await client.replies.last.close();
+    await settle(100);
+  });
+
   test('a waiting message the model already has is not taken back', () async {
     client.queueUpdates = true;
     await sendHeld();
