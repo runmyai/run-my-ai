@@ -36,7 +36,7 @@ const changedNotesText = (path: string, body: string): string =>
 	`The project notes in ${path} changed. They now say:\n${body}`;
 const goneNotesText = (path: string): string => `The project notes in ${path} were removed.`;
 const instructionsText = (text: string): string =>
-	`These are the user's instructions. Make sure to follow them, unless the user's messages or the project notes say otherwise:\n${text}`;
+	`These are the user's instructions. Make sure to follow them, unless the user's new messages or the project notes say otherwise:\n${text}`;
 const changedInstructionsText = (text: string): string => `The user updated their instructions. They now say:\n${text}`;
 
 /** The most of the user's own instructions a chat gets (the app's box takes no more). */
