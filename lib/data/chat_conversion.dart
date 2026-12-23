@@ -42,7 +42,8 @@ class _Problem implements Exception {
 ///
 /// Per chat: the file is written to `chat.jsonl.tmp` in the new folder, flushed, renamed to `chat.jsonl`, read
 /// back through [ChatFile.parse] and compared field by field with the old chat. Only when it matches is the
-/// old JSON file deleted, with the chat's stored images (their bytes live in the new file now). A chat that
+/// old JSON file deleted; the chat's stored images stay, as the app shows them from there (the model gets the
+/// copies in the new file). A chat that
 /// cannot be parsed, whose image bytes are missing, or whose read-back differs is left exactly as it was —
 /// old file and stored images untouched, no new folder — and reported in the result's failures.
 ChatConversionReport convertOldChats(
@@ -149,19 +150,6 @@ String _convertChat(
     }
 
     oldFile.deleteSync();
-    // From here the new file is the chat: nothing below may remove it. The old stored images are only a
-    // clean-up (a locked one stays behind).
-    ownsTarget = false;
-    final stored = Directory(
-      '${attachmentsDir.path}${Platform.pathSeparator}${old.id}',
-    );
-    try {
-      if (stored.existsSync()) stored.deleteSync(recursive: true);
-    } on FileSystemException catch (e) {
-      stderr.writeln(
-        'Run My AI: the old images of chat ${old.id} could not all be removed: $e',
-      );
-    }
     return old.id;
   } catch (_) {
     // Nothing of the new chat stays behind: the old file and its stored images are the chat, untouched. Only
