@@ -25,7 +25,7 @@
         "system": { "type": "text", "max": 40, "pattern": "^(linux|windows|macos)-(x64|arm64|other)$" },
         "opened": { "type": "text", "max": 10, "pattern": "^(window|terminal|server)$" },
         "place": { "type": "text", "max": 10, "pattern": "^(own|container|rented)$" },
-        "build": { "type": "text", "max": 20, "pattern": "^(cuda13|cuda12|rocm|vulkan|metal|cpu|other)$", "optional": true },
+        "build": { "type": "text", "max": 20, "pattern": "^(cuda|cuda13|cuda12|rocm|vulkan|metal|cpu|other)$", "optional": true },
         "from_before_04": { "type": "bool", "about": "the install was there before 0.4: updated, not new" },
         "performance": { "type": "bool" },
         "usage": { "type": "bool" },
