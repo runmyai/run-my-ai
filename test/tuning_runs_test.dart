@@ -15,6 +15,7 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/tuning_runs.dart';
@@ -219,6 +220,23 @@ void main() {
     chats.pause();
     await settle();
     expect(backend.calls, ['reply', 'stop', 'tune m/f']);
+    expect(tuning().waiting, isEmpty);
+  });
+
+  test('while the setup goes on in the background nothing is sent, and a downloaded model waits for its tune', () async {
+    final setup = container.read(engineSetupProvider.notifier)..toBackground();
+    container.read(libraryProvider.notifier).download(_file);
+    await settle();
+    expect(container.read(libraryProvider).downloaded, contains('m/f'));
+    expect(await container.read(chatsProvider.notifier).send('hello', _file), isFalse);
+    // (also while the step shows its progress)
+    setup.foreground();
+    await settle();
+    expect(backend.calls, isEmpty);
+    expect(tuning().waiting, ['m/f']);
+    setup.close();
+    await settle();
+    expect(backend.calls.first, 'tune m/f');
     expect(tuning().waiting, isEmpty);
   });
 

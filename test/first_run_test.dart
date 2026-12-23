@@ -20,6 +20,7 @@ import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/sharing/sharing.dart' show ShareChoice;
 import 'package:runmyai/state/chat_lines.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/first_run.dart';
 import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
@@ -597,6 +598,22 @@ void main() {
       container.dispose();
     },
   );
+
+  testWidgets('while the setup goes on in the background Send is off, with the reason above the box', (tester) async {
+    final container = await open(tester, seen: const {'welcomeShown': true, 'sharingAsked': true});
+    final setup = container.read(engineSetupProvider.notifier)..toBackground();
+    await tester.pump();
+    final hint = find.byKey(const Key('box-hint'));
+    bool canSend() => tester.widget<AppIconButton>(find.byKey(const Key('send'))).onTap != null;
+    expect(tester.widget<Text>(hint).data, 'You can send once the setup is finished');
+    expect(canSend(), isFalse);
+    setup.close();
+    await tester.pump();
+    expect(hint, findsNothing);
+    expect(canSend(), isTrue);
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+  });
 
   /// The first start with the real engine's backend and no engine anywhere: the gate over a page with the Store's
   /// bubble only (the engine step looks for its release and never finds it in a test, which is all it needs here).

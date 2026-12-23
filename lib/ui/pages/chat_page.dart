@@ -27,6 +27,7 @@ import '../../search/chat_search.dart';
 import '../../system/open_target.dart';
 import '../../state/benchmark.dart';
 import '../../state/chats.dart';
+import '../../state/engine_setup.dart';
 import '../../state/drafts.dart';
 import '../../state/first_run.dart';
 import '../jobs_panel.dart';
@@ -411,7 +412,11 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     // Why Edit and Regenerate cannot be pressed now, in the words of the Send button's tooltip.
     final benchmarking = ref.watch(benchmarkProvider.select((s) => s.running));
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
-    final blocked = ref.watch(chatsProvider.select((s) => _sendBlock(s, benchmarking, hosting: hosting))) ??
+    final settingUp = ref.watch(settingUpProvider);
+    final blocked =
+        ref.watch(
+          chatsProvider.select((s) => _sendBlock(s, benchmarking, hosting: hosting, settingUp: settingUp)),
+        ) ??
         (model == null ? noModelText : null) ??
         (chat != null && ref.watch(chatStoreProvider).legacyChats.contains(chat.id)
             ? 'This chat is read-only until it can be converted.'
@@ -1686,10 +1691,20 @@ String sendToLoad(CatalogEntry model) => 'Send a message to load ${model.model.n
 
 const _hostingHint = 'Stop hosting to chat here';
 
+/// Why nothing is sent while the setup goes on in the background.
+const settingUpHint = 'You can send once the setup is finished';
+
 /// Why nothing can be sent now: a benchmark is running, or a reply is being written (in any chat); null when
 /// something can. The words of the Send button's tooltip ([hereToo] false: not for the reply of the open chat, whose
 /// Send button is the Stop button).
-String? _sendBlock(ChatsState chats, bool benchmarking, {bool hereToo = true, bool hosting = false}) {
+String? _sendBlock(
+  ChatsState chats,
+  bool benchmarking, {
+  bool hereToo = true,
+  bool hosting = false,
+  bool settingUp = false,
+}) {
+  if (settingUp) return settingUpHint;
   if (hosting) return _hostingHint;
   if (benchmarking) return 'A benchmark is running.';
   final id = chats.replyingId;
@@ -2921,7 +2936,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
       setState(() => _attachError = quoteNeedsCommentText);
       return;
     }
-    if (ref.read(serveProvider).busy) return;
+    if (ref.read(serveProvider).busy || ref.read(settingUpProvider)) return;
     // While a password ask waits here its box answers first (Stop still works).
     if (chats.openId != null && ref.read(secretsProvider).askForChat(chats.openId!) != null) return;
     // (In the chat being replied to, Enter steers it; a reply elsewhere does not block: the message waits
@@ -3225,10 +3240,13 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     final benchmarking = ref.watch(benchmarkProvider.select((s) => s.running));
     // Why Send cannot be pressed now: the engine is busy with something else.
     final hosting = ref.watch(serveProvider.select((s) => s.busy));
-    final String? busy = _sendBlock(chats, benchmarking, hereToo: false, hosting: hosting);
+    final settingUp = ref.watch(settingUpProvider);
+    final String? busy = _sendBlock(chats, benchmarking, hereToo: false, hosting: hosting, settingUp: settingUp);
     final legacyOpen = chats.openId != null && ref.watch(chatStoreProvider).legacyChats.contains(chats.openId);
     final String? hint = model == null
         ? noModelText
+        : settingUp
+        ? settingUpHint
         : hosting
         ? _hostingHint
         : benchmarking
@@ -3269,7 +3287,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
           _QueueRows(
             chatId: chats.openId!,
             queue: queue,
-            canSend: model != null && chats.replyingId == null && !benchmarking && !hosting,
+            canSend: model != null && chats.replyingId == null && !benchmarking && !hosting && !settingUp,
             onSendNext: () async {
               if (await _thinkingAgreed()) ref.read(chatsProvider.notifier).sendQueued(model!.file);
             },

@@ -12,6 +12,7 @@ import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/setup_progress.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/engine_setup.dart';
@@ -206,5 +207,84 @@ void main() {
     manager.setup.update((s) => s.copyWith(python: const SetupPart(PartPhase.done)));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('engine-setup')), findsNothing);
+  });
+
+  testWidgets('left while it downloads: the app shows with a button for the progress, and the step comes back when '
+      'something fails', (tester) async {
+    Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true});
+    manager.setup.update(
+      (s) => s.copyWith(tools: const SetupPart(PartPhase.working, fraction: 0.42), git: GitPhase.missing, looked: true),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        backendProvider.overrideWithValue(DummyBackend()),
+        harnessManagerProvider.overrideWithValue(manager),
+      ],
+    );
+    addTearDown(container.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: const FirstRunGate(child: Scaffold(body: SetupButton())),
+        ),
+      ),
+    );
+    Future<void> settle() async {
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    final step = find.byKey(const Key('engine-setup')), leave = find.byKey(const Key('setup-background'));
+    final button = find.byKey(const Key('setup-button'));
+    await settle();
+    expect(step, findsOneWidget);
+    expect(leave, findsNothing, reason: 'Git needs the user first');
+    manager.setup.update((s) => s.copyWith(git: GitPhase.present));
+    await settle();
+    await tester.tap(leave);
+    await settle();
+    expect(step, findsNothing);
+    expect(find.descendant(of: button, matching: find.text('42 %')), findsOneWidget);
+    expect(container.read(settingUpProvider), isTrue);
+    expect(Storage(dir).readFirstRun()['setupDone'], isNot(true));
+
+    // The button opens the step; what waits for the setup still waits.
+    await tester.tap(button);
+    await settle();
+    expect(step, findsOneWidget);
+    expect(container.read(settingUpProvider), isTrue);
+    await tester.tap(leave);
+    await settle();
+    expect(step, findsNothing);
+
+    // A failed download brings the step back, with no way past it.
+    manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.failed, message: 'No connection.')));
+    await settle();
+    expect(step, findsOneWidget);
+    expect(find.byKey(const Key('setup-tools-retry')), findsOneWidget);
+    expect(leave, findsNothing);
+    manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working, fraction: 0.5)));
+    await settle();
+    await tester.tap(leave);
+    await settle();
+
+    manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.done), python: const SetupPart(PartPhase.working)));
+    await settle();
+    expect(find.descendant(of: button, matching: find.text('Setting up')), findsOneWidget);
+    var waited = false;
+    container.read(engineSetupProvider.notifier).finished().then((_) => waited = true);
+    await settle();
+    expect(waited, isFalse);
+    manager.setup.update((s) => s.copyWith(python: const SetupPart(PartPhase.done)));
+    await settle();
+    expect(step, findsNothing, reason: 'it ends by itself');
+    expect(button, findsNothing);
+    expect(waited, isTrue);
+    expect(container.read(settingUpProvider), isFalse);
+    expect(Storage(dir).readFirstRun()['setupDone'], isTrue);
   });
 }

@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../harness/setup_progress.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
+import '../state/engine_setup.dart';
 import '../state/first_run.dart';
 import '../state/section.dart';
 import '../state/sharing.dart';
@@ -37,10 +41,59 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
     // step comes back for what is missing.
     if (f.welcomeShown && !f.setupOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (await _setupMissing() && mounted) await showEngineSetup(context, firstStart: true);
-        if (mounted) ref.read(firstRunProvider.notifier).setupDone();
+        final missing = await _setupMissing();
+        if (!mounted) return;
+        missing ? await _step() : ref.read(firstRunProvider.notifier).setupDone();
       });
     }
+    _rest = ref.read(harnessManagerProvider)?.setup;
+    _rest?.addListener(_watch);
+    ref.listenManual(engineSetupProvider, (before, now) {
+      if ((before?.background ?? false) && !now.background && now.settingUp) {
+        now.complete(_rest?.value) ? _finish() : unawaited(_step());
+      } else {
+        scheduleMicrotask(_watch);
+      }
+    });
+  }
+
+  /// What the harness needs, while the setup goes on in the background.
+  SetupProgress? _rest;
+
+  /// The setup step is showing.
+  var _stepOpen = false;
+
+  @override
+  void dispose() {
+    _rest?.removeListener(_watch);
+    super.dispose();
+  }
+
+  /// Shows the setup step until everything is there, or until it is left for the background.
+  Future<void> _step() async {
+    if (_stepOpen) return;
+    _stepOpen = true;
+    await showEngineSetup(context, firstStart: true);
+    _stepOpen = false;
+    if (!mounted) return;
+    if (ref.read(engineSetupProvider).background) {
+      ref.read(firstRunProvider.notifier).mainShown();
+      _watch();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
+    }
+  }
+
+  /// In the background: the step comes back when something needs the user, and all is over once everything is there.
+  void _watch() {
+    if (!mounted || _stepOpen) return;
+    final s = ref.read(engineSetupProvider);
+    if (s.background && !s.underWay(_rest?.value)) ref.read(engineSetupProvider.notifier).foreground();
+  }
+
+  void _finish() {
+    ref.read(engineSetupProvider.notifier).close();
+    ref.read(firstRunProvider.notifier).setupDone();
   }
 
   /// Whether the harness still needs something (the assistant's tools, Python, Git), once the setup has looked.
@@ -58,11 +111,11 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
     final missing = await _setupMissing();
     if (!mounted) return;
     if (missing || engineMissing(ref)) {
-      await showEngineSetup(context, firstStart: true);
+      await _step();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
     }
-    if (!mounted) return;
-    ref.read(sectionProvider.notifier).select(Section.chat);
-    ref.read(firstRunProvider.notifier).setupDone();
+    if (mounted) ref.read(sectionProvider.notifier).select(Section.chat);
   }
 
   @override

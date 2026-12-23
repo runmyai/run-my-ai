@@ -11,6 +11,7 @@ import '../serve_net/hosting.dart';
 import '../serve_net/serve_session.dart';
 import 'benchmark.dart';
 import 'chats.dart';
+import 'engine_setup.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'sharing.dart';
@@ -286,6 +287,10 @@ class ServeNotifier extends Notifier<ServeState> {
     if (state.phase != ServePhase.idle || backend is! ServeControl) return;
     if (ref.read(chatsProvider).replyingId != null || ref.read(benchmarkProvider).running) {
       _session.setError('A reply or a benchmark is running. Wait for it or stop it first.');
+      return;
+    }
+    if (ref.read(settingUpProvider)) {
+      _session.setError('You can host once the setup is finished.');
       return;
     }
     if (ref.read(tuningRunsProvider).tuning != null) {

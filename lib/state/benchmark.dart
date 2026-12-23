@@ -21,6 +21,7 @@ import '../engine/tuning.dart' show topReadSpeed;
 import '../engine/engine_process.dart';
 import 'about.dart';
 import 'chats.dart';
+import 'engine_setup.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'serve.dart';
@@ -217,6 +218,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
 
   /// What would stop the run from starting with the present setup at [contextLength]; null when it can start.
   String? problem({required int contextLength}) {
+    if (ref.read(settingUpProvider)) return 'You can start once the setup is finished.';
     final setup = state.setup;
     if (setup.tests.isEmpty) return 'Choose a test.';
     return setup.runnable(contextLength).isEmpty ? 'The chosen tests need a longer context length.' : null;
@@ -256,7 +258,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         state.running ||
         backend is! EngineControl ||
         ref.read(chatsProvider).replyingId != null ||
-        ref.read(serveProvider).busy) {
+        ref.read(serveProvider).busy ||
+        ref.read(settingUpProvider)) {
       return;
     }
     final control = backend as EngineControl;

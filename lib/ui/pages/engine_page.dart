@@ -7,6 +7,7 @@ import '../../benchmark/metrics.dart';
 import '../../engine/commands.dart';
 import '../../state/benchmark.dart';
 import '../../state/chats.dart';
+import '../../state/engine_setup.dart';
 import '../../state/library.dart';
 import '../../state/profiles.dart';
 import '../../state/providers.dart';

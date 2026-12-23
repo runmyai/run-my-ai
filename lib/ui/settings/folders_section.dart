@@ -9,6 +9,7 @@ import '../../backend/engine_backend.dart';
 import '../../engine/engine_download.dart';
 import '../../state/benchmark.dart';
 import '../../state/chats.dart';
+import '../../state/engine_setup.dart';
 import '../../state/jobs.dart';
 import '../../state/library.dart';
 import '../../state/prefs.dart';
@@ -109,6 +110,8 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
     final own = ref.watch(prefsProvider.select((p) => p.engineFolder));
     final engine = EngineBackend.engineFolder(own, folders);
     final busy = _moving != null;
+    // The setup in the background is writing to the engine's folder, and a restart would end it.
+    final settingUp = !widget.firstStart && ref.watch(settingUpProvider) ? 'Once the setup is finished' : null;
     // A folder is not changed while the model is in use: a reply being written, a benchmark or hosting. A model that is
     // only loaded is stopped by the change itself. (Nothing runs yet in the first start.)
     final inUse =
@@ -126,7 +129,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       key: const Key('engine-download-open'),
       label: 'Reinstall engine...',
       dense: true,
-      onTap: busy
+      onTap: busy || settingUp != null
           ? null
           : () async {
               await showEngineSetup(context);
@@ -180,6 +183,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       'Main folder',
       'The folders below are in it, unless moved on their own.',
       folders.main,
+      held: settingUp,
       // The open chats are closed first when they move along; the app then starts again on the new folder.
       onMove: () async {
         final chatsMove = rebase(folders.chats, '') != folders.chats;
@@ -228,7 +232,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
       'Chats',
       'Your conversations, one file per chat.',
       folders.chats,
-      held: tasks ? 'A background task is running. Stop it first.' : null,
+      held: tasks ? 'A background task is running. Stop it first.' : settingUp,
       // The open chats are saved and closed first; the app then starts again on the new folder (or on the old one if
       // the move failed), so no change is written to the folder the files left.
       onMove: () async {
@@ -254,6 +258,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
             'Engine',
             '${installedLine}The program that runs the models.',
             engine,
+            held: settingUp,
             onMove: () async {
               final dir = await getDirectoryPath(initialDirectory: engine);
               if (dir == null || !mounted) return;
@@ -274,6 +279,7 @@ class _FoldersSectionState extends ConsumerState<FoldersSection> {
             'Engine',
             '${installedLine}The program that runs the models.',
             engine,
+            held: settingUp,
             onMove: () => _move('engine', engine, _stopEngine, ref.read(prefsProvider.notifier).setEngineFolder),
             extra: first ? null : download,
           );

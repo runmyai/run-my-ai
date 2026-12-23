@@ -72,15 +72,19 @@ class FirstRunNotifier extends Notifier<FirstRun> {
 
   /// The engine step is over (or was not needed): the main window shows.
   void setupDone() {
-    if (state.setupOpen) {
-      state = FirstRun(
-        welcomeShown: state.welcomeShown,
-        storeHintClosed: state.storeHintClosed,
-        firstMessageSent: state.firstMessageSent,
-        setupFinished: state.setupFinished,
-      );
-    }
+    mainShown();
     _save(setupFinished: true);
+  }
+
+  /// The main window shows, while the setup may still go on in the background.
+  void mainShown() {
+    if (!state.setupOpen) return;
+    state = FirstRun(
+      welcomeShown: state.welcomeShown,
+      storeHintClosed: state.storeHintClosed,
+      firstMessageSent: state.firstMessageSent,
+      setupFinished: state.setupFinished,
+    );
   }
 
   void closeStoreHint() => _save(storeHintClosed: true);

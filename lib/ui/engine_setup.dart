@@ -1,13 +1,9 @@
-import 'dart:async';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../backend/backend.dart';
 import '../engine/engine_download.dart';
 import '../harness/setup_progress.dart';
-import '../state/sharing.dart';
+import '../state/engine_setup.dart';
 import '../state/first_run.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
@@ -30,8 +26,6 @@ Future<void> showEngineSetup(BuildContext context, {bool firstStart = false}) =>
   builder: (_) => EngineSetup(firstStart: firstStart),
 );
 
-enum _Phase { looking, unavailable, choose, downloading, paused, checking, failed, installed }
-
 /// "Download the TokenWing engine": the build picked for this PC chosen (with a list to change it) and its size; one
 /// click on Download starts it. Then its progress with Pause / Resume / Cancel and "Checking...", after which the
 /// dialog closes by itself. At the first start it has no way to close it before the engine is there, and a Folders
@@ -50,14 +44,8 @@ class EngineSetup extends ConsumerStatefulWidget {
 }
 
 class _EngineSetupState extends ConsumerState<EngineSetup> {
-  var _phase = _Phase.looking;
-  String? _message;
-  EngineRelease? _release;
-  var _mixed = false;
-  String _build = 'cpu', _picked = 'cpu';
-  DownloadProgress? _progress;
-  EngineDownload? _download;
-  var _cancelled = false;
+  /// The engine's part: its download outlives this window ([EngineSetupNotifier]).
+  late final EngineSetupNotifier _engine;
 
   /// The Folders list is open.
   var _folders = false;
@@ -71,31 +59,41 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
   var _repair = false;
   late final ({bool engine, bool tools, bool python, bool git}) _there;
 
+  /// The window closes now, or the setup goes on in the background without it.
+  var _closed = false, _left = false;
+
   @override
   void initState() {
     super.initState();
+    _engine = ref.read(engineSetupProvider.notifier);
     _setup = widget.firstStart ? ref.read(harnessManagerProvider)?.setup : null;
     _repair = _setup != null && ref.read(firstRunProvider).setupFinished;
     final now = _setup?.value;
+    final engine = _setup != null && !engineMissing(ref);
     _there = (
-      engine: _repair && !engineMissing(ref),
+      engine: _repair && engine,
       tools: _repair && now!.tools.done,
       python: _repair && now!.python.done,
       git: _repair && now!.git == GitPhase.present,
     );
     _setup?.addListener(_setupChanged);
-    if (_setup != null && !engineMissing(ref)) {
-      _phase = _Phase.installed;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _closeWhenDone());
-    } else {
-      _look();
-    }
+    // (after this frame: a provider does not change while the window is built)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _engine.open(
+        first: widget.firstStart,
+        installed: engine,
+        needsTools: now != null && !now.tools.done,
+        releases: widget.releases,
+      );
+      _closeWhenDone();
+    });
   }
 
   @override
   void dispose() {
     _setup?.removeListener(_setupChanged);
-    _download?.stop();
+    if (!_left) Future.microtask(_engine.close);
     super.dispose();
   }
 
@@ -105,113 +103,31 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
     _closeWhenDone();
   }
 
-  /// The engine is there: the step closes once everything else is there too.
-  void _engineReady() {
-    if (_setup == null) {
-      Navigator.pop(context);
-      return;
-    }
-    setState(() => _phase = _Phase.installed);
-    _closeWhenDone();
-  }
-
+  /// The step closes once the engine and everything else are there.
   void _closeWhenDone() {
-    if (mounted && _phase == _Phase.installed && (_setup?.value.complete ?? true)) Navigator.pop(context);
+    if (!mounted || _closed || !ref.read(engineSetupProvider).complete(_setup?.value)) return;
+    _closed = true;
+    Navigator.pop(context);
   }
 
-  /// Finds the build for this PC and the latest release.
-  Future<void> _look() async {
-    if (_phase != _Phase.looking) {
-      setState(() {
-        _phase = _Phase.looking;
-        _message = null;
-      });
-    }
-    final pick = await pickEngineBuildHere();
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-    try {
-      final release = await latestEngineRelease(client, widget.releases ?? engineReleases);
-      if (!mounted) return;
-      setState(() {
-        _release = release;
-        _mixed = pick.mixed;
-        _build = _picked = pick.build;
-        _phase = release == null ? _Phase.unavailable : _Phase.choose;
-      });
-    } on DownloadFailure catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _phase = _Phase.unavailable;
-        _message = e.message;
-      });
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  String get _asset => engineAsset(thisOs, thisArch, _build);
-
-  Future<void> _start() async {
-    final release = _release!;
-    final own = ref.read(prefsProvider).engineFolder;
-    final download = _download = EngineDownload(
-      release: release,
-      asset: _asset,
-      build: _build,
-      engineFolder: ref.read(foldersProvider).engine,
-      onProgress: (p) {
-        if (!mounted) return;
-        setState(() {
-          _progress = p;
-          if (p.checking) _phase = _Phase.checking;
-        });
-      },
-      beforeInstall: () async {
-        final Object backend = ref.read(backendProvider);
-        if (backend is EngineControl) await backend.stopEngine();
-      },
-    );
-    _cancelled = false;
-    setState(() {
-      _phase = _Phase.downloading;
-      _message = null;
-    });
-    // (Taken now: an install that finishes after this window was closed is recorded too.)
-    final sharing = SharingWatch.current;
-    final asset = _asset;
-    try {
-      final installed = await download.run();
-      if (_cancelled) download.cancel();
-      if (installed) sharing?.engineDownloaded(asset, release.tag);
-      if (!mounted) return;
-      if (!installed) {
-        setState(() => _phase = _cancelled ? _Phase.choose : _Phase.paused);
-        return;
-      }
-      // a download from Settings replaces the user's own engine folder: the downloaded engine is the one used
-      if (own != null) ref.read(prefsProvider.notifier).setEngineFolder('');
-      _engineReady();
-    } on DownloadFailure catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _phase = _Phase.failed;
-        _message = e.message;
-      });
-    }
+  void _continueInBackground() {
+    if (_closed) return;
+    _closed = _left = true;
+    _engine.toBackground();
+    Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final release = _release;
-    final progress = _progress;
+    ref.listen(engineSetupProvider.select((s) => s.phase), (_, _) => _closeWhenDone());
+    final engine = ref.watch(engineSetupProvider);
+    final phase = engine.phase;
+    final release = engine.release;
+    final progress = engine.progress;
     final own = ref.watch(prefsProvider.select((p) => p.engineFolder));
     final small = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary);
     final first = widget.firstStart;
-    // At the first start, a folder with the user's own engine chosen under Folders ends the step.
-    ref.listen(prefsProvider.select((p) => p.engineFolder), (_, folder) {
-      if (first && folder != null && _phase != _Phase.installed) _engineReady();
-    });
 
     String size(String build) {
       final bytes = release?.assets[engineAsset(thisOs, thisArch, build)]?.size;
@@ -223,13 +139,13 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       if (setup != null && !_there.engine) _partTitle('TokenWing engine', c),
       if (_there.engine)
         const SizedBox.shrink()
-      else if (_phase == _Phase.installed)
+      else if (phase == EngineSetupPhase.installed)
         Text('Installed', key: const Key('engine-installed'), style: small)
-      else if (_phase == _Phase.looking)
+      else if (phase == EngineSetupPhase.looking)
         Text('Looking for the engine for this PC...', style: small)
-      else if (_phase == _Phase.unavailable) ...[
+      else if (phase == EngineSetupPhase.unavailable) ...[
         Text(
-          _message ?? "The engine download isn't available yet.",
+          engine.message ?? "The engine download isn't available yet.",
           key: const Key('engine-unavailable'),
           style: small,
         ),
@@ -243,7 +159,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
         SelectBox<String>(
           id: 'engine-build',
           label: 'Engine build',
-          value: _build,
+          value: engine.build,
           width: 420,
           entries: [
             for (final b in engineBuilds(thisOs, thisArch))
@@ -253,26 +169,26 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
                 label: [
                   engineBuildLabel(b),
                   size(b),
-                  if (b == _picked) 'for this PC',
+                  if (b == engine.picked) 'for this PC',
                 ].where((s) => s.isNotEmpty).join(' · '),
                 enabled: release?.assets.containsKey(engineAsset(thisOs, thisArch, b)) ?? false,
                 reason: 'Not in this release',
               ),
           ],
-          onChanged: _phase == _Phase.choose || _phase == _Phase.failed ? (b) => setState(() => _build = b) : null,
+          onChanged: phase == EngineSetupPhase.choose || phase == EngineSetupPhase.failed ? _engine.choose : null,
         ),
-        if (_mixed) ...[
+        if (engine.mixed) ...[
           const SizedBox(height: 6),
           Text('Using several GPU brands together comes in an update.', key: const Key('engine-mixed'), style: small),
         ],
-        if (own != null && _phase == _Phase.choose) ...[
+        if (own != null && phase == EngineSetupPhase.choose) ...[
           const SizedBox(height: 6),
           Text('Run My AI then uses the downloaded engine instead of your own engine folder.', style: small),
         ],
-        if (_phase case _Phase.downloading || _Phase.paused || _Phase.checking) ...[
+        if (phase case EngineSetupPhase.downloading || EngineSetupPhase.paused || EngineSetupPhase.checking) ...[
           const SizedBox(height: 14),
           LinearProgressIndicator(
-            value: _phase == _Phase.checking
+            value: phase == EngineSetupPhase.checking
                 ? null
                 : (progress != null && progress.total > 0 ? progress.done / progress.total : null),
             minHeight: 5,
@@ -281,12 +197,12 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
             backgroundColor: c.switchTrack,
           ),
           const SizedBox(height: 6),
-          Text(_statusLine(_phase, progress), key: const Key('engine-status'), style: small),
+          Text(_statusLine(phase, progress), key: const Key('engine-status'), style: small),
         ],
-        if (_phase == _Phase.failed && _message != null) ...[
+        if (phase == EngineSetupPhase.failed && engine.message != null) ...[
           const SizedBox(height: 8),
           Text(
-            _message!,
+            engine.message!,
             key: const Key('engine-failure'),
             style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
           ),
@@ -296,47 +212,39 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
 
     if (setup != null) body.addAll(_setupParts(setup, c, small));
 
-    final buttons = switch (_phase) {
-      _Phase.looking || _Phase.checking || _Phase.installed => <Widget>[],
-      _Phase.unavailable => [
+    final buttons = switch (phase) {
+      EngineSetupPhase.looking || EngineSetupPhase.checking || EngineSetupPhase.installed => <Widget>[],
+      EngineSetupPhase.unavailable => [
         if (!first) AppButton(key: const Key('engine-later'), label: 'Close', onTap: () => Navigator.pop(context)),
-        MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _look),
+        MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _engine.look),
       ],
-      _Phase.choose || _Phase.failed => [
+      EngineSetupPhase.choose || EngineSetupPhase.failed => [
         if (!first) AppButton(key: const Key('engine-later'), label: 'Not now', onTap: () => Navigator.pop(context)),
         MainButton(
           key: const Key('engine-download'),
-          label: _phase == _Phase.failed ? 'Try again' : 'Download',
+          label: phase == EngineSetupPhase.failed ? 'Try again' : 'Download',
           autofocus: true,
-          onTap: _start,
+          onTap: _engine.start,
         ),
       ],
-      _Phase.downloading || _Phase.paused => [
-        AppButton(
-          key: const Key('engine-cancel'),
-          label: 'Cancel',
-          onTap: () {
-            _cancelled = true;
-            if (_phase == _Phase.paused) {
-              _download?.cancel();
-              setState(() => _phase = _Phase.choose);
-            } else {
-              _download?.stop();
-            }
-          },
-        ),
-        _phase == _Phase.paused
-            ? MainButton(key: const Key('engine-resume'), label: 'Resume', onTap: _start)
-            : AppButton(
-                key: const Key('engine-pause'),
-                label: 'Pause',
-                onTap: () {
-                  _download?.stop();
-                  setState(() => _phase = _Phase.paused);
-                },
-              ),
+      EngineSetupPhase.downloading || EngineSetupPhase.paused => [
+        AppButton(key: const Key('engine-cancel'), label: 'Cancel', onTap: _engine.cancel),
+        phase == EngineSetupPhase.paused
+            ? MainButton(key: const Key('engine-resume'), label: 'Resume', onTap: _engine.start)
+            : AppButton(key: const Key('engine-pause'), label: 'Pause', onTap: _engine.pause),
       ],
     };
+
+    // While all that is missing is on its way, the app can be looked at meanwhile.
+    if (first && engine.underWay(setup)) {
+      buttons.add(
+        MainButton(
+          key: const Key('setup-background'),
+          label: 'Continue in the background',
+          onTap: _continueInBackground,
+        ),
+      );
+    }
 
     final dialog = Dialog(
       child: ConstrainedBox(
@@ -369,7 +277,12 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
               const SizedBox(height: 14),
               ...body,
               // Before anything is downloaded, the folders it goes to can still be changed.
-              if (_phase case _Phase.looking || _Phase.unavailable || _Phase.choose || _Phase.failed when first) ...[
+              if (phase
+                  case EngineSetupPhase.looking ||
+                      EngineSetupPhase.unavailable ||
+                      EngineSetupPhase.choose ||
+                      EngineSetupPhase.failed
+                  when first) ...[
                 const SizedBox(height: 14),
                 InkWell(
                   key: const Key('engine-folders'),
@@ -393,7 +306,10 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
               ],
               if (buttons.isNotEmpty) ...[
                 const SizedBox(height: 18),
-                Row(mainAxisAlignment: MainAxisAlignment.end, spacing: 8, children: buttons),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.end, children: buttons),
+                ),
               ],
             ],
           ),
@@ -521,13 +437,41 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
   }
 }
 
+/// In the top row while the setup goes on in the background: how far its downloads are. A click opens the step again.
+class SetupButton extends ConsumerWidget {
+  const SetupButton({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final engine = ref.watch(engineSetupProvider);
+    if (!engine.background) return const SizedBox.shrink();
+    final setup = ref.watch(harnessManagerProvider)?.setup;
+    return ListenableBuilder(
+      listenable: Listenable.merge([setup]),
+      builder: (context, _) {
+        final percent = engine.percent(setup?.value);
+        return Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: AppButton(
+            key: const Key('setup-button'),
+            icon: Icons.download_rounded,
+            label: percent == null ? 'Setting up' : '$percent %',
+            dense: true,
+            onTap: ref.read(engineSetupProvider.notifier).foreground,
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// What the line under the progress bar says.
-String _statusLine(_Phase phase, DownloadProgress? p) {
+String _statusLine(EngineSetupPhase phase, DownloadProgress? p) {
   final percent = p == null || p.total == 0 ? '0 %' : '${(p.done * 100 / p.total).floor()} %';
   switch (phase) {
-    case _Phase.paused:
+    case EngineSetupPhase.paused:
       return 'Paused · $percent';
-    case _Phase.checking:
+    case EngineSetupPhase.checking:
       return 'Checking...';
     default:
       final speed = p?.bytesPerSecond;

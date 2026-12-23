@@ -19,6 +19,7 @@ import '../harness/skills_env.dart';
 import '../ui/settings/skills_section.dart' show deleteSkillFolder, installSkillFromGitHub;
 import 'add_from_link.dart' show isValidGitHubSegment, sanitizeGitRef;
 import 'chats.dart';
+import 'engine_setup.dart';
 import 'providers.dart';
 import 'sharing.dart';
 import 'store.dart';
@@ -117,6 +118,8 @@ class SkillInstallFinisher {
     final installing = ref.read(skillInstallingProvider.notifier);
     installing.begin(folders);
     try {
+      // (its packages need our Node and Python)
+      await ref.read(engineSetupProvider.notifier).finished();
       await ref.read(skillAutomationProvider).automateFolders(folders);
       final packages = <String>[];
       final seen = <String>{};

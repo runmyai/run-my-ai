@@ -6,6 +6,7 @@ import '../backend/backend.dart';
 import '../data/models.dart';
 import 'benchmark.dart';
 import 'chats.dart';
+import 'engine_setup.dart';
 import 'library.dart';
 import 'providers.dart';
 import 'serve.dart';
@@ -13,7 +14,8 @@ import 'serve.dart';
 class TuningState {
   const TuningState({this.waiting = const [], this.tuning, this.preparing, this.busy = const {}});
 
-  /// Model files waiting to be tuned, in order: they wait while the engine writes a reply, runs a benchmark or hosts.
+  /// Model files waiting to be tuned, in order: they wait while the engine writes a reply, runs a benchmark or
+  /// hosts, and until the setup in the background is finished.
   final List<String> waiting;
 
   /// The model file being tuned now.
@@ -65,6 +67,7 @@ class TuningRunsNotifier extends Notifier<TuningState> {
     ref.listen(chatsProvider.select((s) => s.replyingId), (_, _) => _next());
     ref.listen(benchmarkProvider.select((s) => s.running), (_, _) => _next());
     ref.listen(serveProvider.select((s) => s.phase), (_, _) => _next());
+    ref.listen(settingUpProvider, (_, _) => _next());
     ref.onDispose(() {
       for (final t in _busyNotes.values) {
         t.cancel();
@@ -129,7 +132,8 @@ class TuningRunsNotifier extends Notifier<TuningState> {
   bool get _engineBusy =>
       ref.read(chatsProvider).replyingId != null ||
       ref.read(benchmarkProvider).running ||
-      ref.read(serveProvider).busy;
+      ref.read(serveProvider).busy ||
+      ref.read(settingUpProvider);
 
   Future<void> _next() async {
     final backend = _backend;
