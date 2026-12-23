@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
+import { getAgentDir } from "../../config.ts";
 import { appNote } from "../../core/app-note.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { estimateTextTokens } from "./context-fit.ts";
@@ -8,9 +11,10 @@ import { type MenuItem, menuBudgetTokens } from "./menu.ts";
 import { fitNotesFiles, type ProjectNotes, projectNotesText } from "./notes.ts";
 
 /**
- * The parts of the opening that belong to one chat: the installed skills and the project notes. The engine keeps
- * what it has read only up to the first word that changed, so the opening stays as it was at the chat's start (or
- * at its last compaction), and a change since then is told once at the end of the chat, as an app note.
+ * The parts of the opening that can change: the installed skills, the user's own instructions and the project notes.
+ * The engine keeps what it has read only up to the first word that changed, so the opening stays as it was at the
+ * chat's start (or at its last compaction), and a change since then is told once at the end of the chat, as an app
+ * note.
  */
 
 /** The custom entry behind the opening: its start, then one entry per change. */
@@ -31,13 +35,30 @@ const newNotesText = (path: string, body: string): string => `Project notes in $
 const changedNotesText = (path: string, body: string): string =>
 	`The project notes in ${path} changed. They now say:\n${body}`;
 const goneNotesText = (path: string): string => `The project notes in ${path} were removed.`;
+const instructionsText = (text: string): string =>
+	`The user's own instructions for every chat. Follow them unless the user's messages or the project notes say otherwise:\n${text}`;
+const changedInstructionsText = (text: string): string =>
+	`The user's own instructions for every chat are now:\n${text}`;
+const goneInstructionsText = "The user removed their own instructions for every chat.";
+
+/** The most of the user's own instructions a chat gets (the app's box takes no more). */
+const instructionsMaxChars = 8000;
+
+/** What the user wrote in Settings for every chat, read from the app's data folder; undefined when there is nothing. */
+export function userInstructions(path = join(dirname(dirname(getAgentDir())), "instructions.md")): string | undefined {
+	try {
+		return readFileSync(path, "utf-8").trim().slice(0, instructionsMaxChars) || undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /**
- * The last words of the part every chat begins with: the instructions and the skills list, before the project notes
- * and the folder. The engine saves what it has read up to there once, and a new chat goes on from it.
+ * The last words of the part every chat begins with: the instructions, the skills list and the user's own
+ * instructions, before the project notes and the folder. The engine saves what it has read up to there once, and a new chat goes on from it.
  */
 export function sharedOpeningEnd(systemText: string): string | undefined {
-	for (const tag of ["</skills>", "</docs>", "</rules>"]) {
+	for (const tag of ["</user_instructions>", "</skills>", "</docs>", "</rules>"]) {
 		const at = systemText.indexOf(`\n${tag}`);
 		if (at < 0) continue;
 		const end = at + 1 + tag.length;
@@ -46,16 +67,18 @@ export function sharedOpeningEnd(systemText: string): string | undefined {
 	return undefined;
 }
 
-/** What the model has been told so far: a print of each skill line and of each notes file. */
+/** What the model has been told so far: a print of each skill line, each notes file and the user's instructions. */
 interface Told {
 	items: Record<string, string>;
 	files: Record<string, string>;
+	instructions?: string;
 }
 
 /** The first entry (no `at`) holds the opening's texts, a later one a change and the message it was told with. */
 interface OpeningRecord {
 	told: Told;
 	skills?: string;
+	instructions?: string;
 	notes?: string;
 	at?: { role: string; timestamp: number };
 	text?: string;
@@ -104,6 +127,8 @@ export interface OpeningInput {
 	/** The chat's entries on the shown path, in order. */
 	branch: readonly SessionEntry[];
 	items: readonly MenuItem[];
+	/** The user's own instructions for every chat. */
+	instructions?: string;
 	/** The notes files that apply right now; undefined for a chat without project notes. */
 	notes: ProjectNotes | undefined;
 	/** Whether a notes file told earlier is still there. */
@@ -126,6 +151,11 @@ function changesSince(told: Told, input: OpeningInput, recordIndex: number): { t
 	const gone = Object.keys(told.items).filter((name) => !(name in items) && !input.reported?.includes(name));
 	if (gone.length > 0) parts.push(goneSkillsText(gone.join(", ")));
 
+	const instructions = input.instructions && print(input.instructions);
+	if (instructions !== told.instructions) {
+		parts.push(input.instructions ? changedInstructionsText(input.instructions) : goneInstructionsText);
+	}
+
 	const files = { ...told.files };
 	const touched = input.touchedSince(recordIndex);
 	if (input.notes) {
@@ -144,10 +174,11 @@ function changesSince(told: Told, input: OpeningInput, recordIndex: number): { t
 		delete files[path];
 		if (!touched.has(path)) parts.push(goneNotesText(path));
 	}
-	return { told: { items, files }, text: parts.join("\n\n") };
+	return { told: { items, files, instructions }, text: parts.join("\n\n") };
 }
 
 const sameTold = (a: Told, b: Told): boolean =>
+	a.instructions === b.instructions &&
 	[
 		[a.items, b.items],
 		[a.files, b.files],
@@ -174,10 +205,12 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		const told: Told = {
 			items: Object.fromEntries(input.items.map((i) => [i.name, print(i.line)])),
 			files: Object.fromEntries((input.notes?.candidates ?? []).map(({ file }) => [file.path, print(file.content)])),
+			instructions: input.instructions && print(input.instructions),
 		};
 		const start: OpeningRecord = {
 			told,
 			skills: installedText(input.items, input.contextWindow),
+			instructions: input.instructions && instructionsText(input.instructions),
 			notes: input.notes && projectNotesText(input.notes),
 		};
 		input.save(start);
@@ -197,12 +230,13 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		}
 	}
 
-	const { skills, notes } = records[0]!.record;
+	const { skills, instructions, notes } = records[0]!.record;
 	const current = getCurrentSystemMessage(input.messages);
 	const { cwd, ...before } = current?.sections ?? {};
 	const sections: Record<string, string | null> = {
 		...before,
 		...(skills ? { skills: `<skills>\n${skills}\n</skills>` } : {}),
+		...(instructions ? { user_instructions: `<user_instructions>\n${instructions}\n</user_instructions>` } : {}),
 		...(notes ? { project_notes: `<project_notes>\n${notes}\n</project_notes>` } : {}),
 		...(cwd ? { cwd } : {}),
 	};

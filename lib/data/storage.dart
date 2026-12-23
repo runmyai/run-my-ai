@@ -437,6 +437,22 @@ class Storage {
 
   void writeQueues(Map<String, List<Object>> queues) => _writeJson(File(_path('queues.json')), queues);
 
+  File get _instructionsFile => File(_path('instructions.md'));
+
+  /// The user's own instructions for every chat (the harness reads the same file); empty when there are none.
+  String readInstructions() {
+    try {
+      return _instructionsFile.existsSync() ? _instructionsFile.readAsStringSync() : '';
+    } on Object {
+      return '';
+    }
+  }
+
+  void writeInstructions(String text) {
+    final tmp = File('${_instructionsFile.path}.tmp')..writeAsStringSync(text, flush: true);
+    tmp.renameSync(_instructionsFile.path);
+  }
+
   /// A JSON object file; null when there is none or it does not read (not JSON, not an object, not UTF-8, no access).
   Map<String, Object?>? _readJson(File f) {
     if (!f.existsSync()) return null;

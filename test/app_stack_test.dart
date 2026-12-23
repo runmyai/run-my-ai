@@ -73,7 +73,7 @@ class _Stack {
   /// The app started on the saved folders.
   Future<void> open() async {
     final folders = FolderSet.load(data);
-    final agent = '${folders.main}/harness/agent';
+    final agent = '${data.path}/harness/agent';
     Directory(agent).createSync(recursive: true);
     final socket = '$agent/term-helper.sock';
     if (FileSystemEntity.typeSync(socket) != FileSystemEntityType.notFound) File(socket).deleteSync();
@@ -202,6 +202,26 @@ void main() {
       expect(note.parent.parent.existsSync(), isTrue);
     }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
   }
+
+  test('the instructions from Settings reach the model in every chat; a change comes at the end of an open one', () async {
+    Storage(app.data).writeInstructions('Always say please.');
+    List<Map<String, dynamic>> asked() => [
+      for (final l in File('${app.engine.path}/requests.jsonl').readAsLinesSync())
+        if (l.contains('chat/completions')) (jsonDecode(l) as Map<String, dynamic>)['body'] as Map<String, dynamic>,
+    ];
+    expect(await app.say('hello'), reply);
+    final first = asked().last;
+    final system = ((first['messages'] as List).first as Map)['content'] as String;
+    expect(system, contains('<user_instructions>'));
+    expect(system, contains('Always say please.'));
+    expect(first['cache_disk_opening'], endsWith('Always say please.\n</user_instructions>'));
+
+    Storage(app.data).writeInstructions('Never say please.');
+    expect(await app.say('again'), reply);
+    final messages = asked().last['messages'] as List;
+    expect((messages.first as Map)['content'], system, reason: 'nothing before is read again');
+    expect(jsonEncode(messages.skip(1).toList()), contains('Never say please.'));
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
 
   test('an engine that crashes while hosting leaves nothing of the guests\' context cache on the drive', () async {
     app.container.read(serveProvider.notifier)

@@ -7,7 +7,13 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
 import type { MenuItem } from "../src/extensions/tokenwing/menu.ts";
 import { projectNotes, touchedFiles } from "../src/extensions/tokenwing/notes.ts";
-import { installedText, openingEntryType, sharedOpeningEnd, withOpening } from "../src/extensions/tokenwing/opening.ts";
+import {
+	installedText,
+	openingEntryType,
+	sharedOpeningEnd,
+	userInstructions,
+	withOpening,
+} from "../src/extensions/tokenwing/opening.ts";
 
 const skill = (name: string, description = `Does ${name}.`): MenuItem => ({
 	kind: "skill",
@@ -23,6 +29,7 @@ describe("the opening of a chat", () => {
 	let manager: SessionManager;
 	let items: MenuItem[];
 	let clock: number;
+	let instructions: string | undefined;
 
 	beforeEach(() => {
 		root = realpathSync(mkdtempSync(join(tmpdir(), "pi-opening-")));
@@ -32,6 +39,7 @@ describe("the opening of a chat", () => {
 		manager = SessionManager.inMemory(project);
 		items = [skill("alpha"), skill("beta")];
 		clock = 1000;
+		instructions = undefined;
 	});
 	afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -67,6 +75,7 @@ describe("the opening of a chat", () => {
 			messages: [head, ...manager.buildSessionContext().messages],
 			branch,
 			items,
+			instructions,
 			notes: projectNotes({
 				mainFolder: project,
 				kind: "code",
@@ -122,6 +131,52 @@ describe("the opening of a chat", () => {
 		const third = read();
 		expect(third.startsWith(second)).toBe(true);
 		expect(third.slice(second.length)).not.toContain("gamma");
+	});
+
+	it("has the user's own instructions between the skills and the project notes, and tells a change at the end", () => {
+		instructions = "Answer in French.";
+		user("hello");
+		const first = read();
+		const order = ["RULES", "</skills>", "<user_instructions>", "Answer in French.", "<project_notes>", "CWD"];
+		const places = order.map((part) => first.indexOf(part));
+		expect(places).toEqual([...places].sort((a, b) => a - b));
+		expect(places).not.toContain(-1);
+		user("and now?");
+		expect(read().startsWith(first.trimEnd())).toBe(true);
+
+		instructions = "Answer in German.";
+		user("again");
+		const changed = read();
+		expect(changed.startsWith(first.trimEnd())).toBe(true);
+		expect(changed.split("Answer in German.")).toHaveLength(2);
+		expect(read()).toBe(changed);
+
+		instructions = undefined;
+		user("once more");
+		const gone = read();
+		expect(gone.startsWith(changed.trimEnd())).toBe(true);
+		expect(gone.split("removed their own instructions")).toHaveLength(2);
+	});
+
+	it("tells a chat from before there were instructions about them", () => {
+		user("hello");
+		const first = read();
+		instructions = "Be brief.";
+		user("and now?");
+		const next = read();
+		expect(next.startsWith(first.trimEnd())).toBe(true);
+		expect(next).toContain("instructions for every chat are now:\\nBe brief.");
+	});
+
+	it("reads the instructions from their file: trimmed, never more than the box takes", () => {
+		const path = join(root, "instructions.md");
+		expect(userInstructions(path)).toBeUndefined();
+		writeFileSync(path, " \n ");
+		expect(userInstructions(path)).toBeUndefined();
+		writeFileSync(path, "Be brief.\n");
+		expect(userInstructions(path)).toBe("Be brief.");
+		writeFileSync(path, "a".repeat(9000));
+		expect(userInstructions(path)).toHaveLength(8000);
 	});
 
 	it("waits with news while a paused reply goes on: that reply stays the last message", () => {
@@ -217,6 +272,11 @@ describe("the end of the part every chat begins with", () => {
 		expect(end.endsWith("- one: does one\n</skills>")).toBe(true);
 		expect(sharedOpeningEnd(b)).toBe(end);
 		expect(a.indexOf(end) + end.length).toBe(b.indexOf(end) + end.length);
+	});
+
+	it("is the end of the user's own instructions when there are some", () => {
+		const own = "<skills>\n- one: does one\n</skills>\n\n<user_instructions>\nBe brief.\n</user_instructions>\n\n";
+		expect(sharedOpeningEnd(text(own, "x"))!.endsWith("Be brief.\n</user_instructions>")).toBe(true);
 	});
 
 	it("is the instructions' end without skills, and nothing without instructions", () => {

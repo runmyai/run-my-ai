@@ -18,6 +18,7 @@ import '../settings/passwords_section.dart';
 import '../settings/privacy_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
+import '../settings/instructions_section.dart';
 import '../settings/setting_name.dart';
 import '../watch_listenable.dart';
 import 'about_page.dart';
@@ -170,6 +171,8 @@ class _SettingsList extends ConsumerWidget {
             ],
           ),
         ],
+        const SizedBox(height: 28),
+        const InstructionsSection(),
         const SizedBox(height: 28),
         const SettingName(
           'Show live reply speed',

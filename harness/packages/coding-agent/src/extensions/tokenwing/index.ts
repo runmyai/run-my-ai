@@ -32,7 +32,7 @@ import {
 } from "./menu.ts";
 import { insertUserNews, projectNotes, touchedFiles } from "./notes.ts";
 import { createOpenToolDefinition } from "./open-tool.ts";
-import { openingEntryType, withOpening } from "./opening.ts";
+import { openingEntryType, userInstructions, withOpening } from "./opening.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import {
 	getSkillCatalog,
@@ -423,6 +423,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 				messages,
 				branch,
 				items: menuItemsFor(ctx, getSkillCatalog(skillSourcesFor(ctx))),
+				instructions: userInstructions(),
 				notes: projectNotes({
 					mainFolder: meta.mainFolder,
 					kind: meta.kind,
