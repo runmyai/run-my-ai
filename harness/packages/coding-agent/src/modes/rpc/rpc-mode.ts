@@ -2156,7 +2156,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				const byId = new Map(session.sessionManager.getEntries().map((e) => [e.id, e] as const));
 				const place = nearestMessageAncestorId(byId, target) ?? null;
-				if (place) session.sessionManager.branch(place);
+				// (a compaction made between that place and the message stays: the chat before it is still the short one)
+				let kept = target.parentId ? byId.get(target.parentId) : undefined;
+				while (kept && kept.id !== place && kept.type !== "compaction" && kept.type !== "context_edit") {
+					kept = kept.parentId ? byId.get(kept.parentId) : undefined;
+				}
+				const at = kept?.id ?? place;
+				if (at) session.sessionManager.branch(at);
 				else session.sessionManager.resetLeaf();
 				// "Nothing shown after this place" until the next message is written there.
 				session.sessionManager.appendCustomEntry("runmyai-shown", { parent: place, child: null });

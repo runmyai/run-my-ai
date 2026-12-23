@@ -1306,6 +1306,39 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect((await waitResponse("rw3")).success).toBe(false);
 	});
 
+	it("a rewind keeps a compaction made before the message, and undoes one made after it", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "first");
+		await promptAndSettle("p2", "second");
+		const manager = host!.session.sessionManager;
+		const reply = manager
+			.getEntries()
+			.filter((e) => e.type === "message" && e.message.role === "assistant")
+			.at(-1)!;
+		manager.appendContextEdit(reply.id, { content: [{ type: "text", text: "the short one" }] } as never);
+		await promptAndSettle("p3", "third");
+		const user = async (text: string) =>
+			(await entries()).filter((e) => e.type === "message" && JSON.stringify(e.message).includes(text)).at(-1)!;
+		const asked = () =>
+			JSON.stringify(
+				captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!.body!.messages,
+			);
+
+		send({ id: "rw1", type: "rewind", entryId: (await user("third")).id });
+		expect((await waitResponse("rw1")).success).toBe(true);
+		await promptAndSettle("p4", "fourth");
+		expect(asked()).toContain("the short one");
+		expect(asked()).not.toContain("third");
+
+		send({ id: "rw2", type: "rewind", entryId: (await user("second")).id });
+		expect((await waitResponse("rw2")).success).toBe(true);
+		await promptAndSettle("p5", "fifth");
+		expect(asked()).not.toContain("the short one");
+		expect(asked()).toContain("first");
+	});
+
 	it("snapshot_changes lists a step's files with diffs; undo_file puts one back and deletes a creation", async () => {
 		if (!undoGitAvailable()) return;
 		const { chatPath } = await makeHost({ withTools: true });
