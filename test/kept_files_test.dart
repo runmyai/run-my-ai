@@ -69,6 +69,10 @@ void main() {
     final reader = await Process.start('sh', ['-c', 'exec 3<"\$1"; echo ready; exec sleep 30', 'sh', '${files.path}/web/a.txt']);
     addTearDown(reader.kill);
     await reader.stdout.first;
+    // (the shell says "ready" a moment before it becomes the program)
+    for (var i = 0; i < 100 && !File('/proc/${reader.pid}/comm').readAsStringSync().startsWith('sleep'); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
     // (The test started the program itself, so by the app's own rule it is one of ours.)
     expect(await openFileUnder(files.path), isNull);
     expect(await openFileUnder(files.path, ours: _nobody), (name: 'a.txt', program: 'sleep'));

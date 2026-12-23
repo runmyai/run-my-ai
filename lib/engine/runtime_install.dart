@@ -3,39 +3,29 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 
-import 'engine_download.dart';
-import '../system/downloads.dart';
-import '../system/signature.dart' show sha256OfFile;
-import '../system/folders.dart' show freeBytes;
-
-/// The runtime files the harness needs beside the engine: our pinned Node, uv (which installs Python), and
-/// ripgrep. They come from the same signed release file list as the engine (a `runtime-<os>-<arch>` build next
-/// to the engine builds), so the same checked, resumable download installs and updates them.
-String runtimeBuildName(String os, String arch) => 'runtime-$os-$arch';
-
-/// The release asset holding the runtime build's file list package.
-String runtimeAsset(String os, String arch) =>
-    'tokenwing-runtime-$os-$arch.${os == 'windows' ? 'zip' : 'tar.gz'}';
+import 'engine_download.dart' show thisArch;
+import 'tools_list.dart' show ToolFile, recordTool;
 
 /// Where the runtime programs live inside the runtime folder, by system.
 String runtimeNodeRel(String os) => os == 'windows' ? 'node/node.exe' : 'node/bin/node';
 String runtimeUvRel(String os) => os == 'windows' ? 'uv/uv.exe' : 'uv/uv';
 String runtimeRipgrepRel(String os) => os == 'windows' ? 'ripgrep/rg.exe' : 'ripgrep/rg';
 
-/// Where the pinned Python build sits inside the runtime folder (installed
-/// from the signed list, then handed to uv as a local file).
-String runtimePythonRel(String os) => os == 'windows' ? 'python/cpython-3.14.zip' : 'python/cpython-3.14.tar.gz';
+/// Deletes [e] and all in it, as far as that goes: a file left over is no reason to fail (Windows keeps programs in use,
+/// and an NTFS drive under Linux can call a large folder "not empty" while it is being emptied: it is tried again).
+void deleteAll(FileSystemEntity e) {
+  for (var i = 0; i < 5 && FileSystemEntity.typeSync(e.path, followLinks: false) != FileSystemEntityType.notFound; i++) {
+    try {
+      e.deleteSync(recursive: e is Directory);
+    } on FileSystemException catch (error) {
+      if (i == 4) debugPrint('Run My AI: ${e.path} was not deleted: $error');
+    }
+  }
+}
 
-/// The pinned Python 3.14 build (uv's python-build-standalone release; the
-/// release job updates these together with the archive file).
-const pinnedPythonVersion = '3.14.11';
-const pinnedPythonBuild = '20261211';
-
-/// The runtime folder's programs and Python home. The signed build (Node, uv,
-/// ripgrep and the Python archive) lives in [buildFolder], the one folder a
-/// refresh swaps; everything uv writes or installs (the unpacked Python, its
-/// cache, config and tool dirs) lives beside it in [folder] and is never
-/// swapped away.
+/// The tools the app installs for itself: Node, uv and ripgrep (each its own folder in [buildFolder], replaced on its
+/// own) and Python with everything uv writes (beside it in [folder], never replaced with them). Which versions: see
+/// tools_list.dart.
 class RuntimePaths {
   const RuntimePaths(this.folder, this.os);
 
@@ -53,7 +43,6 @@ class RuntimePaths {
     return '$folder$sep${rel.replaceAll('/', sep)}';
   }
 
-  /// The folder holding the signed build's files; a refresh replaces only this.
   String get buildFolder => _baseJoin('build');
 
   String get node => _join(runtimeNodeRel(os));
@@ -65,12 +54,43 @@ class RuntimePaths {
   /// build folder, so a refresh never unpacks Python again.
   String get pythonDir => _baseJoin('python');
 
-  /// The pinned Python archive inside the build (uv installs it from this
-  /// local file, never the network).
-  String get pythonArchive => _join(runtimePythonRel(os));
+  /// The Python archive waiting to be installed by uv (deleted once it is), and which one it is.
+  String get pythonArchive => _join('python/cpython-3.14.tar.gz');
+  String get pythonPin => _join('python/archive.json');
 
-  /// The installed-build record (`build.json`, written by the installer).
-  String get buildRecord => _baseJoin('build${Platform.pathSeparator}$installedFileName');
+  /// The version and checksum of each installed tool.
+  String get toolsRecord => _join('tools.json');
+
+  /// Archives being downloaded, and the ones that wait to be put in place.
+  String get toolsDownloads => _baseJoin('tools-download');
+  String get toolsPending => _baseJoin('tools-waiting.json');
+
+  String toolFolder(String tool) => _join(tool);
+
+  bool hasTool(String tool) => switch (tool) {
+    'node' => nodeReady,
+    'uv' => uvReady,
+    'ripgrep' => ripgrepReady,
+    'python' => pythonReady,
+    _ => false,
+  };
+
+  Future<void> makeRunnable(String tool) async {
+    if (Platform.isWindows) return;
+    final program = switch (tool) {
+      'node' => node,
+      'uv' => uv,
+      _ => ripgrep,
+    };
+    try {
+      await Process.run('chmod', ['755', program]);
+    } on ProcessException {
+      // Best effort: the archives keep their programs' permissions.
+    }
+  }
+
+  /// The installed tools let the harness run and install packages; only Python may be missing.
+  bool get toolsReady => runnable && uvReady;
 
   /// uv's cache, kept inside our folder (`UV_CACHE_DIR`).
   String get uvCacheDir => '$folder${Platform.pathSeparator}uv-cache';
@@ -141,65 +161,6 @@ class RuntimePaths {
   }
 }
 
-/// What the installed build record (`build.json` in the build folder) says:
-/// which release made it, the checksum of the signed file list it came from,
-/// and each listed file's checksum by build-relative path.
-({String build, String version, String? listSha256, Map<String, String> files})? readRuntimeBuildRecord(RuntimePaths paths) {
-  try {
-    final json = jsonDecode(File(paths.buildRecord).readAsStringSync());
-    if (json case {'build': final String build, 'version': final String version}) {
-      final files = <String, String>{};
-      if (json['files'] case final Map raw) {
-        for (final e in raw.entries) {
-          if (e.value case final String sha) files[e.key.toString()] = sha;
-        }
-      }
-      return (
-        build: build,
-        version: version,
-        listSha256: json['filesSha256'] as String?,
-        files: files,
-      );
-    }
-  } on FileSystemException {
-    // Not installed.
-  } on FormatException {
-    // Damaged: treated as not installed.
-  }
-  return null;
-}
-
-/// The file in the runtime folder recording a staged refresh to apply at the
-/// next start (see [stageRuntimeRefresh]).
-const runtimePendingFileName = 'runtime-pending.json';
-
-/// The file in the runtime folder recording which Python archive the
-/// installed Python came from (its SHA-256), so an unchanged Python is not
-/// unpacked again.
-const pythonInstalledFileName = 'python-installed.json';
-
-String? _readPythonInstalledSha(RuntimePaths paths) {
-  try {
-    final json = jsonDecode(File('${paths.folder}${Platform.pathSeparator}$pythonInstalledFileName').readAsStringSync());
-    if (json case {'sha256': final String sha}) return sha;
-  } on FileSystemException {
-    // Nothing recorded.
-  } on FormatException {
-    // Damaged: treated as nothing recorded.
-  }
-  return null;
-}
-
-void _writePythonInstalledSha(RuntimePaths paths, String sha) {
-  try {
-    Directory(paths.folder).createSync(recursive: true);
-    File('${paths.folder}${Platform.pathSeparator}$pythonInstalledFileName')
-        .writeAsStringSync(jsonEncode({'sha256': sha}));
-  } on FileSystemException {
-    // The record is a courtesy for the next start; Python itself is installed.
-  }
-}
-
 /// What first setup found and installed.
 class RuntimeStatus {
   const RuntimeStatus({
@@ -262,74 +223,24 @@ Future<bool> _defaultProbe(String program) async {
 }
 
 /// Whether the PC's own Git is usable.
-Future<bool> gitPresent({ProcessRunner run = _defaultRunner}) async {
+Future<bool> gitPresent({ProcessRunner run = _defaultRunner}) async => await gitVersion(run: run) != null;
+
+/// The version of the PC's own Git; null when there is none.
+Future<String?> gitVersion({ProcessRunner run = _defaultRunner}) async {
   try {
-    return (await run('git', ['--version'])).exitCode == 0;
+    final r = await run('git', ['--version']);
+    return r.exitCode != 0 ? null : RegExp(r'\d+(\.\d+)+').firstMatch('${r.stdout}')?[0] ?? '';
   } on ProcessException {
-    return false;
-  }
-}
-
-/// Installs the runtime build (Node, uv, ripgrep) of [release] into [folder] through the engine file list:
-/// signed, checked by SHA-256 file by file, resumable after a stop. True when installed (or already was, when
-/// [alreadyThere] covered everything); false when stopped. Throws [DownloadFailure] when the download fails.
-typedef RuntimeFileInstaller =
-    Future<bool> Function({
-      required HttpClient client,
-      required EngineRelease release,
-      required String folder,
-      required String os,
-      required String arch,
-      Future<int?> Function(String path)? free,
-      void Function(DownloadProgress progress)? onProgress,
-    });
-
-Future<bool> _installRuntimeFiles({
-  required HttpClient client,
-  required EngineRelease release,
-  required String folder,
-  required String os,
-  required String arch,
-  Future<int?> Function(String path)? free,
-  void Function(DownloadProgress progress)? onProgress,
-}) {
-  final download = EngineDownload(
-    release: release,
-    asset: runtimeAsset(os, arch),
-    build: runtimeBuildName(os, arch),
-    // Only the build subfolder is installed and swapped; Python and uv's
-    // folders beside it (in [folder]) are never touched by a refresh.
-    engineFolder: RuntimePaths(folder, os).buildFolder,
-    installTop: 'runtime',
-    installMarker: runtimeNodeRel(os),
-    free: free ?? freeBytes,
-    onProgress: onProgress,
-  );
-  return download.run();
-}
-
-/// Makes the installed programs runnable (the file list restores bytes, not permissions, for files it does
-/// not mark as programs; Node/uv/ripgrep are marked, this is belt and braces off Windows).
-Future<void> _makeRunnable(RuntimePaths paths) async {
-  if (Platform.isWindows) return;
-  for (final p in [paths.node, paths.uv, paths.ripgrep]) {
-    if (File(p).existsSync()) {
-      try {
-        await Process.run('chmod', ['755', p]);
-      } on ProcessException {
-        // Best effort: the file list already chmods programs.
-      }
-    }
+    return null;
   }
 }
 
 /// The local python-downloads index uv reads instead of the network: one
-/// entry for the pinned build, its URL a `file://` pointer at the archive
+/// entry for the build we set, its URL a `file://` pointer at the archive
 /// in the runtime folder. Written next to the archive; returns its path.
-Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
+Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths, ToolFile pin) async {
   final sep = Platform.pathSeparator;
-  final sha = await sha256OfFile(paths.pythonArchive);
-  final parts = pinnedPythonVersion.split('.');
+  final parts = pin.version.split('.');
   final os = paths.os;
   // uv's libc words: "gnu" on Linux, "none" everywhere else (uv's metadata
   // generator emits "none" for every non-Linux triple; "" does not parse and
@@ -340,7 +251,7 @@ Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
     'arm64' => 'aarch64',
     _ => 'x86_64',
   };
-  final key = 'cpython-$pinnedPythonVersion-$archFamily-$os-$libc';
+  final key = 'cpython-${pin.version}-$archFamily-$os-$libc';
   final index = {
     key: {
       'name': 'cpython',
@@ -352,9 +263,9 @@ Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
       'patch': int.parse(parts[2]),
       'prerelease': null,
       'url': File(paths.pythonArchive).uri.toString(),
-      'sha256': sha,
+      'sha256': pin.sha256,
       'variant': null,
-      'build': pinnedPythonBuild,
+      'build': pin.build,
     },
   };
   final file = File('${paths.folder}${sep}python-downloads.json');
@@ -363,45 +274,78 @@ Future<String> writeLocalPythonDownloadsIndex(RuntimePaths paths) async {
   return file.path;
 }
 
-/// Installs the pinned Python 3.14 through uv from the local archive in the
-/// build folder (never the network). True when Python is there afterwards.
-/// Python already unpacked from the same archive (recorded in
-/// [pythonInstalledFileName]) is kept as is; only a changed archive (or a
-/// missing Python) runs uv again.
+/// Installs the Python whose archive waits in [RuntimePaths.pythonArchive] through uv (never from the network) in place
+/// of the one there; the old one is deleted once the new one works, and comes back if it does not. The packages skills
+/// installed stay. True when a Python is there and none waits any more.
 Future<bool> installPython(RuntimePaths paths, {ProcessRunner run = _defaultRunner}) async {
-  final archiveExists = File(paths.pythonArchive).existsSync();
-  final sha = archiveExists ? await sha256OfFile(paths.pythonArchive) : null;
-  final installedSha = _readPythonInstalledSha(paths);
-  if (paths.pythonReady) {
-    if (sha == null || installedSha == sha) return true;
-    if (installedSha == null) {
-      // Python from before the record existed: trust it and record its archive.
-      _writePythonInstalledSha(paths, sha);
-      return true;
-    }
-    // The signed list's Python file changed: clear the old unpack so uv puts
-    // the new one in its place.
-    final dir = Directory(paths.pythonDir);
-    if (dir.existsSync()) {
-      for (final e in dir.listSync()) {
-        if (e is Directory && e.path.split(Platform.pathSeparator).last.contains('3.14')) {
-          e.deleteSync(recursive: true);
-        }
-      }
+  final ToolFile? pin;
+  try {
+    pin = File(paths.pythonArchive).existsSync()
+        ? ToolFile.of(jsonDecode(File(paths.pythonPin).readAsStringSync()))
+        : null;
+  } on Exception {
+    return false;
+  }
+  if (pin == null) return paths.pythonReady;
+  if (!paths.uvReady) return false;
+  final sep = Platform.pathSeparator, dir = Directory(paths.pythonDir), aside = Directory('${paths.pythonDir}-old');
+  List<FileSystemEntity> pythons(Directory d) => [
+    if (d.existsSync())
+      for (final e in d.listSync(followLinks: false))
+        if (e.path.split(sep).last.startsWith('cpython-3.14')) e,
+  ];
+  void move(Directory from, Directory to) {
+    to.createSync(recursive: true);
+    for (final e in pythons(from)) {
+      e.renameSync('${to.path}$sep${e.path.split(sep).last}');
     }
   }
-  if (!paths.uvReady || !archiveExists) return false;
+
+  void clear(Directory d) {
+    pythons(d).forEach(deleteAll);
+  }
+
+  /// The old one back in its place (also after an install that was cut off).
+  void back() {
+    if (pythons(aside).isEmpty) return;
+    clear(dir);
+    move(aside, dir);
+  }
+
   try {
-    final indexPath = await writeLocalPythonDownloadsIndex(paths);
+    back();
+    final had = paths.pythonReady;
+    move(dir, aside);
+    final index = await writeLocalPythonDownloadsIndex(paths, pin);
     final r = await run(
       paths.uv,
-      ['python', 'install', '3.14', '--python-downloads-json-url', indexPath],
+      ['python', 'install', '3.14', '--python-downloads-json-url', index],
       environment: {...Platform.environment, ...paths.uvEnvironment},
     );
-    if (r.exitCode != 0 || !paths.pythonReady) return false;
-    if (sha != null) _writePythonInstalledSha(paths, sha);
+    if (r.exitCode != 0 || !paths.pythonReady) {
+      debugPrint('Run My AI: Python ${pin.version} was not installed (uv exit ${r.exitCode}): ${r.stderr}');
+      clear(dir);
+      back();
+      return false;
+    }
+    if (had && File(paths.skillsPython).existsSync()) {
+      await run(
+        paths.uv,
+        ['venv', '--allow-existing', '--python', '3.14', paths.skillsEnvDir],
+        environment: {...Platform.environment, ...paths.uvEnvironment},
+      );
+    }
+    recordTool(paths, 'python', version: pin.version, sha256: pin.sha256);
+    deleteAll(aside);
+    deleteAll(Directory(paths.pythonArchive).parent);
     return true;
-  } on ProcessException {
+  } on Exception catch (e) {
+    debugPrint('Run My AI: Python ${pin.version} was not installed: $e');
+    try {
+      back();
+    } on FileSystemException {
+      // (still in use: it comes back at the next try)
+    }
     return false;
   }
 }
@@ -440,23 +384,9 @@ Future<bool> installGit({ProcessRunner run = _defaultRunner, ProgramProbe hasPro
   return gitPresent(run: run);
 }
 
-/// The shared tail of installing the runtime: make the programs runnable,
-/// install Python through uv when it is missing or its archive changed
-/// (failure only records [RuntimeStatus.pythonMissing]), then record whether
-/// Git is present (missing is a state, with [installGit] offered through it,
-/// never a failure here).
-Future<RuntimeStatus> _finishRuntime(
-  RuntimePaths paths,
-  ProcessRunner runProcess,
-  Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
-) => retryPythonOnly(paths, runProcess: runProcess, installPythonFn: installPythonFn);
-
-/// Retries installing Python (missing or its archive changed) without
-/// touching the runtime build, and reports the refreshed status. Setup runs
-/// this in the background after the harness has started, so a Python install
-/// that failed at first setup is retried at the next start instead of
-/// waiting for the next runtime release — without blocking the start.
-Future<RuntimeStatus> retryPythonOnly(
+/// Installs the Python that waits, makes the shared environment of the skills, and tells what is there. A Python that
+/// failed is tried again at the next start.
+Future<RuntimeStatus> finishTools(
   RuntimePaths paths, {
   ProcessRunner runProcess = _defaultRunner,
   Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
@@ -491,183 +421,6 @@ Future<RuntimeStatus> retryPythonOnly(
     pythonMissing: !pythonReady,
     gitPresent: await gitPresent(run: runProcess),
   );
-}
-
-/// First setup and refresh for the runtime: installs or updates Node, uv and ripgrep through the signed file
-/// list (required; failures throw [DownloadFailure] like the engine download, and a later run resumes), then
-/// Python through uv (failure only records [RuntimeStatus.pythonMissing]), then records whether Git is present.
-///
-/// When [listSha256] is the checksum of the signed file list the caller is
-/// installing from and the installed record (`build.json` in the build
-/// folder) already says that list made the installed build, nothing is
-/// downloaded, checked, copied or swapped: the installed build is kept
-/// as is and only a missing Python is installed. Callers must not run the
-/// installing path under a running harness (the build folder is swapped);
-/// the harness setup applies staged refreshes at the next start instead
-/// (see [stageRuntimeRefresh] and [applyPendingRuntime]).
-Future<RuntimeStatus> ensureRuntime({
-  required HttpClient client,
-  required EngineRelease release,
-  required String folder,
-  required String os,
-  required String arch,
-  String? listSha256,
-  Future<int?> Function(String path)? free,
-  void Function(DownloadProgress progress)? onProgress,
-  RuntimeFileInstaller installFiles = _installRuntimeFiles,
-  ProcessRunner runProcess = _defaultRunner,
-  ProgramProbe? hasProgram,
-  Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
-}) async {
-  final paths = RuntimePaths(folder, os);
-  final record = readRuntimeBuildRecord(paths);
-  final unchanged = listSha256 != null && record != null && record.listSha256 == listSha256 && paths.runnable && paths.uvReady;
-  if (!unchanged) {
-    await installFiles(
-      client: client,
-      release: release,
-      folder: folder,
-      os: os,
-      arch: arch,
-      free: free,
-      onProgress: onProgress,
-    );
-    await _makeRunnable(paths);
-  }
-  return _finishRuntime(paths, runProcess, installPythonFn);
-}
-
-/// Downloads a changed runtime build beside the installed one (background
-/// refresh) and records it in [runtimePendingFileName] for [applyPendingRuntime]
-/// at the next start. When the release's file list is still the one the
-/// installed record names, nothing is read from the build folder or
-/// downloaded. Returns true when a refresh is now pending. This never swaps
-/// files, so it is safe while the harness is running.
-Future<bool> stageRuntimeRefresh({
-  required HttpClient client,
-  required EngineRelease release,
-  required String folder,
-  required String os,
-  required String arch,
-  void Function(DownloadProgress progress)? onProgress,
-}) async {
-  final paths = RuntimePaths(folder, os);
-  final record = readRuntimeBuildRecord(paths);
-  final download = EngineDownload(
-    release: release,
-    asset: runtimeAsset(os, arch),
-    build: runtimeBuildName(os, arch),
-    engineFolder: paths.buildFolder,
-    installTop: 'runtime',
-    installMarker: runtimeNodeRel(os),
-    onProgress: onProgress,
-  );
-  final result = await download.stageFiles(currentListSha256: record?.listSha256);
-  if (result.unchanged) return false;
-  final staged = result.staged;
-  if (staged == null) return false;
-  Directory(paths.folder).createSync(recursive: true);
-  File('${paths.folder}${Platform.pathSeparator}$runtimePendingFileName').writeAsStringSync(
-    jsonEncode({
-      'tag': release.tag,
-      'listSha256': staged.listSha256,
-      'stagingDir': staged.stagingDir,
-      'files': [
-        for (final f in staged.files)
-          {
-            'path': f.path,
-            'size': f.size,
-            'sha256': f.sha256,
-            'program': f.program,
-            'link': f.link,
-          },
-      ],
-    }),
-  );
-  return true;
-}
-
-/// Applies the refresh [stageRuntimeRefresh] recorded: swaps the staged
-/// build in, then finishes like [ensureRuntime] (Python only when its
-/// archive changed). Null when nothing is pending. Callers must not run
-/// this under a running harness (the build folder is swapped).
-Future<RuntimeStatus?> applyPendingRuntime({
-  required String folder,
-  required String os,
-  required String arch,
-  ProcessRunner runProcess = _defaultRunner,
-  Future<bool> Function(RuntimePaths paths, {ProcessRunner run})? installPythonFn,
-}) async {
-  final paths = RuntimePaths(folder, os);
-  final pendingFile = File('${paths.folder}${Platform.pathSeparator}$runtimePendingFileName');
-  final pending = _readPendingRuntime(paths);
-  if (pending == null) {
-    // A damaged record would be re-read (and fail) on every start: drop it.
-    if (pendingFile.existsSync()) {
-      try {
-        pendingFile.deleteSync();
-      } on FileSystemException {
-        // Best effort: the next start retries.
-      }
-    }
-    return null;
-  }
-  final download = EngineDownload(
-    release: EngineRelease(pending.tag, const {}),
-    asset: runtimeAsset(os, arch),
-    build: runtimeBuildName(os, arch),
-    engineFolder: paths.buildFolder,
-    installTop: 'runtime',
-    installMarker: runtimeNodeRel(os),
-  );
-  try {
-    await download.applyStaged(pending.staged);
-  } on DownloadFailure {
-    // A broken staged refresh must never keep the harness from starting:
-    // drop its record and keep the installed runtime.
-    try {
-      pendingFile.deleteSync();
-    } on FileSystemException {
-      // Best effort: the next start retries (and drops it again).
-    }
-    return null;
-  }
-  pendingFile.deleteSync();
-  await _makeRunnable(paths);
-  return _finishRuntime(paths, runProcess, installPythonFn);
-}
-
-({String tag, StagedEngineFiles staged})? _readPendingRuntime(RuntimePaths paths) {
-  try {
-    final json = jsonDecode(File('${paths.folder}${Platform.pathSeparator}$runtimePendingFileName').readAsStringSync());
-    if (json case {
-      'tag': final String tag,
-      'listSha256': final String listSha256,
-      'stagingDir': final String stagingDir,
-      'files': final List rawFiles,
-    }) {
-      final files = <EngineFileEntry>[];
-      for (final e in rawFiles) {
-        if (e case {'path': final String path, 'program': final bool program}) {
-          files.add((
-            path: path,
-            size: e['size'] as int?,
-            sha256: e['sha256'] as String?,
-            program: program,
-            link: e['link'] as String?,
-          ));
-        } else {
-          return null;
-        }
-      }
-      return (tag: tag, staged: (listSha256: listSha256, stagingDir: stagingDir, files: files));
-    }
-  } on FileSystemException {
-    // Nothing pending.
-  } on FormatException {
-    // Damaged: nothing pending (a damaged record must not block a start).
-  }
-  return null;
 }
 
 /// Writes [status] as `runtime-state.json` in [dataDir], through a temporary file (the same pattern as

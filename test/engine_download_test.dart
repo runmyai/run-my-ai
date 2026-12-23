@@ -17,6 +17,7 @@ import 'package:runmyai/benchmark/hardware.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_download.dart';
 import 'package:runmyai/engine/tuning.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/downloads.dart';
 import 'package:runmyai/system/folders.dart';
@@ -576,6 +577,78 @@ void main() {
       }
       expect(find.text("The engine download isn't available yet."), findsOneWidget);
       expect(find.byKey(const Key('engine-retry')), findsOneWidget);
+    });
+  });
+
+  testWidgets('the engine step left for the background: its download goes on without the window, and stops with Pause', (
+    tester,
+  ) async {
+    final github = _GitHub()..hold = Completer<void>();
+    final dir = Directory.systemTemp.createTempSync('enginedl-bg');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    await tester.runAsync(() async {
+      await github.start();
+      for (final b in engineBuilds(thisOs, thisArch)) {
+        github.put(engineAsset(thisOs, thisArch, b), _engineTar());
+      }
+      addTearDown(() => github.server.close(force: true));
+      final container = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir)),
+          foldersProvider.overrideWith(() => _Folders(dir.path)),
+          backendProvider.overrideWithValue(DummyBackend()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildTheme(Brightness.light),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (_) => EngineSetup(releases: github.api, firstStart: true),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      Future<void> until(bool Function() done) async {
+        for (var i = 0; i < 400 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          await tester.pump();
+        }
+        expect(done(), isTrue);
+      }
+
+      bool shows(String key) => find.byKey(Key(key)).evaluate().isNotEmpty;
+      EngineSetupState state() => container.read(engineSetupProvider);
+      await tester.tap(find.text('open'));
+      await until(() => shows('engine-download'));
+      expect(shows('setup-background'), isFalse, reason: 'nothing is on its way yet');
+      await tester.tap(find.byKey(const Key('engine-download')));
+      await until(() => shows('setup-background') && (state().progress?.done ?? 0) > 0);
+      // Paused: nothing is on its way.
+      await tester.tap(find.byKey(const Key('engine-pause')));
+      await until(() => shows('engine-resume'));
+      expect(shows('setup-background'), isFalse);
+      await tester.tap(find.byKey(const Key('engine-resume')));
+      await until(() => shows('setup-background') && (state().progress?.done ?? 0) > 0);
+      await tester.tap(find.byKey(const Key('setup-background')));
+      await until(() => !shows('engine-setup'));
+      expect(state().phase, EngineSetupPhase.downloading);
+      expect(state().percent(null), inInclusiveRange(1, 99));
+      expect(File('${dir.path}/engine/llama-server').existsSync(), isFalse);
+      github.hold!.complete();
+      await until(() => state().phase == EngineSetupPhase.installed);
+      expect(File('${dir.path}/engine/llama-server').existsSync(), isTrue);
     });
   });
 }

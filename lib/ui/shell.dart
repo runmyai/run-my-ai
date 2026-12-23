@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/engine_setup.dart';
 import '../state/prefs.dart';
 import '../state/section.dart';
 import '../state/serve.dart';
@@ -22,6 +23,7 @@ import 'settings/feedback_section.dart';
 import 'shortcuts.dart';
 import 'sidebar.dart';
 import 'title_bar.dart';
+import 'engine_setup.dart';
 import 'update_page.dart';
 
 /// The whole window: the sidebar on the left, the chosen section on the right, and no system title bar. While the
@@ -114,13 +116,13 @@ class Shell extends ConsumerWidget {
 
 /// The page's part of the window's top row: the model picker, a Projects chat's folder and the search matches bar (in Chat and Projects), the
 /// feedback button, the bell and the window buttons.
-class _PageTopRow extends StatelessWidget {
+class _PageTopRow extends ConsumerWidget {
   const _PageTopRow({required this.showPicker});
 
   final bool showPicker;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return WindowDragArea(
       child: SizedBox(
         height: titleBarHeight,
@@ -142,7 +144,8 @@ class _PageTopRow extends StatelessWidget {
                 ),
               ),
               if (showPicker) const Padding(padding: EdgeInsets.only(right: 12), child: FindBar()),
-              const UpdateButton(),
+              // (while the setup goes on, nothing is updated)
+              if (ref.watch(settingUpProvider)) const SetupButton() else const UpdateButton(),
               const Padding(padding: EdgeInsets.only(right: 6), child: FeedbackButton()),
               const Padding(padding: EdgeInsets.only(right: 8), child: ServeButton()),
               const Padding(padding: EdgeInsets.only(right: 8), child: _Bell()),

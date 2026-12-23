@@ -295,6 +295,7 @@ class _BenchmarkSettings extends ConsumerWidget {
     // A run always uses the model's automatic preset, at the chosen context length.
     final presets = ref.read(profilesProvider.notifier).auto(entry.file).lengths;
     final length = contextChoice(presets, setup.contextLength);
+    ref.watch(settingUpProvider);
     final problem = notifier.problem(contextLength: length);
     final busy = state.running;
     final library = ref.watch(libraryProvider);

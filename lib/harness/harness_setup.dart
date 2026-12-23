@@ -1,21 +1,21 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 
 import '../data/storage.dart';
 import '../engine/engine_download.dart';
 import 'command_groups.dart';
 import '../engine/runtime_install.dart';
+import '../engine/tools_list.dart';
 import '../state/installed.dart' show cleanupSkillTempFolders, ensureExistingSkillNodeLinks;
-import '../system/downloads.dart' show DownloadFailure;
+import '../system/downloads.dart' show DownloadProgress, DownloadFailure;
 import 'harness_process.dart';
 import 'skills_env.dart';
 import 'setup_progress.dart';
 import 'term_helper.dart';
 
-String _join(String folder, String name) =>
-    '$folder${Platform.pathSeparator}$name';
+String _join(String folder, String name) => '$folder${Platform.pathSeparator}$name';
 
 /// The folder holding the built harness bundle (`cli.js`): the first of
 /// [setting] (the `harnessBundlePath` setting), the
@@ -107,21 +107,25 @@ HarnessManager startHarnessSetup(
   return manager;
 }
 
+/// At the app's start: looks what is there and starts the harness if its tools are. Nothing is downloaded: what is
+/// missing waits for the user's click in the setup step ([_getTools]).
 Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths) async {
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   final progress = manager.setup
-    ..retry = () {
-      if (manager.setup.value.tools.phase == PartPhase.failed) {
+    ..start = () {
+      final now = manager.setup.value;
+      if (now.tools.phase == PartPhase.failed) {
         manager.retry();
-      } else if (manager.setup.value.python.phase == PartPhase.failed) {
-        unawaited(_setUpPython(storage, paths, manager.setup));
+      } else if (now.tools.phase == PartPhase.missing) {
+        unawaited(_getTools(storage, manager, paths));
+      } else if (now.python.phase case PartPhase.missing || PartPhase.failed) {
+        File(paths.pythonArchive).existsSync()
+            ? unawaited(_setUpPython(storage, paths, manager.setup))
+            : unawaited(_getTools(storage, manager, paths));
       }
     }
     ..installGit = (() => _installGit(manager.setup))
     ..checkGit = (() => _checkGit(manager.setup));
   final gitChecked = _checkGit(progress);
-  // Once Git and the parts' first state are known, the setup has looked (the first-start step decides only then).
-  void looked() => unawaited(gitChecked.then((_) => progress.update((s) => s.copyWith(looked: true))));
   try {
     // Leftovers from an app crash: detached command groups a previous harness
     // recorded before it (and the app) died are ended before starting fresh.
@@ -132,96 +136,117 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     // harness start (nothing consumes it until the jobs chunk lands).
     final termHelper = manager.termHelper;
     if (termHelper != null) unawaited(termHelper.start());
-    // A refresh staged in the background of an earlier run is applied now,
-    // before the harness starts: local work only, never under a running
-    // harness and never waiting for the network. A failed apply keeps the
-    // installed build (applyPendingRuntime drops a broken pending record);
-    // any error here at all must not stop the harness from starting.
-    RuntimeStatus? applied;
-    try {
-      applied = await applyPendingRuntime(folder: paths.folder, os: paths.os, arch: thisArch);
-    } catch (_) {
-      applied = null;
-    }
-    if (applied != null) writeRuntimeState(storage.dir, applied);
-    if (paths.runnable) {
-      // The installed runtime can run the harness: start at once, without
-      // asking the network anything. The refresh check runs afterwards in
-      // the background and only stages a changed build for the next start.
-      progress.update(
-        (s) => s.copyWith(
-          tools: const SetupPart(PartPhase.done),
-          python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.working),
-        ),
-      );
-      looked();
-      await manager.start();
-      unawaited(_backgroundRefresh(paths));
-      unawaited(_setUpPython(storage, paths, progress));
-      return;
-    }
-    // First setup: no runnable runtime yet, so installing waits for the
-    // release (an installed-but-incomplete runtime takes the same path).
-    // Meanwhile the harness counts as starting: a message sent waits for it.
-    manager.markSettingUp();
-    progress.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working), python: const SetupPart.waiting()));
-    looked();
-    EngineRelease? release;
-    try {
-      release = await latestEngineRelease(client, engineReleases);
-    } on DownloadFailure {
-      release = null; // offline or GitHub down: nothing runnable to start
-    }
-    if (release == null) {
-      _toolsFailed(manager, storage, paths, 'No engine release was found, so the assistant\'s tools were not installed.');
-      return;
-    }
-    final status = await ensureRuntime(
-      client: client,
-      release: release,
-      folder: paths.folder,
-      os: paths.os,
-      arch: thisArch,
-      onProgress: (p) => progress.update(
-        (s) => s.copyWith(tools: SetupPart(PartPhase.working, fraction: p.total > 0 ? p.done / p.total : null)),
-      ),
-      installPythonFn: (paths, {run = _run}) async {
-        progress.update(
-          (s) => s.copyWith(tools: const SetupPart(PartPhase.done), python: const SetupPart(PartPhase.working)),
-        );
-        return installPython(paths, run: run);
-      },
-    );
-    writeRuntimeState(storage.dir, status);
-    if (!status.requiredReady) {
-      _toolsFailed(manager, storage, paths, 'Node and ripgrep are required for the harness, but they are not installed.');
-      return;
+    // An update of the tools that could not be put in place while they were in use: now nothing uses them. One that
+    // does not work out is dropped (the update is offered again); the tools there stay.
+    if (toolsWaiting(paths)) {
+      try {
+        await putToolsInPlace(paths);
+      } on Exception catch (e) {
+        debugPrint('Run My AI: the downloaded tools were not put in place: $e');
+        dropWaitingTools(paths);
+      }
     }
     progress.update(
       (s) => s.copyWith(
-        tools: const SetupPart(PartPhase.done),
-        python: status.pythonReady
-            ? const SetupPart(PartPhase.done)
-            : const SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up.'),
+        tools: SetupPart(paths.toolsReady ? PartPhase.done : PartPhase.missing),
+        python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.missing),
       ),
     );
+    // Once Git and the parts' first state are known, the setup has looked (the first-start step decides only then).
+    unawaited(gitChecked.then((_) => progress.update((s) => s.copyWith(looked: true))));
+    if (!paths.toolsReady) return;
     await manager.start();
-  } on DownloadFailure catch (e) {
-    // An installed runtime starts anyway; only a missing one is an error.
-    if (paths.runnable) {
-      manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.done)));
-      await manager.start();
-      unawaited(_backgroundRefresh(paths));
-      unawaited(_setUpPython(storage, paths, manager.setup));
-    } else {
-      _toolsFailed(manager, storage, paths, e.message);
-    }
-  } on Exception catch (e) {
-    _toolsFailed(manager, storage, paths, 'The harness could not be started: $e');
+    if (File(paths.pythonArchive).existsSync() && paths.pythonReady) unawaited(_setUpPython(storage, paths, progress));
   } catch (e) {
     // Errors (TypeError and friends) are not Exceptions in Dart: never let
     // setup die silently without an error state and without a harness.
-    _toolsFailed(manager, storage, paths, 'The harness could not be started: $e');
+    _toolsFailed(manager, 'The harness could not be started: $e', () => _setup(storage, manager, paths));
+  }
+}
+
+/// The user's click: downloads the tools that are missing and puts them in place, then sets Python up and starts the
+/// harness. With only Python missing the harness runs already, and only Python is fetched.
+Future<void> _getTools(Storage storage, HarnessManager manager, RuntimePaths paths) async {
+  final progress = manager.setup, all = !paths.toolsReady;
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+  var paused = false, fetched = false;
+  ToolsDownload? download;
+  // Meanwhile the harness counts as starting: a message sent waits for it.
+  if (all) manager.markSettingUp();
+  progress
+    ..update(
+      (s) => s.copyWith(
+        tools: all ? SetupPart(PartPhase.working, progress: s.tools.progress) : null,
+        python: s.python.done ? null : SetupPart(PartPhase.waiting, progress: s.python.progress),
+      ),
+    )
+    ..pause = () {
+      if (fetched || !progress.value.downloading) return;
+      paused = true;
+      download?.stop();
+      const nothing = DownloadProgress(done: 0, total: 0);
+      progress.update(
+        (s) => s.copyWith(
+          tools: all ? SetupPart(PartPhase.missing, progress: s.tools.progress ?? nothing) : null,
+          python: s.python.done
+              ? null
+              : SetupPart(PartPhase.missing, progress: s.python.progress ?? (all ? null : nothing)),
+        ),
+      );
+    };
+  try {
+    final set = await fetchTools(client);
+    if (paused) return;
+    final files = download = ToolsDownload(
+      paths,
+      set,
+      all ? changedTools(paths, set) : const ['python'],
+      onProgress: (p) {
+        if (paused) return;
+        progress.update((s) {
+          final python = p.apart;
+          final rest = p.total - (python?.total ?? 0), speed = p.bytesPerSecond;
+          return s.copyWith(
+            tools: !all || rest == 0
+                ? null
+                : SetupPart(
+                    PartPhase.working,
+                    progress: DownloadProgress(
+                      done: p.done - (python?.done ?? 0),
+                      total: rest,
+                      bytesPerSecond: speed == null ? null : speed - (python?.bytesPerSecond ?? 0),
+                    ),
+                  ),
+            python: python == null || s.python.done ? null : SetupPart(PartPhase.waiting, progress: python),
+          );
+        });
+      },
+    );
+    if (!await files.run() || paused) return;
+    fetched = true;
+    await putToolsInPlace(paths);
+    if (!paths.toolsReady) throw const DownloadFailure('The tools were not installed.');
+    progress.update(
+      (s) => s.copyWith(
+        tools: SetupPart(PartPhase.done, progress: s.tools.progress),
+        python: SetupPart(PartPhase.working, progress: s.python.progress),
+      ),
+    );
+    await _setUpPython(storage, paths, progress);
+    if (all) await manager.start();
+  } catch (e) {
+    // (never silent: Errors are not Exceptions in Dart)
+    if (paused) return;
+    final why = e is DownloadFailure ? e.message : 'The tools could not be installed: $e';
+    if (all) {
+      _toolsFailed(manager, why, () => _getTools(storage, manager, paths));
+    } else {
+      progress.update(
+        (s) => s.copyWith(
+          python: SetupPart(PartPhase.failed, progress: s.python.progress, message: why),
+        ),
+      );
+    }
   } finally {
     client.close(force: true);
   }
@@ -229,35 +254,36 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
 
 /// The setup failed before the harness could run: the error state (Try again runs the setup again) and the tools'
 /// part shows why.
-void _toolsFailed(HarnessManager manager, Storage storage, RuntimePaths paths, String message) {
-  manager.reportError(message, retry: () => _setup(storage, manager, paths));
-  manager.setup.update((s) => s.copyWith(tools: SetupPart(PartPhase.failed, message: message), looked: true));
+void _toolsFailed(HarnessManager manager, String message, Future<void> Function() retry) {
+  manager.reportError(message, retry: retry);
+  manager.setup.update(
+    (s) => s.copyWith(
+      tools: SetupPart(PartPhase.failed, progress: s.tools.progress, message: message),
+      python: s.python.done ? null : SetupPart(PartPhase.missing, progress: s.python.progress),
+      looked: true,
+    ),
+  );
 }
 
-Future<ProcessResult> _run(String program, List<String> args, {Map<String, String>? environment}) =>
-    Process.run(program, args, environment: environment);
-
-/// Sets Python up when it is missing (after the harness started; it never holds the harness), then records the
-/// runtime state. The setup step shows how it went.
+/// Installs the Python that was downloaded and records what is there. The setup step shows how it went.
 Future<void> _setUpPython(Storage storage, RuntimePaths paths, SetupProgress progress) async {
-  if (paths.pythonReady) {
-    progress.update((s) => s.copyWith(python: const SetupPart(PartPhase.done)));
-    return;
-  }
-  progress.update((s) => s.copyWith(python: const SetupPart(PartPhase.working)));
+  SetupPart part(PartPhase phase, [String? message]) =>
+      SetupPart(phase, progress: progress.value.python.progress, message: message);
+  // (one that works already shows as done while a newer one takes its place)
+  if (!paths.pythonReady) progress.update((s) => s.copyWith(python: part(PartPhase.working)));
+  String? why;
   try {
-    final status = await retryPythonOnly(paths);
-    writeRuntimeState(storage.dir, status);
-    progress.update(
-      (s) => s.copyWith(
-        python: status.pythonReady
-            ? const SetupPart(PartPhase.done)
-            : const SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up.'),
-      ),
-    );
+    writeRuntimeState(storage.dir, await finishTools(paths));
   } catch (e) {
-    progress.update((s) => s.copyWith(python: SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up: $e')));
+    why = ': $e';
   }
+  progress.update(
+    (s) => s.copyWith(
+      python: paths.pythonReady
+          ? part(PartPhase.done)
+          : part(PartPhase.failed, 'Python 3.14 could not be set up${why ?? '.'}'),
+    ),
+  );
 }
 
 /// Looks whether the PC's Git is there, and whether the app can install it here.
@@ -267,6 +293,7 @@ Future<void> _checkGit(SetupProgress progress) async {
     return;
   }
   final canInstall = Platform.isLinux && await gitPackageManager() != null;
+  if (progress.value.git == GitPhase.installing) return;
   progress.update((s) => s.copyWith(git: GitPhase.missing, canInstallGit: canInstall));
 }
 
@@ -282,29 +309,5 @@ Future<void> _installGit(SetupProgress progress) async {
         gitMessage: 'Git was not installed: the password window was closed, or the install did not finish.',
       ),
     );
-  }
-}
-
-/// The background runtime refresh: asks the release for its file list and,
-/// when it changed since the installed build, downloads the changed files
-/// beside the installed build and records them for the next start. It never
-/// swaps files under the running harness and never reports an error (the
-/// installed build keeps running; the next start retries the check).
-Future<void> _backgroundRefresh(RuntimePaths paths) async {
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-  try {
-    final release = await latestEngineRelease(client, engineReleases);
-    if (release == null) return;
-    await stageRuntimeRefresh(
-      client: client,
-      release: release,
-      folder: paths.folder,
-      os: paths.os,
-      arch: thisArch,
-    );
-  } catch (_) {
-    // Offline or the release is unreachable: the next start checks again.
-  } finally {
-    client.close(force: true);
   }
 }

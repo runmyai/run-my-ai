@@ -249,20 +249,11 @@ class EngineDownload {
     this.onProgress,
     this.unpack = unpackArchive,
     this.beforeInstall,
-    this.installTop = 'tokenwing',
-    this.installMarker,
   });
 
   final EngineRelease release;
   final String asset, build, engineFolder;
 
-  /// The one top folder inside the unpacked archive / file list that holds the installed files (the engine's
-  /// `tokenwing` folder; the runtime installer passes `runtime`).
-  final String installTop;
-
-  /// The file (relative to [installTop]) whose presence proves the install is complete; the engine program by
-  /// default.
-  final String? installMarker;
   final Future<int?> Function(String path) free;
   final void Function(DownloadProgress progress)? onProgress;
 
@@ -429,7 +420,7 @@ class EngineDownload {
   void _swapIn(String top, {String? listSha256, Map<String, String>? fileShas}) {
     final sep = Platform.pathSeparator;
     final fresh = Directory('$engineFolder.new'), old = Directory('$engineFolder.old');
-    if (!File('$top$sep${(installMarker ?? engineProgram).replaceAll('/', sep)}').existsSync()) {
+    if (!File('$top$sep$engineProgram').existsSync()) {
       fresh.deleteSync(recursive: true);
       throw const DownloadFailure('The download did not hold the engine. Nothing was changed.');
     }
@@ -466,30 +457,22 @@ class EngineDownload {
   /// and swapped in. True when installed; false when [stop] was called.
   Future<bool> _runFiles(HttpClient client, Uri listUrl, String sha) async {
     final prepared = await _prepareFiles(client, listUrl, sha);
-    if (prepared.staged case final staged?) {
-      await _assembleAndSwap(staged, have: prepared.have);
-      return true;
-    }
-    return false;
+    if (prepared == null) return false;
+    await _assembleAndSwap(prepared.staged, have: prepared.have);
+    return true;
   }
 
-  /// Fetches the release's file list (checked against its signed [sha]), compares it with [currentListSha256]
-  /// before touching the installed folder, and downloads the files the installed build does not have into the
-  /// staging folder beside it. Nothing is swapped. Null when [stop] was called or the list is the one already
-  /// installed ([unchanged] says which).
-  Future<({bool unchanged, String listSha256, StagedEngineFiles? staged, Map<String, String>? have})> _prepareFiles(
+  /// Fetches the release's file list (checked against its signed [sha]) and downloads the files the installed build does
+  /// not have into the staging folder beside it. Nothing is swapped. Null when [stop] was called.
+  Future<({StagedEngineFiles staged, Map<String, String> have})?> _prepareFiles(
     HttpClient client,
     Uri listUrl,
-    String sha, {
-    String? currentListSha256,
-  }) async {
+    String sha,
+  ) async {
     final sep = Platform.pathSeparator;
     final listBytes = await fetchBytes(client, listUrl, 'The engine file list');
     if (sha256Hex(listBytes) != sha) {
       throw const DownloadFailure('The engine file list does not match its checksum, so nothing was installed.', broken: true);
-    }
-    if (currentListSha256 != null && currentListSha256 == sha) {
-      return (unchanged: true, listSha256: sha, staged: null, have: null);
     }
     final list = parseEngineFiles(utf8.decode(listBytes), engineBuildName(asset));
     if (list == null) throw DownloadFailure('The release lists no files for $asset.');
@@ -509,7 +492,7 @@ class EngineDownload {
         if (e is File) have.putIfAbsent(await sha256OfFile(e.path), () => e.path);
       }
     }
-    if (_stopped) return (unchanged: false, listSha256: sha, staged: null, have: null);
+    if (_stopped) return null;
     final needed = <String, int>{};
     for (final f in list.files) {
       if (f.sha256 case final s? when !have.containsKey(s)) needed[s] = f.size!;
@@ -532,46 +515,10 @@ class EngineDownload {
         onProgress: onProgress,
         free: free,
       );
-      if (_stopped || !await download.run()) return (unchanged: false, listSha256: sha, staged: null, have: null);
+      if (_stopped || !await download.run()) return null;
     }
     final staged = (listSha256: sha, stagingDir: staging, files: list.files);
-    return (unchanged: false, listSha256: sha, staged: staged, have: have);
-  }
-
-  /// Downloads a changed build beside the installed one without putting it in place, for refreshes that must not
-  /// replace files under a running process: the caller saves the returned [StagedEngineFiles] and later calls
-  /// [applyStaged] when nothing is running. When the release's file list is still the one recorded in
-  /// [currentListSha256] (the installed record's checksum), no file is read or downloaded and [unchanged] is true.
-  Future<({bool unchanged, String listSha256, StagedEngineFiles? staged})> stageFiles({String? currentListSha256}) async {
-    final file = release.assets[asset];
-    if (file == null) throw DownloadFailure('This release has no $asset.');
-    final client = _client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-    try {
-      Directory(_parent).createSync(recursive: true);
-      final Map<String, String> sums;
-      try {
-        sums = await signedSums(client, release.assets);
-      } on IOException {
-        if (_stopped) return (unchanged: false, listSha256: '', staged: null);
-        throw const DownloadFailure('Could not reach GitHub. Check the internet connection, then press Resume.');
-      }
-      final list = release.assets[engineFilesName];
-      if (list == null || !sums.containsKey(engineFilesName)) {
-        throw DownloadFailure('This release has no file list for $asset, so it cannot be staged.');
-      }
-      final prepared = await _prepareFiles(client, list.url, sums[engineFilesName]!, currentListSha256: currentListSha256);
-      return (unchanged: prepared.unchanged, listSha256: prepared.listSha256, staged: prepared.staged);
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  /// Puts a build downloaded by [stageFiles] in place of the installed one. Files the installed build already
-  /// has are copied from it (checksummed here, at apply time only); the rest come from the staging folder.
-  Future<bool> applyStaged(StagedEngineFiles staged) async {
-    if (_stopped) return false;
-    await _assembleAndSwap(staged);
-    return true;
+    return (staged: staged, have: have);
   }
 
   /// Puts the staged files together beside the installed build and swaps the result in.
@@ -599,7 +546,7 @@ class EngineDownload {
     await beforeInstall?.call();
     final fresh = Directory('$engineFolder.new');
     if (fresh.existsSync()) fresh.deleteSync(recursive: true);
-    final top = '${fresh.path}$sep$installTop';
+    final top = [fresh.path, 'tokenwing'].join(sep);
     try {
       for (final f in files) {
         final path = '$top$sep${f.path.replaceAll('/', sep)}';
@@ -638,8 +585,7 @@ String engineBuildName(String asset) =>
 /// One entry of a build in the file list: a file (size, checksum, whether it is a program) or a link.
 typedef EngineFileEntry = ({String path, int? size, String? sha256, bool program, String? link});
 
-/// A build downloaded by [EngineDownload.stageFiles] but not yet put in place: the file list's checksum, the
-/// folder holding the downloaded blobs (by checksum), and the list's entries.
+/// A build's downloaded files: the file list's checksum, the folder holding them (by checksum), and the list's entries.
 typedef StagedEngineFiles = ({String listSha256, String stagingDir, List<EngineFileEntry> files});
 
 /// The files of [build] in an engine file list, and where they are stored (a Hugging Face server and repo); null when

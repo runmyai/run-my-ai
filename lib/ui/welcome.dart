@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../harness/setup_progress.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
+import '../state/engine_setup.dart';
 import '../state/first_run.dart';
 import '../state/section.dart';
 import '../state/sharing.dart';
@@ -37,9 +41,59 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
     // step comes back for what is missing.
     if (f.welcomeShown && !f.setupOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (await _setupMissing() && mounted) await showEngineSetup(context, firstStart: true);
+        final missing = await _setupMissing();
+        if (!mounted) return;
+        missing ? await _step() : ref.read(firstRunProvider.notifier).setupDone();
       });
     }
+    _rest = ref.read(harnessManagerProvider)?.setup;
+    _rest?.addListener(_watch);
+    ref.listenManual(engineSetupProvider, (before, now) {
+      if ((before?.background ?? false) && !now.background && now.settingUp) {
+        now.complete(_rest?.value) ? _finish() : unawaited(_step());
+      } else {
+        scheduleMicrotask(_watch);
+      }
+    });
+  }
+
+  /// What the harness needs, while the setup goes on in the background.
+  SetupProgress? _rest;
+
+  /// The setup step is showing.
+  var _stepOpen = false;
+
+  @override
+  void dispose() {
+    _rest?.removeListener(_watch);
+    super.dispose();
+  }
+
+  /// Shows the setup step until everything is there, or until it is left for the background.
+  Future<void> _step() async {
+    if (_stepOpen) return;
+    _stepOpen = true;
+    await showEngineSetup(context, firstStart: true);
+    _stepOpen = false;
+    if (!mounted) return;
+    if (ref.read(engineSetupProvider).background) {
+      ref.read(firstRunProvider.notifier).mainShown();
+      _watch();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
+    }
+  }
+
+  /// In the background: the step comes back when something needs the user, and all is over once everything is there.
+  void _watch() {
+    if (!mounted || _stepOpen) return;
+    final s = ref.read(engineSetupProvider);
+    if (s.background && !s.underWay(_rest?.value)) ref.read(engineSetupProvider.notifier).foreground();
+  }
+
+  void _finish() {
+    ref.read(engineSetupProvider.notifier).close();
+    ref.read(firstRunProvider.notifier).setupDone();
   }
 
   /// Whether the harness still needs something (the assistant's tools, Python, Git), once the setup has looked.
@@ -54,13 +108,14 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
 
   /// The setup step if the engine or anything the harness needs is missing, then the chat section of the main window.
   Future<void> _afterWelcome() async {
-    if (engineMissing(ref) || await _setupMissing()) {
-      if (!mounted) return;
-      await showEngineSetup(context, firstStart: true);
-    }
+    final missing = await _setupMissing();
     if (!mounted) return;
-    ref.read(sectionProvider.notifier).select(Section.chat);
-    ref.read(firstRunProvider.notifier).setupDone();
+    if (missing || engineMissing(ref)) {
+      await _step();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
+    }
+    if (mounted) ref.read(sectionProvider.notifier).select(Section.chat);
   }
 
   @override
@@ -130,7 +185,11 @@ class _Welcome extends StatelessWidget {
                 Text(
                   'Simple, private, fast and models beyond your memory. This is an early version, getting better every '
                   "week. We're here to provide you the best local AI experience. We'd love to hear from you anytime.",
-                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
                 ),
                 const SizedBox(height: 28),
                 MainButton(
@@ -171,11 +230,18 @@ class _Sharing extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(shareTitle, style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text)),
+                Text(
+                  shareTitle,
+                  style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text),
+                ),
                 const SizedBox(height: 14),
                 Text(
                   shareWhy,
-                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
                 ),
                 const SizedBox(height: 22),
                 const SharingChoices(large: true),
@@ -195,13 +261,26 @@ class _Sharing extends ConsumerWidget {
                           onContinue();
                         },
                       ),
-                      AppButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                      AppButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
                     ] else
-                      MainButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                      MainButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
                   ],
                 ),
                 const SizedBox(height: 18),
-                Text(shareLater, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
+                Text(
+                  shareLater,
+                  style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
+                ),
               ],
             ),
           ),

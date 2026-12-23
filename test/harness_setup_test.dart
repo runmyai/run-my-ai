@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/harness_setup.dart';
+import 'package:runmyai/harness/setup_progress.dart';
 
 void main() {
   late Directory dir;
@@ -64,6 +65,19 @@ void main() {
     addTearDown(manager.dispose);
     expect(manager.state.phase, HarnessPhase.error);
     expect(manager.state.message, contains('could not be started'));
+    expect(manager.running, isFalse);
+  });
+
+  test('at the start what is not installed is told as missing, and nothing is downloaded before the user asks', () async {
+    final bundle = folder('harness');
+    final storage = Storage(folder('data'));
+    final manager = startHarnessSetup(storage, environment: {'RUNMYAI_HARNESS_BUNDLE': bundle.path}, executableFolder: dir.path);
+    addTearDown(manager.dispose);
+    for (var i = 0; i < 100 && !manager.setup.value.looked; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(manager.setup.value.tools.phase, PartPhase.missing);
+    expect(manager.setup.value.python.phase, PartPhase.missing);
     expect(manager.running, isFalse);
   });
 }

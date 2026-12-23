@@ -26,6 +26,7 @@ import '../system/install_id.dart';
 import '../system/chime.dart';
 import '../system/keep_awake.dart';
 import 'benchmark.dart';
+import 'engine_setup.dart';
 import 'chat_lines.dart';
 import 'prefs.dart';
 import 'profiles.dart';
@@ -807,7 +808,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Whether a benchmark is running or a model is loading or hosted for other programs: either owns the engine, so no
   /// reply may start or swap it.
-  bool get _benchmarking => ref.read(benchmarkProvider).running || ref.read(serveProvider).busy;
+  bool get _benchmarking =>
+      ref.read(benchmarkProvider).running || ref.read(serveProvider).busy || ref.read(settingUpProvider);
 
   /// Sends [text] (and optional [attachments]) in the open chat (a new chat if none is open). Switching chats does not
   /// stop the reply. While a reply is being written in the open chat this refuses (the page's Ctrl+Enter queues
