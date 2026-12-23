@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/engine_backend.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/context_ring.dart';
 import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
@@ -36,6 +38,24 @@ final qwen = model('qwen', ModelThinking.optional, ['low', 'medium', 'xhigh']);
 final ling = model('ling', ModelThinking.optional);
 final flint = model('flint', ModelThinking.always);
 
+/// The open chat: none, or one with a turn that ran with thinking off.
+class _OpenChat extends ChatsNotifier {
+  _OpenChat({this.hasTurn = false});
+  final bool hasTurn;
+  final agreed = <String>[];
+  @override
+  ChatsState build() => const ChatsState();
+  @override
+  bool rereadsWith(String choice, {bool whenUnknown = true}) => hasTurn && choice != 'off';
+  @override
+  void agreeThinking(String choice) => agreed.add(choice);
+}
+
+class _Ring extends ContextRingNotifier {
+  @override
+  ContextRingState build() => const ContextRingState(tokens: 1234);
+}
+
 void main() {
   late Directory dir;
   setUp(() => dir = Directory.systemTemp.createTempSync('thinking-levels'));
@@ -44,7 +64,9 @@ void main() {
   ProviderContainer container([PrefsData? saved]) {
     final storage = Storage(dir);
     if (saved != null) storage.writePrefs(saved);
-    final c = ProviderContainer(overrides: [storageProvider.overrideWithValue(storage)]);
+    final c = ProviderContainer(
+      overrides: [storageProvider.overrideWithValue(storage), chatsProvider.overrideWith(_OpenChat.new)],
+    );
     addTearDown(c.dispose);
     return c;
   }
@@ -141,6 +163,42 @@ void main() {
     await tester.pumpAndSettle();
     expect(c.read(prefsProvider).thinkingChoice(qwen), 'off');
     expect(bulb(tester).filled, isNull);
+  });
+
+  testWidgets('in a chat the change asks first, at any length; Cancel changes nothing', (tester) async {
+    final storage = Storage(dir);
+    final chats = _OpenChat(hasTurn: true);
+    final c = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(storage),
+        chatsProvider.overrideWith(() => chats),
+        contextRingProvider.overrideWith(_Ring.new),
+      ],
+    );
+    addTearDown(c.dispose);
+    await show(tester, qwen, c);
+    Future<void> pick(String level) async {
+      await tester.tap(find.byKey(const Key('thinking-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key('thinking-$level')));
+      await tester.pumpAndSettle();
+    }
+
+    await pick('low');
+    expect(find.text('Change thinking to Low?'), findsOneWidget);
+    expect(find.textContaining('(about 1,234 tokens)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('thinking-cancel')));
+    await tester.pumpAndSettle();
+    expect(c.read(prefsProvider).thinkingChoice(qwen), 'off');
+    await pick('low');
+    await tester.tap(find.byKey(const Key('thinking-confirm')));
+    await tester.pumpAndSettle();
+    expect(c.read(prefsProvider).thinkingChoice(qwen), 'low');
+    expect(chats.agreed, ['low', 'low'], reason: 'agreed in the box, and kept with the choice');
+    // Back to the one the chat ran with: nothing is read again, nothing is asked.
+    await pick('off');
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(c.read(prefsProvider).thinkingChoice(qwen), 'off');
   });
 
   testWidgets('on / off only: a click switches it; always thinking: lit and fixed', (tester) async {

@@ -61,11 +61,15 @@ class ChatFile {
     required this.turnSteps,
     this.resumedNodes = const {},
     this.contextTokens,
+    this.ranThinking,
   });
 
   /// The chat's real size after its last engine request on the shown path (that request's prompt and what it
   /// wrote, as the engine counted it); null before any.
   final int? contextTokens;
+
+  /// The thinking its last reply ran with: 'off', 'on' (a model without levels) or the level; null when not known.
+  final String? ranThinking;
 
   /// The `runmyai-header` format version this reader supports.
   static const supportedFormatVersion = 1;
@@ -935,6 +939,19 @@ class ChatFile {
           if (total > 0) return total;
         }
         return null;
+      }(),
+      ranThinking: () {
+        String? set, ran;
+        for (final e in entries) {
+          if (isCustom(e, 'tokenwing-engine')) {
+            final t = dataOf(e)?['thinking'];
+            final effort = t is Map ? t['effort'] : null;
+            set = t is! Map ? null : (t['enabled'] == true ? (effort is String ? effort : 'on') : 'off');
+          }
+          final m = e['message'];
+          if (m is Map && m['role'] == 'assistant') ran = set;
+        }
+        return ran;
       }(),
     );
   }

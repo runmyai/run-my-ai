@@ -21,6 +21,7 @@ import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/notifications.dart';
+import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/queue.dart';
 import 'package:runmyai/system/folders.dart';
@@ -389,6 +390,29 @@ void main() {
     expect(back.rows.single.comment, 'why?');
     expect(state().pendingFollowUps, isEmpty);
     expect(client.followUps, isEmpty);
+  });
+
+  test('a chat is read again for another thinking level than its last turn ran with, until the user agreed', () async {
+    expect(chats().rereadsWith('low'), isFalse, reason: 'a new chat');
+    await sendHeld();
+    expect(chats().ranThinking, 'off');
+    expect(chats().rereadsWith('off'), isFalse);
+    expect(chats().rereadsWith('low'), isTrue, reason: 'after one message already');
+    chats().agreeThinking('low');
+    expect(chats().rereadsWith('low'), isFalse);
+    expect(chats().rereadsWith('xhigh'), isTrue);
+    held.add(const ReplyDone({}, finishReason: 'stop'));
+    await held.close();
+    await settle();
+    // The next turn runs with it: from then on the old one is the one that costs.
+    container.read(prefsProvider.notifier).setThinking('m', 'low');
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('two', file), isTrue);
+    await settle(100);
+    expect(chats().ranThinking, 'low');
+    expect(chats().rereadsWith('off'), isTrue);
+    chats().newChat();
+    expect(chats().rereadsWith('xhigh'), isFalse);
   });
 
   test('the openings of a new chat are saved ahead for every thinking level, in a hidden chat that is gone after', () async {

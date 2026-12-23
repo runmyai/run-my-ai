@@ -673,6 +673,26 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// [chatId]'s real size after its last engine request, as its file says (read when it was opened).
   int? savedContextTokens(String chatId) => _savedContext[chatId];
 
+  final _ranThinking = <String, String?>{};
+  final _agreedThinking = <String, String>{};
+
+  /// Whether [choice] of thinking makes the model read the open chat again: the level is at the very start of what it
+  /// reads. False for a chat without messages, for the level the chat last ran with, and once the user agreed to it.
+  bool rereadsWith(String choice, {bool whenUnknown = true}) {
+    final id = state.openId;
+    if (id == null || (state.open?.messages.isEmpty ?? false)) return false;
+    final ran = _ranThinking[id];
+    return ran == null ? whenUnknown && _agreedThinking[id] != choice : ran != choice && _agreedThinking[id] != choice;
+  }
+
+  /// The thinking the open chat last ran with; null when not known.
+  String? get ranThinking => _ranThinking[state.openId];
+
+  /// The user agreed that the open chat is read again for [choice].
+  void agreeThinking(String choice) {
+    if (state.openId case final id?) _agreedThinking[id] = choice;
+  }
+
   /// A new Projects chat in [folder] (its main folder; null: a Default chat, which gets a folder of its own).
   void newChatIn(String? folder) {
     newChat();
@@ -737,6 +757,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (!await file.exists()) return path;
       final parsed = ChatFile.parse(await file.readAsString(), decodeImages: false);
       _savedContext[info.id] = parsed.contextTokens;
+      _ranThinking.putIfAbsent(info.id, () => parsed.ranThinking);
       // Keep only extras belonging to the version on screen: the file's shown choices can
       // lag the index's (a flip whose harness write is still pending), and a note/run for a
       // version not shown must not attach to the wrong message.
@@ -1350,6 +1371,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (!current()) return;
       await _bindEngine(chat, model, run, chat.conversationId, thinking, effort);
       if (!current()) return;
+      _ranThinking[chat.id] = thinking ? effort ?? 'on' : 'off';
+      _agreedThinking.remove(chat.id);
       _turnEntryBase = _messageEntries(await client.getEntries()).length;
       if (!current()) return;
     } catch (e) {

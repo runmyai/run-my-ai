@@ -2955,11 +2955,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (!await _folderChosenForSend()) return;
     if (text.trim().isEmpty && attachments.isEmpty && rows.isEmpty) {
       // An empty box and a queue on hold: Enter starts the queue again.
-      if (ref.read(queueProvider)[chats.openId]?.hold != null) ref.read(chatsProvider.notifier).sendQueued(model.file);
+      if (ref.read(queueProvider)[chats.openId]?.hold != null && await _thinkingAgreed()) {
+        ref.read(chatsProvider.notifier).sendQueued(model.file);
+      }
       return;
     }
     // (An opened chat whose messages are still on their way cannot take a message yet: the text stays.)
     if (chats.openId != null && chats.open == null) return;
+    if (!await _thinkingAgreed()) return;
     // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too; it comes back if
     // the message is not taken. The attachments stay until it is.
     _text.clear();
@@ -2983,6 +2986,18 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focusBox();
+  }
+
+  /// Whether a turn of the open chat may begin with the model's thinking as it is now (see [confirmThinking]). Nothing
+  /// goes when another chat was opened while it asked.
+  Future<bool> _thinkingAgreed() async {
+    final model = ref.read(shownModelProvider)?.model;
+    if (model == null || model.thinking != ModelThinking.optional) return true;
+    final id = ref.read(chatsProvider).openId;
+    final ok = await confirmThinking(context, ref, ref.read(prefsProvider).thinkingChoice(model), sending: true);
+    if (!mounted) return false;
+    if (!ok) _focusBox();
+    return ok && ref.read(chatsProvider).openId == id;
   }
 
   /// Whether the open Projects chat can be sent in: extras that are gone were just dropped
@@ -3241,7 +3256,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
             chatId: chats.openId!,
             queue: queue,
             canSend: model != null && chats.replyingId == null && !benchmarking && !hosting,
-            onSendNext: () => ref.read(chatsProvider.notifier).sendQueued(model!.file),
+            onSendNext: () async {
+              if (await _thinkingAgreed()) ref.read(chatsProvider.notifier).sendQueued(model!.file);
+            },
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
         Padding(
@@ -3523,7 +3540,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                                   look: IconButtonLook.main,
                                   round: true,
                                   onTap: !legacyOpen && busy == null && hint == null
-                                      ? () => ref.read(chatsProvider.notifier).resume(model!.file)
+                                      ? () async {
+                                          if (await _thinkingAgreed()) ref.read(chatsProvider.notifier).resume(model!.file);
+                                        }
                                       : null,
                                 );
                               }

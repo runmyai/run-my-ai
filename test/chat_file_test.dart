@@ -190,6 +190,25 @@ void main() {
       expect(chat.messages.map((m) => m.bookmark), [true, false, false, false]);
     });
 
+    test('the thinking its last reply ran with; a change nothing ran with yet does not count', () {
+      String engine(String id, String thinking) =>
+          '{"type":"custom","id":"$id","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z",'
+          '"customType":"tokenwing-engine","data":{"baseUrl":"http://x","conversationId":"c"$thinking}}';
+      String reply(String id) =>
+          '{"type":"message","id":"$id","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z",'
+          '"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}';
+      String? ran(List<String> lines) => ChatFile.parse(
+        ['{"type":"session","version":3,"id":"s","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/"}', ...lines].join('\n'),
+      ).ranThinking;
+      final low = engine('e1', ',"thinking":{"enabled":true,"effort":"low"}');
+      expect(ran([low, reply('a1')]), 'low');
+      expect(ran([low, reply('a1'), engine('e2', ',"thinking":{"enabled":false}')]), 'low');
+      expect(ran([low, reply('a1'), engine('e2', ',"thinking":{"enabled":false}'), reply('a2')]), 'off');
+      expect(ran([engine('e1', ',"thinking":{"enabled":true}'), reply('a1')]), 'on');
+      expect(ran([engine('e1', ''), reply('a1')]), isNull);
+      expect(ran([reply('a1')]), isNull);
+    });
+
     test('a stopped reply keeps its partial stats; a reply without a stats entry has none', () {
       final chat = _read('stats.jsonl');
       final stopped = chat.messages[1];
