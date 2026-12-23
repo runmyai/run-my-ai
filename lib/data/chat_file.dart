@@ -659,20 +659,19 @@ class ChatFile {
     }
 
     final notes = <ChatFileNote>[];
-    // Compaction blocks: each compaction entry shows as one note where
-    // it sits in the chat — its label, then the compacted part's text, opening
-    // the archive line included. A failed or stopped compaction (our custom
-    // entries) shows its reason the same way.
+    // A compaction (shortened messages, a summary, or both in a row) shows as one line where it sits in the chat; a
+    // failed or stopped one (our custom entries) says why instead.
+    bool isCompaction(Map<String, Object?> e) =>
+        e['type'] == 'compaction' || (e['type'] == 'context_edit' && e['replacement'] != null);
+    Map<String, Object?>? before;
     for (final e in entries) {
-      if (e['type'] == 'compaction' && e['summary'] is String) {
+      final previous = before;
+      before = e;
+      if (isCompaction(e)) {
+        if (previous != null && (isCompaction(previous) || isCustom(previous, 'runmyai-compact-failed'))) continue;
         final id = idOf(e);
         final after = id == null ? null : nearestMessageAncestor(id);
-        notes.add(
-          ChatFileNote(
-            'Compacted earlier messages\n\n${e['summary'] as String}',
-            afterNode: after == null ? null : nodeOf[after],
-          ),
-        );
+        notes.add(ChatFileNote.compacted(afterNode: after == null ? null : nodeOf[after]));
         continue;
       }
       if (e['type'] == 'custom' &&

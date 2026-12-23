@@ -475,11 +475,38 @@ void main() {
         ].join('\n'),
       );
       expect(chat.notes, hasLength(2));
-      expect(chat.notes[0].text, startsWith('Compacted earlier messages'));
-      expect(chat.notes[0].text, contains('The earlier part summary.'));
-      expect(chat.notes[0].afterNode, 1);
+      expect([chat.notes[0].compacted, chat.notes[0].text, chat.notes[0].afterNode], [true, 'Compacted', 1]);
+      expect(chat.notes[1].compacted, isFalse);
       expect(chat.notes[1].text, "Couldn't compact: the model returned nothing");
       expect(chat.path.messages.map((m) => m.text), ['question one', 'answer one', 'question two', 'answer two']);
+    });
+
+    test('one line per compaction: shortened messages in a row, with or without a summary; a failed one has none', () {
+      String at(String id, String parent, String rest) =>
+          '{"id":"$id","parentId":${parent.isEmpty ? 'null' : '"$parent"'},"timestamp":"2026-01-01T10:00:00.000Z",$rest}';
+      String say(String role, String text) =>
+          '"type":"message","message":{"role":"$role","content":[{"type":"text","text":"$text"}],"stopReason":"stop","timestamp":0}';
+      const cut = '"type":"context_edit","targetId":"a1","replacement":{"content":[{"type":"text","text":"short"}]}';
+      final chat = ChatFile.parse(
+        [
+          '{"type":"session","version":3,"id":"c","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/files"}',
+          at('u1', '', say('user', 'one')),
+          at('a1', 'u1', say('assistant', 'answer one')),
+          at('e1', 'a1', cut),
+          at('e2', 'e1', cut),
+          at('u2', 'e2', say('user', 'two')),
+          at('a2', 'u2', say('assistant', 'answer two')),
+          at('e3', 'a2', cut),
+          at('c1', 'e3', '"type":"compaction","summary":"S","firstKeptEntryId":"u2","tokensBefore":9'),
+          at('u3', 'c1', say('user', 'three')),
+          at('a3', 'u3', say('assistant', 'answer three')),
+          // (a reply left out because it filled the context is no compaction)
+          at('e4', 'a3', '"type":"context_edit","targetId":"a3","replacement":null'),
+          at('f1', 'e4', '"type":"custom","customType":"runmyai-compact-failed","data":{"reason":"why"}'),
+          at('e5', 'f1', cut),
+        ].join('\n'),
+      );
+      expect([for (final n in chat.notes) (n.text, n.afterNode)], [('Compacted', 1), ('Compacted', 3), ("Couldn't compact: why", 5)]);
     });
 
     test('a newer formatVersion is reported and not parsed', () {

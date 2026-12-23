@@ -713,11 +713,23 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
-                  child: Text(
-                    note.text,
-                    key: const Key('chat-note'),
-                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
-                  ),
+                  child: note.compacted
+                      ? Row(
+                          key: const Key('compacted-line'),
+                          children: [
+                            Expanded(child: Divider(height: 1, color: c.border)),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Text(note.text, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
+                            ),
+                            Expanded(child: Divider(height: 1, color: c.border)),
+                          ],
+                        )
+                      : Text(
+                          note.text,
+                          key: const Key('chat-note'),
+                          style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
+                        ),
                 ),
               ),
             ),

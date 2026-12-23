@@ -231,6 +231,8 @@ export type AgentSessionEvent =
 			reason: "manual" | "threshold" | "overflow";
 			/** The summary written; undefined when there is none (failed, aborted, or shortening the messages was enough). */
 			result: CompactionResult | undefined;
+			/** The chat was made shorter (false: failed, stopped, or there was nothing to shorten). */
+			compacted?: boolean;
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
@@ -3335,6 +3337,7 @@ export class AgentSession {
 							reason: "manual",
 							result: undefined,
 							aborted: false,
+							compacted: result.edits.size > 0,
 							willRetry: false,
 						});
 						return trimmed;
@@ -3415,6 +3418,7 @@ export class AgentSession {
 				reason: "manual",
 				result: compactionResult,
 				aborted: false,
+				compacted: true,
 				willRetry: false,
 			});
 			return compactionResult;
@@ -3697,6 +3701,7 @@ export class AgentSession {
 							aborted: false,
 							willRetry,
 							errorMessage,
+							compacted: errorMessage === undefined && extensionResult.edits.size > 0,
 						});
 						if (errorMessage !== undefined) {
 							await this._emitSessionCompactFailed({
@@ -3776,7 +3781,7 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this._emit({ type: "compaction_end", reason, result, aborted: false, compacted: true, willRetry });
 
 			if (willRetry) return true;
 

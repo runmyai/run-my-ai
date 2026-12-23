@@ -392,6 +392,26 @@ void main() {
     expect(client.followUps, isEmpty);
   });
 
+  test('a compaction during a reply puts its line above the reply; one that made nothing shorter does not', () async {
+    await sendHeld();
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyCompacting(false));
+    await settle();
+    expect(state().open!.notes, isEmpty);
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyCompacting(false, compacted: true));
+    await settle();
+    final note = state().open!.notes.single;
+    expect([note.compacted, note.afterNode], [true, state().open!.messages.first.node]);
+    // It stays while the reply goes on.
+    held.add(const ReplyText('more words'));
+    await settle(200);
+    expect(state().open!.messages.last.text, contains('more words'));
+    expect(state().open!.notes, hasLength(1));
+  });
+
   test('a chat is read again for another thinking level than its last turn ran with, until the user agreed', () async {
     expect(chats().rereadsWith('low'), isFalse, reason: 'a new chat');
     await sendHeld();

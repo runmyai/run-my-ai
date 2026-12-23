@@ -134,8 +134,11 @@ class ReplyToolEnd extends ReplyEvent {
 
 /// A compaction (automatic or manual) started or ended while the reply is written.
 class ReplyCompacting extends ReplyEvent {
-  const ReplyCompacting(this.active);
+  const ReplyCompacting(this.active, {this.compacted = false});
   final bool active;
+
+  /// It ended and the chat was made shorter.
+  final bool compacted;
 }
 
 /// The reply failed and is being tried again by itself ([attempt] of [maxAttempts]); [active] false: the retrying ended.

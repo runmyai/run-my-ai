@@ -2688,8 +2688,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
           _publishReadPercent();
           _askReadPass();
         }
-      case ReplyCompacting(:final active):
+      case ReplyCompacting(:final active, :final compacted):
         state = state.copyWith(compacting: active);
+        // (above the reply being written; once it ends the chat's file says where it was)
+        final writing = _replying;
+        if (compacted && writing != null && writing.messages.length > 1) {
+          final note = ChatFileNote.compacted(afterNode: writing.messages[writing.messages.length - 2].node);
+          _replying = writing.copyWith(notes: [...writing.notes, note]);
+          final open = state.open;
+          if (open?.id == writing.id) state = state.copyWith(open: () => open!.copyWith(notes: [...open.notes, note]));
+        }
       case ReplyRetry(:final attempt, :final maxAttempts, :final active):
         state = state.copyWith(retrying: () => active ? (attempt: attempt, max: maxAttempts) : null);
       case ReplySpeed(:final live, :final average, :final predicted):

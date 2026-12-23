@@ -1206,7 +1206,7 @@ class _Turn {
         _out.add(const ReplyCompacting(true));
       case 'compaction_end':
         if (!_forThisSession(msg)) return;
-        _out.add(const ReplyCompacting(false));
+        _out.add(ReplyCompacting(false, compacted: msg['compacted'] == true));
       case 'engine_progress':
         if (!_forThisSession(msg)) return;
         _out.add(
