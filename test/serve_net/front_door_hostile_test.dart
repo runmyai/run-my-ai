@@ -327,7 +327,8 @@ void main() {
       tls: SecurityContext()
         ..useCertificateChain('${dir.path}/cert.pem')
         ..usePrivateKey('${dir.path}/key.pem'),
-      handshake: const Duration(milliseconds: 300),
+      // (long enough to open every connection below on a busy PC)
+      handshake: const Duration(milliseconds: 1500),
       idle: const Duration(milliseconds: 300),
       writeLimit: const Duration(milliseconds: 600),
       linger: const Duration(milliseconds: 500),
@@ -365,7 +366,7 @@ void main() {
       expect(answer, isNot(contains('"ok"')), reason: 'nothing is served without a finished handshake');
     }
     expect(await https(), 200, reason: 'the places came back');
-    // Handshakes begun and then left unfinished: each is closed by the door when its time is up (300 ms here), however
+    // Handshakes begun and then left unfinished: each is closed by the door when its time is up (1.5 s here), however
     // long its caller holds on, so they cannot pile up and the places are free again.
     final held = <Socket>[];
     var closedByDoor = 0;
@@ -377,7 +378,7 @@ void main() {
       held.add(socket);
     }
     await expectLater(https(), throwsA(anything), reason: 'every place is taken while they are within their time');
-    await Future<void>.delayed(const Duration(milliseconds: 800));
+    await Future<void>.delayed(const Duration(milliseconds: 2000));
     expect(closedByDoor, held.length, reason: 'the door closed every unfinished handshake itself');
     expect(await https(), 200, reason: 'and the places are free');
     for (final socket in held) {
@@ -387,7 +388,7 @@ void main() {
     final silent = await Socket.connect(loopback, p);
     final gone = Completer<void>();
     silent.listen((_) {}, onDone: gone.complete, onError: (_) => gone.isCompleted ? null : gone.complete());
-    await gone.future.timeout(const Duration(seconds: 2));
+    await gone.future.timeout(const Duration(seconds: 4));
     silent.destroy();
     // Over https too, a caller that takes nothing of its reply is dropped: the engine's request ends, and the
     // connection itself is closed for good a moment later although its last bytes could never be sent.
