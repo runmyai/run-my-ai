@@ -32,6 +32,7 @@ import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import { FakeHelper } from "./fake-helper.ts";
 import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
+import { changesOfWhatWasRead, WENT_BACK } from "./prefix-check.ts";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
@@ -397,6 +398,8 @@ async function makeHost(options?: {
 }
 
 function send(obj: Record<string, unknown>): void {
+	if (obj.type === "rewind" || obj.type === "compact")
+		captured.push({ method: "", url: WENT_BACK, headers: {}, body: undefined });
 	rpcIo.lineHandler!(JSON.stringify(obj));
 }
 
@@ -479,6 +482,8 @@ afterEach(async () => {
 	await host?.dispose();
 	host = undefined;
 	rmSync(tempDir, { recursive: true, force: true });
+	// In every test here: nothing the engine has read changes.
+	expect(changesOfWhatWasRead(captured)).toEqual([]);
 });
 
 describe("RPC chat files surface", { timeout: 30000 }, () => {
@@ -1930,12 +1935,14 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		await promptAndSettle("p3", "again");
 		let posts = sentMessages();
 		expect(lineIn(posts.at(-1)!, "Changed outside this chat since you last saw them:")).toBe(true);
-		expect(posts.at(-1)!.some((m) => JSON.stringify(m).includes(aPath))).toBe(true);
+		// (what changed, not only where)
+		expect(JSON.stringify(posts.at(-1))).toContain(
+			JSON.stringify("a.txt (1 line added, 1 removed)\n```diff\n@@ -1 +1 @@\n-a1\n+a2-external\n```").slice(1, -1),
+		);
 
 		await promptAndSettle("p4", "third");
 		posts = sentMessages();
-		// No new report: the only copy in context is the saved custom message
-		// from the previous turn (the notice now persists by design).
+		// No new report: the one of the turn before stays where it was.
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("Changed outside this chat")),
 		).toHaveLength(1);
@@ -1955,17 +1962,129 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 					JSON.stringify(m).includes("Changed outside this chat since you last saw them:"),
 			);
 		expect(folded).toHaveLength(1);
+		// (from the version it was told of, not from the older copy)
+		expect(JSON.stringify(folded[0])).toContain("-a2-external\\n+a3-external");
 
 		await promptAndSettle("p6", "sixth");
 		posts = sentMessages();
-		// Nothing new is reported: the only copies are the saved custom
-		// messages from the two earlier reports (nothing re-fires).
+		// Nothing new is reported: the two earlier reports stay where they were.
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("The user undid some file changes")),
 		).toHaveLength(1);
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("Changed outside this chat")),
 		).toHaveLength(2);
+	});
+
+	it("what the app tells the model during a task, and after the chat is opened again, stays where it was told", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const [aPath, bPath] = [join(projectDir, "a.txt"), join(projectDir, "b.txt")];
+		writeFileSync(aPath, "a1\n");
+		writeFileSync(bPath, "b1\n");
+		writeFileSync(join(projectDir, "AGENTS.md"), "# Notes\nUse tabs.\n");
+		const skill = join(tempDir, "skills", "bake-bread");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: bake-bread\ndescription: Use for bread.\n---\n\nKnead it.\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		await waitResponse("mc1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await toolTurn("p1", "make c", "bash", { command: "printf c > c.txt" });
+		await toolTurn("p2", "read a", "read", { path: "a.txt" });
+		await toolTurn("p3", "read b", "read", { path: "b.txt" });
+		await toolTurn("p4", "open the skill", "ability", { name: "bake-bread" });
+
+		// Each of these is told with the first request of a turn that goes on for another step.
+		const engine = globalThis.fetch;
+		let during: (() => void) | undefined;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const answer = await engine(input, init);
+			if (String(input).includes("/chat/completions")) {
+				during?.();
+				during = undefined;
+			}
+			return answer;
+		}) as typeof globalThis.fetch;
+		writeFileSync(aPath, "a2\n");
+		await toolTurn("q1", "outside change before", "read", { path: "b.txt" });
+		// (changed while the step runs: told after the step's result)
+		during = () => {
+			writeFileSync(bPath, "b2\n");
+			toolCallPlan ??= { name: "read", args: JSON.stringify({ path: "a.txt" }) };
+		};
+		await toolTurn("q2", "outside change during", "read", { path: "a.txt" });
+		send({ id: "cs1", type: "set_chat_settings", sessionId: "chat-1", skillsDisabled: ["bake-bread"] });
+		await waitResponse("cs1");
+		await toolTurn("q3", "skill off", "read", { path: "a.txt" });
+		writeFileSync(join(tempDir, "instructions.md"), "Always be brief.");
+		await toolTurn("q4", "instructions", "read", { path: "a.txt" });
+		// News of a finished job starts a reply of its own, with a change of the notes and a file in the same request.
+		writeFileSync(join(projectDir, "AGENTS.md"), "# Notes\nUse spaces.\n");
+		writeFileSync(aPath, "a3\n");
+		toolCallPlan = { name: "read", args: JSON.stringify({ path: "b.txt" }) };
+		let before = settledCount();
+		await host!.session.sendCustomMessage(
+			{
+				customType: "runmyai-job-notice",
+				content: "[App note] The job ended.",
+				display: false,
+				details: { noticeIds: [], wake: true },
+			},
+			{ triggerTurn: true },
+		);
+		await waitSettledSince(before);
+		// A finished password pick (question and answer) stays too.
+		before = settledCount();
+		await host!.session.sendCustomMessage(
+			{
+				customType: "runmyai-secret-pick",
+				content: "[App note] Which one?",
+				display: false,
+				details: { pickId: "k1" },
+			},
+			{ triggerTurn: true },
+		);
+		await waitSettledSince(before);
+		host!.session.sessionManager.appendCustomEntry("runmyai-secret-pick-done", { pickId: "k1", answered: true });
+		await promptAndSettle("q5", "after the pick");
+
+		const told = JSON.stringify(sentMessages().at(-1));
+		for (const text of [
+			"-a1\\\\n+a2",
+			"-b1\\\\n+b2",
+			"-a2\\\\n+a3",
+			"was turned off",
+			"Always be brief.",
+			"Use spaces.",
+			"Which one?",
+		]) {
+			expect(told.split(JSON.parse(`"${text}"`)).length - 1, text).toBe(1);
+		}
+
+		// The app closed and opened again: the chat is sent as it was.
+		await host!.dispose();
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+		await makeHost({ withExtensions: true, withTools: true });
+		send({ id: "op2", type: "open_session", path: chatPath, cwd: projectDir });
+		expect((await waitResponse("op2")).success).toBe(true);
+		send({ id: "cs2", type: "set_chat_settings", sessionId: "chat-1", skillsDisabled: ["bake-bread"] });
+		await waitResponse("cs2");
+		send({ id: "se2", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se2");
+		await promptAndSettle("r1", "still the same?");
+		expect(JSON.stringify(sentMessages().at(-1)).length).toBeGreaterThan(told.length);
 	});
 
 	it("a rewind that put the files back tells the model nothing; one that kept them tells it once", async () => {

@@ -9,6 +9,7 @@ import type { SessionEntry } from "../../core/session-manager.ts";
 import { estimateTextTokens } from "./context-fit.ts";
 import { type MenuItem, menuBudgetTokens } from "./menu.ts";
 import { fitNotesFiles, type ProjectNotes, projectNotesText } from "./notes.ts";
+import { messageAt, openingChangeType, type Place, placeAtEnd } from "./place.ts";
 
 /**
  * The parts of the opening that can change: the installed skills, the user's own instructions and the project notes.
@@ -19,8 +20,6 @@ import { fitNotesFiles, type ProjectNotes, projectNotesText } from "./notes.ts";
 
 /** The custom entry behind the opening: its start, then one entry per change. */
 export const openingEntryType = "runmyai-opening";
-/** The custom message type of a change; it is built per call and never saved as a message. */
-export const openingChangeType = "runmyai-opening-change";
 
 const skillsHeading =
 	"Your installed skills. To use one, call ability with its name first, then follow its instructions:";
@@ -80,7 +79,7 @@ interface OpeningRecord {
 	skills?: string;
 	instructions?: string;
 	notes?: string;
-	at?: { role: string; timestamp: number };
+	at?: Place;
 	text?: string;
 }
 
@@ -219,10 +218,11 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		const change = changesSince(last.record.told, input, last.index);
 		const lastMessage = input.messages.at(-1);
 		// (a paused reply that goes on must stay the last message: the news waits for the next call)
-		if (lastMessage && lastMessage.role !== "assistant" && !sameTold(change.told, last.record.told)) {
+		const at = placeAtEnd(input.messages);
+		if (at && lastMessage?.role !== "assistant" && !sameTold(change.told, last.record.told)) {
 			const record: OpeningRecord = {
 				told: change.told,
-				at: { role: lastMessage.role, timestamp: lastMessage.timestamp },
+				at,
 				...(change.text ? { text: change.text } : {}),
 			};
 			input.save(record);
@@ -246,10 +246,11 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 	for (const { record } of records.slice(1)) {
 		const { at, text } = record;
 		if (!at || !text) continue;
-		const index = out.findLastIndex((m) => m.role === at.role && m.timestamp === at.timestamp);
+		const message = messageAt(input.messages, at);
+		const index = message ? out.indexOf(message) : -1;
 		if (index < 0) continue;
 		// (before the user's own message, so that what the user asks is read last)
-		out.splice(at.role === "user" ? index : index + 1, 0, {
+		out.splice(message!.role === "user" ? index : index + 1, 0, {
 			role: "custom",
 			customType: openingChangeType,
 			content: appNote(text),

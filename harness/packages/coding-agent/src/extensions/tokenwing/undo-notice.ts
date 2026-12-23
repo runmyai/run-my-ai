@@ -17,8 +17,51 @@ import { touchedFiles } from "./notes.ts";
 // changed-outside line), kept in this one place.
 const undoLine = (files: string[]): string =>
 	`The user undid some file changes (${capList(files)}). These files are back to how they were earlier in this chat.`;
-const outsideLine = (files: string[]): string =>
-	`Changed outside this chat since you last saw them: ${capList(files)}. Continue with the current versions of these files.`;
+const outsideHeading = "Changed outside this chat since you last saw them:";
+
+/** The most of the changes one note shows: more than this is for the model to read itself. */
+const MAX_LINES = 300;
+const MAX_CHARS = 24_000;
+/** ... and of the context: a small one must not fill up with them. */
+const MAX_SHARE = 0.05;
+const MAX_FILES = 30;
+
+interface OutsideFile {
+	path: string;
+	/** As the note names it. */
+	name: string;
+	/** Its diff hunks; undefined when there is nothing to show (deleted, not text, too large). */
+	hunks?: string;
+	gone?: boolean;
+}
+
+const count = (n: number, what: string): string => `${n} line${n === 1 ? "" : "s"} ${what}`;
+
+/** The changed files with what changed in them, as far as it fits; the rest by name. */
+function outsideText(files: readonly OutsideFile[], contextWindow: number | undefined): string {
+	let lines = MAX_LINES;
+	let chars = Math.min(MAX_CHARS, (contextWindow ?? Number.POSITIVE_INFINITY) * MAX_SHARE * 3.6);
+	const parts = files.slice(0, MAX_FILES).map(({ name, hunks, gone }) => {
+		if (gone) return `${name} (deleted)`;
+		if (!hunks) return `${name} (changed)`;
+		const added = hunks.match(/^\+/gm)?.length ?? 0;
+		const removed = hunks.match(/^-/gm)?.length ?? 0;
+		const size = [
+			added ? count(added, "added") : "",
+			removed ? (added ? `${removed} removed` : count(removed, "removed")) : "",
+		]
+			.filter(Boolean)
+			.join(", ");
+		if (added + removed > lines || hunks.length > chars) return `${name} (${size}; too long to show here)`;
+		lines -= added + removed;
+		chars -= hunks.length;
+		// (a fence longer than any in the text)
+		const fence = "`".repeat(Math.max(3, ...[...hunks.matchAll(/`{3,}/g)].map((m) => m[0].length + 1)));
+		return `${name} (${size})\n${fence}diff\n${hunks}\n${fence}`;
+	});
+	const rest = files.length - parts.length;
+	return [outsideHeading, ...parts, ...(rest > 0 ? [`and ${rest} more files`] : [])].join("\n");
+}
 
 function capList(names: string[]): string {
 	const shown = names.slice(0, 10);
@@ -31,6 +74,8 @@ export interface UndoNoticeMarker {
 	files: string[];
 	hashes: Record<string, string>;
 	undoEntryIds: string[];
+	/** Per path: the stored version the note went by and the one it told the model of, for the next change's diff. */
+	seen?: Record<string, { base: string; blob: string }>;
 }
 
 export interface UndoNotice {
@@ -76,10 +121,35 @@ export function computeUndoNotice(input: {
 	cwd: string;
 	meta: ChatMetaData;
 	undoRoot: string;
+	contextWindow?: number;
 }): UndoNotice | undefined {
-	const { allEntries, contextEntries, cwd, meta, undoRoot } = input;
+	const { allEntries, contextEntries, cwd, meta, undoRoot, contextWindow } = input;
 
+	let reportedHashes: Record<string, string> = {};
+	let seen: NonNullable<UndoNoticeMarker["seen"]> = {};
+	const reportedUndoIds = new Set<string>();
+	for (const entry of allEntries) {
+		if (entry.type !== "custom" || entry.customType !== "runmyai-outside") continue;
+		const data = entry.data as Record<string, unknown> | undefined;
+		if (!data || typeof data !== "object") continue;
+		if (data.hashes && typeof data.hashes === "object") {
+			const hashes: Record<string, string> = {};
+			for (const [k, v] of Object.entries(data.hashes as Record<string, unknown>)) {
+				if (typeof v === "string") hashes[k] = v;
+			}
+			reportedHashes = hashes;
+			seen = (data.seen as typeof seen | undefined) ?? {};
+		}
+		if (Array.isArray(data.undoEntryIds)) {
+			for (const id of data.undoEntryIds as unknown[]) {
+				if (typeof id === "string") reportedUndoIds.add(id);
+			}
+		}
+	}
+	// (changed, told, and now back as it was: news as well)
+	const toldOther = (path: string, sha: string): boolean => seen[path]?.base === sha && seen[path].blob !== sha;
 	const changed = new Map<string, string>();
+	const stored = new Map<string, { repo: ShadowSnapshots; rel: string; sha: string; link: boolean }>();
 	if (undoGitAvailable()) {
 		const folders = undoTrackedFolders({
 			cwd,
@@ -100,6 +170,7 @@ export function computeUndoNotice(input: {
 			if (!treeEntry) continue;
 			const token = currentToken(file.path);
 			if (token === "skip") continue;
+			stored.set(file.path, { repo, rel, sha: treeEntry.sha, link: treeEntry.mode === "120000" });
 			if (treeEntry.mode !== "120000" && token !== "missing" && !token.startsWith("size:")) {
 				// Compare like with like: hash the current bytes through the same
 				// clean filter (autocrlf/LFS) the snapshot stored, not raw bytes.
@@ -107,32 +178,14 @@ export function computeUndoNotice(input: {
 				try {
 					filtered = repo.filteredBlobSha(rel, readFileSync(file.path));
 				} catch {}
-				if ((filtered ?? token) !== treeEntry.sha) changed.set(file.path, token);
+				if ((filtered ?? token) !== treeEntry.sha || toldOther(file.path, treeEntry.sha))
+					changed.set(file.path, token);
 			} else if (token !== treeEntry.sha) {
 				changed.set(file.path, token);
 			}
 		}
 	}
 
-	let reportedHashes: Record<string, string> = {};
-	const reportedUndoIds = new Set<string>();
-	for (const entry of allEntries) {
-		if (entry.type !== "custom" || entry.customType !== "runmyai-outside") continue;
-		const data = entry.data as Record<string, unknown> | undefined;
-		if (!data || typeof data !== "object") continue;
-		if (data.hashes && typeof data.hashes === "object") {
-			const hashes: Record<string, string> = {};
-			for (const [k, v] of Object.entries(data.hashes as Record<string, unknown>)) {
-				if (typeof v === "string") hashes[k] = v;
-			}
-			reportedHashes = hashes;
-		}
-		if (Array.isArray(data.undoEntryIds)) {
-			for (const id of data.undoEntryIds as unknown[]) {
-				if (typeof id === "string") reportedUndoIds.add(id);
-			}
-		}
-	}
 	const pendingOutside = [...changed.entries()]
 		.filter(([path, token]) => reportedHashes[path] !== token)
 		.map(([p]) => p);
@@ -156,15 +209,33 @@ export function computeUndoNotice(input: {
 	// the undo line already explains them, so they are not outside changes too.
 	const outsideToReport = pendingOutside.filter((path) => !undoneFiles.includes(path));
 	if (outsideToReport.length === 0 && pendingUndoIds.length === 0) return undefined;
+	const nowSeen = { ...seen };
+	const outsideFiles = outsideToReport.map((path): OutsideFile => {
+		const name = isPathWithin(cwd, path) ? relative(cwd, path).split(sep).join("/") : path;
+		const token = changed.get(path)!;
+		if (token === "missing") return { path, name, gone: true };
+		const { repo, rel, sha, link } = stored.get(path)!;
+		if (link || token.startsWith("size:")) return { path, name };
+		try {
+			// (told before and not copied since: from that version on)
+			const from = seen[path]?.base === sha ? seen[path].blob : sha;
+			const now = repo.changesFrom(from, rel, readFileSync(path));
+			if (now) nowSeen[path] = { base: sha, blob: now.blob };
+			return { path, name, hunks: now?.hunks };
+		} catch {
+			return { path, name };
+		}
+	});
 	const lines: string[] = [];
 	if (toldFiles.length > 0) lines.push(undoLine(toldFiles));
-	if (outsideToReport.length > 0) lines.push(outsideLine(outsideToReport));
+	if (outsideFiles.length > 0) lines.push(outsideText(outsideFiles, contextWindow));
 	return {
-		content: lines.join(" "),
+		content: lines.join("\n\n"),
 		marker: {
 			files: outsideToReport,
 			hashes: Object.fromEntries(changed),
 			undoEntryIds: [...reportedUndoIds, ...pendingUndoIds],
+			seen: nowSeen,
 		},
 	};
 }

@@ -1,7 +1,6 @@
 /**
  * The context of tokenwing sessions: puts the latest unfinished reply back
- * into what the model sees from its `runmyai-partial` deltas, leaves finished
- * secret picks out, and counts messages for the context ring with the engine's
+ * into what the model sees from its `runmyai-partial` deltas, and counts messages for the context ring with the engine's
  * `/tokenize`.
  *
  * Counts are cached per message entry id for the process's life. The
@@ -12,63 +11,6 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { nearestMessageAncestorId, type SessionEntry } from "../../core/session-manager.ts";
-
-/**
- * Drop finished secret-pick pairs (the hidden question and the model's
- * one-number answer) from the context: the done records
- * (`runmyai-secret-pick-done` custom entries) say which picks finished
- * and whether an answer was written. Everything before a pair stays
- * byte-identical (the cached prefix is untouched); the answer's own
- * tool results go with it. Unfinished picks stay.
- */
-export function stripSecretPicks(messages: AgentMessage[], entries: readonly SessionEntry[]): AgentMessage[] {
-	const done = new Map<string, boolean>();
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== "runmyai-secret-pick-done") continue;
-		const data = entry.data as { pickId?: unknown; answered?: unknown } | undefined;
-		if (typeof data?.pickId === "string") done.set(data.pickId, data.answered === true);
-	}
-	if (done.size === 0) return messages;
-	const isPick = (m: AgentMessage): string | undefined => {
-		if (m.role !== "custom") return undefined;
-		const custom = m as { customType?: unknown; details?: { pickId?: unknown } };
-		if (custom.customType !== "runmyai-secret-pick") return undefined;
-		const pickId = custom.details?.pickId;
-		return typeof pickId === "string" && done.has(pickId) ? pickId : undefined;
-	};
-	const drop = new Set<number>();
-	const droppedToolCalls = new Set<string>();
-	for (let i = 0; i < messages.length; i++) {
-		const pickId = isPick(messages[i]!);
-		if (pickId === undefined) continue;
-		drop.add(i);
-		if (!done.get(pickId)) continue;
-		// The answer is the next assistant message after the question.
-		for (let j = i + 1; j < messages.length; j++) {
-			if (drop.has(j) || messages[j]!.role !== "assistant") continue;
-			drop.add(j);
-			const content = (messages[j] as { content?: unknown }).content;
-			if (Array.isArray(content)) {
-				for (const block of content) {
-					if (
-						typeof block === "object" &&
-						block !== null &&
-						(block as { type?: unknown }).type === "toolCall" &&
-						typeof (block as { id?: unknown }).id === "string"
-					) {
-						droppedToolCalls.add((block as { id: string }).id);
-					}
-				}
-			}
-			break;
-		}
-	}
-	if (drop.size === 0) return messages;
-	const out = messages.filter(
-		(m, i) => !drop.has(i) && !(m.role === "toolResult" && droppedToolCalls.has(m.toolCallId)),
-	);
-	return out.length === messages.length ? messages : out;
-}
 
 /** What a message costs besides its text (its role and the marks around it), in tokens. */
 export const CONTEXT_FIT_MESSAGE_OVERHEAD = 8;

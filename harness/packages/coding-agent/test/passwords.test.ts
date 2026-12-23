@@ -475,7 +475,7 @@ describe("passwords and secrets over the fake helper", () => {
 		await expect(unknown).rejects.toThrow("There is no saved password or key called NOPE.");
 	});
 
-	it("real stack: the faux model answers the pick with 2, and the pair leaves later requests", async () => {
+	it("real stack: the faux model answers the pick with 2, and what it read stays in later requests", async () => {
 		const harness = await createHarness({ extensionFactories: [tokenWingExtension] });
 		const reg2 = new JobRegistry({
 			client: new HelperClient(join(tmp, "h.sock")),
@@ -558,8 +558,8 @@ describe("passwords and secrets over the fake helper", () => {
 				).toBe(true),
 			);
 			expect(requests).toHaveLength(2);
-			expect(requests[1]).not.toContain("A command needs a password");
-			expect(requests[1]).not.toContain("Saved passwords");
+			// (taken out, the whole chat would be read again)
+			expect(requests[1]!.startsWith(requests[0]!.slice(0, -1))).toBe(true);
 		} finally {
 			reg2.dispose();
 			harness.cleanup();
@@ -730,7 +730,7 @@ describe("passwords and secrets over the fake helper", () => {
 					),
 				).toBe(true),
 			);
-			expect(requests[2]).not.toContain("Saved passwords");
+			expect(requests[2]!.startsWith(requests[1]!.slice(0, -1))).toBe(true);
 		} finally {
 			reg2.dispose();
 			harness.cleanup();

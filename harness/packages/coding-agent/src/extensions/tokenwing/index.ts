@@ -4,18 +4,16 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
-import { appNote } from "../../core/app-note.ts";
 import { chatMetaFromEntries } from "../../core/chat-meta.ts";
 import { estimateTokens } from "../../core/compaction/compaction.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { getJobRegistry } from "../../core/jobs/registry.ts";
 import { SAVE_SECRET_TOOL_DESCRIPTION, SAVE_SECRET_TOOL_RESULT } from "../../core/jobs/secret-texts.ts";
-import type { CustomMessage } from "../../core/messages.ts";
 import type { SessionEntry, SessionProjection } from "../../core/session-manager.ts";
 import { undoSafeChatId } from "../../core/undo/snapshots.ts";
 import { CHAT_SEARCH_TOOL_NAME, createChatSearchTool } from "./chat-search.ts";
 import { type CompactDetails, compactSteps, latestNotes, type Summarizer } from "./compaction.ts";
-import { estimateTextTokens, restoreUnfinishedReply, stripSecretPicks } from "./context-fit.ts";
+import { estimateTextTokens, restoreUnfinishedReply } from "./context-fit.ts";
 import { insertDateLines } from "./date-line.ts";
 import {
 	buildMenuItems,
@@ -33,6 +31,7 @@ import {
 import { insertUserNews, projectNotes, touchedFiles } from "./notes.ts";
 import { createOpenToolDefinition } from "./open-tool.ts";
 import { openingEntryType, userInstructions, withOpening } from "./opening.ts";
+import { insertToldNotes, placeAtEnd, type ToldNote } from "./place.ts";
 import { createTokenWingProvider } from "./provider.ts";
 import {
 	getSkillCatalog,
@@ -375,8 +374,8 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 		return { action: "transform" as const, text: out };
 	});
 
-	// Before each LLM call: put the latest unfinished reply back from its partial deltas, and leave out the finished
-	// secret picks (question and answer). Nothing else is ever left out here: a chat that gets too long is compacted.
+	// Before each LLM call: put the latest unfinished reply back from its partial deltas. Nothing is ever left out here,
+	// not even a finished secret pick (the model would read the whole chat again): a chat that gets too long is compacted.
 	pi.on("context", async (event, ctx) => {
 		const manager = ctx.sessionManager;
 		let entries: ReturnType<typeof manager.getEntries>;
@@ -386,8 +385,7 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			return undefined;
 		}
 		const entryIds = alignedEntryIds(manager.buildSessionProjection(), event.messages);
-		const restored = restoreUnfinishedReply(event.messages, entries, entryIds, ctx.model);
-		const messages = stripSecretPicks(restored, entries);
+		const messages = restoreUnfinishedReply(event.messages, entries, entryIds, ctx.model);
 		return messages !== event.messages ? { messages } : undefined;
 	});
 
@@ -439,13 +437,6 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 			});
 		} catch {}
 		messages = insertDateLines(insertUserNews(messages, branch), entries);
-		let changed =
-			messages.length !== event.messages.length || messages.some((message, i) => message !== event.messages[i]);
-
-		if (turnedOff.length > 0) {
-			pi.appendEntry("runmyai-skill-off", { names: turnedOff });
-		}
-
 		const notice = goesOn
 			? undefined
 			: computeUndoNotice({
@@ -454,54 +445,22 @@ export default function tokenWingExtension(pi: ExtensionAPI): void {
 					cwd: manager.getCwd(),
 					meta,
 					undoRoot: join(dirname(dirname(getAgentDir())), "undo", undoSafeChatId(manager.getSessionId())),
+					contextWindow: ctx.model?.contextWindow,
 				});
+		// Saved with its place at once, not as a message: while a reply runs a message is saved only after the step, so
+		// the next request would hold the note further down than this one does.
+		const at = placeAtEnd(event.messages);
+		const text = [notice?.content, turnedText].filter(Boolean).join("\n\n");
+		const told: ToldNote | undefined = at && text ? { at, text } : undefined;
+		if (turnedOff.length > 0) {
+			pi.appendEntry("runmyai-skill-off", { names: turnedOff, ...(notice?.content ? {} : told) });
+		}
 		if (notice) {
-			pi.appendEntry("runmyai-outside", notice.marker);
+			pi.appendEntry("runmyai-outside", { ...notice.marker, ...(notice.content ? told : {}) });
 		}
-		const news = [notice?.content, turnedText].filter(Boolean).join(" ");
-		if (notice?.content) {
-			const content = appNote(news);
-			const message: CustomMessage = {
-				role: "custom",
-				customType: notice.marker.files.length > 0 ? "runmyai-outside" : "runmyai-undo",
-				content,
-				display: false,
-				details: notice.marker,
-				timestamp: Date.now(),
-			};
-			messages = [...messages, message];
-			changed = true;
-			// Also saved as a custom message: the copy above covers this call, the
-			// persisted one rides every later context (and survives a failed call).
-			try {
-				pi.sendMessage(
-					{ customType: message.customType, content, display: false, details: notice.marker },
-					{ triggerTurn: false },
-				);
-			} catch {}
-		} else if (turnedText) {
-			const message: CustomMessage = {
-				role: "custom",
-				customType: "runmyai-skill-off",
-				content: appNote(turnedText),
-				display: false,
-				details: { names: turnedOff },
-				timestamp: Date.now(),
-			};
-			messages = [...messages, message];
-			changed = true;
-			try {
-				pi.sendMessage(
-					{
-						customType: "runmyai-skill-off",
-						content: appNote(turnedText),
-						display: false,
-						details: { names: turnedOff },
-					},
-					{ triggerTurn: false },
-				);
-			} catch {}
-		}
+		messages = insertToldNotes(messages, event.messages, branch, told);
+		const changed =
+			messages.length !== event.messages.length || messages.some((message, i) => message !== event.messages[i]);
 		return changed ? { messages } : undefined;
 	});
 
