@@ -544,6 +544,11 @@ export interface AssistantMessage {
 	thinkingLevel?: ModelThinkingLevel;
 	diagnostics?: AssistantMessageDiagnostic[]; // Redacted provider/runtime diagnostics for failures and recoveries.
 	usage: Usage;
+	/**
+	 * A reply that was stopped while it wrote a tool call: all it wrote after its thinking, as it wrote it. The model
+	 * reads this in place of the text and the half call, so what it has in its memory stays valid.
+	 */
+	cutText?: string;
 	stopReason: StopReason;
 	deferred?: DeferredHandle;
 	errorMessage?: string;

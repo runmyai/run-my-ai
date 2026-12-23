@@ -652,11 +652,17 @@ export function buildSessionProjection(
 			if (typeof target === "string") interrupted.add(target);
 		}
 	}
+	// (a tool call it was stopped in never ran: the model reads the half call as the text it wrote)
+	const asWritten = ({ cutText, ...m }: AssistantMessage): AssistantMessage => ({
+		...m,
+		stopReason: "stop",
+		...(cutText !== undefined
+			? { content: [...m.content.filter((b) => b.type === "thinking"), { type: "text", text: cutText }] }
+			: {}),
+	});
 	const keepInterrupted = (sourceEntry: SessionEntry, messages: AgentMessage[]): AgentMessage[] =>
 		interrupted.has(sourceEntry.id)
-			? messages.map((m) =>
-					m.role === "assistant" && m.stopReason === "aborted" ? { ...m, stopReason: "stop" } : m,
-				)
+			? messages.map((m) => (m.role === "assistant" && m.stopReason === "aborted" ? asWritten(m) : m))
 			: messages;
 	const projectedEntries = contextEntries.map(
 		(sourceEntry, index): ProjectedSessionEntry => ({

@@ -676,6 +676,7 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 		content,
 		// (the attempt's prompt holds the base already: what it read, kept and wrote is the chat's size)
 		usage: attempt.usage.totalTokens > 0 ? attempt.usage : base.usage,
+		...(attempt.cutText !== undefined ? { cutText: baseText + attempt.cutText } : {}),
 	};
 }
 
@@ -700,7 +701,7 @@ async function streamAssistantResponse(
 	if (resume) {
 		// The paused message stands in the last slot as a finished one (pi-ai's message transform drops
 		// aborted assistants before conversion); its partial tool calls go, the model writes them again.
-		const { errorMessage: _dropped, partsMs, ...rest } = resume.message;
+		const { errorMessage: _dropped, cutText: _cut, partsMs, ...rest } = resume.message;
 		continuationBase = {
 			...rest,
 			...(partsMs ? { partsMs: partsMs.filter((_, i) => resume.message.content[i]?.type !== "toolCall") } : {}),

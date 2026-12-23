@@ -1,5 +1,6 @@
 import {
 	type Api,
+	type AssistantMessage,
 	type AssistantMessageEventStream,
 	createAssistantMessageEventStream,
 	type Model,
@@ -174,15 +175,37 @@ function stoppedWhenEngineGone(
 function endedWhenStopped(
 	stream: AssistantMessageEventStream,
 	signal: AbortSignal | undefined,
+	/** The reply as the model wrote it, once the engine ended it. */
+	written: () => Promise<string | undefined> | undefined,
 ): AssistantMessageEventStream {
 	const push = stream.push.bind(stream);
+	const end = stream.end.bind(stream);
+	let stopped: Promise<void> | undefined;
 	stream.push = (event) => {
 		if (event.type !== "done" || !signal?.aborted) return push(event);
-		event.message.stopReason = "aborted";
-		event.message.errorMessage = "Request was aborted";
-		push({ type: "error", reason: "aborted", error: event.message });
+		stopped = Promise.resolve(written()).then((text) => {
+			const message = event.message;
+			message.stopReason = "aborted";
+			message.errorMessage = "Request was aborted";
+			const cut =
+				text && message.content.some((b) => b.type === "toolCall") ? afterThinking(message, text) : undefined;
+			if (cut) message.cutText = cut;
+			push({ type: "error", reason: "aborted", error: message });
+		});
+	};
+	stream.end = (result) => {
+		if (stopped) void stopped.then(() => end(result));
+		else end(result);
 	};
 	return stream;
+}
+
+/** What [written] (the whole reply of [message], as the model wrote it) holds after its thinking. */
+function afterThinking(message: AssistantMessage, written: string): string | undefined {
+	const thinking = message.content.find((b) => b.type === "thinking")?.thinking.trim();
+	if (!thinking) return written;
+	const at = written.indexOf(thinking);
+	return at < 0 ? undefined : written.slice(at + thinking.length).replace(/^\s*<\/\w+>/, "");
 }
 
 /** Tell the engine to stop its work on this chat at once (its stream DELETE). */
@@ -200,12 +223,15 @@ export async function stopTokenWingStream(
 	}
 }
 
-/** Ask the engine to end the reply it is writing now, with every word written so far; false when it does not. */
+/**
+ * Ask the engine to end the reply it is writing now, with every word written so far: the reply as the model wrote it
+ * ("" from an engine that does not say), or undefined when it does not end it.
+ */
 async function finishTokenWingReply(
 	settings: TokenWingEngineSettings,
 	id: string,
 	fetchFn: typeof globalThis.fetch,
-): Promise<boolean> {
+): Promise<string | undefined> {
 	try {
 		const answer = await fetchFn(engineUrl(settings.baseUrl, "/v1/chat/completions/control"), {
 			method: "POST",
@@ -213,10 +239,11 @@ async function finishTokenWingReply(
 			body: JSON.stringify({ id, action: "finish" }),
 			signal: AbortSignal.timeout(1_000),
 		});
-		if (!answer.ok || !answer.headers.get("content-type")?.includes("json")) return false;
-		return ((await answer.json()) as { success?: unknown }).success === true;
+		if (!answer.ok || !answer.headers.get("content-type")?.includes("json")) return undefined;
+		const { success, text } = (await answer.json()) as { success?: unknown; text?: unknown };
+		return success === true ? (typeof text === "string" ? text : "") : undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
 }
 
@@ -522,9 +549,9 @@ export function createTokenWingProvider(): Provider {
 					deleteInFlight = undefined;
 				});
 			};
-			let finishing: Promise<boolean> | undefined;
+			let finishing: Promise<string | undefined> | undefined;
 			const endStop = async (): Promise<void> => {
-				if (await finishing) return;
+				if ((await finishing) !== undefined) return;
 				if (stopTimer) clearInterval(stopTimer);
 				stopTimer = undefined;
 				if (endStopOfChat.get(settings.conversationId) === endStop) endStopOfChat.delete(settings.conversationId);
@@ -547,7 +574,7 @@ export function createTokenWingProvider(): Provider {
 				if (replyId) {
 					finishing = finishTokenWingReply(settings, replyId, baseFetch);
 					endStopOfChat.set(settings.conversationId, endStop);
-					if (await finishing) {
+					if ((await finishing) !== undefined) {
 						if (endStopOfChat.get(settings.conversationId) === endStop)
 							endStopOfChat.delete(settings.conversationId);
 						setTimeout(() => cut.abort(), LAST_WORDS_MS).unref?.();
@@ -607,7 +634,7 @@ export function createTokenWingProvider(): Provider {
 						sendStopDelete();
 					}
 				});
-			const ended = endedWhenStopped(result, signal);
+			const ended = endedWhenStopped(result, signal, () => finishing);
 			return sideRequest ? ended : stoppedWhenEngineGone(ended, settings, baseFetch);
 		}) as StreamFunction<TApi>;
 	};

@@ -1014,6 +1014,63 @@ describe("tokenwing engine provider", () => {
 		expect(deletes).toBe(0);
 	});
 
+	it("a reply stopped inside a tool call keeps what the model wrote, as it wrote it", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-half" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const chunk = (choice: object) =>
+			new TextEncoder().encode(
+				`data: ${JSON.stringify({ id: "c8", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, ...choice }] })}\n\n`,
+			);
+		const half =
+			"Here it is.\n<tool_call>\n<function=write>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\none\ntw";
+		let out: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const engine: typeof globalThis.fetch = async (input) => {
+			if (String(input).endsWith("/control")) {
+				setTimeout(() => {
+					out?.enqueue(chunk({ delta: {}, finish_reason: "length" }));
+					out?.close();
+				}, 20);
+				return Response.json({ success: true, text: `A file then.</think>${half}` });
+			}
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					out = controller;
+					controller.enqueue(chunk({ delta: { reasoning_content: "A file then." } }));
+					controller.enqueue(chunk({ delta: { content: "Here it is." } }));
+					controller.enqueue(
+						chunk({
+							delta: {
+								tool_calls: [
+									{
+										index: 0,
+										id: "t1",
+										type: "function",
+										function: { name: "write", arguments: '{"path":"a.txt","content":"one' },
+									},
+								],
+							},
+						}),
+					);
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: engine,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		for (let step = await iterator.next(); step.value?.type !== "toolcall_delta"; ) step = await iterator.next();
+		controller.abort();
+		const message = await stream.result();
+		expect([message.stopReason, message.cutText]).toEqual(["aborted", half]);
+		expect(message.content.map((b) => b.type)).toEqual(["thinking", "text", "toolCall"]);
+	});
+
 	it("continues from written text via /apply-template + /completion", async () => {
 		const result = await continueFromWrittenText({
 			baseUrl: "http://engine.test",

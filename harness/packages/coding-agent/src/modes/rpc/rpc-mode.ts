@@ -920,8 +920,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			);
 		const cut = record?.type === "custom" ? (record.data as { cut?: unknown } | undefined)?.cut : undefined;
 		const items = Array.isArray(cut) ? cut.filter((c): c is string => typeof c === "string" && c !== "") : [];
+		return pauseNote(items);
+	};
+
+	const pauseNote = (items: readonly string[]): string | undefined => {
 		if (items.length === 0) return undefined;
 		return `The user paused you; ${items.length === 1 ? "this was" : "these were"} stopped: ${items.map((i) => `\`${i}\``).join(", ")}.`;
+	};
+
+	/** A step as a pause line names it: a command by its command line, other steps by their tool. */
+	const stepText = (tool: string, args: unknown): string => {
+		const { command, path } = (args ?? {}) as Record<string, unknown>;
+		const detail = typeof command === "string" ? command : typeof path === "string" ? path : "";
+		const name = session.getToolDefinition(tool)?.label ?? tool;
+		const step = tool === "bash" && detail ? detail : detail ? `${name} ${detail}` : name;
+		return step.replace(/\s+/g, " ").trim().slice(0, 200);
 	};
 
 	// The steps running at this moment (a command in its first wait, a connector
@@ -934,12 +947,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (message.role !== "assistant") continue;
 			for (const block of message.content) {
 				if (block.type !== "toolCall" || !pending.has(block.id)) continue;
-				const args = (block.arguments ?? {}) as Record<string, unknown>;
-				const detail =
-					typeof args.command === "string" ? args.command : typeof args.path === "string" ? args.path : "";
-				const name = session.getToolDefinition(block.name)?.label ?? block.name;
-				const step = block.name === "bash" && detail ? detail : detail ? `${name} ${detail}` : name;
-				steps.push(step.replace(/\s+/g, " ").trim().slice(0, 200));
+				steps.push(stepText(block.name, block.arguments));
 			}
 		}
 		return steps;
@@ -1828,7 +1836,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (!session.isStreaming) {
 					const entries = session.sessionManager.getEntries();
 					const paused = pausedReply(entries);
-					const note = paused ? pauseNoteFor(entries, paused.id) : undefined;
+					const message =
+						paused?.type === "message" && paused.message.role === "assistant" ? paused.message : undefined;
+					// (stopped inside a call it was writing: the last one)
+					const half =
+						message?.cutText !== undefined ? message.content.findLast((c) => c.type === "toolCall") : undefined;
+					const note =
+						(paused && pauseNoteFor(entries, paused.id)) ||
+						(half && pauseNote([stepText(half.name, half.arguments)]));
 					if (note) {
 						void session.sendCustomMessage(
 							{ customType: "runmyai-pause-note", content: appNote(note), display: false },
@@ -1838,11 +1853,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					// A new message after a paused reply works as steering that cut it: what the reply had written stays
 					// (marked interrupted) and the model reads it with this message.
 					if (
-						paused?.type === "message" &&
-						paused.message.role === "assistant" &&
-						paused.message.content.some(
-							(c) => (c.type === "text" && c.text !== "") || (c.type === "thinking" && c.thinking !== ""),
-						)
+						paused &&
+						message &&
+						(message.cutText !== undefined ||
+							message.content.some(
+								(c) => (c.type === "text" && c.text !== "") || (c.type === "thinking" && c.thinking !== ""),
+							))
 					) {
 						session.sessionManager.appendCustomEntry("runmyai-interrupted", { entryId: paused.id });
 						session.refreshContext();

@@ -2616,6 +2616,69 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			expect(ents.find((e) => e.customType === "runmyai-interrupted")?.data).toEqual({ entryId: "a1" });
 		});
 
+		it("a new message after a Pause inside a tool call: the model reads the half call as it wrote it, and that it was stopped", async () => {
+			const { filesDir } = await makeHost();
+			const cutText = "Here it is.\n<tool_call>\n<function=write>\n<parameter=content>\none\ntw";
+			const usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			const at = (n: number) => `2026-01-01T00:00:0${n}.000Z`;
+			const lines = [
+				{ type: "session", version: 3, id: "chat-3", timestamp: at(0), cwd: filesDir },
+				{
+					type: "message",
+					id: "u1",
+					parentId: null,
+					timestamp: at(1),
+					message: { role: "user", content: [{ type: "text", text: "write a file" }], timestamp: 1 },
+				},
+				{
+					type: "message",
+					id: "a1",
+					parentId: "u1",
+					timestamp: at(2),
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "A file then.", thinkingSignature: "reasoning_content" },
+							{ type: "text", text: "Here it is." },
+							{ type: "toolCall", id: "t1", name: "write", arguments: { path: "a.txt", content: "one" } },
+						],
+						cutText,
+						api: "openai-completions",
+						provider: "tokenwing",
+						model: "flint-40b",
+						usage,
+						stopReason: "aborted",
+						timestamp: 2,
+					},
+				},
+			];
+			mkdirSync(join(tempDir, "chats", "Chat", "chat-3"), { recursive: true });
+			const path = join(tempDir, "chats", "Chat", "chat-3", "chat.jsonl");
+			writeFileSync(path, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+			send({ id: "op1", type: "open_session", path, cwd: filesDir });
+			expect((await waitResponse("op1")).success).toBe(true);
+			send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-3" });
+			await waitResponse("se1");
+			await promptAndSettle("p1", "something else");
+			const sent = captured.filter((r) => r.method === "POST" && r.body?.messages).at(-1)!.body!
+				.messages as ParsedLine[];
+			const reply = sent.find((m) => m.role === "assistant")!;
+			expect([reply.reasoning_content, reply.content, reply.tool_calls]).toEqual([
+				"A file then.",
+				cutText,
+				undefined,
+			]);
+			expect(sent.some((m) => m.role === "tool")).toBe(false);
+			expect(JSON.stringify(sent)).toContain("The user paused you; this was stopped: `write a.txt`.");
+		});
+
 		it("Resume continues a half reply a crash left (only its deltas in the file)", async () => {
 			const { filesDir } = await makeHost();
 			const lines = [
