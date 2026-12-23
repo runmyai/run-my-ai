@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/prefs.dart';
 import '../../state/sharing.dart';
-import '../../system/open_url.dart';
 import '../../theme.dart';
 import '../buttons.dart';
 
@@ -150,7 +149,6 @@ class WhatsSharedDialog extends StatelessWidget {
         ),
       ),
       actions: [
-        AppButton(key: const Key('whats-shared-more'), label: 'The full list', onTap: () => openUrl('https://runmyai.org/data')),
         MainButton(label: 'Close', onTap: () => Navigator.pop(context)),
       ],
     );
