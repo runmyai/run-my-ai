@@ -123,7 +123,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
         manager.setup.update(
           (s) => s.copyWith(
             tools: SetupPart(PartPhase.working, progress: s.tools.progress),
-            python: s.python.done ? null : const SetupPart.waiting(),
+            python: s.python.done ? null : SetupPart(PartPhase.waiting, progress: s.python.progress),
           ),
         );
         failed ? manager.retry() : unawaited(_setup(storage, manager, paths));
@@ -147,7 +147,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
       progress.update(
         (s) => s.copyWith(
           tools: SetupPart(PartPhase.missing, progress: tools.progress ?? const DownloadProgress(done: 0, total: 0)),
-          python: s.python.done ? null : const SetupPart(PartPhase.missing),
+          python: s.python.done ? null : SetupPart(PartPhase.missing, progress: s.python.progress),
         ),
       );
     };
@@ -214,7 +214,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
     progress.update(
       (s) => s.copyWith(
         tools: SetupPart(PartPhase.working, progress: s.tools.progress),
-        python: s.python.done ? null : const SetupPart.waiting(),
+        python: s.python.done ? null : SetupPart(PartPhase.waiting, progress: s.python.progress),
       ),
     );
     looked();
@@ -241,7 +241,23 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
       os: paths.os,
       arch: thisArch,
       onProgress: (p) {
-        if (!paused) progress.update((s) => s.copyWith(tools: SetupPart(PartPhase.working, progress: p)));
+        if (paused) return;
+        progress.update((s) {
+          final python = s.python.done ? null : p.apart;
+          if (python == null) return s.copyWith(tools: SetupPart(PartPhase.working, progress: p));
+          final speed = p.bytesPerSecond;
+          return s.copyWith(
+            tools: SetupPart(
+              PartPhase.working,
+              progress: DownloadProgress(
+                done: p.done - python.done,
+                total: p.total - python.total,
+                bytesPerSecond: speed == null ? null : speed - (python.bytesPerSecond ?? 0),
+              ),
+            ),
+            python: SetupPart(PartPhase.waiting, progress: python),
+          );
+        });
       },
       installFiles:
           ({required client, required release, required folder, required os, required arch, free, onProgress}) async {
@@ -260,7 +276,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
         progress.update(
           (s) => s.copyWith(
             tools: SetupPart(PartPhase.done, progress: s.tools.progress),
-            python: s.python.done ? null : const SetupPart(PartPhase.working),
+            python: s.python.done ? null : SetupPart(PartPhase.working, progress: s.python.progress),
           ),
         );
         return installPython(paths, run: run);
@@ -313,7 +329,13 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
 /// part shows why.
 void _toolsFailed(HarnessManager manager, Storage storage, RuntimePaths paths, String message) {
   manager.reportError(message, retry: () => _setup(storage, manager, paths));
-  manager.setup.update((s) => s.copyWith(tools: SetupPart(PartPhase.failed, message: message), looked: true));
+  manager.setup.update(
+    (s) => s.copyWith(
+      tools: SetupPart(PartPhase.failed, progress: s.tools.progress, message: message),
+      python: s.python.done ? null : SetupPart(PartPhase.missing, progress: s.python.progress),
+      looked: true,
+    ),
+  );
 }
 
 Future<ProcessResult> _run(String program, List<String> args, {Map<String, String>? environment}) =>

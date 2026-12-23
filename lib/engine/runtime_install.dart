@@ -315,6 +315,7 @@ EngineDownload runtimeDownload({
   engineFolder: RuntimePaths(folder, os).buildFolder,
   installTop: 'runtime',
   installMarker: runtimeNodeRel(os),
+  apart: runtimePythonRel(os),
   free: free ?? freeBytes,
   onProgress: onProgress,
 );

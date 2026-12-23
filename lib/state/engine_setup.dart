@@ -123,6 +123,9 @@ class EngineSetupState {
         there: rest.tools.done,
         going: rest.tools.phase == PartPhase.working,
       );
+      if (rest.python.progress case final python?) {
+        add(python, '', there: rest.tools.done, going: rest.tools.phase == PartPhase.working);
+      }
     }
     return DownloadProgress(done: done, total: total, bytesPerSecond: speed);
   }

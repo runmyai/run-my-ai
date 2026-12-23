@@ -251,6 +251,7 @@ class EngineDownload {
     this.beforeInstall,
     this.installTop = 'tokenwing',
     this.installMarker,
+    this.apart,
   });
 
   final EngineRelease release;
@@ -263,6 +264,9 @@ class EngineDownload {
   /// The file (relative to [installTop]) whose presence proves the install is complete; the engine program by
   /// default.
   final String? installMarker;
+
+  /// The path of a file of the build whose bytes are also told on their own ([DownloadProgress.apart]).
+  final String? apart;
   final Future<int?> Function(String path) free;
   final void Function(DownloadProgress progress)? onProgress;
 
@@ -531,6 +535,7 @@ class EngineDownload {
         known: [for (final MapEntry(:key, :value) in needed.entries) RemoteFile(key, value, sha256: key)],
         onProgress: onProgress,
         free: free,
+        apart: list.files.where((f) => f.path == apart).firstOrNull?.sha256,
       );
       if (_stopped || !await download.run()) return (unchanged: false, listSha256: sha, staged: null, have: null);
     }

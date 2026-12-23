@@ -24,8 +24,8 @@ class SetupPart {
 /// finish.
 enum GitPhase { checking, present, missing, installing, failed }
 
-/// What the harness needs besides the engine, as the setup step shows it: the assistant's tools (Node, ripgrep, uv,
-/// one download), Python (set up by uv) and Git (the PC's own). The setup in the background fills it; the step lists
+/// What the harness needs besides the engine, as the setup step shows it: the assistant's tools (Node, ripgrep, uv),
+/// Python (it comes in the same download, counted on its own, and is then set up by uv) and Git (the PC's own). The setup in the background fills it; the step lists
 /// it and closes only when all of it is there ([complete]).
 @immutable
 class SetupStatus {

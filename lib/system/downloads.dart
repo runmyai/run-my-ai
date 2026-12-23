@@ -39,12 +39,21 @@ class DownloadFailure implements Exception {
 
 /// How far a download is: [done] of [total] bytes, how fast it goes, and whether a finished file is being checked.
 class DownloadProgress {
-  const DownloadProgress({required this.done, required this.total, this.bytesPerSecond, this.checking = false});
+  const DownloadProgress({
+    required this.done,
+    required this.total,
+    this.bytesPerSecond,
+    this.checking = false,
+    this.apart,
+  });
 
   final int done;
   final int total;
   final double? bytesPerSecond;
   final bool checking;
+
+  /// The share of the file asked to be counted on its own (it is in [done] and [total] too), while it is downloaded.
+  final DownloadProgress? apart;
 }
 
 /// The answer to [request]. A server that takes the request and then says nothing for [limit] is given up on (a
@@ -316,7 +325,11 @@ class ModelDownload {
     this.filesAtOnce = 8,
     this.partBytes = 32 << 20,
     this.rampEvery = const Duration(seconds: 3),
+    this.apart,
   }) : server = server ?? huggingFace;
+
+  /// The name of a file whose bytes are also told on their own ([DownloadProgress.apart]).
+  final String? apart;
 
   /// The most connections a large file comes over at once.
   final int connections;
@@ -353,7 +366,7 @@ class ModelDownload {
 
   HttpClient? _client;
   var _stopped = false;
-  var _base = 0, _total = 0, _flowing = 0;
+  var _base = 0, _total = 0;
 
   /// The files coming now, each with its record and running checksum.
   final _open = <_OpenFile>{};
@@ -364,7 +377,8 @@ class ModelDownload {
   var _checking = 0;
   // the records of the files not finished yet, so their written bytes count from the first progress on
   final _kept = <String, PartRecord>{};
-  final _speed = <(int, int)>[];
+  final _speed = <(int, int)>[], _apartSpeed = <(int, int)>[];
+  RemoteFile? _apart;
 
   /// Stops the download; [run] then returns false. What is written stays, to be continued.
   void stop() {
@@ -372,7 +386,8 @@ class ModelDownload {
     _client?.close(force: true);
   }
 
-  int get _done => _base + _kept.values.fold<int>(0, (sum, r) => sum + r.have) + _flowing;
+  int get _done => _base + _kept.values.fold<int>(0, (sum, r) => sum + r.have) +
+      _open.fold<int>(0, (sum, o) => sum + o.flowing);
 
   /// Downloads every file not yet there. True when all are there and checked; false when [stop] was called. Throws
   /// [DownloadFailure].
@@ -391,6 +406,7 @@ class ModelDownload {
       }
       if (_stopped) return false;
       _total = files.fold(0, (sum, f) => sum + f.size);
+      _apart = files.where((f) => f.name == apart).firstOrNull;
       var needed = spareBytes;
       for (final f in files) {
         final record = PartRecord.read(File(_join(folder, '${f.name}.part.json')));
@@ -457,20 +473,35 @@ class ModelDownload {
   }
 
   void _tell() {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    _speed
-      ..add((now, _done))
-      ..removeWhere((s) => now - s.$1 > 5000);
-    final first = _speed.first, last = _speed.last;
-    final seconds = (last.$1 - first.$1) / 1000;
+    final own = _apart;
     onProgress?.call(
       DownloadProgress(
         done: _done,
         total: _total,
-        bytesPerSecond: seconds >= 1 ? (last.$2 - first.$2) / seconds : null,
+        bytesPerSecond: _rate(_speed, _done),
         checking: _checking > 0,
+        apart: own == null
+            ? null
+            : DownloadProgress(done: _doneOf(own), total: own.size, bytesPerSecond: _rate(_apartSpeed, _doneOf(own))),
       ),
     );
+  }
+
+  int _doneOf(RemoteFile f) {
+    if (_finished(f)) return f.size;
+    final record = _kept[f.name];
+    if (record == null) return 0;
+    return record.have + _open.where((o) => identical(o.record, record)).fold<int>(0, (sum, o) => sum + o.flowing);
+  }
+
+  /// Bytes a second over the last five seconds, from the looks kept in [seen]; null until a second went by.
+  static double? _rate(List<(int, int)> seen, int done) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    seen
+      ..add((now, done))
+      ..removeWhere((s) => now - s.$1 > 5000);
+    final seconds = (seen.last.$1 - seen.first.$1) / 1000;
+    return seconds >= 1 ? (seen.last.$2 - seen.first.$2) / seconds : null;
   }
 
   /// One file: the rest of its bytes, then the check. False when stopped.
@@ -773,13 +804,13 @@ class _Fetch {
           record.add(at, at + keep);
           at += keep;
           pending -= bytes.length;
-          d._flowing -= bytes.length;
+          open.flowing -= bytes.length;
           open.hasher?.feed(record.written);
         }
 
         void drop() {
           buffer.clear();
-          d._flowing -= pending;
+          open.flowing -= pending;
           pending = 0;
         }
 
@@ -801,7 +832,7 @@ class _Fetch {
             buffer.add(data);
             pending += data.length;
             _received += data.length;
-            d._flowing += data.length;
+            open.flowing += data.length;
             if (buffer.length >= 4 << 20) await flush();
           }
           await flush();
@@ -859,6 +890,9 @@ class _Fetch {
 /// A file coming now: its record (written twice a second and at the end) and its running checksum.
 class _OpenFile {
   _OpenFile(this.record, this.file) : saved = record.have;
+
+  /// Bytes received and not in [record] yet.
+  var flowing = 0;
 
   final PartRecord record;
   final File file;

@@ -72,8 +72,7 @@ void main() {
       (s) => s.copyWith(tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 42, total: 100)), git: GitPhase.present),
     );
     await tester.pump();
-    expect(text('setup-tools'), 'Downloading...');
-    expect(text('setup-total'), '42 %');
+    expect(text('setup-tools'), '42 %');
     expect(text('setup-python'), 'Waiting for the tools...');
     expect(text('setup-git'), 'Found on this PC');
 
@@ -106,7 +105,7 @@ void main() {
     final download = find.byKey(const Key('engine-download'));
     expect((starts, installs), (0, 0));
     expect((text('setup-tools'), text('setup-python')), ('Not installed', 'Not installed'));
-    expect(find.byKey(const Key('setup-total')), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(find.descendant(of: download, matching: find.text('Download')), findsOneWidget);
     await tester.tap(download);
     expect((starts, installs), (1, 1));
@@ -114,11 +113,14 @@ void main() {
     manager.setup.update(
       (s) => s.copyWith(
         tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 30, total: 100)),
-        python: const SetupPart.waiting(),
+        python: const SetupPart(PartPhase.waiting, progress: DownloadProgress(done: 50, total: 50)),
         git: GitPhase.installing,
       ),
     );
     await tester.pump();
+    // Each with its own bar.
+    expect((text('setup-tools'), text('setup-python')), ('30 %', 'Downloaded'));
+    expect(find.byType(LinearProgressIndicator), findsNWidgets(3));
     expect(download, findsNothing);
     expect(find.byKey(const Key('setup-background')), findsOneWidget);
     await tester.tap(find.byKey(const Key('engine-pause')));
@@ -131,7 +133,7 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(text('setup-total'), 'Paused · 30 %');
+    expect(text('setup-tools'), 'Paused · 30 %');
     expect(find.byKey(const Key('setup-background')), findsNothing);
     await tester.tap(find.byKey(const Key('engine-resume')));
     expect((starts, installs), (2, 1));
@@ -183,6 +185,15 @@ void main() {
     );
     expect(engine.percent(tools(PartPhase.working, 30)), 20);
     expect(engine.total(tools(PartPhase.working, 30)).bytesPerSecond, 5);
+    // Python comes in the same download and has its own bar; it counts too.
+    expect(
+      engine.percent(
+        tools(PartPhase.working, 30).copyWith(
+          python: const SetupPart(PartPhase.waiting, progress: DownloadProgress(done: 100, total: 200)),
+        ),
+      ),
+      30,
+    );
     // One of the two there: the rest still counts against all of it.
     expect(engine.percent(tools(PartPhase.done, 300)), 87);
     expect(engine.copyWith(phase: EngineSetupPhase.installed).percent(tools(PartPhase.working, 30)), 32);
