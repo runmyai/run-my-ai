@@ -462,7 +462,10 @@ void main() {
       await settle(80);
       await secrets().continueTyped('j1', 'kept-value', save: true);
       client.emitEvent({'type': 'job_finished', 'jobId': 'j1', 'exitCode': 0});
-      await settle(80);
+      // (it is encrypted and written first: that takes as long as the PC needs)
+      for (var i = 0; i < 100 && secretsState().entries.isEmpty; i++) {
+        await settle(80);
+      }
       expect(secretsState().entries.single.value, 'kept-value');
     });
 

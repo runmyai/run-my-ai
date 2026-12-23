@@ -286,7 +286,8 @@ done
     for (var i = 0; i < 50; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       if (logFile.existsSync()) text = logFile.readAsStringSync();
-      if (text.contains('stderr-marker-line')) break;
+      // (the line is written first, then the file is made small)
+      if (text.contains('stderr-marker-line') && !text.contains('old-line-0 ')) break;
     }
     expect(text, contains('stderr-marker-line'));
     expect(text, isNot(contains('SECRETCHAT')));
