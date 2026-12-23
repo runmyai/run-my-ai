@@ -170,6 +170,21 @@ function stoppedWhenEngineGone(
 	return stream;
 }
 
+/** A reply of [stream] that the engine ended because [signal] stopped it is a stopped one, not one at its end. */
+function endedWhenStopped(
+	stream: AssistantMessageEventStream,
+	signal: AbortSignal | undefined,
+): AssistantMessageEventStream {
+	const push = stream.push.bind(stream);
+	stream.push = (event) => {
+		if (event.type !== "done" || !signal?.aborted) return push(event);
+		event.message.stopReason = "aborted";
+		event.message.errorMessage = "Request was aborted";
+		push({ type: "error", reason: "aborted", error: event.message });
+	};
+	return stream;
+}
+
 /** Tell the engine to stop its work on this chat at once (its stream DELETE). */
 export async function stopTokenWingStream(
 	settings: TokenWingEngineSettings,
@@ -184,6 +199,29 @@ export async function stopTokenWingStream(
 		// The engine may already be gone; stopping is best-effort.
 	}
 }
+
+/** Ask the engine to end the reply it is writing now, with every word written so far; false when it does not. */
+async function finishTokenWingReply(
+	settings: TokenWingEngineSettings,
+	id: string,
+	fetchFn: typeof globalThis.fetch,
+): Promise<boolean> {
+	try {
+		const answer = await fetchFn(engineUrl(settings.baseUrl, "/v1/chat/completions/control"), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ id, action: "finish" }),
+			signal: AbortSignal.timeout(1_000),
+		});
+		if (!answer.ok || !answer.headers.get("content-type")?.includes("json")) return false;
+		return ((await answer.json()) as { success?: unknown }).success === true;
+	} catch {
+		return false;
+	}
+}
+
+/** How long a stopped reply's last words are waited for. */
+const LAST_WORDS_MS = 1_500;
 
 interface EngineChunkInfo {
 	progress?: { processed?: number; total?: number; cache?: number; time_ms?: number };
@@ -218,6 +256,8 @@ function createEngineFetch(
 	sideRequest: boolean,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
 	onTapDone: () => void,
+	/** The reply's id, with its first word. */
+	onWriting: (id: string) => void,
 	continueFinalMessage?: "content" | "reasoning_content",
 ): typeof globalThis.fetch {
 	return async (input, init) => {
@@ -297,7 +337,24 @@ function createEngineFetch(
 		if (response.ok && response.body && typeof response.body.tee === "function") {
 			const [primary, tap] = response.body.tee();
 			void tapEngineStream(tap, model, sessionId, onTimingsDone, onTapDone);
-			return new Response(primary, {
+			const decoder = new TextDecoder();
+			let writing = false;
+			const watched = primary.pipeThrough(
+				new TransformStream<Uint8Array, Uint8Array>({
+					transform(bytes, controller) {
+						if (!writing) {
+							const text = decoder.decode(bytes, { stream: true });
+							const id = /"id":"([^"]+)"/.exec(text)?.[1];
+							if (id && /"(content|reasoning_content|arguments)":"[^"]/.test(text)) {
+								writing = true;
+								onWriting(id);
+							}
+						}
+						controller.enqueue(bytes);
+					},
+				}),
+			);
+			return new Response(watched, {
 				status: response.status,
 				statusText: response.statusText,
 				headers: response.headers,
@@ -439,9 +496,15 @@ export function createTokenWingProvider(): Provider {
 				sideRequest,
 				emitTimings,
 				resolveTapDone,
+				(id) => {
+					replyId = id;
+				},
 				options?.continueFinalMessage,
 			);
 			const signal = options?.signal;
+			// The request's own signal: a reply that is stopped while it is written still gets its last words (see onAbort).
+			const cut = new AbortController();
+			let replyId: string | undefined;
 			// Stop must land: with X-Conversation-Id the engine ignores a closed
 			// connection, and a DELETE arriving before the engine registered the
 			// request cancels nothing (with no reply cap it would run to the end
@@ -459,7 +522,9 @@ export function createTokenWingProvider(): Provider {
 					deleteInFlight = undefined;
 				});
 			};
+			let finishing: Promise<boolean> | undefined;
 			const endStop = async (): Promise<void> => {
+				if (await finishing) return;
 				if (stopTimer) clearInterval(stopTimer);
 				stopTimer = undefined;
 				if (endStopOfChat.get(settings.conversationId) === endStop) endStopOfChat.delete(settings.conversationId);
@@ -476,7 +541,20 @@ export function createTokenWingProvider(): Provider {
 						endStopOfChat.delete(settings.conversationId);
 				}
 			};
-			const onAbort = () => {
+			// The engine ends a reply it is writing with all its words: what the chat keeps is then what the engine's memory
+			// holds, and nothing is read again by the next request. Anything else (still reading, an older engine) is cut.
+			const onAbort = async () => {
+				if (replyId) {
+					finishing = finishTokenWingReply(settings, replyId, baseFetch);
+					endStopOfChat.set(settings.conversationId, endStop);
+					if (await finishing) {
+						if (endStopOfChat.get(settings.conversationId) === endStop)
+							endStopOfChat.delete(settings.conversationId);
+						setTimeout(() => cut.abort(), LAST_WORDS_MS).unref?.();
+						return;
+					}
+				}
+				cut.abort();
 				stopDeadline = Date.now() + 5000;
 				sendStopDelete();
 				if (!stopTimer) {
@@ -485,9 +563,11 @@ export function createTokenWingProvider(): Provider {
 					endStopOfChat.set(settings.conversationId, endStop);
 				}
 			};
+			if (signal?.aborted) cut.abort();
 			signal?.addEventListener("abort", onAbort, { once: true });
 			const requestOptions = {
 				...options,
+				...(signal ? { signal: cut.signal } : {}),
 				// The app's cap (if any) replaces whatever the caller carried;
 				// createEngineFetch enforces it exactly on the wire.
 				maxTokens: settings.maxOutputTokens,
@@ -527,7 +607,8 @@ export function createTokenWingProvider(): Provider {
 						sendStopDelete();
 					}
 				});
-			return sideRequest ? result : stoppedWhenEngineGone(result, settings, baseFetch);
+			const ended = endedWhenStopped(result, signal);
+			return sideRequest ? ended : stoppedWhenEngineGone(ended, settings, baseFetch);
 		}) as StreamFunction<TApi>;
 	};
 

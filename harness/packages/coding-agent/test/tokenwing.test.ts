@@ -917,6 +917,8 @@ describe("tokenwing engine provider", () => {
 			if (url.includes("/v1/models")) {
 				return Response.json({ data: [{ id: "flint-40b", meta: { n_ctx: 32768, n_ctx_train: 131072 } }] });
 			}
+			// (an older engine, which cannot finish a reply)
+			if (url.endsWith("/control")) return Response.json({ error: {} }, { status: 400 });
 			posts++;
 			const second = posts === 2;
 			const stream = new ReadableStream<Uint8Array>({
@@ -955,6 +957,61 @@ describe("tokenwing engine provider", () => {
 		expect(message.errorMessage).toBeUndefined();
 		expect(message.stopReason).toBe("stop");
 		expect(deletesAfterSecond).toBe(0);
+	});
+
+	it("a reply stopped while it is written ends with every word the engine wrote, and nothing is cut", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-end" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const chunk = (choice: object) =>
+			new TextEncoder().encode(
+				`data: ${JSON.stringify({ id: "c7", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, ...choice }] })}\n\n`,
+			);
+		let deletes = 0;
+		let finished: unknown;
+		let out: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const engine: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			if (init?.method === "DELETE") {
+				deletes++;
+				return new Response(null, { status: 200 });
+			}
+			if (url.endsWith("/control")) {
+				finished = JSON.parse(String(init?.body));
+				setTimeout(() => {
+					out?.enqueue(chunk({ delta: { content: " last words" } }));
+					out?.enqueue(chunk({ delta: {}, finish_reason: "length" }));
+					out?.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+					out?.close();
+				}, 50);
+				return Response.json({ success: true });
+			}
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					out = controller;
+					controller.enqueue(chunk({ delta: { content: "The" } }));
+				},
+			});
+			init?.signal?.addEventListener("abort", () => out?.error(new Error("cut")), { once: true });
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: engine,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		for (let step = await iterator.next(); step.value?.type !== "text_delta"; ) step = await iterator.next();
+		controller.abort();
+		const message = await stream.result();
+		expect(finished).toEqual({ id: "c7", action: "finish" });
+		expect([message.stopReason, message.content]).toMatchObject([
+			"aborted",
+			[{ type: "text", text: "The last words" }],
+		]);
+		expect(deletes).toBe(0);
 	});
 
 	it("continues from written text via /apply-template + /completion", async () => {

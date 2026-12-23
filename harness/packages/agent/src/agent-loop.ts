@@ -618,23 +618,6 @@ async function noteSteeringText(
 	await config.onSteeringNote({ message: noted[0], original: originalFirst, userText: typedTextOf(originalFirst) });
 }
 
-function sumUsage(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): AssistantMessage["usage"] {
-	return {
-		input: a.input + b.input,
-		output: a.output + b.output,
-		cacheRead: a.cacheRead + b.cacheRead,
-		cacheWrite: a.cacheWrite + b.cacheWrite,
-		totalTokens: a.totalTokens + b.totalTokens,
-		cost: {
-			input: a.cost.input + b.cost.input,
-			output: a.cost.output + b.cost.output,
-			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
-			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
-			total: a.cost.total + b.cost.total,
-		},
-	};
-}
-
 /**
  * Merge a continuation attempt's partial/final message onto the base it continues from: the thinking
  * joined, and the base's text (a reply resumed in its text) joined in front of the attempt's.
@@ -691,7 +674,8 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 		...rest,
 		...(timed && attempt.partsMs ? { partsMs } : {}),
 		content,
-		usage: sumUsage(base.usage, attempt.usage),
+		// (the attempt's prompt holds the base already: what it read, kept and wrote is the chat's size)
+		usage: attempt.usage.totalTokens > 0 ? attempt.usage : base.usage,
 	};
 }
 
