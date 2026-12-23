@@ -151,11 +151,15 @@ describe("the opening of a chat", () => {
 		expect(changed.split("Answer in German.")).toHaveLength(2);
 		expect(read()).toBe(changed);
 
+		// Emptied: nothing is said, nor when the same text comes back; the next opening is without them.
 		instructions = undefined;
 		user("once more");
-		const gone = read();
-		expect(gone.startsWith(changed.trimEnd())).toBe(true);
-		expect(gone.split("removed their own instructions")).toHaveLength(2);
+		const emptied = read();
+		expect(emptied.startsWith(changed.trimEnd())).toBe(true);
+		expect(emptied.slice(changed.trimEnd().length)).not.toContain("instructions");
+		instructions = "Answer in German.";
+		user("and again");
+		expect(read().split("Answer in German.")).toHaveLength(2);
 	});
 
 	it("tells a chat from before there were instructions about them", () => {
@@ -165,7 +169,7 @@ describe("the opening of a chat", () => {
 		user("and now?");
 		const next = read();
 		expect(next.startsWith(first.trimEnd())).toBe(true);
-		expect(next).toContain("instructions for every chat are now:\\nBe brief.");
+		expect(next).toContain("The user updated their instructions. They now say:\\nBe brief.");
 	});
 
 	it("reads the instructions from their file: trimmed, never more than the box takes", () => {

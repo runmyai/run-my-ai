@@ -36,10 +36,8 @@ const changedNotesText = (path: string, body: string): string =>
 	`The project notes in ${path} changed. They now say:\n${body}`;
 const goneNotesText = (path: string): string => `The project notes in ${path} were removed.`;
 const instructionsText = (text: string): string =>
-	`The user's own instructions for every chat. Follow them unless the user's messages or the project notes say otherwise:\n${text}`;
-const changedInstructionsText = (text: string): string =>
-	`The user's own instructions for every chat are now:\n${text}`;
-const goneInstructionsText = "The user removed their own instructions for every chat.";
+	`These are the user's instructions. Make sure to follow them, unless the user's messages or the project notes say otherwise:\n${text}`;
+const changedInstructionsText = (text: string): string => `The user updated their instructions. They now say:\n${text}`;
 
 /** The most of the user's own instructions a chat gets (the app's box takes no more). */
 const instructionsMaxChars = 8000;
@@ -151,10 +149,10 @@ function changesSince(told: Told, input: OpeningInput, recordIndex: number): { t
 	const gone = Object.keys(told.items).filter((name) => !(name in items) && !input.reported?.includes(name));
 	if (gone.length > 0) parts.push(goneSkillsText(gone.join(", ")));
 
-	const instructions = input.instructions && print(input.instructions);
-	if (instructions !== told.instructions) {
-		parts.push(input.instructions ? changedInstructionsText(input.instructions) : goneInstructionsText);
-	}
+	// (emptied: an open chat keeps what it was told, the next one starts without)
+	const instructions = input.instructions ? print(input.instructions) : told.instructions;
+	if (input.instructions && instructions !== told.instructions)
+		parts.push(changedInstructionsText(input.instructions));
 
 	const files = { ...told.files };
 	const touched = input.touchedSince(recordIndex);
