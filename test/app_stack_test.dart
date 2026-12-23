@@ -214,7 +214,7 @@ void main() {
     final system = ((first['messages'] as List).first as Map)['content'] as String;
     expect(system, contains('<user_instructions>'));
     expect(system, contains('Always say please.'));
-    expect(first['cache_disk_opening'], endsWith('Always say please.\n</user_instructions>'));
+    expect((first['cache_disk_opening'] as List).last, endsWith('Always say please.\n</user_instructions>'));
 
     Storage(app.data).writeInstructions('Never say please.');
     expect(await app.say('again'), reply);
