@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/sharing/address.dart';
 import 'package:runmyai/sharing/place.dart';
 import 'package:runmyai/sharing/sharing.dart';
 
@@ -256,4 +257,12 @@ void main() {
     put('/.dockerenv', '');
     expect(place(), 'container');
   }, skip: !Platform.isLinux);
+
+  test('a build machine is not a user: nothing is sent from there', () {
+    expect(sharingUrl({}), Sharing.address);
+    expect(sharingUrl({'CI': 'false'}), Sharing.address);
+    expect(sharingUrl({'CI': 'true'}), isNull);
+    expect(sharingUrl({'RUNMYAI_DATA_URL': ''}), isNull);
+    expect(sharingUrl({'CI': 'true', 'RUNMYAI_DATA_URL': 'http://127.0.0.1:1/x'}), Uri.parse('http://127.0.0.1:1/x'));
+  });
 }
