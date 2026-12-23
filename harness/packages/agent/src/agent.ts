@@ -171,6 +171,19 @@ class PendingMessageQueue {
 		return first ? [first] : [];
 	}
 
+	/** Every waiting message, also those the next drain would leave. */
+	all(): AgentMessage[] {
+		return this.messages.slice();
+	}
+
+	/** Takes [message] out; false when it no longer waits. */
+	remove(message: AgentMessage): boolean {
+		const at = this.messages.indexOf(message);
+		if (at === -1) return false;
+		this.messages.splice(at, 1);
+		return true;
+	}
+
 	drain(): AgentMessage[] {
 		const drained = this.peek();
 		this.messages = this.messages.slice(drained.length);
@@ -336,12 +349,17 @@ export class Agent {
 		this.followUpQueue.clear();
 	}
 
-	/** Remove all queued steering and follow-up messages. */
 	/** Every message waiting in either queue (steering first). */
 	queuedMessages(): AgentMessage[] {
-		return [...this.steeringQueue.peek(), ...this.followUpQueue.peek()];
+		return [...this.steeringQueue.all(), ...this.followUpQueue.all()];
 	}
 
+	/** Takes the follow-up [message] back before it runs; false when it no longer waits. */
+	removeFollowUp(message: AgentMessage): boolean {
+		return this.followUpQueue.remove(message);
+	}
+
+	/** Remove all queued steering and follow-up messages. */
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();

@@ -3086,13 +3086,17 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// A waiting message clicked: it comes back to the box to be changed (after anything already typed there).
   void _editQueued(String chatId, QueuedMessage message) {
     ref.read(queueProvider.notifier).remove(chatId, message.id);
-    ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
-    final rowsNotifier = ref.read(draftRowsProvider.notifier);
-    rowsNotifier.set(_draft, [...rowsNotifier.of(_draft), for (final r in message.rows) r.copyWith(saved: true)]);
-    final typed = _text.text;
-    _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
-    _text.selection = TextSelection.collapsed(offset: _text.text.length);
-    _focusBox();
+    _putBack(ChatMessage(Role.user, message.text, attachments: message.attachments, rows: message.rows));
+  }
+
+  /// The same for one the harness holds until the reply's end ([text] as listed).
+  Future<void> _editFollowUp(String text) async {
+    final chatId = ref.read(chatsProvider).openId;
+    final message = await ref.read(chatsProvider.notifier).takeBackFollowUp(text);
+    if (message == null || chatId == null || !mounted) return;
+    if (ref.read(chatsProvider).openId == chatId) return _putBack(message);
+    // (Another chat was opened meanwhile: it waits in its own.)
+    ref.read(queueProvider.notifier).add(chatId, message.text, attachments: message.attachments, rows: message.rows);
   }
 
   /// A rewound message comes back into the box, as a waiting message clicked does.
@@ -3205,11 +3209,7 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         if (failure != null) _EngineFailureCard(failure),
         // (Unread steering shows in the chat, faded; only messages waiting for the reply's end stay here.)
         if (chats.pendingFollowUps.isNotEmpty)
-          _PendingSteeringRows(
-            steering: const [],
-            followUps: chats.pendingFollowUps,
-            onDismiss: (text) => ref.read(chatsProvider.notifier).dismissPending(text),
-          ),
+          _PendingFollowUpRows(followUps: chats.pendingFollowUps, onEdit: (text) => unawaited(_editFollowUp(text))),
         if (chats.openId != null && queue != null)
           _QueueRows(
             chatId: chats.openId!,
@@ -3533,52 +3533,58 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 }
 
-/// Steering/follow-up messages sent during the reply and not yet read by the model, one line each above
-/// the box. X hides one from this list (it still delivers); delivery itself removes the line.
-class _PendingSteeringRows extends StatelessWidget {
-  const _PendingSteeringRows({required this.steering, required this.followUps, required this.onDismiss});
+/// Messages the harness holds until the reply's end, one line each above the box: a click or its X brings one back
+/// to the box, and the model never gets it; delivery itself removes the line.
+class _PendingFollowUpRows extends StatelessWidget {
+  const _PendingFollowUpRows({required this.followUps, required this.onEdit});
 
-  final List<String> steering;
   final List<String> followUps;
-  final ValueChanged<String> onDismiss;
+  final ValueChanged<String> onEdit;
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    Widget row(String text, bool isFollowUp, int index) => Padding(
-      key: Key(isFollowUp ? 'pending-followup-$index' : 'pending-steering-$index'),
+    Widget row(String text, int index) => Padding(
+      key: Key('pending-followup-$index'),
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => onEdit(text),
+                child: Text(
+                  ChatsNotifier.typedText(text),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
+                ),
+              ),
             ),
           ),
           IconButton(
-            key: Key(isFollowUp ? 'pending-followup-dismiss-$index' : 'pending-steering-dismiss-$index'),
+            key: Key('pending-followup-edit-$index'),
             icon: const Icon(Icons.close, size: 14),
             color: c.textMuted,
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-            onPressed: () => onDismiss(text),
+            onPressed: () => onEdit(text),
           ),
         ],
       ),
     );
     return Column(
-      key: const Key('pending-steering'),
+      key: const Key('pending-followups'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: [for (var i = 0; i < steering.length; i++) row(steering[i], false, i), for (var i = 0; i < followUps.length; i++) row(followUps[i], true, i)],
+      children: [for (var i = 0; i < followUps.length; i++) row(followUps[i], i)],
     );
   }
 }
 
-/// The messages waiting for their turn, one line each: X removes one, a click brings it back to the box, dragging
+/// The messages waiting for their turn, one line each: a click or its X brings one back to the box, dragging
 /// changes the order. On hold, a small line says so and offers Send next.
 class _QueueRows extends ConsumerWidget {
   const _QueueRows({
@@ -3647,7 +3653,6 @@ class _QueueRows extends ConsumerWidget {
                 child: _QueueRow(
                   message: messages[i],
                   onTap: () => onEdit(messages[i]),
-                  onRemove: () => notifier.remove(chatId, messages[i].id),
                 ),
               ),
             ),
@@ -3659,11 +3664,10 @@ class _QueueRows extends ConsumerWidget {
 }
 
 class _QueueRow extends StatelessWidget {
-  const _QueueRow({required this.message, required this.onTap, required this.onRemove});
+  const _QueueRow({required this.message, required this.onTap});
 
   final QueuedMessage message;
   final VoidCallback onTap;
-  final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
@@ -3700,15 +3704,15 @@ class _QueueRow extends StatelessWidget {
               ),
               const SizedBox(width: 6),
               AppIconButton(
-                key: Key('queued-remove-${message.id}'),
-                tooltip: 'Remove',
+                key: Key('queued-edit-${message.id}'),
+                tooltip: 'Edit',
                 icon: Icons.close,
                 round: true,
                 muted: true,
                 size: 24,
                 iconSize: 14,
                 tooltipWait: const Duration(milliseconds: 1500),
-                onTap: onRemove,
+                onTap: onTap,
               ),
             ],
           ),

@@ -567,6 +567,18 @@ class FakeHarnessClient extends HarnessChatClient {
     return 'queued';
   }
 
+  /// What takeBackFollowUp answers: false when the model already has the message.
+  bool takesBack = true;
+
+  @override
+  Future<bool> takeBackFollowUp(String text) async {
+    commands.add('take_back_follow_up');
+    if (!takesBack) return false;
+    followUps.remove(text);
+    emitEvent({'type': 'queue_update', 'steering': <String>[], 'followUp': [...followUps]});
+    return true;
+  }
+
   /// When set, steer / followUp send Pi's queue_update before answering (the real order).
   bool queueUpdates = false;
 

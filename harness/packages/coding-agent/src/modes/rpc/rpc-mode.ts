@@ -1944,6 +1944,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "clear_queue", session.clearQueue());
 			}
 
+			case "take_back_follow_up": {
+				return success(id, "take_back_follow_up", { taken: session.takeBackFollowUp(command.message) });
+			}
+
 			case "new_session": {
 				const guard = replyGuard();
 				if (guard) return error(id, "new_session", guard);

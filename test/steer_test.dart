@@ -373,11 +373,34 @@ void main() {
     expect(gate.holds, baseline);
   });
 
-  test('dismissing a pending steering removes it from the above-the-box list', () async {
+  test('a waiting message taken back leaves the list with its files and quotes, and is not sent', () async {
+    client.queueUpdates = true;
     await sendHeld();
-    await chats().steer('change course');
-    chats().dismissPending('change course');
-    expect(state().pendingSteering, isEmpty);
+    const row = QuoteRow(quote: 'a line', source: 's', comment: 'why?');
+    expect(await chats().followUp('later', rows: const [row]), isTrue);
+    await settle(20);
+    final listed = state().pendingFollowUps.single;
+    final back = await chats().takeBackFollowUp(listed);
+    await settle(20);
+    expect(back!.text, 'later');
+    expect(back.rows.single.comment, 'why?');
+    expect(state().pendingFollowUps, isEmpty);
+    expect(client.followUps, isEmpty);
+  });
+
+  test('a waiting message the model already has is not taken back', () async {
+    client.queueUpdates = true;
+    await sendHeld();
+    await chats().followUp('later');
+    client.takesBack = false;
+    expect(await chats().takeBackFollowUp('later'), isNull);
+  });
+
+  test('a waiting skill message is shown and comes back as it was typed', () {
+    const wire = '<skill name="review" location="/s/SKILL.md">\nReferences are relative to /s.\n\nbody\n</skill>';
+    expect(ChatsNotifier.typedText('$wire\n\nthis file'), '/skill:review this file');
+    expect(ChatsNotifier.typedText(wire), '/skill:review');
+    expect(ChatsNotifier.typedText('plain <skill>'), 'plain <skill>');
   });
 
   group('reader: steer display entries and the interrupted mark', () {

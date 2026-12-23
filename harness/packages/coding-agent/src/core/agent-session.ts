@@ -2910,6 +2910,16 @@ export class AgentSession {
 		return { steering, followUp };
 	}
 
+	/** Takes the waiting follow-up [text] back: the model never gets it. False when it was already taken. */
+	takeBackFollowUp(text: string): boolean {
+		const at = this._followUpMessages.indexOf(text);
+		const message = this.agent.queuedMessages().find((m) => this._queuedTexts.get(m) === text);
+		if (at === -1 || !message || !this.agent.removeFollowUp(message)) return false;
+		this._followUpMessages.splice(at, 1);
+		this._emitQueueUpdate();
+		return true;
+	}
+
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
 		return this._steeringMessages.length + this._followUpMessages.length;

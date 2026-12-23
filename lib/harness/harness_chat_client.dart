@@ -881,6 +881,10 @@ class HarnessChatClient {
     );
   }
 
+  /// Takes the waiting message [text] (as queue_update lists it) back; false when the model already has it.
+  Future<bool> takeBackFollowUp(String text) async =>
+      _dataOf(await _command('take_back_follow_up', {'message': text}))['taken'] == true;
+
   /// Sends a message, as today's reply stream: its pieces (`content` parts verbatim when given, else the plain
   /// [message]), its thinking, prompt progress and speeds, ending with [ReplyDone] — or an [EngineFailure]
   /// stream error. Cancelling the subscription stops the reply. One turn at a time.

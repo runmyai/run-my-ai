@@ -511,9 +511,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
     return at < 0 ? null : from.removeAt(at);
   }
 
-  /// Texts dismissed from the above-the-box list with their ✕ (local only).
-  final _dismissedPending = <String>{};
-
   /// The reply being written has more than one assistant message (a steering cut or a follow-up inside
   /// the same run): its live bubbles are closed/opened at the run's breaks, saved segment by segment at
   /// [_finish], and the open chat is then re-read from the file so it equals it exactly.
@@ -1462,11 +1459,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
   }
 
   void _publishPending() {
-    List<String> visible(List<String> raw) => [for (final t in raw) if (!_dismissedPending.contains(t)) t];
     state = state.copyWith(
-      pendingSteering: visible([..._steerInFlight, ..._rawSteering]),
-      takenSteering: visible(_steerInFlight).length,
-      pendingFollowUps: visible(_rawFollowUps),
+      pendingSteering: [..._steerInFlight, ..._rawSteering],
+      takenSteering: _steerInFlight.length,
+      pendingFollowUps: _rawFollowUps,
     );
   }
 
@@ -1481,10 +1477,34 @@ class ChatsNotifier extends Notifier<ChatsState> {
     state = state.copyWith(waitingQuestion: () => question);
   }
 
-  /// Hides one pending steering/follow-up text from the above-the-box list (it still delivers).
-  void dismissPending(String text) {
-    _dismissedPending.add(text);
-    _publishPending();
+  /// A waiting message's text as it was typed: the harness lists a skill's label as the skill's whole text.
+  static String typedText(String text) {
+    final skill = RegExp(r'^<skill name="([^"]+)"[^>]*>\n[\s\S]*?\n</skill>(?:\n\n)?').firstMatch(text);
+    return skill == null ? text : '/skill:${skill[1]} ${text.substring(skill.end)}'.trim();
+  }
+
+  /// Takes the message waiting for the reply's end that is listed as [text] back, with its files and quotes: the
+  /// model never gets it. Null when the model already has it.
+  Future<ChatMessage?> takeBackFollowUp(String text) async {
+    if (_reply == null) {
+      // (The turn has not opened yet: the harness does not have it.)
+      final at = _heldQuiet.indexWhere((h) => h.followUp && h.sent.modelText == text);
+      if (at < 0) return null;
+      _heldQuiet = [..._heldQuiet]..removeAt(at);
+      _rawFollowUps = [..._rawFollowUps]..remove(text);
+      _publishPending();
+    } else {
+      try {
+        if (!await _harness!.takeBackFollowUp(text)) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    final typed = typedText(text);
+    final sent = _takeSent(_undelivered, typed) ?? ChatMessage(Role.user, typed);
+    final rows = _turnRows.indexWhere((r) => r.text == typed);
+    if (rows >= 0) _turnRows.removeAt(rows);
+    return sent;
   }
 
   /// The harness stopped this reply for repeating itself (broken-reply stop):
@@ -2139,8 +2159,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       final queued = await client.clearQueue();
       final queue = ref.read(queueProvider.notifier);
       for (final text in [...queued.steering, ...queued.followUp]) {
-        final m = _takeSent(sent, text);
-        queue.add(id, m?.text ?? text,
+        final typed = typedText(text);
+        final m = _takeSent(sent, typed);
+        queue.add(id, m?.text ?? typed,
             attachments: m?.attachments ?? const [], rows: m?.rows ?? const [], after: branch);
       }
       // (The hold from stop() only sticks once the queue has messages.)
@@ -3019,7 +3040,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _rawSteering = const [];
     _steerInFlight = const [];
     _rawFollowUps = const [];
-    _dismissedPending.clear();
     _forgetReply();
     if (chat != null) {
       state = state.copyWith(

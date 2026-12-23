@@ -127,6 +127,19 @@ Response:
 
 To implement interactive Esc behavior, send `clear_queue` before `abort`, then restore the returned text in the client editor. `abort` continues queued messages when they remain in the session.
 
+### take_back_follow_up
+
+Take one queued follow-up message back by its text, as listed in `queue_update`. `taken` is `false` when it no longer waits (it was already delivered).
+
+```json
+{"type": "take_back_follow_up", "message": "Summarize when finished"}
+```
+
+Response:
+```json
+{"type": "response", "command": "take_back_follow_up", "success": true, "data": {"taken": true}}
+```
+
 ### new_session
 
 Start a fresh session. Can be canceled by a `session_before_switch` extension event handler.

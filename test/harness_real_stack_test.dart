@@ -345,6 +345,24 @@ void main() {
     }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
   }
 
+  test('a waiting message taken back never reaches the model', () async {
+    final (_, c) = await start();
+    final path = '${tmp.path}/chats/Chat/p3/chat.jsonl';
+    Directory('${tmp.path}/chats/Chat/p3/files').createSync(recursive: true);
+    await c.newSession(id: 'p3', cwd: '${tmp.path}/chats/Chat/p3/files', sessionPath: path);
+    await bind(c, 'p3');
+    await c.setFollowUpMode('one-at-a-time');
+    final drained = c.sendPrompt(message: 'slow spaced story', content: [const HarnessTextPart('slow spaced story')]).drain<void>();
+    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    await c.followUp('taken back');
+    await c.followUp('kept');
+    expect(await c.takeBackFollowUp('taken back'), isTrue);
+    expect(await c.takeBackFollowUp('taken back'), isFalse);
+    await drained;
+    final shown = ChatFile.parse(File(path).readAsStringSync()).path.messages;
+    expect([for (final m in shown) if (m.role == Role.user) m.text], ['slow spaced story', 'kept']);
+  }, skip: _skip, timeout: const Timeout(Duration(minutes: 2)));
+
   test('files on messages sent into a reply reach the model, and each message keeps its own', () async {
     final (_, c) = await start();
     final path = '${tmp.path}/chats/Chat/files1/chat.jsonl';

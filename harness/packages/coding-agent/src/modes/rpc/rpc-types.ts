@@ -42,6 +42,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
+	| { id?: string; type: "take_back_follow_up"; message: string }
 	| {
 			id?: string;
 			type: "new_session";
@@ -389,6 +390,7 @@ export type RpcResponse =
 			success: true;
 			data: { steering: string[]; followUp: string[] };
 	  }
+	| { id?: string; type: "response"; command: "take_back_follow_up"; success: true; data: { taken: boolean } }
 	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
 	| {
 			id?: string;

@@ -529,6 +529,39 @@ void main() {
       expect(blocks().any((b) => b.live), isFalse);
     });
 
+    for (final (how, key) in [('its X', 'pending-followup-edit-0'), ('a click', 'pending-followup-0')]) {
+      testWidgets('$how puts a waiting message back into the box', (tester) async {
+        await pumpApp(tester);
+        client.queueUpdates = true;
+        final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+        final notifier = container.read(chatsProvider.notifier);
+        unawaited(notifier.send('make a game', dummy));
+        Future<void> wait() async {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+
+        for (var i = 0; i < 30 && client.replies.isEmpty; i++) {
+          await wait();
+        }
+        await wait();
+        await tester.runAsync(() => notifier.followUp('host it somewhere'));
+        await wait();
+        expect(find.byKey(const Key('pending-followups')), findsOneWidget);
+        final at = tester.getRect(find.byKey(Key(key)));
+        await tester.tapAt(key.contains('edit') ? at.center : at.centerLeft + const Offset(20, 0));
+        await wait();
+        await wait();
+        expect(find.byKey(const Key('pending-followups')), findsNothing);
+        expect(client.followUps, isEmpty);
+        expect(tester.widgetList<EditableText>(find.byType(EditableText)).map((e) => e.controller.text), contains('host it somewhere'));
+        client.replies.single.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+        await client.replies.single.close();
+        await wait();
+        await tester.pump(const Duration(milliseconds: 600));
+      });
+    }
+
     testWidgets('the work before a message sent mid-task is drawn above it, never inside the answer under it', (tester) async {
       await pumpApp(tester);
       final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
