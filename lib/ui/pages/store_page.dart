@@ -374,7 +374,7 @@ class _StorePageState extends ConsumerState<StorePage> {
           Wrap(
             spacing: 14,
             runSpacing: 14,
-            children: [for (final m in lab.value) _ModelCard(model: m)],
+            children: [for (final m in lab.value) _ModelCard(key: Key('model-card-${m.id}'), model: m)],
           ),
         ],
       ],
@@ -1020,7 +1020,7 @@ class _StoreCard extends StatelessWidget {
 }
 
 class _ModelCard extends StatelessWidget {
-  const _ModelCard({required this.model});
+  const _ModelCard({super.key, required this.model});
 
   final CatalogModel model;
 
@@ -1028,7 +1028,8 @@ class _ModelCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.colors;
     return Container(
-      width: 400,
+      // (wide enough for Downloaded, Tune and Delete on one line)
+      width: 420,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         border: Border.all(color: c.border),
