@@ -118,7 +118,7 @@ const whatsShared = [
   ('Crash reports', 'What broke, with the technical log lines around it. Names of files and folders are taken out first.'),
 ];
 const whatsSharedEnd = "All of it is sent under a random ID that isn't linked to you. We don't see your chats or what you use your AI for.";
-const dailyCheckLine = 'Once a day, Run My AI checks for updates and counts that it was used.';
+const dailyCheckLine = 'Once a day, Run My AI checks for updates.';
 
 class WhatsSharedDialog extends StatelessWidget {
   const WhatsSharedDialog({super.key});

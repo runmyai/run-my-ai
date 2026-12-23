@@ -184,9 +184,17 @@ class _Sharing extends ConsumerWidget {
                   spacing: 10,
                   runSpacing: 10,
                   children: [
-                    // (the big button is the next step: ticking all, then going on)
+                    // (one click shares everything and goes on)
                     if (!all) ...[
-                      MainButton(key: const Key('share-all'), label: 'Select all', padding: padding, onTap: ref.read(prefsProvider.notifier).shareAll),
+                      MainButton(
+                        key: const Key('share-all'),
+                        label: 'Select all',
+                        padding: padding,
+                        onTap: () {
+                          ref.read(prefsProvider.notifier).shareAll();
+                          onContinue();
+                        },
+                      ),
                       AppButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
                     ] else
                       MainButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),

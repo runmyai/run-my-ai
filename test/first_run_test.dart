@@ -179,21 +179,28 @@ void main() {
     });
   }
 
-  testWidgets('Select all ticks all three and Continue goes on; Settings shows and changes the same choices', (tester) async {
+  testWidgets('Select all shares all three and goes on at once', (tester) async {
     final container = await open(tester);
     await tester.tap(find.byKey(const Key('welcome-start')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('share-all')));
     await tester.pump();
+    expect(find.text(shareTitle), findsNothing);
     expect(container.read(prefsProvider).sharing, ShareChoice.values.toSet());
-    expect(find.byKey(const Key('share-all')), findsNothing, reason: 'Continue is the big button now');
-    await tester.tap(find.byKey(const Key('share-usage')));
+    expect(Storage(dir).readPrefs().sharing, ShareChoice.values.toSet());
+    expect(Storage(dir).readFirstRun()['sharingAsked'], isTrue);
+  });
+
+  testWidgets('single boxes and Continue; Settings shows and changes the same choices', (tester) async {
+    final container = await open(tester);
+    await tester.tap(find.byKey(const Key('welcome-start')));
     await tester.pump();
-    expect(find.byKey(const Key('share-all')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('share-performance')));
+    await tester.tap(find.byKey(const Key('share-crashes')));
+    await tester.pump();
     await tester.tap(find.byKey(const Key('share-continue')));
     await tester.pump();
-    const two = {ShareChoice.performance, ShareChoice.crashes};
-    expect(Storage(dir).readPrefs().sharing, two);
+    expect(Storage(dir).readPrefs().sharing, {ShareChoice.performance, ShareChoice.crashes});
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
