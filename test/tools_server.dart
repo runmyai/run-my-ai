@@ -7,6 +7,9 @@ import 'package:runmyai/engine/engine_download.dart' show thisArch;
 
 import 'signing.dart';
 
+/// Each made once: an archive holds the time it was packed, and another one would be another version.
+final _archives = <String, List<int>>{};
+
 /// A tool's official archive: one top folder with its program (and Node's headers).
 List<int> _archive(String tool, String version) {
   final program = {'node': 'bin/node', 'uv': 'uv', 'ripgrep': 'rg', 'python': 'bin/python3.14'}[tool]!;
@@ -50,7 +53,7 @@ class ToolsServer {
     'tools': {
       for (final MapEntry(key: tool, value: version) in versions.entries)
         tool: () {
-          final bytes = _archive(tool, version), sha = '${sha256.convert(bytes)}';
+          final bytes = _archives['$tool $version'] ??= _archive(tool, version), sha = '${sha256.convert(bytes)}';
           blobs[sha] = bytes;
           return {
             'version': version,
