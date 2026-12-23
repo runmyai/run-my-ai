@@ -322,8 +322,9 @@ class ChatFile {
     final attachmentsOf = <String, List<Map<String, Object?>>>{};
     final rowsOf = <String, List<QuoteRow>>{};
     final bookmarkOf = <String, bool>{};
-    // (a null choice: a rewind, nothing is shown after that place until a message made there is chosen)
+    // (a null choice: a rewind, nothing written after that place before it is shown)
     final shownOf = <String?, String?>{};
+    final rewoundAt = <String?, int>{};
     final convAt = <String, String>{};
     final partialOf = <String, (String, String)>{};
     final partialSeqOf = <String, int>{};
@@ -336,7 +337,7 @@ class ChatFile {
     final steerAfter = <String, List<String>>{};
     // Password-fill display entries, counted by the message entry they follow.
     final passwordEnteredAfter = <String, int>{};
-    for (final e in entries) {
+    for (final (at, e) in entries.indexed) {
       final data = dataOf(e);
       if (e['type'] == 'custom' && data != null) {
         switch (e['customType']) {
@@ -374,6 +375,7 @@ class ChatFile {
             final parent = data['parent'];
             if ((child is String || (child == null && data.containsKey('child'))) && (parent == null || parent is String)) {
               shownOf[parent as String?] = child as String?;
+              if (child == null) rewoundAt[parent] = at;
             }
           case 'runmyai-branch':
             final at = data['at'];
@@ -461,6 +463,16 @@ class ChatFile {
       if (!resumedIds.contains(id)) (followers[place] ??= []).add(id);
     }
     int versionOf(String id) => followers[placeOfMessage[id]]?.indexOf(id) ?? 0;
+
+    // A message written there after a rewind is shown again.
+    for (final (at, e) in entries.indexed) {
+      final id = idOf(e);
+      final place = placeOfMessage[id];
+      if (id != null && nodeOf.containsKey(id) && !resumedIds.contains(id) && shownOf.containsKey(place) &&
+          shownOf[place] == null && at > rewoundAt[place]!) {
+        shownOf.remove(place);
+      }
+    }
 
     // The choices as node numbers, for whoever rebuilds the tree from this file (a choice naming no version
     // at its place is dropped here, as the shown walk falls back to the newest there).

@@ -1095,30 +1095,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	/** Whether this reply's "before" (the whole folders) is taken yet. */
 	let turnBaseTaken = false;
 
-	/**
-	 * A rewind's place, until the next message written there is chosen as the shown one: the rewind's "nothing
-	 * after this place" choice would hide it otherwise. Settled at the first event after that message is in the
-	 * file (listeners hear message_end before the session writes it).
-	 */
-	let rewound: { sessionId: string; place: string | null; entriesBefore: number } | undefined;
-
-	const settleRewound = (event: AgentSessionEvent): void => {
-		if (!rewound) return;
-		if (rewound.sessionId !== session.sessionId) {
-			rewound = undefined;
-			return;
-		}
-		if (event.type !== "message_start" && event.type !== "tool_execution_start" && event.type !== "agent_end") return;
-		// (only a message written after the rewind: the rewound one is still in the file, at the same place)
-		const entries = session.sessionManager.getEntries();
-		const user = entries.slice(rewound.entriesBefore).find((e) => e.type === "message" && e.message.role === "user");
-		if (!user) return;
-		const byId = new Map(entries.map((e) => [e.id, e] as const));
-		if ((nearestMessageAncestorId(byId, user) ?? null) !== rewound.place) return;
-		session.sessionManager.appendCustomEntry("runmyai-shown", { parent: rewound.place, child: user.id });
-		rewound = undefined;
-	};
-
 	const latestUserEntryId = (): string | undefined => {
 		const entries = session.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
@@ -1682,7 +1658,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe = session.subscribe((event) => {
 			trackPartialEvent(event);
 			trackSnapshotEvent(event);
-			settleRewound(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||
@@ -2183,15 +2158,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				const place = nearestMessageAncestorId(byId, target) ?? null;
 				if (place) session.sessionManager.branch(place);
 				else session.sessionManager.resetLeaf();
-				// "Nothing shown after this place" until the next message is written there (see rewound).
+				// "Nothing shown after this place" until the next message is written there.
 				session.sessionManager.appendCustomEntry("runmyai-shown", { parent: place, child: null });
 				// (a chat gone back to its start remembers no file)
 				if (command.filesKept && place) session.sessionManager.appendCustomEntry(filesKeptEntryType, {});
-				rewound = {
-					sessionId: session.sessionId,
-					place,
-					entriesBefore: session.sessionManager.getEntries().length,
-				};
 				session.refreshContext();
 				return success(id, "rewind", { leafId: place });
 			}

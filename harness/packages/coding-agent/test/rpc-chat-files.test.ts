@@ -1243,7 +1243,9 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 	});
 
 	it("rewind drops a message and what follows from the chat; the next message is shown in its place", async () => {
-		await makeHost();
+		const { chatPath, filesDir } = await makeHost();
+		send({ id: "ns1", type: "new_session", sessionId: "chat-1", cwd: filesDir, sessionPath: chatPath, pcId: "pc-1" });
+		expect((await waitResponse("ns1")).success).toBe(true);
 		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
 		await waitResponse("se1");
 		await promptAndSettle("p1", "first");
@@ -1268,6 +1270,28 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(await shownUsers()).toEqual(["first", "third"]);
 		const post = captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!;
 		expect(JSON.stringify(post.body!.messages)).not.toContain("second");
+
+		// Closed and opened again right after a rewind: what is written then is still there at the next opening.
+		const reopen = async (id: string) => {
+			send({ id, type: "open_session", path: chatPath, cwd: filesDir });
+			expect((await waitResponse(id)).success).toBe(true);
+			send({ id: `${id}e`, type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+			await waitResponse(`${id}e`);
+		};
+		const third = (await entries()).filter((e) => e.type === "message" && e.message.role === "user").at(-1)!;
+		send({ id: "rw1b", type: "rewind", entryId: third.id });
+		expect((await waitResponse("rw1b")).success).toBe(true);
+		await reopen("o1");
+		expect(await shownUsers()).toEqual(["first"]);
+		await promptAndSettle("p3b", "after reopening");
+		await reopen("o2");
+		expect(await shownUsers()).toEqual(["first", "after reopening"]);
+		await promptAndSettle("p3c", "and on");
+		const asked = JSON.stringify(
+			captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!.body!.messages,
+		);
+		expect(asked).toContain("after reopening");
+		expect(asked).not.toContain("third");
 
 		// Back to before the very first message: the next one starts the chat, the old first stays hidden.
 		send({ id: "rw2", type: "rewind", entryId: users[0]!.id });

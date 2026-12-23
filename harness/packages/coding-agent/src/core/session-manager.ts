@@ -484,18 +484,22 @@ export function messageVersionsByPlace(entries: readonly FileEntry[]): Map<strin
  * The shown path: from the chat start, following at each place the child
  * named by the latest `runmyai-shown` entry for that place over the whole
  * file (chat-level entries resolve in file order, not only on the path),
- * or the newest version when none was chosen. Message entries only.
+ * or the newest version when none was chosen. A null child is a rewind:
+ * nothing written there before it is shown, what is written there after it
+ * is. Message entries only.
  */
 export function shownMessagePath(entries: readonly FileEntry[]): SessionEntry[] {
-	// (a null child: a rewind, nothing is shown after that place)
 	const shownByPlace = new Map<string | null, string | null>();
+	const rewoundAt = new Map<string | null, number>();
 	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	const order = new Map(sessionEntries.map((e, i) => [e.id, i] as const));
 	for (const entry of sessionEntries) {
 		if (entry.type !== "custom" || entry.customType !== "runmyai-shown") continue;
 		const data = entry.data as { parent?: unknown; child?: unknown } | undefined;
 		if (!data || (typeof data.child !== "string" && data.child !== null)) continue;
 		if (data.parent !== null && typeof data.parent !== "string") continue;
 		shownByPlace.set(data.parent as string | null, data.child as string | null);
+		if (data.child === null) rewoundAt.set(data.parent as string | null, order.get(entry.id)!);
 	}
 	const groups = messageVersionsByPlace(sessionEntries);
 	const path: SessionEntry[] = [];
@@ -505,8 +509,9 @@ export function shownMessagePath(entries: readonly FileEntry[]): SessionEntry[] 
 		seenPlaces.add(place);
 		const versions = groups.get(place);
 		if (!versions || versions.length === 0) break;
-		if (shownByPlace.get(place) === null) break;
-		const picked = versions.find((v) => v.id === shownByPlace.get(place)) ?? versions[versions.length - 1];
+		const newest = versions[versions.length - 1]!;
+		if (shownByPlace.get(place) === null && order.get(newest.id)! < rewoundAt.get(place)!) break;
+		const picked = versions.find((v) => v.id === shownByPlace.get(place)) ?? newest;
 		path.push(picked);
 		place = picked.id;
 	}
