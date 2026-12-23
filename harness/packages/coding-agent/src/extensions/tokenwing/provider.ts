@@ -316,8 +316,8 @@ function createEngineFetch(
 				// The model maker's sampling for the thinking state, over anything Pi set.
 				if (settings.sampling) Object.assign(json, settings.sampling);
 				if (sideRequest) json.cache_disk_save = false;
-				// (read and saved, nothing written)
-				if (readAhead) json.n_predict = 0;
+				// (read and saved, nothing written; not the start of an answer either: a message can come before it)
+				if (readAhead) Object.assign(json, { n_predict: 0, add_generation_prompt: false });
 				const first = (json.messages as Array<{ role?: unknown; content?: unknown }> | undefined)?.[0];
 				if (first?.role === "system" && typeof first.content === "string") {
 					const ends = sharedOpeningEnds(first.content);

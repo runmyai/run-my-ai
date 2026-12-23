@@ -1370,7 +1370,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(states()).toEqual(["compaction_start", "compaction_reading", "compaction_end"]);
 		expect(parsedLines().find((l) => l.type === "compaction_end")!.compacted).toBe(true);
 		const read = posts().at(-1)!.body!;
-		expect(read.n_predict).toBe(0);
+		expect([read.n_predict, read.add_generation_prompt]).toEqual([0, false]);
 		expect(read.cache_disk_save).toBeUndefined();
 		const toolNames = (body: Record<string, unknown>) => (body.tools as ParsedLine[]).map((t) => t.function.name);
 		expect(toolNames(read)).toContain("chat_search");
