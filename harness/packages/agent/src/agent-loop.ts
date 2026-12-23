@@ -457,6 +457,31 @@ async function runLoop(
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
+/** Has the model read [context] as the next request will send it; nothing is written and nothing is added. */
+export async function readContextAhead(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal,
+	streamFunction: StreamFn,
+): Promise<void> {
+	const update = await config.prepareRequest?.(
+		{ context, model: config.model, thinkingLevel: config.reasoning ?? "off" },
+		signal,
+	);
+	let messages = update?.context?.messages ?? context.messages;
+	if (config.transformContext) messages = await config.transformContext(messages, signal);
+	const model = update?.model ?? config.model;
+	const response = await streamFunction(model, normalizeContext({ messages: await config.convertToLlm(messages) }), {
+		...config,
+		apiKey: (config.getApiKey ? await config.getApiKey(model.provider) : undefined) || config.apiKey,
+		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+		signal,
+		readAhead: true,
+	});
+	const { stopReason, errorMessage } = await response.result();
+	if (stopReason === "error" || stopReason === "aborted") throw new Error(errorMessage);
+}
+
 /**
  * Declare tool loadout changes to the model.
  *
@@ -467,7 +492,7 @@ async function runLoop(
  * the executable set, so replay always yields exactly `context.tools`. Otherwise a new
  * system message is inserted before the first non-system pending message.
  */
-function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
+export function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
 	let systemIndex = -1;
 	for (let i = pendingMessages.length - 1; i >= 0; i--) {
 		if (pendingMessages[i].role === "system") {

@@ -1615,6 +1615,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const rebindSession = async (): Promise<void> => {
 		const previousJobSessionId = session.sessionId;
 		session = runtimeHost.session;
+		session.readAfterCompaction = true;
 		partialTurn = undefined;
 		snapshotRepos.clear();
 		snapshotStep = 0;

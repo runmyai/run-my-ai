@@ -1344,6 +1344,75 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		expect(asked()).toContain("first");
 	});
 
+	it("a compaction also has the model read what it left: the next request only adds to it, alone and inside a reply", async () => {
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: join(tempDir, "project"),
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		await waitResponse("ns1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const posts = () => captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions"));
+		const states = () =>
+			parsedLines()
+				.map((l) => l.type as string)
+				.filter((t) => t.startsWith("compaction_"));
+		await toolTurn("p1", "print", "bash", { command: "seq 1 2000" });
+		for (const i of [2, 3, 4]) await toolTurn(`p${i}`, `small ${i}`, "bash", { command: `echo ${i}` });
+
+		send({ id: "cp1", type: "compact", atNextPause: true });
+		expect((await waitResponse("cp1")).success).toBe(true);
+		expect(states()).toEqual(["compaction_start", "compaction_reading", "compaction_end"]);
+		expect(parsedLines().find((l) => l.type === "compaction_end")!.compacted).toBe(true);
+		const read = posts().at(-1)!.body!;
+		expect(read.n_predict).toBe(0);
+		expect(read.cache_disk_save).toBeUndefined();
+		const toolNames = (body: Record<string, unknown>) => (body.tools as ParsedLine[]).map((t) => t.function.name);
+		expect(toolNames(read)).toContain("chat_search");
+		// (that it adds only: checked after every test)
+		await promptAndSettle("p5", "after it");
+		expect(posts().at(-1)!.body!.n_predict).toBeUndefined();
+		expect(toolNames(posts().at(-1)!.body!)).toEqual(toolNames(read));
+
+		// Asked for during a reply: between two steps, and a message sent into the reading does not stop it.
+		await toolTurn("p6", "print more", "bash", { command: "seq 1 2000" });
+		for (const i of [7, 8, 9]) await toolTurn(`p${i}`, `small ${i}`, "bash", { command: `echo ${i}` });
+		const engine = globalThis.fetch;
+		let release = (): void => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const answer = await engine(input, init);
+			if (String(init?.body).includes('"n_predict":0')) await gate;
+			return answer;
+		}) as typeof globalThis.fetch;
+		rpcIo.outputLines = [];
+		const before = settledCount();
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "sleep 0.5" }) };
+		send({ id: "p10", type: "prompt", message: "a task" });
+		await waitResponse("p10");
+		send({ id: "cp2", type: "compact", atNextPause: true });
+		await vi.waitFor(() => expect(states()).toEqual(["compaction_start", "compaction_reading"]), { timeout: 10000 });
+		const asked = posts().length;
+		send({ id: "sm", type: "set_steering_mode", mode: "all" });
+		await waitResponse("sm");
+		send({ id: "st1", type: "steer", message: "one more thing" });
+		await waitResponse("st1");
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(posts()).toHaveLength(asked);
+		release();
+		await waitSettledSince(before);
+		expect(states()).toEqual(["compaction_start", "compaction_reading", "compaction_end"]);
+		expect(posts()).toHaveLength(asked + 1);
+		expect(JSON.stringify(posts().at(-1)!.body!.messages)).toContain("one more thing");
+	});
+
 	it("snapshot_changes lists a step's files with diffs; undo_file puts one back and deletes a creation", async () => {
 		if (!undoGitAvailable()) return;
 		const { chatPath } = await makeHost({ withTools: true });

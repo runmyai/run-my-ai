@@ -366,8 +366,23 @@ class HarnessChatClient {
       }
       return;
     }
-    _turn?.onEvent(msg);
+    final turn = _turn;
+    if (turn != null) return turn.onEvent(msg);
+    // (a compaction with nothing replying)
+    final session = msg['sessionId'];
+    if (_onCompactRead == null || (session != null && _sessionId != null && session != _sessionId)) return;
+    if (msg['type'] == 'compaction_reading') _onCompactRead!(null);
+    if (msg['type'] == 'engine_progress') _onCompactRead!(_progressOf(msg));
   }
+
+  void Function(ReplyProgress? progress)? _onCompactRead;
+
+  static ReplyProgress _progressOf(Map<String, Object?> msg) => ReplyProgress(
+    processed: (msg['processed'] as num?)?.toInt() ?? 0,
+    total: (msg['total'] as num?)?.toInt() ?? 0,
+    cached: (msg['cache'] as num?)?.toInt() ?? 0,
+    millis: (msg['timeMs'] as num?)?.toInt() ?? 0,
+  );
 
   void _failPending(String message) {
     for (final completer in _pending.values) {
@@ -738,9 +753,15 @@ class HarnessChatClient {
   }
 
   /// Compacts the current session's context: now, or at the next pause of its running reply, which then goes on.
-  /// Returns when it is done. Throws [HarnessCommandException] when refused.
-  Future<void> compact() async {
-    _dataOf(await _command('compact', {'atNextPause': true}));
+  /// Returns when it is done, the model having read what it left. [onRead] (with nothing replying): that reading began
+  /// (null), and how far it is. Throws [HarnessCommandException] when refused.
+  Future<void> compact({void Function(ReplyProgress? progress)? onRead}) async {
+    _onCompactRead = onRead;
+    try {
+      _dataOf(await _command('compact', {'atNextPause': true}));
+    } finally {
+      _onCompactRead = null;
+    }
   }
 
   /// Whether any snapshot or outside backup changed after the message at [at] (the going-back ask).
@@ -1204,19 +1225,15 @@ class _Turn {
       case 'compaction_start':
         if (!_forThisSession(msg)) return;
         _out.add(const ReplyCompacting(true));
+      case 'compaction_reading':
+        if (!_forThisSession(msg)) return;
+        _out.add(const ReplyCompacting(true, reading: true));
       case 'compaction_end':
         if (!_forThisSession(msg)) return;
         _out.add(ReplyCompacting(false, compacted: msg['compacted'] == true));
       case 'engine_progress':
         if (!_forThisSession(msg)) return;
-        _out.add(
-          ReplyProgress(
-            processed: (msg['processed'] as num?)?.toInt() ?? 0,
-            total: (msg['total'] as num?)?.toInt() ?? 0,
-            cached: (msg['cache'] as num?)?.toInt() ?? 0,
-            millis: (msg['timeMs'] as num?)?.toInt() ?? 0,
-          ),
-        );
+        _out.add(HarnessChatClient._progressOf(msg));
       case 'engine_timings_partial':
         if (!_forThisSession(msg)) return;
         final timings = msg['timings'];

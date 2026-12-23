@@ -188,6 +188,11 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 */
 	continueFinalMessage?: "content" | "reasoning_content";
 	/**
+	 * Only have the model read the context, so that the next request goes on from there: nothing is written.
+	 * Providers that cannot do that ignore it.
+	 */
+	readAhead?: boolean;
+	/**
 	 * Do not use or record server-side continuation state for this request (for example
 	 * Anthropic message threads). Set this for replays such as cache warming, which must not
 	 * replace the state of the real conversation. Providers that do not keep continuation

@@ -398,6 +398,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           s.readPercent,
           s.waitingQuestion,
           s.compacting,
+          s.compactReading,
           s.idleCompacting,
           s.retrying,
           s.replyStartedAt,
@@ -625,7 +626,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 waitingQuestion: live ? chatsNow.waitingQuestion : null,
                 toolDraft: live ? chatsNow.toolDraft : null,
                 promptPercent: live && chatsNow.promptProgress != null ? chatsNow.readPercent : null,
-                compacting: live && chatsNow.compactingHere,
+                compacting: live && chatsNow.compactingHere && !chatsNow.compactReading,
                 retrying: live ? chatsNow.retrying : null,
                 startedAt: live ? chatsNow.answerStartedAt ?? chatsNow.replyStartedAt : null,
                 wordsSince: live ? chatsNow.wordsSince : null,
@@ -749,7 +750,9 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                       steps: const [],
                       live: true,
                       startedAt: compacting.since,
-                      compacting: true,
+                      loadingModel: chatsNow.loadingModel,
+                      compacting: chatsNow.loadingModel == null && !chatsNow.compactReading,
+                      promptPercent: chatsNow.promptProgress == null ? null : chatsNow.readPercent,
                     ),
                   ),
                 ),
@@ -962,8 +965,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     if (chat == null || node == null) return;
     final changed = await notifier.filesChangedSinceNode(chat.id, node);
     if (!mounted) return;
-    // (no files changed since: nothing to ask, the rewind happens at once)
-    final undoFiles = changed ? await showRewindDialog(context) : false;
+    final undoFiles = await showRewindDialog(context, filesChanged: changed);
     if (undoFiles == null || !mounted) return;
     final outcome = await notifier.rewind(index, undoFiles: undoFiles, filesKept: changed && !undoFiles);
     if (!mounted) return;
@@ -2092,12 +2094,10 @@ class _FolderChooserDialog extends StatelessWidget {
   }
 }
 
-/// Going back to an earlier message whose files changed since: put the files back too, or keep them
-/// as they are. Dismissing (or tapping outside) sends nothing.
 /// Asks before a rewind; [filesChanged]: files were added, changed or deleted after the message, so the box offers
 /// to undo them too (ticked at first). Answers whether to undo the files, or null when not rewinding.
-Future<bool?> showRewindDialog(BuildContext context) {
-  var undoFiles = true;
+Future<bool?> showRewindDialog(BuildContext context, {required bool filesChanged}) {
+  var undoFiles = filesChanged;
   return showDialog<bool>(
     context: context,
     builder: (_) => StatefulBuilder(
@@ -2108,9 +2108,11 @@ Future<bool?> showRewindDialog(BuildContext context) {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('This message and everything after it leave the chat. Your message goes back into the message box.'),
-            const SizedBox(height: 12),
-            CheckboxListTile(
+            const Text(
+              'This message and everything after it leave the chat. Your message goes back into the message box. The '
+              'model has to read the chat again up to this point, so the next reply will take longer to start.',
+            ),
+            if (filesChanged) ...[const SizedBox(height: 12), CheckboxListTile(
               key: const Key('rewind-undo-files'),
               value: undoFiles,
               onChanged: (v) => setState(() => undoFiles = v ?? false),
@@ -2118,7 +2120,7 @@ Future<bool?> showRewindDialog(BuildContext context) {
               controlAffinity: ListTileControlAffinity.leading,
               contentPadding: EdgeInsets.zero,
               dense: true,
-            ),
+            )],
           ],
         ),
         actions: [

@@ -228,9 +228,13 @@ class FakeHarnessClient extends HarnessChatClient {
   Future<({int tokens, int contextWindow, bool exact, int instructions, int? earlier, int chat, int files})>
       contextUsage() async => contextUsageResult;
 
+  /// What the last compact was told to report its reading to.
+  void Function(ReplyProgress? progress)? onCompactRead;
+
   @override
-  Future<void> compact() async {
+  Future<void> compact({void Function(ReplyProgress? progress)? onRead}) async {
     compactCalls++;
+    onCompactRead = onRead;
     await compactGate?.future;
   }
 

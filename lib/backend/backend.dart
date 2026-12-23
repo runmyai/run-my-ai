@@ -134,8 +134,11 @@ class ReplyToolEnd extends ReplyEvent {
 
 /// A compaction (automatic or manual) started or ended while the reply is written.
 class ReplyCompacting extends ReplyEvent {
-  const ReplyCompacting(this.active, {this.compacted = false});
+  const ReplyCompacting(this.active, {this.reading = false, this.compacted = false});
   final bool active;
+
+  /// Its last part: the model reads the shortened chat.
+  final bool reading;
 
   /// It ended and the chat was made shorter.
   final bool compacted;

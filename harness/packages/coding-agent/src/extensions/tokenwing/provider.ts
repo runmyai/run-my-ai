@@ -286,6 +286,7 @@ function createEngineFetch(
 	/** The reply's id, with its first word. */
 	onWriting: (id: string) => void,
 	continueFinalMessage?: "content" | "reasoning_content",
+	readAhead?: boolean,
 ): typeof globalThis.fetch {
 	return async (input, init) => {
 		let body = init?.body;
@@ -315,6 +316,8 @@ function createEngineFetch(
 				// The model maker's sampling for the thinking state, over anything Pi set.
 				if (settings.sampling) Object.assign(json, settings.sampling);
 				if (sideRequest) json.cache_disk_save = false;
+				// (read and saved, nothing written)
+				if (readAhead) json.n_predict = 0;
 				const first = (json.messages as Array<{ role?: unknown; content?: unknown }> | undefined)?.[0];
 				if (first?.role === "system" && typeof first.content === "string") {
 					const ends = sharedOpeningEnds(first.content);
@@ -493,9 +496,11 @@ export function createTokenWingProvider(): Provider {
 				);
 			}
 			const baseFetch = options?.fetch ?? globalThis.fetch;
+			const readAhead = (options as SimpleStreamOptions | undefined)?.readAhead;
 			let timingsEmitted = false;
 			const emitTimings = (timings: Record<string, unknown>) => {
-				if (timingsEmitted) return;
+				// (reading ahead is no reply: its numbers are nobody's)
+				if (timingsEmitted || readAhead) return;
 				timingsEmitted = true;
 				emitTokenWingEngineEvent({
 					type: "engine_timings",
@@ -527,6 +532,7 @@ export function createTokenWingProvider(): Provider {
 					replyId = id;
 				},
 				options?.continueFinalMessage,
+				readAhead,
 			);
 			const signal = options?.signal;
 			// The request's own signal: a reply that is stopped while it is written still gets its last words (see onAbort).

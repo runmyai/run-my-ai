@@ -13,7 +13,7 @@ import {
 	type Transport,
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { readContextAhead, runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -473,6 +473,11 @@ export class Agent {
 				{ message, continueFinalMessage },
 			);
 		});
+	}
+
+	/** Has the model read the transcript as the next request will send it (see [readContextAhead]). */
+	async readAhead(signal: AbortSignal): Promise<void> {
+		await readContextAhead(this.createContextSnapshot(), this.createLoopConfig(), signal, this.streamFunction);
 	}
 
 	private normalizePromptInput(

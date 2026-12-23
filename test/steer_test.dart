@@ -492,6 +492,49 @@ void main() {
     await settle(100);
   });
 
+  test('Compact with nothing replying: the model is loaded, then the chat is compacted and read, with how far it is', () async {
+    await sendHeld();
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(150);
+    final chatId = state().openId!;
+    await backend.stopEngine();
+    backend.loading = Completer<void>();
+    client.compactGate = Completer<void>();
+    unawaited(chats().compactIdle(chatId));
+    await settle();
+    expect([state().loadingModel, client.compactCalls], ['M', 0]);
+    backend.loading!.complete();
+    await settle();
+    expect([state().loadingModel, client.compactCalls, state().compactReading], [null, 1, false]);
+    client.onCompactRead!(const ReplyProgress(processed: 5, total: 100, cached: 0, millis: 1));
+    expect(state().readPercent, isNull, reason: 'what is read for the notes is part of the compacting');
+    client.onCompactRead!(null);
+    client.onCompactRead!(const ReplyProgress(processed: 45, total: 100, cached: 0, millis: 1));
+    expect([state().compactReading, state().readPercent], [true, 45]);
+    client.compactGate!.complete();
+    await settle();
+    expect([state().compactReading, state().readPercent, state().idleCompacting], [false, null, null]);
+  });
+
+  test('a compaction inside a reply: compacting, then how far the reading is, then its line', () async {
+    await sendHeld();
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyProgress(processed: 30, total: 100, cached: 0, millis: 1));
+    await settle();
+    expect([state().compactingHere, state().compactReading, state().readPercent], [true, false, null]);
+    held
+      ..add(const ReplyCompacting(true, reading: true))
+      ..add(const ReplyProgress(processed: 60, total: 100, cached: 0, millis: 1));
+    await settle();
+    expect([state().compactReading, state().readPercent, state().open!.notes.length], [true, 60, 0]);
+    held.add(const ReplyCompacting(false, compacted: true));
+    await settle();
+    expect([state().compactingHere, state().compactReading, state().readPercent], [false, false, null]);
+    expect(state().open!.notes, hasLength(1));
+  });
+
   test('a waiting message the model already has is not taken back', () async {
     client.queueUpdates = true;
     await sendHeld();

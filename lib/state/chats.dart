@@ -121,6 +121,7 @@ class ChatsState {
     this.draftSince,
     this.waitingQuestion,
     this.compacting = false,
+    this.compactReading = false,
     this.idleCompacting,
     this.retrying,
     this.newChatFolders = const (main: null, extras: <String>[]),
@@ -218,6 +219,9 @@ class ChatsState {
   /// A compaction (automatic or manual) is running for the reply being written.
   final bool compacting;
 
+  /// The compaction (in a reply or not) is at its last part: the model reads the shortened chat.
+  final bool compactReading;
+
   /// The chat whose Compact now runs while nothing replies, and since when.
   final ({String chatId, DateTime since})? idleCompacting;
 
@@ -301,6 +305,7 @@ class ChatsState {
     DateTime? Function()? draftSince,
     String? Function()? waitingQuestion,
     bool? compacting,
+    bool? compactReading,
     ({String chatId, DateTime since})? Function()? idleCompacting,
     ({int attempt, int max})? Function()? retrying,
     ({String? main, List<String> extras})? newChatFolders,
@@ -332,6 +337,7 @@ class ChatsState {
         draftSince: draftSince != null ? draftSince() : this.draftSince,
         waitingQuestion: waitingQuestion != null ? waitingQuestion() : this.waitingQuestion,
         compacting: compacting ?? this.compacting,
+        compactReading: compactReading ?? this.compactReading,
         idleCompacting: idleCompacting != null ? idleCompacting() : this.idleCompacting,
         retrying: retrying != null ? retrying() : this.retrying,
         newChatFolders: newChatFolders ?? this.newChatFolders,
@@ -952,26 +958,55 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// The Compact now that runs while nothing replies: a turn begun meanwhile waits for it.
   Future<void>? _idleCompact;
 
-  /// Compacts [chatId]'s context while nothing replies. Throws when the harness could not do it.
+  /// Compacts [chatId]'s context while nothing replies, and has the model read what is left (loading it when it is not
+  /// loaded), so the next message reads only itself. Throws when the harness could not do it.
   Future<void> compactIdle(String chatId) {
     state = state.copyWith(idleCompacting: () => (chatId: chatId, since: DateTime.now()));
     return _idleCompact = () async {
+      bool here() => ref.mounted && state.openId == chatId;
       try {
         await endOpenings();
         // (the chat may have been switched while the harness opened it: only the chat still open is compacted)
-        if (await ensureHarnessOnChat(chatId) && ref.mounted && state.openId == chatId) {
-          await ref.read(harnessChatClientProvider)?.compact();
+        if (await ensureHarnessOnChat(chatId) && here()) {
+          try {
+            final info = state.byId(chatId);
+            final model = info == null ? null : _modelOf(info);
+            // (the engine busy with a benchmark or hosting: the next message reads the chat)
+            if (model != null && !_benchmarking) {
+              await _ensureEngine(model, ref.read(profilesProvider.notifier).runFor(model, _contextFor(info!, model)));
+              await _bindEngineForChat(chatId);
+              final thinking = _thinkingOf(model);
+              _ranThinking[chatId] = thinking.on ? thinking.effort ?? 'on' : 'off';
+            }
+          } catch (e) {
+            // (shortening the chat needs no model)
+            debugPrint('Run My AI: the model was not loaded for a compaction: $e');
+          }
+          if (here()) await _harness?.compact(onRead: _onCompactRead);
         }
       } finally {
         _idleCompact = null;
         if (ref.mounted) {
-          state = state.copyWith(idleCompacting: () => null);
-          // (its note in the chat: the summary, or why there is none)
+          state = state.copyWith(
+              idleCompacting: () => null, compactReading: false, promptProgress: () => null, readPercent: () => null);
+          // (its line in the chat, or why there is none)
           unawaited(reloadFromFile(chatId));
         }
       }
     }();
   }
+
+  void _onCompactRead(ReplyProgress? progress) {
+    if (!ref.mounted || state.idleCompacting == null) return;
+    if (progress == null) {
+      state = state.copyWith(compactReading: true, promptProgress: () => null, readPercent: () => null);
+    } else if (state.compactReading && progress.total > 0) {
+      _readProgress(progress);
+    }
+  }
+
+  ModelFile? _modelOf(ChatInfo info) =>
+      ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
 
   /// Where [chatId]'s session works (its relative links and `@` paths resolve there);
   /// null for an unknown chat.
@@ -1802,7 +1837,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   Future<void> _bindEngineForChat(String chatId) async {
     final info = state.byId(chatId);
     if (info == null) return;
-    final model = ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
+    final model = _modelOf(info);
     if (model == null) return;
     final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
     final thinking = _thinkingOf(model);
@@ -2677,19 +2712,15 @@ class ChatsNotifier extends Notifier<ChatsState> {
           profileName: basis?.profileName,
           contextLength: basis?.contextLength,
         );
-      case ReplyProgress(:final processed, :final total, :final cached):
-        if (_replying != null && total > 0) {
-          // (A finished batch is counted here: a layer count read before it would count that batch twice. A new
-          // read, after a step's result, starts at its own 0: its percent was cleared with the last one.)
-          _readPass = null;
-          _readCached = cached;
-          state = state.copyWith(promptProgress: () => (processed: processed, total: total));
-          _setContextAt(total);
-          _publishReadPercent();
-          _askReadPass();
+      case final ReplyProgress progress:
+        // (the reading behind a compaction's notes is part of the compacting)
+        if (_replying != null && progress.total > 0 && (!state.compacting || state.compactReading)) {
+          _setContextAt(progress.total);
+          _readProgress(progress);
         }
-      case ReplyCompacting(:final active, :final compacted):
-        state = state.copyWith(compacting: active);
+      case ReplyCompacting(:final active, :final reading, :final compacted):
+        state = state.copyWith(
+            compacting: active, compactReading: reading, promptProgress: () => null, readPercent: () => null);
         // (above the reply being written; once it ends the chat's file says where it was)
         final writing = _replying;
         if (compacted && writing != null && writing.messages.length > 1) {
@@ -2956,6 +2987,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
   ({int layer, int layers, int tokens})? _readPass;
   Timer? _readAsk;
 
+  /// How far the engine has read, for "Reading 45 %".
+  void _readProgress(ReplyProgress progress) {
+    // (A finished batch is counted here: a layer count read before it would count that batch twice. A new
+    // read, after a step's result, starts at its own 0: its percent was cleared with the last one.)
+    _readPass = null;
+    _readCached = progress.cached;
+    state = state.copyWith(promptProgress: () => (processed: progress.processed, total: progress.total));
+    _publishReadPercent();
+    _askReadPass();
+  }
+
   void _publishReadPercent() {
     final pp = state.promptProgress;
     if (pp == null) return;
@@ -2974,7 +3016,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final insight = backend as EngineInsight;
     var asking = false;
     _readAsk = Timer.periodic(const Duration(milliseconds: 500), (t) async {
-      if (!ref.mounted || state.promptProgress == null || _replying == null) {
+      if (!ref.mounted || state.promptProgress == null || (_replying == null && state.idleCompacting == null)) {
         t.cancel();
         if (identical(_readAsk, t)) _readAsk = null;
         return;
@@ -3226,6 +3268,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
         draftSince: () => null,
         waitingQuestion: () => null,
         compacting: false,
+        compactReading: false,
       );
       return;
     }
@@ -3284,6 +3327,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       draftSince: () => null,
       waitingQuestion: () => null,
       compacting: false,
+      compactReading: false,
       open: state.openId == chat.id && !away ? () => done : null,
     );
 
