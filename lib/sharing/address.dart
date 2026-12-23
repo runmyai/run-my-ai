@@ -11,3 +11,6 @@ Uri? sharingUrl(Map<String, String> env) {
   final build = env['CI'] ?? '';
   return env.containsKey('FLUTTER_TEST') || (build.isNotEmpty && build != 'false') ? null : Sharing.address;
 }
+
+/// Where our message to everyone is, on the same server.
+Uri? messageUrl(Map<String, String> env) => sharingUrl(env)?.replace(path: '/v1/message');

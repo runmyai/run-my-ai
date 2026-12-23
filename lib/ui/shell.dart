@@ -9,6 +9,7 @@ import '../theme.dart';
 import '../window/app_window.dart';
 import '../window/min_width.dart';
 import 'buttons.dart';
+import 'corner_card.dart';
 import 'jobs_panel.dart';
 import '../dev/dev_build.dart';
 import 'dev_speed_control.dart';
@@ -46,7 +47,9 @@ class Shell extends ConsumerWidget {
       Section.community => const CommunityPage(),
       Section.settings => const SettingsPage(),
     };
-    if (ref.watch(serveProvider.select((s) => s.pageShown))) return const ServePage();
+    // (in a chat our message to everyone is above the message box: chat_page.dart)
+    const corner = Positioned(right: 24, bottom: 16, child: CornerCards());
+    if (ref.watch(serveProvider.select((s) => s.pageShown))) return const Stack(children: [ServePage(), corner]);
     return AppShortcuts(
       child: Scaffold(
         body: Stack(
@@ -106,6 +109,7 @@ class Shell extends ConsumerWidget {
                 ),
               ],
             ),
+            if (section != Section.chat && section != Section.code) corner,
             if (isMacLook && lookIsPreview) const Positioned(left: 0, top: 0, child: MacButtonsPreview()),
           ],
         ),

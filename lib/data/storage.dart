@@ -372,6 +372,11 @@ class Storage {
 
   void writeFirstRun(Map<String, Object?> seen) => _writeJson(File(_path('first_run.json')), seen);
 
+  /// Which of our messages to everyone was closed last (lib/state/user_message.dart).
+  Map<String, Object?> readUserMessage() => _readJson(File(_path('user_message.json'))) ?? const {};
+
+  void writeUserMessage(Map<String, Object?> seen) => _writeJson(File(_path('user_message.json')), seen);
+
   /// The app was set up by a version before 0.4 (0.4 was the first to ask what to share).
   bool get setUpBefore04 {
     final seen = readFirstRun();
