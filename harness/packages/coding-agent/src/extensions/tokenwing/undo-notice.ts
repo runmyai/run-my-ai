@@ -69,13 +69,14 @@ function capList(names: string[]): string {
 	return rest > 0 ? `${shown.join(", ")}, and ${rest} more` : shown.join(", ");
 }
 
-/** What one reported notice persisted: the outside hashes and the undo entry ids it covered. */
+/** What one notice left in the chat file (every one counts, a later one over an earlier). */
 export interface UndoNoticeMarker {
+	/** The files it told as changed. */
 	files: string[];
-	hashes: Record<string, string>;
+	/** The undo entries it covered. */
 	undoEntryIds: string[];
-	/** Per path: the stored version the note went by and the one it told the model of, for the next change's diff. */
-	seen?: Record<string, { base: string; blob: string }>;
+	/** Per file: the version the model knows, and the copy (or, without one, the last copy of the folder) at that time. */
+	seen: Record<string, { base: string; blob: string }>;
 }
 
 export interface UndoNotice {
@@ -84,36 +85,35 @@ export interface UndoNotice {
 	marker: UndoNoticeMarker;
 }
 
-function currentToken(path: string): string | "missing" | "skip" {
-	let st: ReturnType<typeof lstatSync>;
+/** The last answers of [versionOf], by file: a chat works on the same files step after step. */
+const versions = new Map<string, { stamp: string; blob: string }>();
+
+/** What [path] holds now, as a stored version's id; "missing", "size:..." or "link:..." when it is no such file. */
+function versionOf(repo: ShadowSnapshots, repoDir: string, rel: string, path: string): string {
 	try {
-		st = lstatSync(path);
-	} catch {
-		return "missing";
-	}
-	if (st.isSymbolicLink()) {
-		try {
-			return gitBlobSha1(Buffer.from(readlinkSync(path), "utf8"));
-		} catch {
-			return "skip";
-		}
-	}
-	if (!st.isFile()) return "skip";
-	if (st.size > SNAPSHOT_MAX_FILE_BYTES) return `size:${st.size}`;
-	try {
-		return gitBlobSha1(readFileSync(path));
+		const st = lstatSync(path);
+		if (st.isSymbolicLink()) return `link:${readlinkSync(path)}`;
+		if (!st.isFile() || st.size > SNAPSHOT_MAX_FILE_BYTES) return `size:${st.size}`;
+		const key = `${repoDir}\0${path}`;
+		const stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+		const known = versions.get(key);
+		if (known?.stamp === stamp) return known.blob;
+		// (through the same filters as the copies, so that the two compare)
+		const blob = repo.store(rel, readFileSync(path));
+		if (!blob) return `size:${st.size}`;
+		if (versions.size > 5000) versions.clear();
+		versions.set(key, { stamp, blob });
+		return blob;
 	} catch {
 		return "missing";
 	}
 }
 
 /**
- * The one notice for this call, when there is one: pending undos (from
- * `runmyai-undo` entries rpc-mode appended at restore time) folded with
- * outside changes — files this chat touched whose current state differs
- * from the last snapshot tree and was not already reported for that
- * exact change. The caller appends the marker (`runmyai-outside`) so
- * the same change is never reported twice.
+ * The one notice for this call, when there is one: pending undos (from `runmyai-undo` entries rpc-mode appended at
+ * restore time) folded with outside changes: files this chat touched that are no longer as the model last saw them. It
+ * saw a file when a step of its own read or wrote it, when a copy of the folder was made after a step, and when a
+ * change was told. The caller appends the marker (`runmyai-outside`), so the same change is never told twice.
  */
 export function computeUndoNotice(input: {
 	allEntries: readonly SessionEntry[];
@@ -125,70 +125,18 @@ export function computeUndoNotice(input: {
 }): UndoNotice | undefined {
 	const { allEntries, contextEntries, cwd, meta, undoRoot, contextWindow } = input;
 
-	let reportedHashes: Record<string, string> = {};
-	let seen: NonNullable<UndoNoticeMarker["seen"]> = {};
+	const seen = new Map<string, { base: string; blob: string }>();
 	const reportedUndoIds = new Set<string>();
+	/** (of chats from before `seen`: the content last told, by its plain hash) */
+	let toldBefore: Record<string, unknown> = {};
 	for (const entry of allEntries) {
 		if (entry.type !== "custom" || entry.customType !== "runmyai-outside") continue;
-		const data = entry.data as Record<string, unknown> | undefined;
+		const data = entry.data as (Partial<UndoNoticeMarker> & { hashes?: Record<string, unknown> }) | undefined;
 		if (!data || typeof data !== "object") continue;
-		if (data.hashes && typeof data.hashes === "object") {
-			const hashes: Record<string, string> = {};
-			for (const [k, v] of Object.entries(data.hashes as Record<string, unknown>)) {
-				if (typeof v === "string") hashes[k] = v;
-			}
-			reportedHashes = hashes;
-			seen = (data.seen as typeof seen | undefined) ?? {};
-		}
-		if (Array.isArray(data.undoEntryIds)) {
-			for (const id of data.undoEntryIds as unknown[]) {
-				if (typeof id === "string") reportedUndoIds.add(id);
-			}
-		}
+		if (data.hashes) toldBefore = data.hashes;
+		for (const [path, version] of Object.entries(data.seen ?? {})) seen.set(path, version);
+		for (const id of data.undoEntryIds ?? []) reportedUndoIds.add(id);
 	}
-	// (changed, told, and now back as it was: news as well)
-	const toldOther = (path: string, sha: string): boolean => seen[path]?.base === sha && seen[path].blob !== sha;
-	const changed = new Map<string, string>();
-	const stored = new Map<string, { repo: ShadowSnapshots; rel: string; sha: string; link: boolean }>();
-	if (undoGitAvailable()) {
-		const folders = undoTrackedFolders({
-			cwd,
-			mainFolder: meta.mainFolder,
-			extraFolders: meta.extraFolders,
-			kind: meta.kind,
-		});
-		for (const file of touchedFiles(contextEntries, cwd)) {
-			const folder = folders.filter((f) => isPathWithin(f, file.path)).sort((a, b) => b.length - a.length)[0];
-			if (!folder) continue;
-			const repo = new ShadowSnapshots(join(undoRoot, snapshotRepoName(folder)), folder);
-			const last = repo.lastCommit();
-			if (!last) continue;
-			const rel = relative(folder, file.path).split(sep).join("/");
-			const treeEntry = repo.treeFiles(last).get(rel);
-			// Touched but never in a snapshot (created since, or excluded):
-			// the model's own or the user's new file, not an outside change.
-			if (!treeEntry) continue;
-			const token = currentToken(file.path);
-			if (token === "skip") continue;
-			stored.set(file.path, { repo, rel, sha: treeEntry.sha, link: treeEntry.mode === "120000" });
-			if (treeEntry.mode !== "120000" && token !== "missing" && !token.startsWith("size:")) {
-				// Compare like with like: hash the current bytes through the same
-				// clean filter (autocrlf/LFS) the snapshot stored, not raw bytes.
-				let filtered: string | undefined;
-				try {
-					filtered = repo.filteredBlobSha(rel, readFileSync(file.path));
-				} catch {}
-				if ((filtered ?? token) !== treeEntry.sha || toldOther(file.path, treeEntry.sha))
-					changed.set(file.path, token);
-			} else if (token !== treeEntry.sha) {
-				changed.set(file.path, token);
-			}
-		}
-	}
-
-	const pendingOutside = [...changed.entries()]
-		.filter(([path, token]) => reportedHashes[path] !== token)
-		.map(([p]) => p);
 
 	const undoneFiles: string[] = [];
 	const toldFiles: string[] = [];
@@ -205,37 +153,77 @@ export function computeUndoNotice(input: {
 		pendingUndoIds.push(entry.id);
 	}
 
-	// Files an undo just put back differ from the pre-undo snapshot by design:
-	// the undo line already explains them, so they are not outside changes too.
-	const outsideToReport = pendingOutside.filter((path) => !undoneFiles.includes(path));
-	if (outsideToReport.length === 0 && pendingUndoIds.length === 0) return undefined;
-	const nowSeen = { ...seen };
-	const outsideFiles = outsideToReport.map((path): OutsideFile => {
-		const name = isPathWithin(cwd, path) ? relative(cwd, path).split(sep).join("/") : path;
-		const token = changed.get(path)!;
-		if (token === "missing") return { path, name, gone: true };
-		const { repo, rel, sha, link } = stored.get(path)!;
-		if (link || token.startsWith("size:")) return { path, name };
-		try {
-			// (told before and not copied since: from that version on)
-			const from = seen[path]?.base === sha ? seen[path].blob : sha;
-			const now = repo.changesFrom(from, rel, readFileSync(path));
-			if (now) nowSeen[path] = { base: sha, blob: now.blob };
-			return { path, name, hunks: now?.hunks };
-		} catch {
-			return { path, name };
+	const nowSeen: UndoNoticeMarker["seen"] = {};
+	const outside: OutsideFile[] = [];
+	if (undoGitAvailable()) {
+		const folders = undoTrackedFolders({
+			cwd,
+			mainFolder: meta.mainFolder,
+			extraFolders: meta.extraFolders,
+			kind: meta.kind,
+		});
+		// (the step right before this call; a message of the user after it means that time has passed)
+		const lastReply = contextEntries.findLastIndex(
+			(e) => e.type === "message" && (e.message.role === "assistant" || e.message.role === "user"),
+		);
+		const justTouched = new Set(touchedFiles(contextEntries.slice(Math.max(0, lastReply)), cwd).map((f) => f.path));
+		const repos = new Map<
+			string,
+			{ repo: ShadowSnapshots; dir: string; last: string; tree: Map<string, { sha: string }> }
+		>();
+		for (const { path } of touchedFiles(contextEntries, cwd)) {
+			const folder = folders.filter((f) => isPathWithin(f, path)).sort((a, b) => b.length - a.length)[0];
+			if (!folder) continue;
+			let copies = repos.get(folder);
+			if (!copies) {
+				const dir = join(undoRoot, snapshotRepoName(folder));
+				const repo = new ShadowSnapshots(dir, folder);
+				const last = repo.lastCommit();
+				copies = { repo, dir, last: last ?? "", tree: last ? repo.treeFiles(last) : new Map() };
+				repos.set(folder, copies);
+			}
+			const { repo, dir, last, tree } = copies;
+			const rel = relative(folder, path).split(sep).join("/");
+			const copy = tree.get(rel)?.sha;
+			const base = copy ?? `none:${last}`;
+			const before = seen.get(path);
+			const now = versionOf(repo, dir, rel, path);
+			// (a newer copy than what was seen came with a step; a file without one is taken as it is after a step)
+			const seenThen = before?.base === base ? before.blob : copy;
+			if (seenThen !== now) nowSeen[path] = { base, blob: now };
+			const known = justTouched.has(path) ? now : (seenThen ?? now);
+			if (known === now || now.startsWith("link:")) continue;
+			// Files an undo put back are told by its own line.
+			if (undoneFiles.includes(path)) continue;
+			if (toldBefore[path] !== undefined && now !== "missing" && toldBefore[path] === plainHash(path)) continue;
+			const name = isPathWithin(cwd, path) ? relative(cwd, path).split(sep).join("/") : path;
+			const both = [known, now].every((version) => /^[0-9a-f]{40}$/.test(version));
+			outside.push({ path, name, gone: now === "missing", hunks: both ? hunksOf(repo, known, now) : undefined });
 		}
-	});
+	}
+
+	if (outside.length === 0 && pendingUndoIds.length === 0 && Object.keys(nowSeen).length === 0) return undefined;
 	const lines: string[] = [];
 	if (toldFiles.length > 0) lines.push(undoLine(toldFiles));
-	if (outsideFiles.length > 0) lines.push(outsideText(outsideFiles, contextWindow));
+	if (outside.length > 0) lines.push(outsideText(outside, contextWindow));
 	return {
 		content: lines.join("\n\n"),
-		marker: {
-			files: outsideToReport,
-			hashes: Object.fromEntries(changed),
-			undoEntryIds: [...reportedUndoIds, ...pendingUndoIds],
-			seen: nowSeen,
-		},
+		marker: { files: outside.map(({ path }) => path), undoEntryIds: pendingUndoIds, seen: nowSeen },
 	};
+}
+
+function hunksOf(repo: ShadowSnapshots, from: string, to: string): string | undefined {
+	try {
+		return repo.hunks(from, to);
+	} catch {
+		return undefined;
+	}
+}
+
+function plainHash(path: string): string | undefined {
+	try {
+		return gitBlobSha1(readFileSync(path));
+	} catch {
+		return undefined;
+	}
 }

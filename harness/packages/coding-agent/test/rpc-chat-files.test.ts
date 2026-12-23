@@ -1976,6 +1976,44 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		).toHaveLength(2);
 	});
 
+	it("a file the model only read is known as it was then: a change is told with what changed, a file just read is no news", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const aPath = join(projectDir, "a.txt");
+		writeFileSync(aPath, "apple\nbanana\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		await waitResponse("mc1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const notes = () =>
+			(JSON.stringify(sentMessages().at(-1)).match(/Changed outside this chat[^"]*/g) ?? []) as string[];
+		await toolTurn("p1", "read a", "read", { path: "a.txt" });
+		writeFileSync(aPath, "apple\nmango\n");
+		await promptAndSettle("p2", "what changed?");
+		expect(notes()).toHaveLength(1);
+		expect(notes()[0]).toContain("-banana\\n+mango");
+		// Changed again, and the first step of the turn reads it: told once, with the turn's first request.
+		writeFileSync(aPath, "apple\nmelon\n");
+		await toolTurn("p3", "read it again", "read", { path: "a.txt" });
+		expect(notes()).toHaveLength(2);
+		expect(notes()[1]).toContain("-mango\\n+melon");
+		// The model's own command changes it, and removes it: no news.
+		await toolTurn("p4", "change it", "bash", { command: "echo pear > a.txt" });
+		await toolTurn("p5", "remove it", "bash", { command: "rm a.txt" });
+		await promptAndSettle("p6", "and now?");
+		expect(notes()).toHaveLength(2);
+	});
+
 	it("what the app tells the model during a task, and after the chat is opened again, stays where it was told", async () => {
 		if (!undoGitAvailable()) return;
 		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });

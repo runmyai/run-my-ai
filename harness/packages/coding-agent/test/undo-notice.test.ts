@@ -81,7 +81,8 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 	afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 	const notice = (extra: unknown[]) => {
-		const entries = [userEntry(), ...extra] as never[];
+		// (the user's next message: the files were read a while ago)
+		const entries = [userEntry(), ...extra, userEntry("u2")] as never[];
 		return computeUndoNotice({
 			allEntries: entries,
 			contextEntries: entries,
@@ -111,7 +112,8 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 		shadows.snapshot("before");
 		const fresh = join(work, "fresh.txt");
 		writeFileSync(fresh, "created by the user after the snapshot\n");
-		expect(notice(readRound("fresh.txt", "tc1"))).toBeUndefined();
+		const first = notice(readRound("fresh.txt", "tc1"))!;
+		expect([first.content, first.marker.files]).toEqual(["", []]);
 	});
 
 	it.skipIf(!undoGitAvailable())(
