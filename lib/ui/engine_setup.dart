@@ -85,7 +85,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       _engine.open(
         first: widget.firstStart,
         installed: engine,
-        needsTools: now != null && !now.tools.done,
+        needsTools: now != null && !(now.tools.done && now.python.done),
         releases: widget.releases,
       );
       _closeWhenDone();
@@ -385,7 +385,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
         s.tools.phase == PartPhase.failed ||
         s.python.phase == PartPhase.failed ||
         s.git == GitPhase.failed;
-    final paused = phase == EngineSetupPhase.paused || (s.tools.phase == PartPhase.missing && s.tools.progress != null);
+    final paused = phase == EngineSetupPhase.paused || s.paused;
     return [
       if (phase == EngineSetupPhase.downloading || phase == EngineSetupPhase.paused)
         // (back to choosing the engine's version)
@@ -418,7 +418,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
           autofocus: true,
           onTap: _startAll,
         )
-      else if (phase == EngineSetupPhase.downloading || s.tools.phase == PartPhase.working)
+      else if (phase == EngineSetupPhase.downloading || s.downloading)
         AppButton(key: const Key('engine-pause'), label: 'Pause', onTap: _pauseAll),
     ];
   }
@@ -481,7 +481,7 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
             Text('Not installed', key: const Key('setup-python'), style: small),
           ],
           PartPhase.missing => _download('setup-python', s.python.progress, c, small, paused: true),
-          PartPhase.waiting when s.python.progress == null => [
+          PartPhase.waiting when s.python.progress == null && !s.tools.done => [
             Text('Waiting for the tools...', key: const Key('setup-python'), style: small),
           ],
           PartPhase.waiting => _download('setup-python', s.python.progress, c, small, paused: false),

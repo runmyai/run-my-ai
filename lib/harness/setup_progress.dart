@@ -53,6 +53,12 @@ class SetupStatus {
 
   bool get complete => tools.done && python.done && git == GitPhase.present;
 
+  /// Archives of the tools or of Python are being downloaded, or were stopped by a pause.
+  bool get downloading => tools.phase == PartPhase.working || (tools.done && python.phase == PartPhase.waiting);
+  bool get paused =>
+      (tools.phase == PartPhase.missing && tools.progress != null) ||
+      (python.phase == PartPhase.missing && python.progress != null);
+
   /// Whether the setup still checks what is there (nothing to show yet).
   bool get checking => !looked;
 

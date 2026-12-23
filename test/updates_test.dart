@@ -18,6 +18,9 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_download.dart';
+import 'package:runmyai/engine/runtime_install.dart';
+import 'package:runmyai/engine/tools_list.dart';
+import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/state/about.dart';
 import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
@@ -37,6 +40,7 @@ import 'package:runmyai/system/watch.dart';
 import 'fake_harness_client.dart';
 
 import 'signing.dart';
+import 'tools_server.dart';
 
 class _Folders extends FoldersNotifier {
   _Folders(this.main);
@@ -216,6 +220,19 @@ class _Server {
 List<int> _engineTar(String text) {
   final archive = Archive()..add(ArchiveFile.string('tokenwing/llama-server', text)..mode = 0x1ed);
   return GZipEncoder().encodeBytes(TarEncoder().encodeBytes(archive));
+}
+
+/// The assistant's process, which only notes that it was stopped and started.
+class _Manager extends HarnessManager {
+  _Manager(String folder) : super(bundleCli: 'x.js', nodePath: 'node', agentDir: '$folder/a', homeDir: '$folder/h');
+
+  final calls = <String>[];
+
+  @override
+  Future<void> stop() async => calls.add('stop');
+
+  @override
+  Future<void> start() async => calls.add('start');
 }
 
 void main() {
@@ -662,6 +679,60 @@ void main() {
       expect(tester.getTopLeft(second.first).dy, lessThan(tester.getTopLeft(first.first).dy));
       expect(find.byKey(const Key('update-now')), findsOneWidget);
     });
+
+    testWidgets('a tool whose version we changed: named with both versions, and Update replaces it alone', (tester) async {
+      await tester.runAsync(() async {
+        final list = ToolsServer();
+        await list.start();
+        addTearDown(() => list.http.close(force: true));
+        final paths = RuntimePaths(runtimeFolderOf(Directory('${dir.path}/data')), 'linux');
+        File('${paths.pythonDir}/cpython-3.14.1/bin/python3.14').createSync(recursive: true);
+        list.put([list.set(firstTools)]);
+        final set = await fetchTools(HttpClient(), list: list.listUrl);
+        recordTool(paths, 'python', version: '3.14.1', sha256: set.tools['python']!.sha256);
+        final others = [...set.tools.keys]..remove('python');
+        expect(await ToolsDownload(paths, set, others, free: (_) async => 1 << 40).run(), isTrue);
+        await putToolsInPlace(paths);
+
+        final manager = _Manager('${dir.path}/harness');
+        hub.appReleases.clear();
+        hub.engineReleases.clear();
+        final c = make(
+          extra: [
+            harnessManagerProvider.overrideWithValue(manager),
+            toolsListProvider.overrideWithValue(list.listUrl),
+          ],
+        );
+        await c.read(updatesProvider.notifier).check();
+        expect(c.read(updatesProvider).runtime, isNull, reason: 'everything as the list says');
+
+        list.put([
+          list.set({...firstTools, 'node': '24.2.0'}, git: '999.0'),
+        ]);
+        await c.read(updatesProvider.notifier).check();
+        expect(c.read(updatesProvider).runtime?.tools, ['node']);
+        expect(manager.calls, isEmpty, reason: 'nothing happens before the click');
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: c,
+            child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: UpdatePage())),
+          ),
+        );
+        expect(find.text('Node: 24.1.0 → 24.2.0'), findsOneWidget);
+        expect(find.textContaining('→ 999.0 or newer'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+
+        // (Without the Git: the test does not touch this PC's own.)
+        list.put([list.set({...firstTools, 'node': '24.2.0'})]);
+        await c.read(updatesProvider.notifier).check();
+        await c.read(updatesProvider.notifier).update();
+        expect(c.read(updatesProvider).message, 'Updated.');
+        expect(File(paths.node).readAsStringSync(), 'node 24.2.0');
+        expect(File(paths.uv).readAsStringSync(), 'uv 0.1.0');
+        expect(manager.calls, ['stop', 'start'], reason: 'the assistant goes on with the new one');
+        expect(c.read(updatesProvider).runtime, isNull);
+      });
+    }, skip: Platform.isWindows);
 
     test('a bad checksum changes nothing: not the model, not the app', () async {
       // the list file promises other bytes than Hugging Face holds

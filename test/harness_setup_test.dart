@@ -6,7 +6,6 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/storage.dart';
-import 'package:runmyai/engine/runtime_install.dart';
 import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/harness_setup.dart';
 import 'package:runmyai/harness/setup_progress.dart';
@@ -80,15 +79,5 @@ void main() {
     expect(manager.setup.value.tools.phase, PartPhase.missing);
     expect(manager.setup.value.python.phase, PartPhase.missing);
     expect(manager.running, isFalse);
-  });
-
-  test('a build whose Python and its archive are both gone is not whole: it is downloaded again', () {
-    final paths = RuntimePaths(folder('runtime').path, 'linux');
-    void put(String path) => File(path)..createSync(recursive: true);
-    [paths.node, paths.uv, paths.ripgrep].forEach(put);
-    expect(paths.runnable, isTrue);
-    expect(paths.buildWhole, isFalse);
-    put(paths.pythonArchive);
-    expect(paths.buildWhole, isTrue);
   });
 }

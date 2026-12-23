@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../engine/tools_list.dart' show toolTitle;
 import '../state/updates.dart';
 import '../system/open_url.dart';
 import '../system/updater.dart';
@@ -76,7 +77,7 @@ class UpdatePage extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(name, style: small.copyWith(fontWeight: FontWeight.w600)),
+          if (name.isNotEmpty) Text(name, style: small.copyWith(fontWeight: FontWeight.w600)),
           if (notes.trim().isNotEmpty) ...[
             const SizedBox(height: 2),
             MarkdownView(text: notes.trim(), style: notesStyle),
@@ -106,6 +107,29 @@ class UpdatePage extends ConsumerWidget {
       for (final m in s.models) ...[
         heading(m.name, _size(m.size)),
         for (final v in m.versions) version(v.version, v.notes),
+      ],
+      if (s.runtime case final runtime?) ...[
+        heading("Assistant's tools", runtime.tools.isEmpty ? '' : _size(runtime.size)),
+        for (final t in runtime.tools)
+          Padding(
+            key: Key('update-runtime-$t'),
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              '${toolTitle(t)}: ${runtime.have[t] == null ? '' : '${runtime.have[t]} → '}${runtime.set.tools[t]!.version}',
+              style: small,
+            ),
+          ),
+        if (runtime.git case final git?)
+          Padding(
+            key: const Key('update-runtime-git'),
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Git: $git → ${runtime.set.gitAtLeast} or newer'
+              '${runtime.gitHere ? '' : '. Update it with your system\'s software installer.'}',
+              style: small,
+            ),
+          ),
+        if (runtime.set.notes.isNotEmpty) version('', runtime.set.notes),
       ],
       if (s.tools.isNotEmpty) ...[
         heading('Skills', ''),

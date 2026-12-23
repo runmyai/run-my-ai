@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../engine/engine_download.dart';
-import '../engine/runtime_install.dart' show runtimeAsset;
 import '../harness/setup_progress.dart';
 import '../system/downloads.dart';
 import 'prefs.dart';
@@ -117,14 +116,11 @@ class EngineSetupState {
       );
     }
     if (needsTools && rest != null) {
-      add(
-        rest.tools.progress,
-        runtimeAsset(thisOs, thisArch),
-        there: rest.tools.done,
-        going: rest.tools.phase == PartPhase.working,
-      );
-      if (rest.python.progress case final python?) {
-        add(python, '', there: rest.tools.done, going: rest.tools.phase == PartPhase.working);
+      for (final part in [rest.tools, rest.python]) {
+        if (part.progress case final p?) {
+          final there = part.phase == PartPhase.done || part.phase == PartPhase.working && part == rest.python;
+          add(p, '', there: there, going: rest.downloading);
+        }
       }
     }
     return DownloadProgress(done: done, total: total, bytesPerSecond: speed);
@@ -133,7 +129,8 @@ class EngineSetupState {
   /// How much of all downloads is there (0..99); null once nothing is left to download (the rest is being set up).
   int? percent(SetupStatus? rest) {
     final engine = !needsEngine || phase == EngineSetupPhase.installed || phase == EngineSetupPhase.checking;
-    final tools = !needsTools || rest == null || rest.tools.done;
+    final tools =
+        !needsTools || rest == null || rest.tools.done && (rest.python.done || rest.python.phase == PartPhase.working);
     if (engine && tools) return null;
     final all = total(rest);
     return all.total == 0 ? 0 : (all.done * 100 / all.total).floor().clamp(0, 99);

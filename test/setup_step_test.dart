@@ -197,7 +197,12 @@ void main() {
     // One of the two there: the rest still counts against all of it.
     expect(engine.percent(tools(PartPhase.done, 300)), 87);
     expect(engine.copyWith(phase: EngineSetupPhase.installed).percent(tools(PartPhase.working, 30)), 32);
-    expect(engine.copyWith(phase: EngineSetupPhase.installed).percent(tools(PartPhase.done, 300)), isNull);
+    expect(
+      engine
+          .copyWith(phase: EngineSetupPhase.installed)
+          .percent(tools(PartPhase.done, 300).copyWith(python: const SetupPart(PartPhase.working))),
+      isNull,
+    );
   });
 
   testWidgets('an app set up before gets the step back for what is missing (the assistant\'s tools after an update)', (
