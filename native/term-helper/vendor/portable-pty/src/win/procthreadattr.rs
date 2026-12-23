@@ -6,6 +6,7 @@ use winapi::shared::minwindef::DWORD;
 use winapi::um::processthreadsapi::*;
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000d;
 
 pub struct ProcThreadAttributeList {
     data: Vec<u8>,
@@ -52,6 +53,27 @@ impl ProcThreadAttributeList {
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                 con,
                 mem::size_of::<HPCON>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        ensure!(
+            res != 0,
+            "UpdateProcThreadAttribute failed: {}",
+            IoError::last_os_error()
+        );
+        Ok(())
+    }
+
+    // RUNMYAI: vendored patch 4 — [jobs] must outlive the list.
+    pub fn set_job(&mut self, jobs: &mut [winapi::um::winnt::HANDLE; 1]) -> Result<(), Error> {
+        let res = unsafe {
+            UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_mut_ptr() as *mut _,
+                mem::size_of_val(jobs),
                 ptr::null_mut(),
                 ptr::null_mut(),
             )

@@ -2,11 +2,11 @@
 //!
 //! `rg` searches inside `.pdf`/`.docx` files through ripgrep's own
 //! preprocessor: per job the daemon writes a ripgrep config
-//! (`--pre <wrapper>`, `--pre-glob *.{pdf,docx,...}`) and a wrapper script
-//! in the job's tmp folder, and listens on a socket there. The wrapper runs
-//! `term-helper extract-text <file>` in the command's own process tree: the
-//! subcommand opens the file itself, reads at most `MAX_EXTRACT_BYTES`, and
-//! streams the BYTES to the daemon over the socket (a path is never sent).
+//! (`--pre <this program>`, `--pre-glob *.{pdf,docx,...}`) in the job's tmp
+//! folder and listens on a local connection (`SOCKET_ENV`). ripgrep then runs
+//! `term-helper <file>` in the command's own process tree: it opens the
+//! file itself, reads at most `MAX_EXTRACT_BYTES`, and streams the BYTES to
+//! the daemon (a path is never sent).
 //! The daemon spools the bytes to a temp file in its own extract folder and
 //! forwards mentions of that spool to the harness (`extract_text_request`
 //! event); the harness converts from the spool bytes through the app's
@@ -16,38 +16,28 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::sync::Condvar;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
-use std::io::Write;
+use std::io::{Read, Write};
 
-#[cfg(unix)]
-use std::io::Read;
-
-#[cfg(unix)]
+use crate::local::{LocalListener, LocalStream};
 use crate::protocol::{serialize, Value};
 
-/// Env var naming the per-job extract socket (set by the daemon at spawn).
+/// Env var naming the per-job extract connection (set by the daemon at spawn).
 pub const SOCKET_ENV: &str = "RUNMYAI_EXTRACT_SOCKET";
 
 /// The extractor's size limit, mirrored from the app (`maxFileBytes`):
 /// one file's bytes are never forwarded beyond this (50 MB).
 pub const MAX_EXTRACT_BYTES: usize = 50 * 1024 * 1024;
 /// Ceiling on one reply's extracted text handed back to ripgrep.
-#[cfg(unix)]
 const MAX_REPLY_BYTES: usize = 128 * 1024 * 1024;
 /// Concurrent forwards to the harness (the app converts at most 4 at once);
 /// bounds the copies in flight on both sides of the helper socket.
-#[cfg(unix)]
 const MAX_FORWARDS: usize = 4;
 
 /// How long a connection waits for the harness's reply (the harness itself
 /// times the app conversion out at 30 s).
-#[cfg(unix)]
 const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -88,13 +78,11 @@ impl ExtractPending {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A counting semaphore bounding concurrent forwards to the harness.
-#[cfg(unix)]
 struct ForwardGate {
     free: Mutex<usize>,
     cond: Condvar,
 }
 
-#[cfg(unix)]
 impl ForwardGate {
     fn new() -> ForwardGate {
         ForwardGate {
@@ -124,50 +112,23 @@ pub fn is_extractable_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("docx")
 }
 
-/// Write the per-job ripgrep config and its `--pre` wrapper script under
-/// [tmp]; returns the config path for `RIPGREP_CONFIG_PATH`. The wrapper
-/// exists because ripgrep's `--pre` takes one program path (no argument
-/// splitting), so it must exec the real subcommand itself.
-#[cfg(unix)]
+/// Write the per-job ripgrep config under [tmp] (this program is its
+/// `--pre`: ripgrep passes it the file as the only argument); returns the
+/// config path for `RIPGREP_CONFIG_PATH`.
 pub fn install_ripgrep_config(tmp: &Path) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let wrapper = tmp.join("rg-pre");
-    let script = format!(
-        "#!/bin/sh\nexec '{}' extract-text \"$@\"\n",
-        shell_quote(&exe)
-    );
-    std::fs::write(&wrapper, script).ok()?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755));
-    }
     let config = tmp.join("ripgrep-config");
-    let body = format!(
-        "--pre\n{}\n--pre-glob\n*.{{pdf,docx,PDF,DOCX}}\n",
-        wrapper.to_string_lossy()
-    );
+    let body = format!("--pre\n{}\n--pre-glob\n*.{{pdf,docx,PDF,DOCX}}\n", exe.to_str()?);
     std::fs::write(&config, body).ok()?;
     Some(config)
 }
 
-#[cfg(not(unix))]
-pub fn install_ripgrep_config(_tmp: &Path) -> Option<PathBuf> {
-    None
-}
-
-/// Single-quote [path] for a POSIX shell script.
-#[cfg(unix)]
-fn shell_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\''")
-}
-
-/// Listen on `<tmp>/extract.sock` for one job: each connection carries an
-/// extension line then the file's bytes (streamed to a spool file under
+/// Listen for one job's extractions: each connection carries a line with the
+/// extension and the size, then the file's bytes (streamed to a spool file under
 /// [extract_dir]); the ask is forwarded to the harness as an
 /// `extract_text_request` event ([job_id], ext, spool path) and the reply
-/// (or empty on error/timeout) is written back. Returns the socket path
+/// (or empty on error/timeout) is written back. Returns the address
 /// and the stop flag (set when the job ends).
-#[cfg(unix)]
 pub fn serve_job_extract(
     tmp: &Path,
     job_id: &str,
@@ -175,16 +136,16 @@ pub fn serve_job_extract(
     pending: Arc<ExtractPending>,
     extract_dir: &Path,
 ) -> Option<(PathBuf, Arc<std::sync::atomic::AtomicBool>)> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-
-    let socket = tmp.join("extract.sock");
-    if socket.exists() {
-        let _ = std::fs::remove_file(&socket);
-    }
-    let listener = UnixListener::bind(&socket).ok()?;
+    let socket = crate::local::address(tmp, if cfg!(windows) { job_id } else { "extract" });
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&socket);
+    let listener = LocalListener::bind(&socket).ok()?;
     listener.set_nonblocking(true).ok()?;
-    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let accept_stop = Arc::clone(&stop);
     let job_id = job_id.to_string();
@@ -227,20 +188,8 @@ pub fn serve_job_extract(
     Some((socket, stop))
 }
 
-#[cfg(not(unix))]
-pub fn serve_job_extract(
-    _tmp: &Path,
-    _job_id: &str,
-    _events: mpsc::Sender<String>,
-    _pending: Arc<ExtractPending>,
-    _extract_dir: &Path,
-) -> Option<(PathBuf, Arc<std::sync::atomic::AtomicBool>)> {
-    None
-}
-
-#[cfg(unix)]
 fn serve_connection(
-    mut stream: std::os::unix::net::UnixStream,
+    mut stream: LocalStream,
     job_id: &str,
     events: mpsc::Sender<String>,
     pending: Arc<ExtractPending>,
@@ -249,25 +198,27 @@ fn serve_connection(
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-    // Header: the extension line (bounded read), then the raw bytes.
-    let mut ext = String::new();
+    // Header: the extension and the size on a line (bounded read), then that many raw bytes.
+    let mut header = String::new();
     let mut byte = [0u8; 1];
-    while ext.len() < 64 {
+    while header.len() < 64 {
         match stream.read(&mut byte) {
             Ok(1) => {
                 if byte[0] == b'\n' {
                     break;
                 }
-                ext.push(byte[0] as char);
+                header.push(byte[0] as char);
             }
             _ => return,
         }
     }
-    let ext = ext.trim().to_ascii_lowercase();
-    if !is_extractable_ext(&ext) {
+    let Some((ext, size)) = header.split_once(' ') else { return };
+    let ext = ext.to_ascii_lowercase();
+    let Ok(size) = size.parse::<usize>() else { return };
+    if !is_extractable_ext(&ext) || size == 0 || size > MAX_EXTRACT_BYTES {
         return;
     }
-    // Stream the bytes to a spool file, capped at the extractor's limit.
+    // Stream the bytes to a spool file.
     if std::fs::create_dir_all(extract_dir).is_err() {
         return;
     }
@@ -277,22 +228,9 @@ fn serve_connection(
         Ok(f) => f,
         Err(_) => return,
     };
-    let mut total = 0usize;
-    let mut buf = [0u8; 64 * 1024];
-    let streamed = loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break true,
-            Ok(read) => {
-                total += read;
-                if total > MAX_EXTRACT_BYTES || file.write_all(&buf[..read]).is_err() {
-                    break false;
-                }
-            }
-            Err(_) => break false,
-        }
-    };
+    let copied = std::io::copy(&mut Read::take(&mut stream, size as u64), &mut file);
     drop(file);
-    if !streamed || total == 0 {
+    if copied.ok() != Some(size as u64) {
         let _ = std::fs::remove_file(&spool);
         return;
     }
@@ -312,7 +250,7 @@ fn serve_connection(
             "path".to_string(),
             Value::Str(spool.to_string_lossy().into_owned()),
         ),
-        ("size".to_string(), Value::Num(total as f64)),
+        ("size".to_string(), Value::Num(size as f64)),
     ]);
     let mut text: Option<String> = None;
     if events.send(serialize(&event)).is_ok() {
@@ -330,50 +268,34 @@ fn serve_connection(
         let _ = stream.write_all(text.as_bytes());
         let _ = stream.flush();
     }
-    let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
 /// Open [file], stream its
 /// bytes to the daemon at [socket], and return the reply bytes. None on
 /// any failure (callers turn that into empty output).
-#[cfg(unix)]
 pub fn fetch_from_socket(
     socket: &Path,
     file: &Path,
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    use std::os::unix::net::UnixStream;
-
     let ext = file.extension()?.to_str()?.to_ascii_lowercase();
     if !is_extractable_ext(&ext) {
         return None;
     }
     let mut source = std::fs::File::open(file).ok()?;
-    if source.metadata().ok()?.len() > MAX_EXTRACT_BYTES as u64 {
+    let size = source.metadata().ok()?.len();
+    if size > MAX_EXTRACT_BYTES as u64 {
         return None;
     }
-    let mut stream = UnixStream::connect(socket).ok()?;
+    let mut stream = LocalStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(30)))
         .ok()?;
-    stream.write_all(ext.as_bytes()).ok()?;
-    stream.write_all(b"\n").ok()?;
-    let mut total = 0usize;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = source.read(&mut buf).ok()?;
-        if read == 0 {
-            break;
-        }
-        total += read;
-        if total > MAX_EXTRACT_BYTES {
-            return None;
-        }
-        stream.write_all(&buf[..read]).ok()?;
+    writeln!(stream, "{ext} {size}").ok()?;
+    if std::io::copy(&mut Read::take(&mut source, size), &mut stream).ok()? != size {
+        return None;
     }
-    stream.shutdown(std::net::Shutdown::Write).ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).ok()?;
     if reply.len() > MAX_REPLY_BYTES {
@@ -382,24 +304,14 @@ pub fn fetch_from_socket(
     Some(reply)
 }
 
-#[cfg(not(unix))]
-pub fn fetch_from_socket(
-    _socket: &Path,
-    _file: &Path,
-    _timeout: std::time::Duration,
-) -> Option<Vec<u8>> {
-    None
-}
-
-/// The `extract-text <file>` subcommand: print the file's extracted text
-/// to stdout. Always exits 0 and prints nothing on any failure, so rg
+/// Started by ripgrep with the file as the only argument: print the file's
+/// extracted text to stdout. Always exits 0 and prints nothing on any failure, so rg
 /// treats the file as empty (see the module header).
-pub fn run_extract_text_cli(file: Option<String>) -> i32 {
-    let Some(file) = file else { return 0 };
+pub fn run_extract_text_cli(file: &Path) -> i32 {
     let Some(socket) = std::env::var_os(SOCKET_ENV) else {
         return 0;
     };
-    let Some(bytes) = fetch_from_socket(Path::new(&socket), Path::new(&file), CLIENT_TIMEOUT)
+    let Some(bytes) = fetch_from_socket(Path::new(&socket), file, CLIENT_TIMEOUT)
     else {
         return 0;
     };
@@ -433,7 +345,6 @@ mod tests {
         assert_eq!(rx.recv().ok().flatten().as_deref(), Some("text"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn serve_and_fetch_round_trip() {
         let base = std::env::temp_dir().join(format!("runmyai-extract-it-{}", std::process::id()));
@@ -448,6 +359,7 @@ mod tests {
         let (socket, stop) =
             serve_job_extract(&dir, "j1", events_tx, Arc::clone(&pending), &extract_dir)
                 .expect("serve");
+        let extract_dir = extract_dir.clone();
         // The harness side: read the spool the event points at, answer it.
         let answer = Arc::clone(&pending);
         let harness = std::thread::spawn(move || {
@@ -459,7 +371,7 @@ mod tests {
             );
             assert_eq!(v.get("ext").and_then(Value::as_str), Some("pdf"));
             let spool = v.get("path").and_then(Value::as_str).unwrap().to_string();
-            assert!(spool.contains("/spool/"), "spool path: {spool}");
+            assert!(Path::new(&spool).starts_with(&extract_dir), "spool path: {spool}");
             assert_eq!(std::fs::read(&spool).unwrap(), b"PDFBYTES");
             let id = v.get("id").and_then(Value::as_str).unwrap().to_string();
             assert!(answer.reply(&id, Some("extracted words\n".to_string())));
@@ -471,7 +383,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
     #[test]
     fn fetch_from_missing_socket_is_none() {
         let dir = std::env::temp_dir().join(format!("runmyai-extract-miss-{}", std::process::id()));
@@ -487,7 +398,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn fetch_refuses_non_document_without_connecting() {
         let dir = std::env::temp_dir().join(format!("runmyai-extract-ext-{}", std::process::id()));
@@ -511,8 +421,7 @@ mod tests {
         // it removes what it set so parallel tests see the unset state.
         let previous = std::env::var_os(SOCKET_ENV);
         std::env::remove_var(SOCKET_ENV);
-        assert_eq!(run_extract_text_cli(Some("x.pdf".to_string())), 0);
-        assert_eq!(run_extract_text_cli(None), 0);
+        assert_eq!(run_extract_text_cli(Path::new("x.pdf")), 0);
         if let Some(value) = previous {
             std::env::set_var(SOCKET_ENV, value);
         }

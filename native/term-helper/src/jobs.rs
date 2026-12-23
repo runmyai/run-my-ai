@@ -234,15 +234,35 @@ pub struct Job {
     pub shared: Arc<JobShared>,
     pub masks: Arc<Mutex<MaskRegistry>>,
     /// Stop flag for this job's extract-text listener; set when the job ends.
-    #[cfg(unix)]
     pub extract_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Linux cgroup mode: this job's cgroup directory.
     pub cgroup_path: Option<PathBuf>,
     #[cfg(windows)]
-    pub job_object: Option<usize>,
+    pub job_object: Option<crate::proc::JobObject>,
+    /// What the console sends, as text (the app's Terminal tab draws the console's own codes).
+    #[cfg(windows)]
+    console: Option<Mutex<crate::console::ConsoleText>>,
 }
 
 impl Job {
+    /// Newer Windows consoles ask their terminal what it is and hold everything back until it answers (or 3 s went by).
+    #[cfg(windows)]
+    fn answer_console(&self, output: &[u8]) {
+        let asked = |code: &[u8]| output.windows(code.len()).any(|w| w == code);
+        let mut answer = Vec::new();
+        if asked(b"\x1b[c") {
+            answer.extend_from_slice(b"\x1b[?1;0c");
+        }
+        if asked(b"\x1b[6n") {
+            answer.extend_from_slice(b"\x1b[1;1R");
+        }
+        if !answer.is_empty() {
+            if let Some(w) = self.writer.lock().unwrap().as_mut() {
+                let _ = w.write_all(&answer);
+            }
+        }
+    }
+
     pub fn info(&self) -> JobInfo {
         JobInfo {
             job_id: self.job_id.clone(),
@@ -427,16 +447,17 @@ impl Registry {
         for value in &spec.masks {
             masks_early.lock().unwrap().register(value.as_bytes());
         }
-        #[cfg(unix)]
         let mut extract_stop: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         // A model command's own temporary folder: TMPDIR, and rg's PDF / Word search (its --pre wrapper and
         // the extract listener). The harness's or the user's own settings win.
         if let Some(tmp) = spec.tmp_dir.as_deref().map(Path::new) {
             let _ = std::fs::create_dir_all(tmp);
             if !spec.env.iter().any(|(k, _)| k == "TMPDIR") {
-                child_env.push(("TMPDIR".to_string(), tmp.to_string_lossy().into_owned()));
+                // (Windows' own programs go by TEMP and TMP)
+                for name in if cfg!(windows) { &["TMPDIR", "TEMP", "TMP"][..] } else { &["TMPDIR"] } {
+                    child_env.push((name.to_string(), tmp.to_string_lossy().into_owned()));
+                }
             }
-            #[cfg(unix)]
             if !spec.env.iter().any(|(k, _)| k == crate::extract::SOCKET_ENV) {
                 if let Some((sock, stop)) = crate::extract::serve_job_extract(
                     tmp,
@@ -462,12 +483,15 @@ impl Registry {
         let prep_procs = self.platform.prepare_spawn(&spec.job_id);
         let cgroup_path = prep_procs.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
+        // Windows: the job's Job Object, which holds every program it starts.
+        #[cfg(windows)]
+        let job_object = crate::proc::JobObject::new().map_err(|e| format!("job object failed: {e}"))?;
+
         let mut spawn_child: Option<Box<dyn portable_pty::Child + Send + Sync>> = None;
         // Pipe-kind pieces (std Command).
         let mut proc_child: Option<std::process::Child> = None;
         let mut pipe_readers: Vec<(bool, Box<dyn std::io::Read + Send>)> = Vec::new();
         let mut pipe_writer: Option<Box<dyn Write + Send>> = None;
-        #[cfg(unix)]
         if pipe_kind {
             let mut cmd = std::process::Command::new(&spec.argv[0]);
             cmd.args(&spec.argv[1..])
@@ -490,7 +514,17 @@ impl Registry {
                     });
                 }
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            }
             let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+            #[cfg(windows)]
+            if let Err(e) = job_object.assign(std::os::windows::io::AsRawHandle::as_raw_handle(&child)) {
+                let _ = child.kill();
+                return Err(format!("job object failed: {e}"));
+            }
             pipe_writer = Some(Box::new(child.stdin.take().ok_or("pipe stdin missing")?));
             if let Some(out) = child.stdout.take() {
                 pipe_readers.push((false, Box::new(out)));
@@ -503,6 +537,8 @@ impl Registry {
             for (k, v) in &child_env {
                 builder.env(k, v);
             }
+            #[cfg(windows)]
+            builder.set_job_object(job_object.raw());
             #[cfg(unix)]
             if let Some(procs) = &prep_procs {
                 let procs = procs.clone();
@@ -515,49 +551,12 @@ impl Registry {
                 Err(e) => return Err(format!("spawn failed: {e}")),
             }
         }
-        #[cfg(not(unix))]
-        if pipe_kind {
-            let mut cmd = std::process::Command::new(&spec.argv[0]);
-            cmd.args(&spec.argv[1..])
-                .current_dir(&spec.cwd)
-                .env_clear()
-                .envs(child_env.iter().cloned())
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-            pipe_writer = Some(Box::new(child.stdin.take().ok_or("pipe stdin missing")?));
-            if let Some(out) = child.stdout.take() {
-                pipe_readers.push((false, Box::new(out)));
-            }
-            if let Some(err) = child.stderr.take() {
-                pipe_readers.push((true, Box::new(err)));
-            }
-            proc_child = Some(child);
-        } else {
-            for (k, v) in &child_env {
-                builder.env(k, v);
-            }
-            match pair.as_ref().expect("pty pair for a non-pipe job").slave.spawn_command(builder) {
-                Ok(c) => spawn_child = Some(c),
-                Err(e) => return Err(format!("spawn failed: {e}")),
-            }
-        }
         let pid = if let Some(c) = &spawn_child {
             c.process_id().unwrap_or(0)
         } else if let Some(c) = &proc_child {
             c.id()
         } else {
             0
-        };
-        #[cfg(windows)]
-        let job_object = {
-            use std::os::windows::io::AsRawHandle;
-            let handle = spawn_child
-                .as_ref()
-                .and_then(|c| c.as_raw_handle())
-                .or_else(|| proc_child.as_ref().map(|c| c.as_raw_handle()));
-            handle.and_then(|h| crate::proc::create_job_for_child(h))
         };
         #[cfg(windows)]
         if let Some(h) = {
@@ -599,11 +598,13 @@ impl Registry {
             seq: AtomicU64::new(0),
             shared: Arc::clone(&shared_early),
             masks: masks_early,
-            #[cfg(unix)]
             extract_stop,
             cgroup_path,
             #[cfg(windows)]
-            job_object,
+            job_object: Some(job_object),
+            #[cfg(windows)]
+            console: (!pipe_kind && spec.kind != KIND_TERMINAL)
+                .then(|| Mutex::new(crate::console::ConsoleText::new(rows, cols))),
         });
         self.jobs.lock().unwrap().insert(spec.job_id.clone(), Arc::clone(&job));
 
@@ -654,6 +655,8 @@ impl Registry {
             // the program is still waiting for its answer).
             for (is_stderr, mut reader) in pumps {
                 let tx = chunks_tx.clone();
+                #[cfg(windows)]
+                let pumped = Arc::clone(&job);
                 std::thread::Builder::new()
                     .name(format!("job-pump-{}-{}", spec.job_id, is_stderr))
                     .spawn(move || {
@@ -662,7 +665,17 @@ impl Registry {
                             match reader.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
-                                    if tx.send((is_stderr, buf[..n].to_vec())).is_err() {
+                                    let bytes = buf[..n].to_vec();
+                                    // (the app's Terminal tab answers for itself)
+                                    #[cfg(windows)]
+                                    let bytes = match &pumped.console {
+                                        Some(console) => {
+                                            pumped.answer_console(&bytes);
+                                            console.lock().unwrap().feed(&bytes)
+                                        }
+                                        None => bytes,
+                                    };
+                                    if !bytes.is_empty() && tx.send((is_stderr, bytes)).is_err() {
                                         break;
                                     }
                                 }
@@ -805,7 +818,21 @@ impl Registry {
                         let _ = writeln!(f, "{line}");
                     }
                     platform.cleanup(&job);
-                    #[cfg(unix)]
+                    // Nothing left in the terminal: closing it brings the last output (Windows keeps it open).
+                    #[cfg(windows)]
+                    let left = {
+                        let gone_by = Instant::now() + Duration::from_millis(250);
+                        while platform.any_alive(&job) && Instant::now() < gone_by {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let left = platform.any_alive(&job);
+                        if let (false, Some(master)) = (left, &job.master) {
+                            master.lock().unwrap().close();
+                        }
+                        left
+                    };
+                    #[cfg(not(windows))]
+                    let left = true;
                     if let Some(stop) = &job.extract_stop {
                         stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -826,11 +853,18 @@ impl Registry {
                     // still get their exit reported).
                     let drain_start = Instant::now();
                     while !*job.shared.reader_done.lock().unwrap()
-                        && drain_start.elapsed() < Duration::from_millis(250)
+                        && drain_start.elapsed() < Duration::from_millis(if left { 250 } else { 5000 })
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     let _ = events.send(serialize(&Value::Obj(fields)));
+                    #[cfg(windows)]
+                    if let (true, Some(master)) = (left, &job.master) {
+                        while platform.any_alive(&job) {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        master.lock().unwrap().close();
+                    }
                 })
                 .map_err(|e| format!("waiter thread spawn failed: {e}"))?;
         }
@@ -914,6 +948,10 @@ impl Registry {
                 .unwrap()
                 .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                 .map_err(|e| format!("resize failed: {e}"))?;
+            #[cfg(windows)]
+            if let Some(console) = &job.console {
+                console.lock().unwrap().resize(rows, cols);
+            }
         }
         Ok(Value::Obj(vec![]))
     }
@@ -975,11 +1013,12 @@ impl Registry {
                 platform.polite_stop(&job);
                 #[cfg(windows)]
                 {
-                    if let Ok(mut w) = job.writer.lock() {
-                        if let Some(w) = w.as_mut() {
-                            let _ = w.write_all(&[3]);
-                            let _ = w.flush();
-                        }
+                    // Ctrl-C in its terminal; a pipe job's program gets the end of its input.
+                    let mut writer = job.writer.lock().unwrap();
+                    if job.master.is_none() {
+                        writer.take();
+                    } else if let Some(w) = writer.as_mut() {
+                        let _ = w.write_all(&[3]);
                     }
                 }
                 let deadline = Instant::now() + grace;

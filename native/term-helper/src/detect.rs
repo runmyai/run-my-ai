@@ -172,7 +172,7 @@ fn listening_ports_of(_members: &[u32]) -> Vec<u16> {
 #[allow(dead_code)]
 fn has_password_keyword(fragment: &[u8]) -> bool {
     let text = String::from_utf8_lossy(fragment).to_lowercase();
-    text.contains("password") || text.contains("passphrase") || text.contains("pin")
+    text.contains("password") || text.contains("passphrase") || text.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin")
 }
 
 fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, config: DetectorConfig) {
@@ -412,6 +412,7 @@ mod tests {
         assert!(has_password_keyword(b"Enter PASSPHRASE for key"));
         assert!(has_password_keyword(b"bad PIN, try again"));
         assert!(!has_password_keyword(b"Name? "));
+        assert!(!has_password_keyword(b"Stopping the server"));
         assert!(!has_password_keyword(b"Continue? [y/n]"));
     }
 }

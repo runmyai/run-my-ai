@@ -8,12 +8,11 @@
 //! the client are never interleaved byte-wise.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 use term_helper::jobs::{Registry, SpawnSpec};
+use term_helper::local::LocalListener;
 use term_helper::protocol::{self, JobInfo, ParsedRequest, Request, Value};
 
 struct Args {
@@ -167,111 +166,41 @@ fn spawn_writer_thread(rx: mpsc::Receiver<String>, current_writer: SharedWriter)
     });
 }
 
-#[cfg(unix)]
-fn run_unix(socket_path: &Path, registry: Arc<Registry>, out_lines: LineSender, rx: mpsc::Receiver<String>) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixStream;
-
-    if socket_path.exists() {
-        match UnixStream::connect(socket_path) {
-            Ok(_) => return Err(format!("socket {} is already served by a live helper", socket_path.display())),
-            Err(_) => std::fs::remove_file(socket_path).map_err(|e| format!("remove stale socket: {e}"))?,
+/// Listens at [address] (a socket file, or a pipe name on Windows). One client is served at a time; the next one waits.
+fn run(address: &Path, registry: Arc<Registry>, out_lines: LineSender, rx: mpsc::Receiver<String>) -> Result<(), String> {
+    #[cfg(unix)]
+    if address.exists() {
+        match term_helper::local::LocalStream::connect(address) {
+            Ok(_) => return Err(format!("socket {} is already served by a live helper", address.display())),
+            Err(_) => std::fs::remove_file(address).map_err(|e| format!("remove stale socket: {e}"))?,
         }
     }
-    let listener = std::os::unix::net::UnixListener::bind(socket_path)
-        .map_err(|e| format!("bind {}: {e}", socket_path.display()))?;
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    let listener = LocalListener::bind(address).map_err(|e| format!("bind {}: {e}", address.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(address, std::fs::Permissions::from_mode(0o600));
+    }
 
     let current_writer: SharedWriter = Arc::new(Mutex::new(None));
     spawn_writer_thread(rx, Arc::clone(&current_writer));
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let reader = match stream.try_clone() {
-                    Ok(r) => Box::new(r) as Box<dyn Read + Send>,
-                    Err(_) => continue,
-                };
-                serve_connection(reader, Box::new(stream), Arc::clone(&registry), Arc::clone(&current_writer), out_lines.clone());
-            }
-            Err(_) => continue,
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn run_windows_pipe(pipe_name: &str, registry: Arc<Registry>, out_lines: LineSender, rx: mpsc::Receiver<String>) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
-    use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    };
-    // FILE_PIPE_ACCESS_DUPLEX (windows-sys puts it under Storage::FileSystem).
-    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
-
-    let current_writer: SharedWriter = Arc::new(Mutex::new(None));
-    spawn_writer_thread(rx, Arc::clone(&current_writer));
-
-    let wide_name: Vec<u16> = std::ffi::OsString::from(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
     loop {
-        let handle: HANDLE = unsafe {
-            CreateNamedPipeW(
-                wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                1 << 16,
-                1 << 16,
-                0,
-                std::ptr::null_mut(),
-            )
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
         };
-        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return Err(format!("CreateNamedPipeW failed: {}", std::io::Error::last_os_error()));
-        }
-        let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
-        let already_connected =
-            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32);
-        if connected == 0 && !already_connected {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Err(format!("ConnectNamedPipe failed: {err}"));
-        }
-        // Full-duplex pipe: one File for writing (writer slot), a dup for reading.
-        let writer_file = unsafe { std::fs::File::from_raw_handle(handle) };
-        let reader_file = match writer_file.try_clone() {
-            Ok(f) => f,
-            Err(_) => {
-                unsafe {
-                    CloseHandle(handle);
-                }
-                continue;
-            }
-        };
-        serve_connection(
-            Box::new(reader_file),
-            Box::new(writer_file),
-            Arc::clone(&registry),
-            Arc::clone(&current_writer),
-            out_lines.clone(),
-        );
-        unsafe {
-            DisconnectNamedPipe(handle);
-            CloseHandle(handle);
-        }
+        let Ok(reader) = stream.try_clone() else { continue };
+        serve_connection(Box::new(reader), Box::new(stream), Arc::clone(&registry), Arc::clone(&current_writer), out_lines.clone());
     }
 }
 
 fn main() {
-    // ripgrep --pre runs this for a command's search; it must stay silent and
+    // ripgrep --pre runs this with a file for a command's search; it must stay silent and
     // exit 0 whatever happens (see extract.rs).
-    if std::env::args().nth(1).as_deref() == Some("extract-text") {
-        std::process::exit(term_helper::extract::run_extract_text_cli(std::env::args().nth(2)));
+    if std::env::args_os().len() == 2 && std::env::var_os(term_helper::extract::SOCKET_ENV).is_some() {
+        let file = std::env::args_os().nth(1).unwrap_or_default();
+        std::process::exit(term_helper::extract::run_extract_text_cli(Path::new(&file)));
     }
     let args = match parse_args() {
         Ok(a) => a,
@@ -295,35 +224,9 @@ fn main() {
     #[cfg(unix)]
     term_helper::proc::on_terminate(on_gone.clone());
     term_helper::proc::spawn_parent_watchdog(args.parent_pid.unwrap_or(0), on_gone);
-    let result = run(registry, &args, out_lines, rx);
-    if let Err(e) = result {
+    let address = args.socket.map_or_else(|| term_helper::local::address(&args.agent_dir, "term-helper"), PathBuf::from);
+    if let Err(e) = run(&address, registry, out_lines, rx) {
         eprintln!("term-helper: {e}");
         std::process::exit(1);
-    }
-}
-
-fn run(
-    registry: Arc<Registry>,
-    args: &Args,
-    out_lines: LineSender,
-    rx: mpsc::Receiver<String>,
-) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let socket_path = match &args.socket {
-            Some(s) => PathBuf::from(s),
-            None => args.agent_dir.join("term-helper.sock"),
-        };
-        return run_unix(&socket_path, registry, out_lines, rx);
-    }
-    #[cfg(windows)]
-    {
-        let pipe = args.socket.clone().unwrap_or_else(|| r"\\.\pipe\runmyai-term-helper".to_string());
-        return run_windows_pipe(&pipe, registry, out_lines, rx);
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (registry, args, out_lines, rx);
-        Err("term-helper supports Linux and Windows only".to_string())
     }
 }

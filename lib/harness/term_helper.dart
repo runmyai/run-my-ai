@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import '../engine/win32_job.dart';
 import 'command_groups.dart';
 
@@ -41,10 +43,13 @@ typedef TermHelperStarter =
     });
 
 /// The helper's address as the harness sees it (`RUNMYAI_TERM_HELPER`): the
-/// socket next to the harness's agent folder on Linux, the fixed pipe name
-/// on Windows (the app is single-instance).
+/// socket next to the harness's agent folder on Linux, a pipe named after
+/// that folder on Windows (another data folder's app has its own).
 String termHelperAddress(String agentDir) {
-  if (Platform.isWindows) return r'\\.\pipe\runmyai-term-helper';
+  if (Platform.isWindows) {
+    final folder = sha256.convert(utf8.encode(agentDir.toLowerCase())).toString().substring(0, 16);
+    return '\\\\.\\pipe\\runmyai-term-helper-$folder';
+  }
   return _join(agentDir, 'term-helper.sock');
 }
 
@@ -84,7 +89,7 @@ String realHomeOf(String fallback) {
   required int parentPid,
   required bool useScope,
 }) {
-  final ownArgs = ['--agent-dir', agentDir, '--parent-pid', '$parentPid'];
+  final ownArgs = ['--agent-dir', agentDir, '--socket', termHelperAddress(agentDir), '--parent-pid', '$parentPid'];
   if (!useScope) return (exe: helperPath, args: ownArgs);
   return (
     exe: 'systemd-run',

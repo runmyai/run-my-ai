@@ -29,6 +29,8 @@ void main() {
       '/rt/term-helper',
       '--agent-dir',
       '/data/harness/agent',
+      '--socket',
+      termHelperAddress('/data/harness/agent'),
       '--parent-pid',
       '4242',
     ]);
@@ -39,7 +41,14 @@ void main() {
       useScope: false,
     );
     expect(direct.exe, '/rt/term-helper');
-    expect(direct.args, ['--agent-dir', '/data/harness/agent', '--parent-pid', '4242']);
+    expect(direct.args, [
+      '--agent-dir',
+      '/data/harness/agent',
+      '--socket',
+      termHelperAddress('/data/harness/agent'),
+      '--parent-pid',
+      '4242',
+    ]);
   });
 
   test('starts through the scope when available, with cache redirects in the env', () async {
@@ -131,6 +140,8 @@ void main() {
   });
 
   test('forceEndRecordedJobs kills recorded cgroups and skips ended or stale entries', () async {
+    // (on Windows the helper's Job Objects end everything with the helper itself)
+    if (Platform.isWindows) return;
     final tmp = await Directory.systemTemp.createTemp('runmyai-term-force-');
     addTearDown(() => tmp.deleteSync(recursive: true));
     final agentDir = Directory('${tmp.path}/agent')..createSync(recursive: true);
@@ -163,7 +174,7 @@ void main() {
       clock: () => fixedNow,
       starter: (exe, args, {environment, workingDirectory}) async {
         spawns++;
-        return _sh('exit 7', environment: environment);
+        return Platform.isWindows ? Process.start('cmd', ['/c', 'exit 7']) : _sh('exit 7', environment: environment);
       },
     );
     addTearDown(() async {

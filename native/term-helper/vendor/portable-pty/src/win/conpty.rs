@@ -25,7 +25,7 @@ impl PtySystem for ConPtySystem {
 
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
-                con,
+                con: Some(con),
                 readable: stdout.read,
                 writable: Some(stdin.write),
                 size,
@@ -44,7 +44,7 @@ impl PtySystem for ConPtySystem {
 }
 
 struct Inner {
-    con: PsuedoCon,
+    con: Option<PsuedoCon>,
     readable: FileDescriptor,
     writable: Option<FileDescriptor>,
     size: PtySize,
@@ -58,10 +58,12 @@ impl Inner {
         pixel_width: u16,
         pixel_height: u16,
     ) -> Result<(), Error> {
-        self.con.resize(COORD {
-            X: num_cols as i16,
-            Y: num_rows as i16,
-        })?;
+        if let Some(con) = &self.con {
+            con.resize(COORD {
+                X: num_cols as i16,
+                Y: num_rows as i16,
+            })?;
+        }
         self.size = PtySize {
             rows: num_rows,
             cols: num_cols,
@@ -106,12 +108,18 @@ impl MasterPty for ConPtyMasterPty {
                 .ok_or_else(|| anyhow::anyhow!("writer already taken"))?,
         ))
     }
+
+    fn close(&self) {
+        let con = self.inner.lock().unwrap().con.take();
+        drop(con);
+    }
 }
 
 impl SlavePty for ConPtySlavePty {
     fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
         let inner = self.inner.lock().unwrap();
-        let child = inner.con.spawn_command(cmd)?;
+        let con = inner.con.as_ref().ok_or_else(|| anyhow::anyhow!("the console is closed"))?;
+        let child = con.spawn_command(cmd)?;
         Ok(Box::new(child))
     }
 }

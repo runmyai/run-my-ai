@@ -212,6 +212,9 @@ pub struct CommandBuilder {
     // into its per-job cgroup before its first instruction.
     #[cfg(unix)]
     pub(crate) pre_exec_hook: Option<PreExecHook>,
+    // RUNMYAI: vendored patch 4 — the Job Object (a raw handle) the child is created in.
+    #[cfg(windows)]
+    pub(crate) job_object: Option<usize>,
 }
 
 // RUNMYAI: vendored patch 2 — Debug/PartialEq-preserving wrapper for the
@@ -247,6 +250,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(unix)]
             pre_exec_hook: None,
+            #[cfg(windows)]
+            job_object: None,
         }
     }
 
@@ -261,6 +266,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(unix)]
             pre_exec_hook: None,
+            #[cfg(windows)]
+            job_object: None,
         }
     }
 
@@ -274,6 +281,12 @@ impl CommandBuilder {
         hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
     ) {
         self.pre_exec_hook = Some(PreExecHook(std::sync::Arc::new(hook)));
+    }
+
+    // RUNMYAI: vendored patch 4 — the child is created inside this Job Object; the handle must stay open until then.
+    #[cfg(windows)]
+    pub fn set_job_object(&mut self, job: std::os::windows::io::RawHandle) {
+        self.job_object = Some(job as usize);
     }
 
     /// Set whether we should set the pty as the controlling terminal.
@@ -302,6 +315,8 @@ impl CommandBuilder {
             controlling_tty: true,
             #[cfg(unix)]
             pre_exec_hook: None,
+            #[cfg(windows)]
+            job_object: None,
         }
     }
 
