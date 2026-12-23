@@ -6,8 +6,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_conversion.dart';
 import 'package:runmyai/data/chat_file.dart';
+import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 
 /// Copies the hand-made old chats (test/fixtures/old_chats/) into a fresh chats folder and returns it.
@@ -141,7 +143,7 @@ void main() {
       expect(header['cwd'], '${chats.path}/Chat/1001/files');
     });
 
-    test('images inline their bytes; a text attachment stays text; the folder of stored images goes', () {
+    test('images inline their bytes; a text attachment stays text; the stored images stay', () {
       final chats = _chatsCopy();
       final report = convertOldChats(chats, pcId: 'pc-test');
       expect(report.failures, isEmpty);
@@ -158,9 +160,9 @@ void main() {
       expect(sent.attachments[1].extractedText, 'hello file');
       expect(File('${chats.path}/Chat/With Images.json').existsSync(), isFalse);
       expect(
-        Directory('${chats.path}/attachments/1002').existsSync(),
-        isFalse,
-        reason: 'the bytes live in the chat file now',
+        File('${chats.path}/attachments/1002/photo_0.png').existsSync(),
+        isTrue,
+        reason: 'the app shows them from there',
       );
     });
 
@@ -179,7 +181,6 @@ void main() {
         ['page0', 'page1x'],
       );
       expect(sent.attachments[1].extractedText, 'pdf text');
-      expect(Directory('${chats.path}/attachments/1003').existsSync(), isFalse);
     });
 
     test('a Code chat lands in Projects/Default with the shared files folder and its snapshot whole', () {
@@ -306,25 +307,19 @@ void main() {
       );
     });
 
-    test('when the old images cannot be removed after the old file went, the converted chat stays', () {
-      final chats = _chatsCopy();
-      final stored = Directory('${chats.path}/attachments/1002');
-      // A folder whose entries cannot be removed (as a locked image on Windows).
-      Process.runSync('chmod', ['500', stored.path]);
-      addTearDown(() => Process.runSync('chmod', ['700', stored.path]));
-
-      final report = convertOldChats(chats, pcId: 'pc-test');
-      expect(report.convertedIds, contains('1002'));
-      expect(
-        File('${chats.path}/Chat/1002/chat.jsonl').existsSync(),
-        isTrue,
-        reason: 'the old file is already gone: the new file is the only copy of the chat',
-      );
-      expect(
-        _converted(chats, 'Chat', '1002').messages[0].text,
-        'look at these',
-      );
-    }, skip: Platform.isWindows);
+    test('the converted chats still show their images', () async {
+      final chats = _chatsCopy(), data = Directory.systemTemp.createTempSync('runmyai-convert-data-');
+      addTearDown(() => data.deleteSync(recursive: true));
+      for (var start = 0; start < 2; start++) {
+        final store = await ChatStore.open(data, folder: chats);
+        final photo = (await store.messages('1002')).first.attachments.first;
+        final pages = (await store.messages('1003')).first.attachments.first;
+        await store.close();
+        final from = attachmentsDirIn(chats.path);
+        expect(photo.imageParts.single.loadBytes(from), utf8.encode('png-bytes'), reason: 'start $start');
+        expect([for (final p in pages.imageParts) utf8.decode(p.loadBytes(from)!)], ['page0', 'page1x'], reason: 'start $start');
+      }
+    });
 
     test('a failed conversion removes only its own files and keeps the rest of the folder', () {
       final chats = _chatsCopy();
