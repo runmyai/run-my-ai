@@ -11,6 +11,18 @@ String runtimeNodeRel(String os) => os == 'windows' ? 'node/node.exe' : 'node/bi
 String runtimeUvRel(String os) => os == 'windows' ? 'uv/uv.exe' : 'uv/uv';
 String runtimeRipgrepRel(String os) => os == 'windows' ? 'ripgrep/rg.exe' : 'ripgrep/rg';
 
+/// Deletes [e] and all in it, as far as that goes: a file left over is no reason to fail (Windows keeps programs in use,
+/// and an NTFS drive under Linux can call a large folder "not empty" while it is being emptied: it is tried again).
+void deleteAll(FileSystemEntity e) {
+  for (var i = 0; i < 5 && FileSystemEntity.typeSync(e.path, followLinks: false) != FileSystemEntityType.notFound; i++) {
+    try {
+      e.deleteSync(recursive: e is Directory);
+    } on FileSystemException catch (error) {
+      if (i == 4) debugPrint('Run My AI: ${e.path} was not deleted: $error');
+    }
+  }
+}
+
 /// The tools the app installs for itself: Node, uv and ripgrep (each its own folder in [buildFolder], replaced on its
 /// own) and Python with everything uv writes (beside it in [folder], never replaced with them). Which versions: see
 /// tools_list.dart.
@@ -290,9 +302,7 @@ Future<bool> installPython(RuntimePaths paths, {ProcessRunner run = _defaultRunn
   }
 
   void clear(Directory d) {
-    for (final e in pythons(d)) {
-      e.deleteSync(recursive: e is Directory);
-    }
+    pythons(d).forEach(deleteAll);
   }
 
   /// The old one back in its place (also after an install that was cut off).
@@ -326,8 +336,8 @@ Future<bool> installPython(RuntimePaths paths, {ProcessRunner run = _defaultRunn
       );
     }
     recordTool(paths, 'python', version: pin.version, sha256: pin.sha256);
-    clear(aside);
-    Directory(paths.pythonArchive).parent.deleteSync(recursive: true);
+    deleteAll(aside);
+    deleteAll(Directory(paths.pythonArchive).parent);
     return true;
   } on Exception catch (e) {
     debugPrint('Run My AI: Python ${pin.version} was not installed: $e');

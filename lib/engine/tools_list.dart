@@ -202,7 +202,7 @@ class ToolsDownload {
     if (folder.existsSync()) {
       for (final e in folder.listSync()) {
         final name = e.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
-        if (!files.any((f) => name.startsWith(f.sha256))) e.deleteSync(recursive: true);
+        if (!files.any((f) => name.startsWith(f.sha256))) deleteAll(e);
       }
     }
     final download = _download = ModelDownload(
@@ -268,7 +268,7 @@ Future<void> putToolsInPlace(
       continue;
     }
     final work = Directory('${paths.toolsDownloads}$sep${file.sha256}.new');
-    if (work.existsSync()) work.deleteSync(recursive: true);
+    deleteAll(work);
     work.createSync(recursive: true);
     // (how it is packed is read from its name)
     final named = archive.copySync('${work.path}$sep${file.name}');
@@ -283,12 +283,11 @@ Future<void> putToolsInPlace(
     // Node's headers and manuals are for building add-ons; nothing here reads them.
     if (tool == 'node') {
       for (final name in ['include', 'share']) {
-        final d = Directory('$top$sep$name');
-        if (d.existsSync()) d.deleteSync(recursive: true);
+        deleteAll(Directory('$top$sep$name'));
       }
     }
     final place = Directory(paths.toolFolder(tool)), old = Directory('${place.path}.old');
-    if (old.existsSync()) old.deleteSync(recursive: true);
+    deleteAll(old);
     place.parent.createSync(recursive: true);
     if (place.existsSync()) place.renameSync(old.path);
     try {
@@ -297,14 +296,14 @@ Future<void> putToolsInPlace(
       if (!paths.hasTool(tool)) throw DownloadFailure('The download did not hold ${toolTitle(tool)}.');
     } on Exception {
       if (old.existsSync()) {
-        if (place.existsSync()) place.deleteSync(recursive: true);
+        deleteAll(place);
         old.renameSync(place.path);
       }
       rethrow;
     }
     recordTool(paths, tool, version: file.version, sha256: file.sha256);
-    if (old.existsSync()) old.deleteSync(recursive: true);
+    deleteAll(old);
   }
   dropWaitingTools(paths);
-  Directory(paths.toolsDownloads).deleteSync(recursive: true);
+  deleteAll(Directory(paths.toolsDownloads));
 }
