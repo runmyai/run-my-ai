@@ -69,16 +69,16 @@ void main() {
     expect(manager.running, isFalse);
   });
 
-  test('tools gone from a finished setup are told as missing, and nothing is downloaded before the user asks', () async {
+  test('at the start what is not installed is told as missing, and nothing is downloaded before the user asks', () async {
     final bundle = folder('harness');
-    final storage = Storage(folder('data'))..writeFirstRun(const {'setupDone': true});
+    final storage = Storage(folder('data'));
     final manager = startHarnessSetup(storage, environment: {'RUNMYAI_HARNESS_BUNDLE': bundle.path}, executableFolder: dir.path);
     addTearDown(manager.dispose);
     for (var i = 0; i < 100 && !manager.setup.value.looked; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
     expect(manager.setup.value.tools.phase, PartPhase.missing);
-    expect(manager.setup.value.python.phase, PartPhase.waiting);
+    expect(manager.setup.value.python.phase, PartPhase.missing);
     expect(manager.running, isFalse);
   });
 

@@ -296,21 +296,28 @@ Future<bool> _installRuntimeFiles({
   required String arch,
   Future<int?> Function(String path)? free,
   void Function(DownloadProgress progress)? onProgress,
-}) {
-  final download = EngineDownload(
-    release: release,
-    asset: runtimeAsset(os, arch),
-    build: runtimeBuildName(os, arch),
-    // Only the build subfolder is installed and swapped; Python and uv's
-    // folders beside it (in [folder]) are never touched by a refresh.
-    engineFolder: RuntimePaths(folder, os).buildFolder,
-    installTop: 'runtime',
-    installMarker: runtimeNodeRel(os),
-    free: free ?? freeBytes,
-    onProgress: onProgress,
-  );
-  return download.run();
-}
+}) => runtimeDownload(release: release, folder: folder, os: os, arch: arch, free: free, onProgress: onProgress).run();
+
+/// The download of the runtime build into [folder].
+EngineDownload runtimeDownload({
+  required EngineRelease release,
+  required String folder,
+  required String os,
+  required String arch,
+  Future<int?> Function(String path)? free,
+  void Function(DownloadProgress progress)? onProgress,
+}) => EngineDownload(
+  release: release,
+  asset: runtimeAsset(os, arch),
+  build: runtimeBuildName(os, arch),
+  // Only the build subfolder is installed and swapped; Python and uv's
+  // folders beside it (in [folder]) are never touched by a refresh.
+  engineFolder: RuntimePaths(folder, os).buildFolder,
+  installTop: 'runtime',
+  installMarker: runtimeNodeRel(os),
+  free: free ?? freeBytes,
+  onProgress: onProgress,
+);
 
 /// Makes the installed programs runnable (the file list restores bytes, not permissions, for files it does
 /// not mark as programs; Node/uv/ripgrep are marked, this is belt and braces off Windows).

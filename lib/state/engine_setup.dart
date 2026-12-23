@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../engine/engine_download.dart';
+import '../engine/runtime_install.dart' show runtimeAsset;
 import '../harness/setup_progress.dart';
 import '../system/downloads.dart';
 import 'prefs.dart';
@@ -82,7 +83,7 @@ class EngineSetupState {
   bool complete(SetupStatus? rest) => phase == EngineSetupPhase.installed && (rest?.complete ?? true);
 
   /// Whatever is still missing is being downloaded or installed, so the step can be left. Not when something was not
-  /// started, was paused, failed, or needs the user (Git).
+  /// started, was paused, failed, or needs the user (Git that cannot be installed from here).
   bool underWay(SetupStatus? rest) {
     if (complete(rest)) return false;
     final engine = switch (phase) {
@@ -92,19 +93,47 @@ class EngineSetupState {
     if (!engine || rest == null) return engine;
     final tools = rest.tools.phase == PartPhase.working || rest.tools.done;
     final python = rest.python.phase != PartPhase.failed && rest.python.phase != PartPhase.missing;
-    return tools && python && rest.git == GitPhase.present;
+    return tools && python && (rest.git == GitPhase.present || rest.git == GitPhase.installing);
   }
 
-  /// How much of the downloads is there (0..99), the engine and the tools counting the same; null once nothing is
-  /// left to download (the rest is being set up).
+  /// All downloads of the setup taken together, in bytes. Before a download has said how large it is, its package's
+  /// size stands in.
+  DownloadProgress total(SetupStatus? rest) {
+    var done = 0, total = 0;
+    double? speed;
+    void add(DownloadProgress? p, String asset, {required bool there, required bool going}) {
+      final size = p != null && p.total > 0 ? p.total : release?.assets[asset]?.size ?? 0;
+      total += size;
+      done += there ? size : (p?.done ?? 0);
+      if (going && p?.bytesPerSecond != null) speed = (speed ?? 0) + p!.bytesPerSecond!;
+    }
+
+    if (needsEngine) {
+      add(
+        progress,
+        engineAsset(thisOs, thisArch, build),
+        there: phase == EngineSetupPhase.installed || phase == EngineSetupPhase.checking,
+        going: phase == EngineSetupPhase.downloading,
+      );
+    }
+    if (needsTools && rest != null) {
+      add(
+        rest.tools.progress,
+        runtimeAsset(thisOs, thisArch),
+        there: rest.tools.done,
+        going: rest.tools.phase == PartPhase.working,
+      );
+    }
+    return DownloadProgress(done: done, total: total, bytesPerSecond: speed);
+  }
+
+  /// How much of all downloads is there (0..99); null once nothing is left to download (the rest is being set up).
   int? percent(SetupStatus? rest) {
-    final engine = phase == EngineSetupPhase.installed || phase == EngineSetupPhase.checking
-        ? 1.0
-        : (progress != null && progress!.total > 0 ? progress!.done / progress!.total : 0.0);
-    final tools = rest == null || rest.tools.done ? 1.0 : rest.tools.fraction ?? 0.0;
-    final parts = [if (needsEngine) engine, if (needsTools) tools];
-    if (parts.every((p) => p >= 1)) return null;
-    return (parts.reduce((a, b) => a + b) / parts.length * 100).floor().clamp(0, 99);
+    final engine = !needsEngine || phase == EngineSetupPhase.installed || phase == EngineSetupPhase.checking;
+    final tools = !needsTools || rest == null || rest.tools.done;
+    if (engine && tools) return null;
+    final all = total(rest);
+    return all.total == 0 ? 0 : (all.done * 100 / all.total).floor().clamp(0, 99);
   }
 }
 

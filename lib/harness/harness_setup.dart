@@ -8,7 +8,7 @@ import '../engine/engine_download.dart';
 import 'command_groups.dart';
 import '../engine/runtime_install.dart';
 import '../state/installed.dart' show cleanupSkillTempFolders, ensureExistingSkillNodeLinks;
-import '../system/downloads.dart' show DownloadFailure;
+import '../system/downloads.dart' show DownloadProgress, DownloadFailure;
 import 'harness_process.dart';
 import 'skills_env.dart';
 import 'setup_progress.dart';
@@ -102,23 +102,32 @@ HarnessManager startHarnessSetup(
   }
   unawaited(cleanupSkillTempFolders(dataDir));
   ensureExistingSkillNodeLinks(dataDir, paths);
-  unawaited(_setup(storage, manager, paths, ask: storage.readFirstRun()['setupDone'] == true));
+  unawaited(_setup(storage, manager, paths, ask: true));
   return manager;
 }
 
-/// With [ask] (the setup was finished once, so something went missing since), nothing is downloaded or installed until
-/// the user starts it in the setup step.
+/// The setup stopped its download because the user paused it (the setup step shows that already).
+class _Paused implements Exception {
+  const _Paused();
+}
+
+/// With [ask] (at the app's start) nothing is downloaded or installed: what is missing waits for the user's click in the
+/// setup step.
 Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths, {bool ask = false}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   final progress = manager.setup
-    ..retry = () {
+    ..start = () {
       final now = manager.setup.value;
-      if (now.tools.phase == PartPhase.failed) {
-        manager.retry();
-      } else if (now.tools.phase == PartPhase.missing) {
-        manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working)));
-        unawaited(_setup(storage, manager, paths));
-      } else if (now.python.phase case PartPhase.failed || PartPhase.missing) {
+      if (now.tools.phase case PartPhase.missing || PartPhase.failed) {
+        final failed = now.tools.phase == PartPhase.failed;
+        manager.setup.update(
+          (s) => s.copyWith(
+            tools: SetupPart(PartPhase.working, progress: s.tools.progress),
+            python: s.python.done ? null : const SetupPart.waiting(),
+          ),
+        );
+        failed ? manager.retry() : unawaited(_setup(storage, manager, paths));
+      } else if (now.python.phase case PartPhase.missing || PartPhase.failed when now.tools.done) {
         unawaited(_setUpPython(storage, paths, manager.setup));
       }
     }
@@ -127,6 +136,22 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
   final gitChecked = _checkGit(progress);
   // Once Git and the parts' first state are known, the setup has looked (the first-start step decides only then).
   void looked() => unawaited(gitChecked.then((_) => progress.update((s) => s.copyWith(looked: true))));
+  var paused = false;
+  EngineDownload? download;
+  if (!ask) {
+    progress.pause = () {
+      final tools = progress.value.tools;
+      if (tools.phase != PartPhase.working) return;
+      paused = true;
+      download?.stop();
+      progress.update(
+        (s) => s.copyWith(
+          tools: SetupPart(PartPhase.missing, progress: tools.progress ?? const DownloadProgress(done: 0, total: 0)),
+          python: s.python.done ? null : const SetupPart(PartPhase.missing),
+        ),
+      );
+    };
+  }
   try {
     // Leftovers from an app crash: detached command groups a previous harness
     // recorded before it (and the app) died are ended before starting fresh.
@@ -175,7 +200,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
       progress.update(
         (s) => s.copyWith(
           tools: const SetupPart(PartPhase.missing),
-          python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.waiting),
+          python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.missing),
         ),
       );
       looked();
@@ -185,7 +210,13 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
     // release (an installed-but-incomplete runtime takes the same path).
     // Meanwhile the harness counts as starting: a message sent waits for it.
     manager.markSettingUp();
-    progress.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working), python: const SetupPart.waiting()));
+    if (paused) return;
+    progress.update(
+      (s) => s.copyWith(
+        tools: SetupPart(PartPhase.working, progress: s.tools.progress),
+        python: s.python.done ? null : const SetupPart.waiting(),
+      ),
+    );
     looked();
     EngineRelease? release;
     try {
@@ -193,6 +224,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
     } on DownloadFailure {
       release = null; // offline or GitHub down: nothing runnable to start
     }
+    if (paused) return;
     if (release == null) {
       _toolsFailed(
         manager,
@@ -208,12 +240,28 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
       folder: paths.folder,
       os: paths.os,
       arch: thisArch,
-      onProgress: (p) => progress.update(
-        (s) => s.copyWith(tools: SetupPart(PartPhase.working, fraction: p.total > 0 ? p.done / p.total : null)),
-      ),
+      onProgress: (p) {
+        if (!paused) progress.update((s) => s.copyWith(tools: SetupPart(PartPhase.working, progress: p)));
+      },
+      installFiles:
+          ({required client, required release, required folder, required os, required arch, free, onProgress}) async {
+            final files = download = runtimeDownload(
+              release: release,
+              folder: folder,
+              os: os,
+              arch: arch,
+              free: free,
+              onProgress: onProgress,
+            );
+            if (!await files.run() || paused) throw const _Paused();
+            return true;
+          },
       installPythonFn: (paths, {run = _run}) async {
         progress.update(
-          (s) => s.copyWith(tools: const SetupPart(PartPhase.done), python: const SetupPart(PartPhase.working)),
+          (s) => s.copyWith(
+            tools: SetupPart(PartPhase.done, progress: s.tools.progress),
+            python: s.python.done ? null : const SetupPart(PartPhase.working),
+          ),
         );
         return installPython(paths, run: run);
       },
@@ -230,14 +278,17 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths,
     }
     progress.update(
       (s) => s.copyWith(
-        tools: const SetupPart(PartPhase.done),
+        tools: SetupPart(PartPhase.done, progress: s.tools.progress),
         python: status.pythonReady
             ? const SetupPart(PartPhase.done)
             : const SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up.'),
       ),
     );
     await manager.start();
+  } on _Paused {
+    return;
   } on DownloadFailure catch (e) {
+    if (paused) return;
     // An installed runtime starts anyway; only a missing one is an error.
     if (paths.buildWhole) {
       manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.done)));

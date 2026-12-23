@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -185,7 +187,20 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
           const SizedBox(height: 6),
           Text('Run My AI then uses the downloaded engine instead of your own engine folder.', style: small),
         ],
-        if (phase case EngineSetupPhase.downloading || EngineSetupPhase.paused || EngineSetupPhase.checking) ...[
+        // (In the setup step the bar below everything counts all downloads together.)
+        if (setup != null) ...[
+          const SizedBox(height: 6),
+          Text(
+            switch (phase) {
+              EngineSetupPhase.downloading => 'Downloading...',
+              EngineSetupPhase.checking => 'Checking...',
+              EngineSetupPhase.paused => 'Paused',
+              _ => 'Not installed',
+            },
+            key: const Key('engine-status'),
+            style: small,
+          ),
+        ] else if (phase case EngineSetupPhase.downloading || EngineSetupPhase.paused || EngineSetupPhase.checking) ...[
           const SizedBox(height: 14),
           LinearProgressIndicator(
             value: phase == EngineSetupPhase.checking
@@ -210,30 +225,34 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       ],
     ];
 
-    if (setup != null) body.addAll(_setupParts(setup, c, small));
+    if (setup != null) body.addAll([..._setupParts(setup, c, small), ..._total(engine, setup, c, small)]);
 
-    final buttons = switch (phase) {
-      EngineSetupPhase.looking || EngineSetupPhase.checking || EngineSetupPhase.installed => <Widget>[],
-      EngineSetupPhase.unavailable => [
-        if (!first) AppButton(key: const Key('engine-later'), label: 'Close', onTap: () => Navigator.pop(context)),
-        MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _engine.look),
-      ],
-      EngineSetupPhase.choose || EngineSetupPhase.failed => [
-        if (!first) AppButton(key: const Key('engine-later'), label: 'Not now', onTap: () => Navigator.pop(context)),
-        MainButton(
-          key: const Key('engine-download'),
-          label: phase == EngineSetupPhase.failed ? 'Try again' : 'Download',
-          autofocus: true,
-          onTap: _engine.start,
-        ),
-      ],
-      EngineSetupPhase.downloading || EngineSetupPhase.paused => [
-        AppButton(key: const Key('engine-cancel'), label: 'Cancel', onTap: _engine.cancel),
-        phase == EngineSetupPhase.paused
-            ? MainButton(key: const Key('engine-resume'), label: 'Resume', onTap: _engine.start)
-            : AppButton(key: const Key('engine-pause'), label: 'Pause', onTap: _engine.pause),
-      ],
-    };
+    final buttons = setup != null
+        ? _setupButtons(engine, setup)
+        : switch (phase) {
+            EngineSetupPhase.looking || EngineSetupPhase.checking || EngineSetupPhase.installed => <Widget>[],
+            EngineSetupPhase.unavailable => [
+              if (!first)
+                AppButton(key: const Key('engine-later'), label: 'Close', onTap: () => Navigator.pop(context)),
+              MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _engine.look),
+            ],
+            EngineSetupPhase.choose || EngineSetupPhase.failed => [
+              if (!first)
+                AppButton(key: const Key('engine-later'), label: 'Not now', onTap: () => Navigator.pop(context)),
+              MainButton(
+                key: const Key('engine-download'),
+                label: phase == EngineSetupPhase.failed ? 'Try again' : 'Download',
+                autofocus: true,
+                onTap: _engine.start,
+              ),
+            ],
+            EngineSetupPhase.downloading || EngineSetupPhase.paused => [
+              AppButton(key: const Key('engine-cancel'), label: 'Cancel', onTap: _engine.cancel),
+              phase == EngineSetupPhase.paused
+                  ? MainButton(key: const Key('engine-resume'), label: 'Resume', onTap: _engine.start)
+                  : AppButton(key: const Key('engine-pause'), label: 'Pause', onTap: _engine.pause),
+            ],
+          };
 
     // While all that is missing is on its way, the app can be looked at meanwhile.
     if (first && engine.underWay(setup)) {
@@ -328,6 +347,99 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
     ),
   );
 
+  /// The user's click on Download (Resume, Try again): everything that is missing is fetched, and nothing before it.
+  void _startAll() {
+    final engine = ref.read(engineSetupProvider).phase, setup = _setup!;
+    if (engine case EngineSetupPhase.choose || EngineSetupPhase.paused || EngineSetupPhase.failed) {
+      unawaited(_engine.start());
+    }
+    setup.start?.call();
+    if (_canGetGit(setup.value)) unawaited(setup.installGit?.call());
+  }
+
+  bool _canGetGit(SetupStatus s) => s.canInstallGit && (s.git == GitPhase.missing || s.git == GitPhase.failed);
+
+  void _pauseAll() {
+    if (ref.read(engineSetupProvider).phase == EngineSetupPhase.downloading) _engine.pause();
+    _setup!.pause?.call();
+  }
+
+  /// The setup step's buttons, for everything together.
+  List<Widget> _setupButtons(EngineSetupState engine, SetupStatus s) {
+    final phase = engine.phase;
+    if (phase == EngineSetupPhase.looking) return [];
+    if (phase == EngineSetupPhase.unavailable) {
+      return [MainButton(key: const Key('engine-retry'), label: 'Try again', onTap: _engine.look)];
+    }
+    final git = _canGetGit(s);
+    final files =
+        phase == EngineSetupPhase.choose ||
+        phase == EngineSetupPhase.paused ||
+        phase == EngineSetupPhase.failed ||
+        s.tools.phase == PartPhase.missing ||
+        s.tools.phase == PartPhase.failed ||
+        s.python.phase == PartPhase.missing ||
+        s.python.phase == PartPhase.failed;
+    final failed =
+        phase == EngineSetupPhase.failed ||
+        s.tools.phase == PartPhase.failed ||
+        s.python.phase == PartPhase.failed ||
+        s.git == GitPhase.failed;
+    final paused = phase == EngineSetupPhase.paused || (s.tools.phase == PartPhase.missing && s.tools.progress != null);
+    return [
+      if (phase == EngineSetupPhase.downloading || phase == EngineSetupPhase.paused)
+        // (back to choosing the engine's version)
+        AppButton(
+          key: const Key('engine-cancel'),
+          label: 'Cancel',
+          onTap: () {
+            _setup!.pause?.call();
+            _setup!.update((s) => s.tools.done ? s : s.copyWith(tools: const SetupPart(PartPhase.missing)));
+            _engine.cancel();
+          },
+        ),
+      if (files || git)
+        MainButton(
+          key: Key(paused && !failed ? 'engine-resume' : 'engine-download'),
+          label: failed
+              ? 'Try again'
+              : paused
+              ? 'Resume'
+              : files
+              ? 'Download'
+              : 'Install Git',
+          autofocus: true,
+          onTap: _startAll,
+        )
+      else if (phase == EngineSetupPhase.downloading || s.tools.phase == PartPhase.working)
+        AppButton(key: const Key('engine-pause'), label: 'Pause', onTap: _pauseAll),
+    ];
+  }
+
+  /// One bar for all downloads together, once they were started.
+  List<Widget> _total(EngineSetupState engine, SetupStatus s, AppColors c, TextStyle small) {
+    final going =
+        engine.phase == EngineSetupPhase.downloading ||
+        engine.phase == EngineSetupPhase.checking ||
+        s.tools.phase == PartPhase.working ||
+        s.python.phase == PartPhase.working;
+    final paused =
+        engine.phase == EngineSetupPhase.paused || (s.tools.phase == PartPhase.missing && s.tools.progress != null);
+    if (!going && !paused) return const [];
+    final percent = engine.percent(s);
+    return [
+      const SizedBox(height: 18),
+      _bar(percent == null ? null : percent / 100, c),
+      Text(
+        percent == null
+            ? 'Setting up...'
+            : _statusLine(going ? EngineSetupPhase.downloading : EngineSetupPhase.paused, engine.total(s)),
+        key: const Key('setup-total'),
+        style: small,
+      ),
+    ];
+  }
+
   Widget _bar(double? fraction, AppColors c) => Padding(
     padding: const EdgeInsets.only(bottom: 6),
     child: LinearProgressIndicator(
@@ -343,49 +455,37 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
   List<Widget> _setupParts(SetupStatus s, AppColors c, TextStyle small) {
     final setup = _setup!;
     final danger = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.danger);
-    Widget again(String key) => Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: AppButton(key: Key(key), label: 'Try again', onTap: () => setup.retry?.call()),
-    );
-    Widget get(String key) => Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: MainButton(key: Key(key), label: 'Download', onTap: () => setup.retry?.call()),
-    );
-    final percent = s.tools.fraction == null ? '' : ' · ${(s.tools.fraction! * 100).floor()} %';
     return [
       if (!_there.tools) ...[
         _partTitle('Assistant\'s tools (Node, ripgrep, uv)', c, top: 18),
-        ...switch (s.tools.phase) {
-          PartPhase.missing => [
-            Text('Not installed', key: const Key('setup-tools'), style: small),
-            get('setup-tools-get'),
-          ],
-          PartPhase.waiting => [Text('Waiting...', key: const Key('setup-tools'), style: small)],
-          PartPhase.working => [
-            _bar(s.tools.fraction, c),
-            Text('Downloading$percent', key: const Key('setup-tools'), style: small),
-          ],
-          PartPhase.done => [Text('Installed', key: const Key('setup-tools'), style: small)],
-          PartPhase.failed => [
-            Text(s.tools.message ?? 'The download failed.', key: const Key('setup-tools'), style: danger),
-            again('setup-tools-retry'),
-          ],
+        switch (s.tools.phase) {
+          PartPhase.missing => Text(
+            s.tools.progress == null ? 'Not installed' : 'Paused',
+            key: const Key('setup-tools'),
+            style: small,
+          ),
+          PartPhase.waiting => Text('Waiting...', key: const Key('setup-tools'), style: small),
+          PartPhase.working => Text('Downloading...', key: const Key('setup-tools'), style: small),
+          PartPhase.done => Text('Installed', key: const Key('setup-tools'), style: small),
+          PartPhase.failed => Text(
+            s.tools.message ?? 'The download failed.',
+            key: const Key('setup-tools'),
+            style: danger,
+          ),
         },
       ],
       if (!_there.python) ...[
         _partTitle('Python 3.14', c, top: 14),
-        ...switch (s.python.phase) {
-          PartPhase.missing => [
-            Text('Not installed', key: const Key('setup-python'), style: small),
-            get('setup-python-get'),
-          ],
-          PartPhase.waiting => [Text('Waiting for the tools...', key: const Key('setup-python'), style: small)],
-          PartPhase.working => [_bar(null, c), Text('Setting up...', key: const Key('setup-python'), style: small)],
-          PartPhase.done => [Text('Installed', key: const Key('setup-python'), style: small)],
-          PartPhase.failed => [
-            Text(s.python.message ?? 'Python could not be set up.', key: const Key('setup-python'), style: danger),
-            again('setup-python-retry'),
-          ],
+        switch (s.python.phase) {
+          PartPhase.missing => Text('Not installed', key: const Key('setup-python'), style: small),
+          PartPhase.waiting => Text('Waiting for the tools...', key: const Key('setup-python'), style: small),
+          PartPhase.working => Text('Setting up...', key: const Key('setup-python'), style: small),
+          PartPhase.done => Text('Installed', key: const Key('setup-python'), style: small),
+          PartPhase.failed => Text(
+            s.python.message ?? 'Python could not be set up.',
+            key: const Key('setup-python'),
+            style: danger,
+          ),
         },
       ],
       if (!_there.git) ...[
@@ -394,7 +494,6 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
           GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
           GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
           GitPhase.installing => [
-            _bar(null, c),
             Text(
               'Installing... If your system asks for your password, enter it in its window.',
               key: const Key('setup-git'),
@@ -413,21 +512,10 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
             ),
             Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: Row(
-                spacing: 8,
-                children: [
-                  if (s.canInstallGit)
-                    MainButton(
-                      key: const Key('setup-git-install'),
-                      label: 'Install Git',
-                      onTap: () => setup.installGit?.call(),
-                    ),
-                  AppButton(
-                    key: const Key('setup-git-check'),
-                    label: 'Check again',
-                    onTap: () => setup.checkGit?.call(),
-                  ),
-                ],
+              child: AppButton(
+                key: const Key('setup-git-check'),
+                label: 'Check again',
+                onTap: () => setup.checkGit?.call(),
               ),
             ),
           ],

@@ -1,18 +1,20 @@
 import 'package:flutter/foundation.dart';
 
-/// How far one part of the setup is ([missing]: it was there before and is gone; the user starts its download).
+import '../system/downloads.dart';
+
+/// How far one part of the setup is ([missing]: nothing is downloaded or installed before the user's click).
 enum PartPhase { waiting, missing, working, done, failed }
 
-/// One part of the setup: its phase, how much of its download came (0..1, null when not known) and, when it failed,
-/// why.
+/// One part of the setup: its phase, how much of its download came (null when not known; kept while it is paused, as
+/// [PartPhase.missing], and once it is done) and, when it failed, why.
 @immutable
 class SetupPart {
-  const SetupPart(this.phase, {this.fraction, this.message});
+  const SetupPart(this.phase, {this.progress, this.message});
 
   const SetupPart.waiting() : this(PartPhase.waiting);
 
   final PartPhase phase;
-  final double? fraction;
+  final DownloadProgress? progress;
   final String? message;
 
   bool get done => phase == PartPhase.done;
@@ -71,13 +73,16 @@ class SetupStatus {
   );
 }
 
-/// The setup's status, kept by the harness manager; [retry] runs a missing or failed part, [installGit] asks the system to
-/// install Git (both set by the setup).
+/// The setup's status, kept by the harness manager; [start] gets what is missing, [installGit] asks the system to install
+/// Git (set by the setup).
 class SetupProgress extends ValueNotifier<SetupStatus> {
   SetupProgress() : super(const SetupStatus());
 
-  /// Gets a missing part, or runs a failed one again (the tools' download, Python).
-  VoidCallback? retry;
+  /// The user's click: gets the tools and Python as far as they are missing (a failed or paused download goes on).
+  VoidCallback? start;
+
+  /// Stops the tools' download; what came stays, and [start] goes on from there.
+  VoidCallback? pause;
 
   /// Installs Git through the system's package manager and its own password window, then looks again.
   Future<void> Function()? installGit;

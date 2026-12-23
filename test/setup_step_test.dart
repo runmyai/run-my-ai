@@ -14,6 +14,7 @@ import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/setup_progress.dart';
 import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/providers.dart';
+import 'package:runmyai/system/downloads.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/engine_setup.dart';
 import 'package:runmyai/ui/welcome.dart';
@@ -68,10 +69,11 @@ void main() {
     expect(find.byKey(const Key('engine-installed')), findsOneWidget);
 
     manager.setup.update(
-      (s) => s.copyWith(tools: const SetupPart(PartPhase.working, fraction: 0.42), git: GitPhase.present),
+      (s) => s.copyWith(tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 42, total: 100)), git: GitPhase.present),
     );
     await tester.pump();
-    expect(text('setup-tools'), 'Downloading · 42 %');
+    expect(text('setup-tools'), 'Downloading...');
+    expect(text('setup-total'), '42 %');
     expect(text('setup-python'), 'Waiting for the tools...');
     expect(text('setup-git'), 'Found on this PC');
 
@@ -84,40 +86,107 @@ void main() {
     expect(find.byKey(const Key('engine-setup')), findsNothing, reason: 'all of it is there: the step closed');
   });
 
-  testWidgets('a failed download offers Try again; missing Git offers Install Git and Check again', (tester) async {
-    var retried = 0, installs = 0, checks = 0;
+  testWidgets('nothing starts before Download; one click gets all that is missing, one Pause stops it', (tester) async {
+    var starts = 0, pauses = 0, installs = 0, checks = 0;
     manager.setup
-      ..retry = (() => retried++)
+      ..start = (() => starts++)
+      ..pause = (() => pauses++)
       ..installGit = (() async => installs++)
-      ..checkGit = (() async => checks++);
+      ..checkGit = (() async => checks++)
+      ..update(
+        (s) => s.copyWith(
+          tools: const SetupPart(PartPhase.missing),
+          python: const SetupPart(PartPhase.missing),
+          git: GitPhase.missing,
+          canInstallGit: true,
+          looked: true,
+        ),
+      );
     await open(tester);
+    final download = find.byKey(const Key('engine-download'));
+    expect((starts, installs), (0, 0));
+    expect((text('setup-tools'), text('setup-python')), ('Not installed', 'Not installed'));
+    expect(find.byKey(const Key('setup-total')), findsNothing);
+    expect(find.descendant(of: download, matching: find.text('Download')), findsOneWidget);
+    await tester.tap(download);
+    expect((starts, installs), (1, 1));
+
     manager.setup.update(
       (s) => s.copyWith(
-        tools: const SetupPart(PartPhase.failed, message: 'No engine release was found.'),
-        git: GitPhase.missing,
-        canInstallGit: true,
+        tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 30, total: 100)),
+        python: const SetupPart.waiting(),
+        git: GitPhase.installing,
       ),
     );
     await tester.pump();
-    expect(text('setup-tools'), 'No engine release was found.');
-    await tester.tap(find.byKey(const Key('setup-tools-retry')));
-    await tester.tap(find.byKey(const Key('setup-git-install')));
-    await tester.tap(find.byKey(const Key('setup-git-check')));
-    expect((retried, installs, checks), (1, 1, 1));
+    expect(download, findsNothing);
+    expect(find.byKey(const Key('setup-background')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('engine-pause')));
+    expect(pauses, 1);
+    manager.setup.update(
+      (s) => s.copyWith(
+        tools: const SetupPart(PartPhase.missing, progress: DownloadProgress(done: 30, total: 100)),
+        python: const SetupPart(PartPhase.missing),
+        git: GitPhase.present,
+      ),
+    );
+    await tester.pump();
+    expect(text('setup-total'), 'Paused · 30 %');
+    expect(find.byKey(const Key('setup-background')), findsNothing);
+    await tester.tap(find.byKey(const Key('engine-resume')));
+    expect((starts, installs), (2, 1));
 
-    // The password window closed without an install: the reason, and Install Git again.
+    // Failed: the reason, and the same button tries again.
+    manager.setup.update(
+      (s) => s.copyWith(tools: const SetupPart(PartPhase.failed, message: 'No engine release was found.')),
+    );
+    await tester.pump();
+    expect(text('setup-tools'), 'No engine release was found.');
+    await tester.tap(find.descendant(of: download, matching: find.text('Try again')));
+    expect(starts, 3);
+
+    // Only Git left; the password window closed without an install: the reason, and again.
+    manager.setup.update(
+      (s) => s.copyWith(
+        tools: const SetupPart(PartPhase.done),
+        python: const SetupPart(PartPhase.done),
+        git: GitPhase.missing,
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.descendant(of: download, matching: find.text('Install Git')));
+    expect(installs, 2);
     manager.setup.update(
       (s) => s.copyWith(git: GitPhase.failed, gitMessage: 'Git was not installed: the password window was closed.'),
     );
     await tester.pump();
     expect(text('setup-git'), 'Git was not installed: the password window was closed.');
-    expect(find.byKey(const Key('setup-git-install')), findsOneWidget);
+    expect(find.descendant(of: download, matching: find.text('Try again')), findsOneWidget);
 
     // Where the app cannot install Git, it says how, with Check again only.
     manager.setup.update((s) => s.copyWith(git: GitPhase.missing, canInstallGit: false));
     await tester.pump();
-    expect(find.byKey(const Key('setup-git-install')), findsNothing);
-    expect(find.byKey(const Key('setup-git-check')), findsOneWidget);
+    expect(download, findsNothing);
+    await tester.tap(find.byKey(const Key('setup-git-check')));
+    expect(checks, 1);
+  });
+
+  test('the percentage counts the bytes of all downloads together', () {
+    const engine = EngineSetupState(
+      phase: EngineSetupPhase.downloading,
+      progress: DownloadProgress(done: 50, total: 100, bytesPerSecond: 2),
+      needsEngine: true,
+      needsTools: true,
+    );
+    SetupStatus tools(PartPhase phase, int done) => SetupStatus(
+      tools: SetupPart(phase, progress: DownloadProgress(done: done, total: 300, bytesPerSecond: 3)),
+    );
+    expect(engine.percent(tools(PartPhase.working, 30)), 20);
+    expect(engine.total(tools(PartPhase.working, 30)).bytesPerSecond, 5);
+    // One of the two there: the rest still counts against all of it.
+    expect(engine.percent(tools(PartPhase.done, 300)), 87);
+    expect(engine.copyWith(phase: EngineSetupPhase.installed).percent(tools(PartPhase.working, 30)), 32);
+    expect(engine.copyWith(phase: EngineSetupPhase.installed).percent(tools(PartPhase.done, 300)), isNull);
   });
 
   testWidgets('an app set up before gets the step back for what is missing (the assistant\'s tools after an update)', (
@@ -180,11 +249,11 @@ void main() {
     }
   });
 
-  testWidgets('set up before and something gone: only that is listed, with a Download button', (tester) async {
+  testWidgets('set up before and something gone: only that is listed, with the Download button', (tester) async {
     Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true, 'setupDone': true});
     var got = 0;
     manager.setup
-      ..retry = (() => got++)
+      ..start = (() => got++)
       ..update(
         (s) => s.copyWith(
           tools: const SetupPart(PartPhase.done),
@@ -199,7 +268,7 @@ void main() {
     for (final there in ['engine-installed', 'setup-tools', 'setup-git']) {
       expect(find.byKey(Key(there)), findsNothing, reason: '$there was there already');
     }
-    await tester.tap(find.byKey(const Key('setup-python-get')));
+    await tester.tap(find.byKey(const Key('engine-download')));
     expect(got, 1);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
@@ -213,7 +282,7 @@ void main() {
       'something fails', (tester) async {
     Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true});
     manager.setup.update(
-      (s) => s.copyWith(tools: const SetupPart(PartPhase.working, fraction: 0.42), git: GitPhase.missing, looked: true),
+      (s) => s.copyWith(tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 42, total: 100)), git: GitPhase.missing, looked: true),
     );
     final container = ProviderContainer(
       overrides: [
@@ -265,9 +334,9 @@ void main() {
     manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.failed, message: 'No connection.')));
     await settle();
     expect(step, findsOneWidget);
-    expect(find.byKey(const Key('setup-tools-retry')), findsOneWidget);
+    expect(find.byKey(const Key('engine-download')), findsOneWidget);
     expect(leave, findsNothing);
-    manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working, fraction: 0.5)));
+    manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 50, total: 100))));
     await settle();
     await tester.tap(leave);
     await settle();
