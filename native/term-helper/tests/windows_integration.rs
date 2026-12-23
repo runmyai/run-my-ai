@@ -183,10 +183,17 @@ fn a_question_is_noticed_and_answered() {
     h.bash("q", "read -p 'Name? ' n; echo \"hi $n\"");
     let (v, _) = h.until(|v, _| v.get("type").and_then(Value::as_str) == Some("waiting_input"));
     assert_eq!(v.get("tailText").and_then(Value::as_str), Some("Name? "));
-    h.write("q", "Ada\r");
+    h.write("q", "Ada\n");
     let (code, output) = h.exit();
     assert_eq!(code, Some(0));
     assert!(output.contains("hi Ada"), "{output:?}");
+    // A Windows program takes only the Enter key itself.
+    h.bash("w", "cmd //v:on //c 'set /p c=Color? & set /p d=Size? & echo got !c! !d!'");
+    h.until(|_, output| output.contains("Color?"));
+    h.write("w", "red\nbig\n");
+    let (code, output) = h.exit();
+    assert_eq!(code, Some(0));
+    assert!(output.contains("got red big"), "{output:?}");
 }
 
 #[test]

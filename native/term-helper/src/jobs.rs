@@ -909,6 +909,22 @@ impl Registry {
                 reg.register(trimmed);
             }
         }
+        // The console's Enter key is \r; a line end alone is not taken as one.
+        #[cfg(windows)]
+        let bytes = match job.console {
+            Some(_) => {
+                let mut keys: Vec<u8> = Vec::with_capacity(bytes.len());
+                for b in bytes {
+                    match b {
+                        b'\n' if keys.last() == Some(&b'\r') => {}
+                        b'\n' => keys.push(b'\r'),
+                        b => keys.push(b),
+                    }
+                }
+                keys
+            }
+            None => bytes,
+        };
         let mut writer = job.writer.lock().unwrap();
         let writer = writer.as_mut().ok_or("stdin is closed")?;
         writer.write_all(&bytes).map_err(|e| format!("write failed: {e}"))?;
