@@ -36,6 +36,7 @@ import 'queue.dart';
 import 'chat_settings.dart';
 import 'section.dart';
 import 'serve.dart';
+import 'sharing.dart';
 import 'thinking.dart';
 
 /// The speed shown under a chat's last reply: while it is written, or its average once [done].
@@ -388,6 +389,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// context length it runs with.
   ReplyStats? _stats;
   ReplyStats? _basis;
+  ModelFile? _basisFile;
 
   /// The chat whose reply is being written, with its messages, kept here even while another chat is open.
   Chat? _replying;
@@ -1366,6 +1368,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// no direct-engine path any more: without a harness (or without the chat opening there) the turn fails.
   Future<void> _startTurn(Chat chat, ModelFile model, bool thinking, String? effort, EngineRun run,
       Future<Stream<ReplyEvent>> Function(HarnessChatClient client) openTurn) async {
+    _basisFile = model;
     _basis = ReplyStats(
       modelName: ref.read(catalogFilesProvider)[model.id]?.model.name,
       profileName: ref.read(profilesProvider.notifier).active(model).name,
@@ -2715,6 +2718,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
           profileName: basis?.profileName,
           contextLength: basis?.contextLength,
         );
+        if (_basisFile case final file?) {
+          unawaited(SharingWatch.current?.reply(file, basis?.contextLength, timings));
+        }
       case final ReplyProgress progress:
         // (the reading behind a compaction's notes is part of the compacting)
         if (_replying != null && progress.total > 0 && (!state.compacting || state.compactReading)) {

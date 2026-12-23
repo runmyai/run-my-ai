@@ -8,22 +8,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models.dart';
 import '../engine/engine_flags.dart';
 import '../engine/tuning.dart';
+import '../sharing/sharing.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
-import '../system/firebase.dart';
-import '../system/install_id.dart';
+import '../state/sharing.dart' show sharingProvider;
 import '../system/log.dart';
 import 'benchmark.dart';
 import 'hardware.dart' show osVersionName;
 
-export '../system/install_id.dart' show installIdIn;
 
 // A finished Benchmark run, shared (when the user allows it) so the engine can be made faster on every kind of PC:
 // the PC, the engine and its settings, the autotuner's measurements and every number the run measured. Never any chat
 // text, prompt or reply, no names, no folders (a file is named by its file name alone), no address.
-
-/// The version of the shared document's layout.
-const benchmarkDocVersion = 1;
 
 /// A number list longer than this is sent as one text of comma-separated numbers: a document stays small, and the
 /// database does not index thousands of single numbers.
@@ -84,12 +80,10 @@ String _short(num v) {
   return s.contains('.') ? s.replaceFirst(RegExp(r'\.?0+$'), '') : s;
 }
 
-/// The `benchmarks` document for [result]: the fields the database's rules allow, everything else inside `data`.
-/// [machine]: what [readMachine] found; [tuned]: the autotuner's result for the model ([tunedFor]); [layout]: the
-/// engine's own memory layout at the end of the run.
-Map<String, Object?> benchmarkDocument({
+/// Everything [result] measured, for the shared record. [machine]: what [readMachine] found; [tuned]: the autotuner's
+/// result for the model ([tunedFor]); [layout]: the engine's own memory layout at the end of the run.
+Map<String, Object?> benchmarkDetails({
   required BenchmarkResult result,
-  required String installId,
   required ModelFile file,
   required String kvCache,
   Map<String, Object?> machine = const {},
@@ -196,16 +190,9 @@ Map<String, Object?> benchmarkDocument({
       'series': result.series?.toJson(),
     },
   };
-  var packedData = packed(scrubbed(data, folders))! as Map<String, Object?>;
-  final doc = {
-    'v': benchmarkDocVersion,
-    'installId': installId,
-    if (env.appVersion != null) 'appVersion': _cut(env.appVersion!, 40),
-    if (env.engineVersion != null) 'engineVersion': _cut(env.engineVersion!, 80),
-    'data': packedData,
-  };
+  final packedData = packed(scrubbed(data, folders))! as Map<String, Object?>;
   // A very long run: the readings over time go first, then the turns' token times (the measured turn's stay).
-  int size() => utf8.encode(jsonEncode(doc)).length;
+  int size() => utf8.encode(jsonEncode(packedData)).length;
   final results = packedData['results']! as Map<String, Object?>;
   if (size() > benchmarkDocMaxBytes) results.remove('series');
   if (size() > benchmarkDocMaxBytes) {
@@ -217,10 +204,8 @@ Map<String, Object?> benchmarkDocument({
     }
   }
   if (size() > benchmarkDocMaxBytes) results.remove('tokenMillis');
-  return doc;
+  return packedData;
 }
-
-String _cut(String s, int max) => s.length <= max ? s : s.substring(0, max);
 
 Map<String, double> _stats(TokenStats s) => {'p50': s.p50, 'p90': s.p90, 'p99': s.p99, 'max': s.max, 'mean': s.mean};
 
@@ -345,30 +330,23 @@ Map<String, Object?> readMachine(String modelsFolder) {
   return out;
 }
 
-/// Sends a finished run's document when the user shares benchmark results, in the background. A failed send is tried
-/// once more after [retryAfter], then dropped; a failure is only logged (no message).
+/// Shares a finished run in the background when the user shares performance data; a failure is only logged.
 class BenchmarkSharer {
-  BenchmarkSharer(this._ref, {this.retryAfter = const Duration(seconds: 30)});
+  BenchmarkSharer(this._ref);
 
   final Ref _ref;
-  final Duration retryAfter;
 
-  /// The document that was sent last (for the tests); null before.
-  Map<String, Object?>? lastSent;
-
-  Future<void> share(BenchmarkResult result, {required ModelFile file, required String kvCache, Map<String, Object?> layout = const {}}) async {
+  Future<void> share(BenchmarkResult result, {required CatalogModel? model, required ModelFile file, required String kvCache, Map<String, Object?> layout = const {}}) async {
     try {
-      if (!_ref.read(prefsProvider).shareBenchmarks) return;
+      if (model == null || !_ref.read(prefsProvider).sharing.contains(ShareChoice.performance)) return;
       final dir = _ref.read(storageProvider).dir;
-      final firestore = _ref.read(firestoreProvider);
       final modelsFolder = _ref.read(foldersProvider).models;
       final machine = await Isolate.run(() => readMachine(modelsFolder));
       final tuneFile = File('${dir.path}${Platform.pathSeparator}autotuner.json');
       final tuned = tuneFile.existsSync() ? tunedFor(await tuneFile.readAsString(), result.environment.modelFileBytes) : null;
       final env = Platform.environment;
-      final doc = benchmarkDocument(
+      final data = benchmarkDetails(
         result: result,
-        installId: installIdIn(dir),
         file: file,
         kvCache: kvCache,
         machine: machine,
@@ -376,18 +354,19 @@ class BenchmarkSharer {
         layout: layout,
         folders: [?env['HOME'], ?env['USERPROFILE'], dir.path, modelsFolder],
       );
-      lastSent = doc;
-      String name;
-      try {
-        name = await firestore.create('benchmarks', doc);
-      } on FirestoreFailure catch (e) {
-        logLine('Benchmark result not shared, trying once more: $e');
-        await Future<void>.delayed(retryAfter);
-        // (The user may have turned sharing off meanwhile.)
-        if (!_ref.read(prefsProvider).shareBenchmarks) return;
-        name = await firestore.create('benchmarks', doc);
-      }
-      logLine('Benchmark result shared: $name');
+      final sharing = _ref.read(sharingProvider);
+      sharing.benchmark(
+        ModelRun(model: model.name, quantization: file.quantization, context: result.contextLength, kvCache: kvCache, engineVersion: result.environment.engineVersion),
+        replies: result.testResults.isEmpty ? 1 : result.testResults.length,
+        read: result.promptTokens.toDouble(),
+        wrote: result.replyTokens.toDouble(),
+        speed: result.tokensPerSecond,
+        readSpeed: result.promptTokensPerSecond,
+        firstMs: result.firstTokenMillis.toDouble(),
+        loadMs: result.loadMillis.toDouble(),
+        details: data,
+      );
+      await sharing.send();
     } on Object catch (e) {
       logLine('Benchmark result not shared: $e');
     }

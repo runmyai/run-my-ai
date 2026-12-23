@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/prefs.dart';
 import '../state/providers.dart';
 import '../state/first_run.dart';
 import '../state/section.dart';
+import '../state/sharing.dart';
 import '../theme.dart';
 import 'buttons.dart';
 import 'engine_setup.dart';
@@ -22,6 +24,9 @@ class FirstRunGate extends ConsumerStatefulWidget {
 }
 
 class _FirstRunGateState extends ConsumerState<FirstRunGate> {
+  /// The welcome is through: what to share comes next.
+  var _sharing = false;
+
   @override
   void initState() {
     super.initState();
@@ -71,12 +76,14 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
             // Behind the engine step a plain page, so the main window first shows when it can be used.
             child: f.welcomeShown
                 ? Material(color: context.colors.page)
-                : _Welcome(
-                    onStart: () {
+                : _sharing
+                ? _Sharing(
+                    onContinue: () {
                       ref.read(firstRunProvider.notifier).welcomeDone();
                       _afterWelcome();
                     },
-                  ),
+                  )
+                : _Welcome(onStart: () => setState(() => _sharing = true)),
           ),
       ],
     );
@@ -133,9 +140,6 @@ class _Welcome extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 6),
                   onTap: onStart,
                 ),
-                // Low on the screen and small: a second choice, not the main one.
-                const SizedBox(height: 48),
-                const PrivacySection(firstStart: true),
               ],
             ),
           ),
@@ -145,9 +149,64 @@ class _Welcome extends StatelessWidget {
   }
 }
 
-/// The choice to share benchmark results and app stats (which models and engine builds are downloaded is part of the
-/// app stats).
-const shareBenchmarksLabel = 'Share benchmark results and app stats to help improve Run My AI';
+/// What may be shared: nothing until the user ticks it.
+class _Sharing extends ConsumerWidget {
+  const _Sharing({required this.onContinue});
 
-/// The small line under the choice to share benchmark results and app stats (here and in Settings).
-const shareBenchmarksNote = 'Anonymous, never your chats. You can turn this off anytime in Settings.';
+  final VoidCallback onContinue;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.colors;
+    final all = ref.watch(prefsProvider.select((p) => p.sharing.length == ShareChoice.values.length));
+    const padding = EdgeInsets.symmetric(horizontal: 22, vertical: 6);
+    return Material(
+      key: const Key('welcome-sharing'),
+      color: c.page,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 580),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(shareTitle, style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text)),
+                const SizedBox(height: 14),
+                Text(
+                  shareWhy,
+                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                ),
+                const SizedBox(height: 22),
+                const SharingChoices(large: true),
+                const SizedBox(height: 26),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    // (one click shares everything and goes on)
+                    if (!all) ...[
+                      MainButton(
+                        key: const Key('share-all'),
+                        label: 'Select all',
+                        padding: padding,
+                        onTap: () {
+                          ref.read(prefsProvider.notifier).shareAll();
+                          onContinue();
+                        },
+                      ),
+                      AppButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                    ] else
+                      MainButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Text(shareLater, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

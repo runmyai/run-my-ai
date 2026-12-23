@@ -210,6 +210,9 @@ class HarnessManager {
 
   bool get running => _process != null && _state.phase == HarnessPhase.running;
 
+  /// Told when the process ended without being asked to.
+  void Function(int code, List<String> log)? onCrash;
+
   void _setState(HarnessState next) {
     _state = next;
     if (!_states.isClosed) _states.add(next);
@@ -492,6 +495,7 @@ class HarnessManager {
       return;
     }
     _addLog('[the harness ended with exit code $code]');
+    onCrash?.call(code, log);
     final now = _clock();
     _crashes.add(now);
     _crashes.removeWhere((c) => now.difference(c) > const Duration(hours: 1));

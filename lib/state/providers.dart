@@ -8,7 +8,6 @@ import '../harness/harness_process.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../system/at_files.dart';
-import '../system/firebase.dart';
 import '../system/folders.dart';
 
 /// Set in main() (and in tests) with ProviderScope overrides.
@@ -53,5 +52,3 @@ class FoldersNotifier extends Notifier<FolderSet> {
 
 final foldersProvider = NotifierProvider<FoldersNotifier, FolderSet>(FoldersNotifier.new);
 
-/// The database (the tests give their own).
-final firestoreProvider = Provider<Firestore>((ref) => Firestore());

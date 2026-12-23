@@ -184,6 +184,9 @@ exit "\$code"
 
   bool get running => _running;
 
+  /// Somebody asked for its end ([stop]); without that, an end is a failure.
+  bool stopAsked = false;
+
   /// Its output so far, the most recent lines only.
   List<String> get log => List.unmodifiable(_lines);
 
@@ -231,6 +234,7 @@ exit "\$code"
 
   /// Stops the engine and returns when it has ended, or soon after it was forced to.
   Future<void> stop() async {
+    stopAsked = true;
     if (Platform.isWindows) {
       _process.kill();
       try {

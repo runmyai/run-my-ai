@@ -15,34 +15,27 @@ import 'package:runmyai/benchmark/series.dart';
 import 'package:runmyai/benchmark/share.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/sharing/sharing.dart';
 import 'package:runmyai/state/feedback.dart';
-import 'package:runmyai/state/prefs.dart';
+import 'package:runmyai/state/sharing.dart';
 import 'package:runmyai/state/providers.dart';
-import 'package:runmyai/system/firebase.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/settings/feedback_section.dart';
 
-final _refProvider = Provider<Ref>((ref) => ref);
-
-/// Records what would be sent, and answers with [status].
+/// Our server: it keeps what it was sent and answers [status].
 class _Post {
   _Post([this.status = 200]);
-
   final int status;
-  final bodies = <Map<String, Object?>>[];
-  final urls = <Uri>[];
+  final records = <Map<String, dynamic>>[];
 
-  Future<(int, String)> call(Uri url, String body) async {
-    urls.add(url);
-    bodies.add((jsonDecode(body) as Map).cast<String, Object?>());
-    return (status, '{}');
+  Future<int> call(Uri url, List<int> body) async {
+    final sent = jsonDecode(utf8.decode(gzip.decode(body))) as Map<String, dynamic>;
+    records.addAll((sent['records'] as List).cast<Map<String, dynamic>>());
+    return status;
   }
 
-  /// The one write of the last request.
-  Map<String, Object?> get write => ((bodies.last['writes']! as List).single as Map).cast<String, Object?>();
-
-  /// Its fields, as Firestore's typed values.
-  Map<String, Object?> get fields => ((write['update']! as Map)['fields']! as Map).cast<String, Object?>();
+  Sharing sharing(Directory dir, [Set<ShareChoice> on = const {ShareChoice.performance}]) =>
+      Sharing(dir, version: '0.4.0', choices: () => on, url: Uri.parse('http://x/'), post: call);
 }
 
 /// An engine with some output.
@@ -151,65 +144,8 @@ Iterable<String> _texts(Object? value) sync* {
 }
 
 void main() {
-  group('Firestore values', () {
-    test('each Dart value becomes its typed value', () {
-      expect(firestoreValue(null), {'nullValue': null});
-      expect(firestoreValue(true), {'booleanValue': true});
-      expect(firestoreValue(42), {'integerValue': '42'});
-      expect(firestoreValue(1.5), {'doubleValue': 1.5});
-      expect(firestoreValue(double.nan), {'nullValue': null});
-      expect(firestoreValue('a'), {'stringValue': 'a'});
-      expect(firestoreValue([1, 'b']), {
-        'arrayValue': {
-          'values': [
-            {'integerValue': '1'},
-            {'stringValue': 'b'},
-          ],
-        },
-      });
-      expect(firestoreValue({'x': 2.0}), {
-        'mapValue': {
-          'fields': {
-            'x': {'doubleValue': 2.0},
-          },
-        },
-      });
-      expect(() => firestoreValue(DateTime(2026)), throwsArgumentError);
-    });
-
-    test('a document is created with the server time and only when new', () async {
-      final post = _Post();
-      final name = await Firestore(post: post.call).create('feedback', {'kind': 'idea'});
-      expect(name, matches(RegExp(r'^feedback/[A-Za-z0-9]{20}$')));
-      expect(post.urls.single.toString(), startsWith('https://firestore.googleapis.com/v1/projects/run-my-ai-5876c/'));
-      expect(post.urls.single.path, endsWith('/documents:commit'));
-      expect(post.urls.single.queryParameters['key'], firebaseApiKey);
-      expect((post.write['update']! as Map)['name'], endsWith('/documents/$name'));
-      expect(post.write['updateTransforms'], [
-        {'fieldPath': 'createdAt', 'setToServerValue': 'REQUEST_TIME'},
-      ]);
-      expect(post.write['currentDocument'], {'exists': false});
-    });
-
-    test('a document under a given name: a second one is refused by the database (409) and counts as there', () async {
-      final post = _Post();
-      expect(await Firestore(post: post.call).create('machines', {}, id: '2030-05-06_abc'), 'machines/2030-05-06_abc');
-      expect((post.write['update']! as Map)['name'], endsWith('/documents/machines/2030-05-06_abc'));
-      expect(await Firestore(post: _Post(409).call).create('machines', {}, id: '2030-05-06_abc'), 'machines/2030-05-06_abc');
-      expect(
-        Firestore(post: _Post(409).call).create('feedback', {}),
-        throwsA(isA<FirestoreFailure>()),
-        reason: 'a random name that exists is a real failure',
-      );
-    });
-
-    test('a refusal is a failure', () async {
-      expect(Firestore(post: _Post(403).call).create('feedback', {}), throwsA(isA<FirestoreFailure>()));
-    });
-  });
-
   group('feedback', () {
-    test('the document has only the fields the rules allow, of their types, within their limits', () {
+    test('it has only the fields our server takes, within their limits', () {
       final doc = feedbackDocument(
         kind: FeedbackKind.bug,
         message: ' ${'m' * 6000} ',
@@ -218,8 +154,8 @@ void main() {
         appVersion: '0.1.0',
         os: 'o' * 150,
       );
-      expect(doc.keys.toSet().difference({'kind', 'message', 'email', 'log', 'appVersion', 'os'}), isEmpty);
-      expect(doc['kind'], 'bug');
+      expect(doc.keys.toSet().difference({'sort', 'message', 'email', 'log', 'version', 'os'}), isEmpty);
+      expect(doc['sort'], 'bug');
       expect((doc['message']! as String).length, 5000);
       expect(doc['email'], 'me@example.com');
       expect((doc['log']! as String).length, 200000);
@@ -228,7 +164,7 @@ void main() {
       expect({for (final k in FeedbackKind.values) k.id}, {'idea', 'bug', 'love'});
 
       final bare = feedbackDocument(kind: FeedbackKind.love, message: 'hi', email: '  ');
-      expect(bare.keys, unorderedEquals(['kind', 'message']));
+      expect(bare.keys, unorderedEquals(['sort', 'message']));
     });
 
     test('a long message is cut by whole characters', () {
@@ -281,7 +217,7 @@ void main() {
         post = _Post();
         container = ProviderContainer(
           overrides: [
-            firestoreProvider.overrideWithValue(Firestore(post: post.call)),
+            sharingProvider.overrideWithValue(post.sharing(Directory.systemTemp)),
             backendProvider.overrideWithValue(
               _Engine(['llama_moe_stream: 191 slots per layer', '1.0.0.1 E srv  send_error: task id = 1, error: my words']),
             ),
@@ -299,10 +235,11 @@ void main() {
         expect(container.read(feedbackProvider).attachLog, isTrue);
         await form.send('It stopped', 'me@example.com');
         expect(container.read(feedbackProvider).phase, FeedbackPhase.sent);
-        expect(post.fields.keys, unorderedEquals(['kind', 'message', 'email', 'log', 'appVersion', 'os']));
-        expect(post.fields['kind'], {'stringValue': 'bug'});
-        expect(post.fields['log'], {'stringValue': 'llama_moe_stream: 191 slots per layer'});
-        expect(post.fields['os'], {'stringValue': 'Fedora 44, kernel 7.2'});
+        final sent = post.records.single;
+        expect(sent.keys, unorderedEquals(['kind', 'n', 'sort', 'message', 'email', 'log', 'version', 'os']));
+        expect((sent['kind'], sent['sort']), ('feedback', 'bug'));
+        expect(sent['log'], 'llama_moe_stream: 191 slots per layer');
+        expect(sent['os'], 'Fedora 44, kernel 7.2');
       });
 
       test('other kinds leave the log out unless ticked; a failure says so', () async {
@@ -310,12 +247,12 @@ void main() {
         form.setKind(FeedbackKind.love);
         expect(container.read(feedbackProvider).attachLog, isFalse);
         await form.send('Great', '');
-        expect(post.fields.keys, unorderedEquals(['kind', 'message', 'appVersion', 'os']));
+        expect(post.records.single.keys, unorderedEquals(['kind', 'n', 'sort', 'message', 'version', 'os']));
 
         container.dispose();
         container = ProviderContainer(
           overrides: [
-            firestoreProvider.overrideWithValue(Firestore(post: _Post(500).call)),
+            sharingProvider.overrideWithValue(_Post(500).sharing(Directory.systemTemp)),
             backendProvider.overrideWithValue(_Engine(const [])),
             systemNameProvider.overrideWithValue(() => 'x'),
           ],
@@ -327,7 +264,7 @@ void main() {
 
       test('an empty message is not sent', () async {
         await container.read(feedbackProvider.notifier).send('   ', '');
-        expect(post.bodies, isEmpty);
+        expect(post.records, isEmpty);
       });
     });
 
@@ -335,7 +272,7 @@ void main() {
       final post = _Post();
       final scope = ProviderContainer(
         overrides: [
-          firestoreProvider.overrideWithValue(Firestore(post: post.call)),
+          sharingProvider.overrideWithValue(post.sharing(Directory.systemTemp)),
           backendProvider.overrideWithValue(_Engine(const [])),
           systemNameProvider.overrideWithValue(() => 'x'),
         ],
@@ -360,15 +297,14 @@ void main() {
       await tester.tap(find.byKey(const Key('feedback-send')));
       await tester.pumpAndSettle();
       expect(find.text('Thank you'), findsOneWidget);
-      expect(post.fields['message'], {'stringValue': 'It crashed'});
+      expect(post.records.single['message'], 'It crashed');
     });
   });
 
   group('benchmark results', () {
-    test('the document has only the allowed top-level fields; the rest is in data, with no chat text and no folders', () {
-      final doc = benchmarkDocument(
+    test('everything measured is in it, with no chat text and no folders', () {
+      final data = benchmarkDetails(
         result: _result(),
-        installId: 'abc',
         file: _file,
         kvCache: 'q8_0',
         machine: {'kernel': '7.2.7', 'drive': {'filesystem': 'ntfs3', 'type': 'NVMe SSD'}},
@@ -381,18 +317,10 @@ void main() {
         layout: const {'ram_slots_per_layer': 191},
         folders: const [_home],
       );
-      expect(doc.keys.toSet().difference({'v', 'installId', 'appVersion', 'engineVersion', 'data'}), isEmpty);
-      expect(doc['v'], isA<int>());
-      expect(doc['installId'], 'abc');
-      expect((doc['appVersion']! as String).length, lessThanOrEqualTo(40));
-      expect((doc['engineVersion']! as String).length, lessThanOrEqualTo(80));
-      expect(doc['data'], isA<Map<String, Object?>>());
-
-      final texts = _texts(doc).join('\n');
+      final texts = _texts(data).join('\n');
       for (final never in [_home, 'someone', 'secret dragon', 'write a long random story', 'Hello bro', 'Run My AI/']) {
         expect(texts, isNot(contains(never)), reason: never);
       }
-      final data = doc['data']! as Map;
       final settings = data['settings'] as Map;
       expect(settings['flags'], contains('--moe-stream-correction ling.correction'));
       expect(settings['flags'], contains('--moe-stream-vram-experts-file ling.vram-experts.json'));
@@ -416,9 +344,7 @@ void main() {
       expect(test['timeParts'], {'SSD wait': 2.5, 'CPU': 9.1});
       expect((test['turn'] as Map)['tokensPerSecond'], closeTo(900 / 19.8, 0.01));
       expect(test.containsKey('promptText') || test.containsKey('replyText'), isFalse);
-      // Every value is one Firestore can hold, and the whole stays well under its limit.
-      expect(() => firestoreFields(doc), returnsNormally);
-      expect(utf8.encode(jsonEncode(doc)).length, lessThan(benchmarkDocMaxBytes));
+      expect(utf8.encode(jsonEncode(data)).length, lessThan(benchmarkDocMaxBytes));
     });
 
     test('folders are cut to file names', () {
@@ -462,92 +388,51 @@ void main() {
 
     group('sharing', () {
       late Directory dir;
-      late _Post post;
-
-      setUp(() {
-        dir = Directory.systemTemp.createTempSync('runmyai-share-');
-        post = _Post();
-      });
+      setUp(() => dir = Directory.systemTemp.createTempSync('runmyai-share-'));
       tearDown(() => dir.deleteSync(recursive: true));
 
-      ProviderContainer open() => ProviderContainer(
-        overrides: [
-          storageProvider.overrideWithValue(Storage(dir)),
-          firestoreProvider.overrideWithValue(Firestore(post: post.call)),
-        ],
-      );
-
-      test('off: nothing is sent', () async {
-        final container = open();
-        addTearDown(container.dispose);
-        container.read(prefsProvider.notifier).setShareBenchmarks(false);
-        final sharer = container.read(benchmarkSharerProvider);
-        await sharer.share(_result(), file: _file, kvCache: 'q8_0');
-        expect(post.bodies, isEmpty);
-        expect(sharer.lastSent, isNull);
-      });
-
-      test('on: one document to `benchmarks`, with this install\'s lasting id', () async {
-        final container = open();
-        addTearDown(container.dispose);
-        final sharer = container.read(benchmarkSharerProvider);
-        await sharer.share(_result(), file: _file, kvCache: 'q8_0');
-        await sharer.share(_result(), file: _file, kvCache: 'q8_0');
-        expect(post.bodies, hasLength(2));
-        expect((post.write['update']! as Map)['name'], contains('/documents/benchmarks/'));
-        expect(post.fields.keys.toSet().difference({'v', 'installId', 'appVersion', 'engineVersion', 'data'}), isEmpty);
-        final id = (post.fields['installId']! as Map)['stringValue'];
-        expect(id, matches(RegExp(r'^[0-9a-f]{32}$')));
-        expect(((post.bodies.first['writes']! as List).single as Map)['update'], isNotNull);
-        expect(File('${dir.path}/install-id').readAsStringSync(), id);
-        expect(jsonEncode(post.bodies.last), isNot(contains(dir.path)));
-      });
-
-      test('a failed send is tried once more, then dropped quietly', () async {
-        final failing = _Post(503);
+      Future<_Post> share(Set<ShareChoice> on, {CatalogModel? model = _model}) async {
+        final post = _Post();
+        Storage(dir).writePrefs(PrefsData(sharing: on));
         final container = ProviderContainer(
           overrides: [
             storageProvider.overrideWithValue(Storage(dir)),
-            firestoreProvider.overrideWithValue(Firestore(post: failing.call)),
-            benchmarkSharerProvider.overrideWith((ref) => BenchmarkSharer(ref, retryAfter: Duration.zero)),
+            sharingProvider.overrideWithValue(post.sharing(dir, on)),
           ],
         );
         addTearDown(container.dispose);
-        await container.read(benchmarkSharerProvider).share(_result(), file: _file, kvCache: 'q8_0');
-        expect(failing.bodies, hasLength(2));
+        await container.read(benchmarkSharerProvider).share(_result(), model: model, file: _file, kvCache: 'q8_0');
+        return post;
+      }
+
+      test('performance data off, or a model that is not ours: nothing is sent', () async {
+        expect((await share({ShareChoice.usage, ShareChoice.crashes})).records, isEmpty);
+        expect((await share({ShareChoice.performance}, model: null)).records, isEmpty);
       });
 
-      test('a send that works on the second try is sent twice in all, and sharing turned off meanwhile stops it', () async {
-        var calls = 0;
-        final container = ProviderContainer(
-          overrides: [
-            storageProvider.overrideWithValue(Storage(dir)),
-            firestoreProvider.overrideWithValue(
-              Firestore(
-                post: (url, body) async {
-                  calls++;
-                  return (calls == 1 ? 503 : 200, '{}');
-                },
-              ),
-            ),
-            benchmarkSharerProvider.overrideWith((ref) => BenchmarkSharer(ref, retryAfter: Duration.zero)),
-          ],
-        );
-        addTearDown(container.dispose);
-        await container.read(benchmarkSharerProvider).share(_result(), file: _file, kvCache: 'q8_0');
-        expect(calls, 2);
-
-        calls = 0;
-        final sharer = BenchmarkSharer(
-          container.read(_refProvider),
-          retryAfter: const Duration(milliseconds: 50),
-        );
-        final running = sharer.share(_result(), file: _file, kvCache: 'q8_0');
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        container.read(prefsProvider.notifier).setShareBenchmarks(false);
-        await running;
-        expect(calls, 1, reason: 'the retry saw that sharing was turned off');
+      test('on: one record with everything measured', () async {
+        final sent = (await share({ShareChoice.performance})).records.single;
+        expect((sent['kind'], sent['source'], sent['model'], sent['kv_cache']), ('performance', 'benchmark', 'Ling 3.0 Flash', 'q8_0'));
+        expect(sent['reply_tokens'], 900);
+        expect(((sent['details'] as Map)['results'] as Map)['stopReason'], 'stop');
+        expect(jsonEncode(sent), isNot(contains(dir.path)));
       });
     });
   });
 }
+
+const _model = CatalogModel(
+  id: 'ling',
+  name: 'Ling 3.0 Flash',
+  lab: '',
+  madeBy: '',
+  country: '',
+  released: '',
+  type: '',
+  input: '',
+  output: '',
+  maxContext: '',
+  parameters: '',
+  activeParameters: '',
+  files: [_file],
+);

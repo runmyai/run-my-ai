@@ -138,7 +138,6 @@ void main() {
           'cache': '${dir.path}/main/cache',
         }),
       );
-      File('${dir.path}/settings.json').writeAsStringSync('{"shareBenchmarks":false}');
       socket = '${dir.path}/cli.sock';
       service = CliService(Storage(dir), idleAfter: const Duration(milliseconds: 300));
       running = service.run(socket);
@@ -226,6 +225,14 @@ void main() {
       );
       expect(Storage(dir).readLibrary().contextLength, 32768);
       expect((await ask('settings', ['share-usage-data', 'maybe'])).code, 1);
+      expect(settings.lines, contains('share-crash-reports    off'), reason: 'off until switched on');
+      expect((await ask('settings', ['share-crash-reports', 'on'])).lines.single, 'share-crash-reports is on.');
+      expect(Storage(dir).readPrefs().sharing.single.name, 'crashes');
+      expect((await ask('settings', ['share-crash-reports', 'off'])).code, 0);
+      expect(Storage(dir).readPrefs().sharing, isEmpty);
+      final told = Directory('${dir.path}/sharing/waiting').listSync().single as File;
+      final check = (jsonDecode(told.readAsStringSync()) as Map)['fields'] as Map;
+      expect((check['opened'], check['used7'], check.containsKey('id')), ('terminal', 1, false), reason: 'counted without anything on');
       expect(
         (await ask('settings', ['nope'])).errors.single,
         'Unknown setting: nope. See them with: runmyai settings help',

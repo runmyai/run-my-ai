@@ -93,7 +93,8 @@ Future<int> runCli(List<String> argv, {Map<String, String>? environment}) async 
     stderr.writeln('The Run My AI app is open. Close it first to use Run My AI from the terminal.');
     return 3;
   }
-  final setUp = _setUp(dir);
+  // (set up before there was a choice what to share: asked once, where somebody can answer)
+  final setUp = _setUp(dir) && (!_interactive || Storage(dir).readFirstRun()['sharingAsked'] == true);
   if (!setUp && command != 'setup' && !_interactive) {
     stderr.writeln("Run My AI isn't set up yet. Run: runmyai setup (with --yes it takes the defaults)");
     return 1;
@@ -102,7 +103,7 @@ Future<int> runCli(List<String> argv, {Map<String, String>? environment}) async 
   if (channel == null) return 1;
   try {
     if (!setUp || command == 'setup') {
-      final share = options['yes'] == 'true' || !_interactive ? true : _yes(_shareQuestion);
+      final share = options['yes'] == 'true' || !_interactive ? false : _yes(_shareQuestion, otherwise: false);
       if (share == null) return 1;
       final code = await _send(channel, 'setup', const [], {'share': share ? 'on' : 'off'});
       if (code != 0 || command == 'setup') return code;
@@ -147,9 +148,10 @@ Future<int> runCli(List<String> argv, {Map<String, String>? environment}) async 
 }
 
 const _shareQuestion =
-    'Welcome to Run My AI.\n'
-    'Share anonymous app stats and benchmark results to help improve Run My AI? Never your chats; you can turn it off '
-    'any time with: runmyai settings share-usage-data off';
+    'Help make Run My AI better\n'
+    "People run it on all kinds of PCs, and we can't test them all. What you share shows us what to fix and what to make\n"
+    "faster. It's anonymous. We don't see your chats or what you use your AI for.\n"
+    'Share performance data, usage data and crash reports? Each can be changed anytime: runmyai settings';
 
 /// Whether the first start was done, in the window app or here: the folders chosen, the welcome seen and an engine.
 bool _setUp(Directory dir) {
@@ -160,13 +162,14 @@ bool _setUp(Directory dir) {
 }
 
 /// Asks a yes / no [question]; Enter is yes. Null when the input ended.
-bool? _yes(String question) {
+bool? _yes(String question, {bool otherwise = true}) {
   stdout.writeln(question);
   while (true) {
-    stdout.write('[Y/n] ');
+    stdout.write(otherwise ? '[Y/n] ' : '[y/N] ');
     final line = stdin.readLineSync(encoding: utf8)?.trim().toLowerCase();
     if (line == null) return null;
-    if (line.isEmpty || line == 'y' || line == 'yes') return true;
+    if (line.isEmpty) return otherwise;
+    if (line == 'y' || line == 'yes') return true;
     if (line == 'n' || line == 'no') return false;
   }
 }

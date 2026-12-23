@@ -18,11 +18,11 @@ import 'dev/event_note.dart';
 import 'dev/screenshot.dart';
 import 'harness/harness_process.dart';
 import 'harness/harness_setup.dart';
-import 'state/app_stats.dart';
 import 'state/chats.dart';
 import 'state/prefs.dart';
 import 'state/providers.dart';
 import 'state/section.dart';
+import 'state/sharing.dart';
 import 'system/app_menu.dart';
 import 'system/appearance.dart';
 import 'system/chime.dart';
@@ -85,6 +85,7 @@ Future<void> main() async {
   // The harness starts with the app (its runtime installs in the background on
   // first setup) and stops with it; screens do not use it yet.
   final harnessManager = startHarnessSetup(storage);
+  watchAppErrors();
   runApp(
     appWith(
       storage: storage,
@@ -150,7 +151,7 @@ class RunMyAiApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    ref.watch(appStatsProvider);
+    ref.watch(sharingWatchProvider);
     if (eventLogOn) {
       ref.listen(
         chatsProvider.select((s) => (open: s.openId, replying: s.replyingId, loading: s.loadingModel)),

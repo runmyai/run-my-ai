@@ -566,21 +566,11 @@ void main() {
       expect(c.read(updatesProvider).models, isEmpty);
     });
 
-    test('the website counts the app: its check carries the install id, version and system; the engine check none', () async {
+    test('the look for updates tells nothing about this PC: only which list it wants', () async {
       final c = make(site: hub.uri.resolve('/site/api/releases'));
-      final updates = c.read(updatesProvider.notifier);
-      await updates.check();
-      await updates.check();
-      final id = File('${dir.path}/data/install-id').readAsStringSync();
-      expect(id, matches(RegExp(r'^[0-9a-f]{32}$')));
-      final counted = {'repo': 'run-my-ai', 'v': appVersion, 'os': '$thisOs-$thisArch', 'id': id};
-      // (every check sends it: the website keeps one record a day per install; the notifier also checks by itself at start)
-      final app = hub.siteQueries.where((q) => q['repo'] == 'run-my-ai').toList();
-      final engine = hub.siteQueries.where((q) => q['repo'] == 'tokenwing').toList();
-      expect(app.length, greaterThanOrEqualTo(2));
-      expect(app, everyElement(counted));
-      expect(engine.length, app.length);
-      expect(engine, everyElement({'repo': 'tokenwing'}));
+      await c.read(updatesProvider.notifier).check();
+      expect(hub.siteQueries.map((q) => q['repo']).toSet(), {'run-my-ai', 'tokenwing'});
+      expect(hub.siteQueries, everyElement(hasLength(1)));
       expect(c.read(updatesProvider).app, isNotNull, reason: 'the list still comes from the website');
     });
 
