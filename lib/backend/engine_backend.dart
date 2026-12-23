@@ -28,7 +28,6 @@ import '../engine/tuning.dart';
 import '../system/busy.dart';
 import '../system/downloads.dart';
 import '../system/folders.dart';
-import '../system/install_id.dart';
 import '../system/signature.dart';
 import '../system/store_api.dart';
 import '../system/updater.dart' show modelNeedsUpdate;
@@ -568,13 +567,16 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     }
   }
 
+  /// Told of an engine that ended without being asked to, while it was [loading] a model or after.
+  void Function(EngineFailure failure, {required bool loading, required String fileId})? onFailure;
+
   @override
-  Future<Map<String, Object?>?> liveStats() async {
+  Future<Map<String, Object?>?> liveStats({bool experts = false}) async {
     final engine = _engine;
     if (engine == null || !engine.running) return null;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 1);
     try {
-      final response = await (await client.getUrl(engine.uri('/moe-stream/stats'))).close().timeout(const Duration(seconds: 2));
+      final response = await (await client.getUrl(engine.uri('/moe-stream/stats${experts ? '?experts=1' : ''}'))).close().timeout(const Duration(seconds: 2));
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode != 200) return null;
       final json = jsonDecode(body);
@@ -1050,7 +1052,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
         startedWith: '${serve == null ? '' : 'serve\n'}${startedWith(run, kvStore: local.model.kvStore)}',
         environment: {
           ...(hosting?.environment ?? flags.environment),
-          ...launcherEnvironment(installIdIn(_storage.dir), prefs.shareBenchmarks),
+          ...launcherEnvironment,
         },
         workingDirectory: folder,
         onOutput: _logChanged.notify,
@@ -1063,8 +1065,15 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
       throw EngineFailure('The engine could not start: ${e.message}');
     }
     _loadingEngine = engine;
+    var ready = false;
+    unawaited(engine.exited.then((code) {
+      if (engine.stopAsked) return;
+      final log = engine.lastLines(400);
+      onFailure?.call(EngineFailure(engineStopReason(code, log), log: log), loading: !ready, fileId: local.model.files.first.id);
+    }));
     try {
       await engine.waitUntilReady();
+      ready = true;
     } finally {
       if (identical(_loadingEngine, engine)) _loadingEngine = null;
     }
@@ -1089,13 +1098,8 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     }
   }
 
-  /// What tells the engine which program started it: the app, this install's random name (for the engine's own daily
-  /// record) and, when the user does not share, that it must send nothing.
-  static Map<String, String> launcherEnvironment(String installId, bool share) => {
-    'TOKENWING_LAUNCHER': 'run-my-ai',
-    'TOKENWING_INSTALL_ID': installId,
-    if (!share) 'TOKENWING_NO_STATS': '1',
-  };
+  /// Tells the engine who starts it and that it sends nothing itself: the app tells what the user shares.
+  static const launcherEnvironment = {'TOKENWING_LAUNCHER': 'run-my-ai', 'TOKENWING_NO_STATS': '1'};
 
   /// What hosting adds to the engine's start: the model name other programs use, the counters the hosting screen reads
   /// (GET /metrics), one request at a time (-np 1: the front door's queue decides whose turn it is), and the key in

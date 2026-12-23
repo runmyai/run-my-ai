@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../sharing/sharing.dart' show ShareChoice;
+
 /// What the Store remembers: the downloaded files and the picked one.
 class LibraryData {
   const LibraryData({this.downloaded = const {}, this.picked, this.contextLength});
@@ -27,7 +29,7 @@ class PrefsData {
     this.showSpeed = false,
     this.stateLimitGiB = defaultStateLimitGiB,
     this.kvCardShare = defaultKvCardShare,
-    this.shareBenchmarks = true,
+    this.sharing = const {},
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
     this.thinkingChoices = const {},
@@ -88,8 +90,8 @@ class PrefsData {
   static int kvCardShareOf(Object? saved) =>
       saved is num && saved.isFinite ? (saved.clamp(10, 100) / 5).round() * 5 : defaultKvCardShare;
 
-  /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
-  final bool shareBenchmarks;
+  /// What the user chose to share (nothing until the user chooses).
+  final Set<ShareChoice> sharing;
 
   /// The one value older versions saved for the graphics card memory left free: read as the value of every card that has none
   /// of its own, kept as it is, never written new.
@@ -130,7 +132,7 @@ class PrefsData {
   /// This with the settings the command-line program changes; every other one kept as it is.
   PrefsData withSettings({
     String? Function()? engineFolder,
-    bool? shareBenchmarks,
+    Set<ShareChoice>? sharing,
     Map<String, double>? vramHeadroom,
   }) => PrefsData(
     theme: theme,
@@ -145,7 +147,7 @@ class PrefsData {
     showSpeed: showSpeed,
     stateLimitGiB: stateLimitGiB,
     kvCardShare: kvCardShare,
-    shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
+    sharing: sharing ?? this.sharing,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
     thinkingChoices: thinkingChoices,
@@ -243,7 +245,11 @@ class Storage {
       showSpeed: json['showSpeed'] as bool? ?? false,
       stateLimitGiB: (json['stateLimitGiB'] as num?)?.toDouble() ?? PrefsData.defaultStateLimitGiB,
       kvCardShare: PrefsData.kvCardShareOf(json['kvCardShare']),
-      shareBenchmarks: json['shareBenchmarks'] as bool? ?? true,
+      sharing: {
+        if (json['sharing'] case final List on)
+          for (final c in ShareChoice.values)
+            if (on.contains(c.name)) c,
+      },
       vramHeadroomGiB: (json['vramHeadroomGiB'] as num?)?.toDouble(),
       vramHeadroom: {
         for (final MapEntry(:key, :value) in (json['vramHeadroom'] as Map? ?? const {}).entries)
@@ -281,7 +287,7 @@ class Storage {
     'showSpeed': data.showSpeed,
     'stateLimitGiB': data.stateLimitGiB,
     if (data.kvCardShare != PrefsData.defaultKvCardShare) 'kvCardShare': data.kvCardShare,
-    'shareBenchmarks': data.shareBenchmarks,
+    'sharing': [for (final c in data.sharing) c.name],
     if (data.vramHeadroomGiB != null) 'vramHeadroomGiB': data.vramHeadroomGiB,
     if (data.vramHeadroom.isNotEmpty) 'vramHeadroom': data.vramHeadroom,
     if (data.thinkingChoices.isNotEmpty) 'thinkingChoices': data.thinkingChoices,
@@ -365,6 +371,12 @@ class Storage {
   Map<String, Object?> readFirstRun() => _readJson(File(_path('first_run.json'))) ?? const {};
 
   void writeFirstRun(Map<String, Object?> seen) => _writeJson(File(_path('first_run.json')), seen);
+
+  /// The app was set up by a version before 0.4 (0.4 was the first to ask what to share).
+  bool get setUpBefore04 {
+    final seen = readFirstRun();
+    return seen['welcomeShown'] == true && seen['sharingAsked'] != true;
+  }
 
   /// What the lines under the message box go by, as written by [writeChatLines].
   Map<String, Object?> readChatLines() => _readJson(File(_path('chat_lines.json'))) ?? const {};

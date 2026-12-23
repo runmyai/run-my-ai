@@ -11,10 +11,12 @@ import '../engine/run_settings.dart';
 import '../serve_net/gate.dart';
 import '../serve_net/hosting.dart';
 import '../serve_net/serve_session.dart';
+import '../sharing/address.dart';
+import '../sharing/place.dart';
+import '../sharing/sharing.dart';
 import '../system/downloads.dart';
 import '../system/app_version.dart';
 import '../system/folders.dart';
-import '../system/install_id.dart';
 import '../system/serve_ports.dart';
 import '../system/updater.dart' show compareVersions;
 import 'channel.dart';
@@ -103,7 +105,7 @@ class CliService {
     catalog = await backend.loadCatalog();
     session.gate.setKeys(ServeSetup.load(storage).setup.keys);
     unawaited(session.closeLeftovers());
-    unawaited(_ping());
+    unawaited(_tell());
     server.listen((socket) => _serve(Channel(socket)));
     for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint, ProcessSignal.sighup]) {
       signal.watch().listen((_) => stop());
@@ -118,35 +120,36 @@ class CliService {
     }
   }
 
-  /// The day's anonymous record of this install's use, as the app sends it (only with sharing on, and never with
-  /// DO_NOT_TRACK): runmyai.org's release list asked once a day with the install's random id (the app's own: they share
-  /// the data folder, so the install counts once a day whichever of the two asks), the version and the system.
-  Future<void> _ping() async {
-    if (!storage.readPrefs().shareBenchmarks || (Platform.environment['DO_NOT_TRACK'] ?? '').isNotEmpty) return;
-    final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
-    final mark = File('${storage.dir.path}/cli-ping-day');
-    try {
-      if (mark.existsSync() && mark.readAsStringSync().trim() == day) return;
-    } on FileSystemException {
-      // asked again
+  /// What this program tells us, as the window app does ([Sharing]; one of the two runs at a time).
+  late final sharing = Sharing(
+    storage.dir,
+    version: appVersion,
+    choices: () => storage.readPrefs().sharing,
+    url: sharingUrl(Platform.environment),
+  );
+
+  static const _shareSettings = [
+    ('share-performance-data', ShareChoice.performance),
+    ('share-usage-data', ShareChoice.usage),
+    ('share-crash-reports', ShareChoice.crashes),
+  ];
+
+  /// That it is used today, and what waits; again each hour while it runs (hosting for days).
+  Future<void> _tell() async {
+    Future<void> once() async {
+      try {
+        sharing
+          ..used(system: systemName, opened: 'terminal', place: machinePlace(), fromBefore04: () => storage.setUpBefore04)
+          ..finish();
+        await sharing.send();
+      } on Object {
+        // tried again
+      }
     }
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    try {
-      final uri = Uri.https('runmyai.org', '/api/releases', {
-        'repo': 'run-my-ai',
-        'v': appVersion,
-        'os': '$thisOs-$thisArch',
-        'id': installIdIn(storage.dir),
-      });
-      final request = await client.getUrl(uri)
-        ..followRedirects = false;
-      await (await request.close().timeout(const Duration(seconds: 15))).drain<void>();
-      mark.writeAsStringSync(day);
-    } on Object {
-      // tried again with the next start
-    } finally {
-      client.close(force: true);
-    }
+
+    await once();
+    final hourly = Timer.periodic(const Duration(hours: 1), (_) => once());
+    unawaited(_done.future.then((_) => hourly.cancel()));
   }
 
   /// Stops hosting and downloads, then ends.
@@ -867,7 +870,9 @@ class CliService {
       reply.line('models-folder     ${folders.models}');
       reply.line('read-models-from  ${folders.readFrom.isEmpty ? 'none' : folders.readFrom.join(', ')}');
       reply.line('engine-folder     ${EngineBackend.engineFolder(prefs.engineFolder, folders)}');
-      reply.line('share-usage-data  ${prefs.shareBenchmarks ? 'on' : 'off'}');
+      for (final (name, choice) in _shareSettings) {
+        reply.line('${name.padRight(22)} ${prefs.sharing.contains(choice) ? 'on' : 'off'}');
+      }
       reply.line('');
       reply.line('Change one with: runmyai settings <name> <value> (runmyai settings help)');
       return reply.end();
@@ -882,7 +887,9 @@ class CliService {
         'runmyai settings read-models-from add|remove <folder>  more folders models are read from, where they are',
         'runmyai settings engine-folder <folder>|default      the folder the engine is in',
         'runmyai settings reinstall-engine                    downloads the engine again',
-        'runmyai settings share-usage-data on|off             anonymous app stats and benchmark results',
+        'runmyai settings share-performance-data on|off       anonymous speeds, benchmark results and what this PC is',
+        'runmyai settings share-usage-data on|off             anonymous: the models and skills you download and load',
+        'runmyai settings share-crash-reports on|off          anonymous reports of what broke',
       ]) {
         reply.line(line);
       }
@@ -966,15 +973,17 @@ class CliService {
         }
       case 'reinstall-engine':
         if (!await _installEngine(reply, force: true)) return;
-      case 'share-usage-data':
+      case 'share-performance-data' || 'share-usage-data' || 'share-crash-reports':
+        final choice = _shareSettings.firstWhere((s) => s.$1 == name).$2;
         final on = switch (values.firstOrNull) {
           'on' => true,
           'off' => false,
           _ => null,
         };
-        if (on == null) return reply.fail('runmyai settings share-usage-data on|off');
-        storage.writePrefs(prefs.withSettings(shareBenchmarks: on));
-        reply.line(on ? 'Anonymous app stats are shared.' : 'Nothing is shared.');
+        if (on == null) return reply.fail('runmyai settings $name on|off');
+        storage.writePrefs(prefs.withSettings(sharing: on ? {...prefs.sharing, choice} : ({...prefs.sharing}..remove(choice))));
+        if (!on) sharing.turnedOff(choice);
+        reply.line('$name is ${on ? 'on' : 'off'}.');
       default:
         return reply.fail('Unknown setting: $name. See them with: runmyai settings help');
     }
@@ -1000,11 +1009,11 @@ class CliService {
   Future<void> _setup(Map<String, String> options, Reply reply) async {
     final folders = _folders; // chosen and saved the first time
     if (options['share'] case final share?) {
-      storage.writePrefs(storage.readPrefs().withSettings(shareBenchmarks: share == 'on'));
+      storage.writePrefs(storage.readPrefs().withSettings(sharing: share == 'on' ? ShareChoice.values.toSet() : const {}));
     }
     reply.line('Models go to ${folders.models}.');
     if (!await _installEngine(reply)) return;
-    storage.writeFirstRun({...storage.readFirstRun(), 'welcomeShown': true});
+    storage.writeFirstRun({...storage.readFirstRun(), 'welcomeShown': true, 'sharingAsked': true});
     reply.line('Run My AI is set up.');
     reply.end();
   }

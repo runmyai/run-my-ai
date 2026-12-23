@@ -136,7 +136,7 @@ class _InsightBackend extends _Backend implements EngineInsight {
 
   /// Counters that grow with every look, with the numbers per layer.
   @override
-  Future<Map<String, Object?>?> liveStats() async {
+  Future<Map<String, Object?>?> liveStats({bool experts = false}) async {
     polls++;
     return {
       'slots': 191,

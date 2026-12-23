@@ -20,6 +20,7 @@ import '../ui/settings/skills_section.dart' show deleteSkillFolder, installSkill
 import 'add_from_link.dart' show isValidGitHubSegment, sanitizeGitRef;
 import 'chats.dart';
 import 'providers.dart';
+import 'sharing.dart';
 import 'store.dart';
 
 /// Run My AI's own skills folder.
@@ -772,6 +773,8 @@ class StoreActions {
       await ref.read(skillPrintsProvider).save(part.folderPath);
     }
     await ref.read(skillInstallFinisherProvider).finish(parts);
+    // (an update of an installed one is no new download)
+    if (desiredName == null) SharingWatch.current?.skillDownloaded(entry.id);
     return added;
   }
 

@@ -11,10 +11,10 @@ import '../backend/backend.dart';
 import '../engine/commands.dart';
 import '../system/downloads.dart';
 import 'chats.dart';
-import 'download_events.dart';
 import 'prefs.dart';
 import 'profiles.dart';
 import 'providers.dart';
+import 'sharing.dart';
 import 'tuning_runs.dart';
 import 'updates.dart';
 
@@ -256,10 +256,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
       if (!ref.mounted) return;
       final status = state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.failed);
       _setStatus(file.id, status.as(DownloadPhase.failed, message: e.message, broken: e.broken));
+      SharingWatch.current?.crash('download', e.message, fileId: file.id);
     } on Exception catch (e) {
       if (!ref.mounted) return;
       final status = state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.failed);
       _setStatus(file.id, status.as(DownloadPhase.failed, message: 'The download stopped: $e'));
+      SharingWatch.current?.crash('download', '$e', fileId: file.id);
     } finally {
       _active = null;
       _activeRun = null;
@@ -319,7 +321,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
       // The first downloaded model is picked, so the chat can start right away.
       picked: state.picked ?? file.id,
     );
-    unawaited(ref.read(downloadEventsProvider).model(file.id));
+    SharingWatch.current?.downloaded(file.id);
     // The PC is measured for it right away, so its first load does not wait for that.
     ref.read(tuningRunsProvider.notifier).afterDownload(file);
   }

@@ -15,6 +15,7 @@ import '../state/chats.dart';
 import '../state/library.dart';
 import '../state/providers.dart';
 import '../state/serve.dart';
+import '../state/sharing.dart';
 import '../theme.dart';
 import 'buttons.dart';
 
@@ -218,6 +219,10 @@ class _CloseGuardState extends ConsumerState<CloseGuard> with WindowListener {
         // The harness ends with the app (its whole process group).
         () async {
           await ref.read(harnessManagerProvider)?.stop();
+        },
+        // What the user shares of this session, if the internet is there; else it goes at the next start.
+        () async {
+          if (ref.exists(sharingWatchProvider)) await ref.read(sharingWatchProvider).close();
         },
       ],
       end: () async {

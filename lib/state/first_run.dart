@@ -47,7 +47,8 @@ class FirstRunNotifier extends Notifier<FirstRun> {
   @override
   FirstRun build() {
     final saved = ref.read(storageProvider).readFirstRun();
-    final welcomeShown = saved['welcomeShown'] == true;
+    // (an app from before the sharing choices goes through the first screens once more; everything else of it stays)
+    final welcomeShown = saved['welcomeShown'] == true && saved['sharingAsked'] == true;
     return FirstRun(
       welcomeShown: welcomeShown,
       storeHintClosed: saved['storeHintClosed'] == true,
@@ -94,6 +95,7 @@ class FirstRunNotifier extends Notifier<FirstRun> {
     state = next;
     ref.read(storageProvider).writeFirstRun({
       'welcomeShown': next.welcomeShown,
+      'sharingAsked': next.welcomeShown,
       'storeHintClosed': next.storeHintClosed,
       'firstMessageSent': next.firstMessageSent,
     });

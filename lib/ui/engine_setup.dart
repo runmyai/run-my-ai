@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../backend/backend.dart';
 import '../engine/engine_download.dart';
 import '../harness/setup_progress.dart';
-import '../state/download_events.dart';
+import '../state/sharing.dart';
 import '../state/first_run.dart';
 import '../state/prefs.dart';
 import '../state/providers.dart';
@@ -164,12 +164,12 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       _message = null;
     });
     // (Taken now: an install that finishes after this window was closed is recorded too.)
-    final events = ref.read(downloadEventsProvider);
+    final sharing = SharingWatch.current;
     final asset = _asset;
     try {
       final installed = await download.run();
       if (_cancelled) download.cancel();
-      if (installed) unawaited(events.engine(asset, release.tag));
+      if (installed) sharing?.engineDownloaded(asset, release.tag);
       if (!mounted) return;
       if (!installed) {
         setState(() => _phase = _cancelled ? _Phase.choose : _Phase.paused);

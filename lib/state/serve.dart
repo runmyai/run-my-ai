@@ -13,6 +13,7 @@ import 'benchmark.dart';
 import 'chats.dart';
 import 'profiles.dart';
 import 'providers.dart';
+import 'sharing.dart';
 import 'tuning_runs.dart';
 
 export '../serve_net/gate.dart' show generateApiKey, validApiKey;
@@ -310,6 +311,7 @@ class ServeNotifier extends Notifier<ServeState> {
       connection: state.connection,
       port: port,
     );
+    if (ref.mounted && state.hosted != null) SharingWatch.current?.hosted(entry.file.id);
   }
 
   Future<void> stop() async {

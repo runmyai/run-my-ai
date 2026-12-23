@@ -404,7 +404,7 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final storage = Storage(dir)
-        ..writeFirstRun(const {'welcomeShown': true, 'storeHintClosed': true, 'firstMessageSent': true})
+        ..writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true, 'storeHintClosed': true, 'firstMessageSent': true})
         ..writeLibrary(const LibraryData(downloaded: {'dummy/test'}, picked: 'dummy/test'));
       final store = (await tester.runAsync(() => ChatStore.open(dir)))!;
       addTearDown(() => tester.runAsync(store.close));

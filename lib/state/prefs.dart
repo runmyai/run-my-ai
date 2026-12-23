@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models.dart';
 import '../data/storage.dart';
+import '../sharing/sharing.dart' show ShareChoice;
 import '../dev/dev_build.dart';
 import '../engine/commands.dart';
 import 'providers.dart';
@@ -26,7 +27,7 @@ class Prefs {
     this.showSpeed = false,
     this.stateLimitGiB = PrefsData.defaultStateLimitGiB,
     this.kvCardShare = PrefsData.defaultKvCardShare,
-    this.shareBenchmarks = true,
+    this.sharing = const {},
     this.vramHeadroomGiB,
     this.vramHeadroom = const {},
     this.thinkingChoices = const {},
@@ -106,8 +107,8 @@ class Prefs {
   /// The percent of a drive-backed KV cache kept on the graphics card (see [PrefsData.kvCardShare]).
   final int kvCardShare;
 
-  /// The benchmark numbers (the hardware and the speeds, never a chat) may be shared.
-  final bool shareBenchmarks;
+  /// What the user chose to share.
+  final Set<ShareChoice> sharing;
 
   /// The value older versions saved for all cards: the one for a card that has none of its own (null: the default).
   final double? vramHeadroomGiB;
@@ -175,7 +176,7 @@ class Prefs {
     bool? showSpeed,
     double? stateLimitGiB,
     int? kvCardShare,
-    bool? shareBenchmarks,
+    Set<ShareChoice>? sharing,
     Map<String, double>? vramHeadroom,
     Map<String, String>? thinkingChoices,
     int? starReplies,
@@ -201,7 +202,7 @@ class Prefs {
     showSpeed: showSpeed ?? this.showSpeed,
     stateLimitGiB: stateLimitGiB ?? this.stateLimitGiB,
     kvCardShare: kvCardShare ?? this.kvCardShare,
-    shareBenchmarks: shareBenchmarks ?? this.shareBenchmarks,
+    sharing: sharing ?? this.sharing,
     vramHeadroomGiB: vramHeadroomGiB,
     vramHeadroom: vramHeadroom ?? this.vramHeadroom,
     thinkingChoices: thinkingChoices ?? this.thinkingChoices,
@@ -266,7 +267,7 @@ class PrefsNotifier extends Notifier<Prefs> {
       showSpeed: saved.showSpeed,
       stateLimitGiB: saved.stateLimitGiB,
       kvCardShare: saved.kvCardShare,
-      shareBenchmarks: saved.shareBenchmarks,
+      sharing: saved.sharing,
       vramHeadroomGiB: saved.vramHeadroomGiB,
       vramHeadroom: saved.vramHeadroom,
       thinkingChoices: saved.thinkingChoices,
@@ -350,7 +351,10 @@ class PrefsNotifier extends Notifier<Prefs> {
 
   void setShowSpeed(bool on) => _save(state.copyWith(showSpeed: on));
 
-  void setShareBenchmarks(bool on) => _save(state.copyWith(shareBenchmarks: on));
+  void setSharing(ShareChoice choice, bool on) =>
+      _save(state.copyWith(sharing: on ? {...state.sharing, choice} : ({...state.sharing}..remove(choice))));
+
+  void shareAll() => _save(state.copyWith(sharing: ShareChoice.values.toSet()));
 
   /// The graphics card memory to leave free on the card [card] (its key), at least [minVramHeadroomGiB]. Applies the next
   /// time the model loads. Always saved as the card's own value: a card with one no longer takes the older single value.
@@ -412,7 +416,7 @@ class PrefsNotifier extends Notifier<Prefs> {
         kvCardShare: prefs.kvCardShare,
         soundName: prefs.soundName,
         soundFile: prefs.soundFile,
-        shareBenchmarks: prefs.shareBenchmarks,
+        sharing: prefs.sharing,
         vramHeadroomGiB: prefs.vramHeadroomGiB,
         vramHeadroom: prefs.vramHeadroom,
         thinkingChoices: prefs.thinkingChoices,

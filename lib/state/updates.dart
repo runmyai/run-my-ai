@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
-import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
 import '../engine/engine_download.dart';
 import '../system/downloads.dart';
@@ -17,12 +16,12 @@ import '../system/updater.dart';
 import 'about.dart';
 import 'benchmark.dart';
 import 'chats.dart';
-import 'download_events.dart';
 import 'installed.dart';
 import 'library.dart';
 import 'prefs.dart';
 import 'providers.dart';
 import 'serve.dart';
+import 'sharing.dart';
 import 'store.dart' show StoreEntry;
 import 'tuning_runs.dart';
 
@@ -132,10 +131,9 @@ class UpdatesState {
 /// GitHub's API (tests use their own server).
 final gitHubApiProvider = Provider<Uri>((ref) => gitHubApi());
 
-/// Where the app asks for new versions first: the website answers with GitHub's list of releases and, for the app's own
-/// check, keeps one record a day per install (this install's random id, the app's version and system): that is how the
-/// daily users are counted. GitHub's API is asked when it does not answer. None when GitHub's address is replaced (a
-/// release tested from a local server).
+/// Where the app asks for new versions first: the website answers with GitHub's list of releases. GitHub's API is asked
+/// when it does not answer. None when GitHub's address is replaced (a release tested from a local server). (That the app
+/// was used today is told beside this look, see sharing.dart.)
 final websiteReleasesProvider = Provider<Uri?>(
   (ref) => Platform.environment.containsKey('RUNMYAI_GITHUB_API') ? null : Uri.parse('$websiteUrl/api/releases'),
 );
@@ -197,19 +195,8 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
   /// The releases of [repo] (`run-my-ai` or `tokenwing`): from the website, else from GitHub at [path].
   Future<List<GitHubRelease>> _releases(HttpClient client, String repo, String path) async {
     if (ref.read(websiteReleasesProvider) case final site?) {
-      // the app's own check carries what the website counts (the engine's check would count app users as engine users);
-      // the website keeps one record a day per install, so every start may send it
-      final counted = repo == 'run-my-ai';
       try {
-        return await gitHubReleases(
-          client,
-          site.replace(
-            queryParameters: {
-              'repo': repo,
-              if (counted) ...{'v': appVersion, 'os': '$thisOs-$thisArch', 'id': installIdIn(ref.read(storageProvider).dir)},
-            },
-          ),
-        );
+        return await gitHubReleases(client, site.replace(queryParameters: {'repo': repo}));
       } on Object {
         // the website is down or changed: GitHub itself
       }
@@ -334,7 +321,7 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
           onProgress: _show,
         ).run();
         if (!done) throw const DownloadFailure('The engine update stopped. Nothing was changed.');
-        unawaited(ref.read(downloadEventsProvider).engine(engine.asset, engine.newest.tag));
+        SharingWatch.current?.engineDownloaded(engine.asset, engine.newest.tag);
         state = state.copyWith(engine: () => null);
       }
       for (final model in state.models) {

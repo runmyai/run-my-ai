@@ -14,6 +14,7 @@ import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/sharing/sharing.dart' show ShareChoice;
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/prefs.dart';
@@ -27,7 +28,6 @@ import 'package:runmyai/state/jobs.dart';
 import 'package:runmyai/ui/pages/settings_page.dart';
 import 'package:runmyai/ui/settings/folders_section.dart';
 import 'package:runmyai/ui/settings/setting_name.dart';
-import 'package:runmyai/ui/welcome.dart' show shareBenchmarksLabel, shareBenchmarksNote;
 
 /// The app's folders in the test's folder.
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
@@ -290,7 +290,7 @@ void main() {
   testWidgets('every description tooltip waits the same 1.2 seconds', (tester) async {
     await show(tester);
     expect(descriptionTooltipWait, const Duration(milliseconds: 1200));
-    for (final message in ['Plays a sound when a reply is finished.', foldersAbout, shareBenchmarksNote]) {
+    for (final message in ['Plays a sound when a reply is finished.', foldersAbout]) {
       final tooltip = find.ancestor(of: find.byTooltip(message), matching: find.byType(Tooltip)).first;
       expect(tester.widget<Tooltip>(tooltip).waitDuration, descriptionTooltipWait, reason: message);
     }
@@ -370,25 +370,15 @@ void main() {
     }
   });
 
-  testWidgets('the sharing choice is one small muted line at the end, its note a tooltip, and it still switches', (
-    tester,
-  ) async {
+  testWidgets('the three sharing choices are small and quiet at the end, off at first, each on its own', (tester) async {
     await show(tester);
-    final label = tester.widget<Text>(find.text(shareBenchmarksLabel));
-    expect((label.style!.fontSize, label.style!.color), (12, tester.element(find.text(shareBenchmarksLabel)).colors.textMuted));
-    expect(find.text(shareBenchmarksNote), findsNothing);
-    expect(find.byTooltip(shareBenchmarksNote), findsOneWidget);
-    expect(
-      tester.getTopLeft(find.byKey(const Key('share-check'))).dy,
-      greaterThan(tester.getBottomLeft(find.byKey(const Key('about-link'))).dy),
-      reason: 'low on the page',
-    );
-    expect(container.read(prefsProvider).shareBenchmarks, isTrue);
-    await tester.tap(find.byKey(const Key('share-check')));
+    expect(tester.getTopLeft(find.byKey(const Key('share-performance'))).dy, greaterThan(tester.getBottomLeft(find.byKey(const Key('about-link'))).dy), reason: 'low on the page');
+    expect(container.read(prefsProvider).sharing, isEmpty);
+    await tester.tap(find.byKey(const Key('share-performance')));
     await tester.pump();
-    expect(container.read(prefsProvider).shareBenchmarks, isFalse);
-    await tester.tap(find.byType(Checkbox));
+    expect(container.read(prefsProvider).sharing, {ShareChoice.performance});
+    await tester.tap(find.descendant(of: find.byKey(const Key('share-crashes')), matching: find.byType(Checkbox)));
     await tester.pump();
-    expect(container.read(prefsProvider).shareBenchmarks, isTrue, reason: 'the small box itself works too');
+    expect(container.read(prefsProvider).sharing, {ShareChoice.performance, ShareChoice.crashes}, reason: 'the small box itself works too');
   });
 }

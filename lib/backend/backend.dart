@@ -331,8 +331,8 @@ abstract class EngineInsight {
   Future<bool> acceptsFlag(String flag);
 
   /// The running engine's counters (GET /moe-stream/stats) as a JSON map; null when it is not running or has no such
-  /// route.
-  Future<Map<String, Object?>?> liveStats();
+  /// route. [experts]: also how often each expert of each layer was used.
+  Future<Map<String, Object?>?> liveStats({bool experts = false});
 
   /// The size and last change of the model file.
   Future<({int bytes, DateTime modified})?> modelFileInfo(ModelFile file);

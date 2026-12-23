@@ -864,7 +864,7 @@ void main() {
       addTearDown(tester.view.reset);
       Storage(dir)
         ..writeLibrary(const LibraryData(downloaded: {'m/f'}, picked: 'm/f'))
-        ..writeFirstRun({'welcomeShown': true});
+        ..writeFirstRun({'welcomeShown': true, 'sharingAsked': true});
       scope = ProviderContainer(
         overrides: [
           storageProvider.overrideWithValue(Storage(dir)),

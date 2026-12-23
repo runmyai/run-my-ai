@@ -121,7 +121,7 @@ void main() {
   testWidgets('an app set up before gets the step back for what is missing (the assistant\'s tools after an update)', (
     tester,
   ) async {
-    Storage(dir).writeFirstRun(const {'welcomeShown': true});
+    Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true});
     manager.setup.update(
       (s) => s.copyWith(tools: const SetupPart(PartPhase.working), git: GitPhase.present, looked: true),
     );
@@ -146,7 +146,7 @@ void main() {
   });
 
   testWidgets('an app with everything there never shows the step, not even for a moment at start', (tester) async {
-    Storage(dir).writeFirstRun(const {'welcomeShown': true});
+    Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true});
     // At start the setup has not looked yet: what it has not looked at is not missing.
     await tester.pumpWidget(
       ProviderScope(

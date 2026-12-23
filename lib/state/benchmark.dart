@@ -639,7 +639,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         disturbed: result.disturbed,
       );
       // Shared in the background when the user allows it; it never holds up the page.
-      unawaited(ref.read(benchmarkSharerProvider).share(saved, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
+      unawaited(ref.read(benchmarkSharerProvider).share(saved, model: ref.read(catalogFilesProvider)[file.id]?.model, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
     } on EngineFailure catch (failure) {
       if (!stopped()) state = state.copyWith(error: () => failure.message);
     } on Exception catch (e) {
