@@ -32,6 +32,20 @@ const changedNotesText = (path: string, body: string): string =>
 	`The project notes in ${path} changed. They now say:\n${body}`;
 const goneNotesText = (path: string): string => `The project notes in ${path} were removed.`;
 
+/**
+ * The last words of the part every chat begins with: the instructions and the skills list, before the project notes
+ * and the folder. The engine saves what it has read up to there once, and a new chat goes on from it.
+ */
+export function sharedOpeningEnd(systemText: string): string | undefined {
+	for (const tag of ["</skills>", "</docs>", "</rules>"]) {
+		const at = systemText.indexOf(`\n${tag}`);
+		if (at < 0) continue;
+		const end = at + 1 + tag.length;
+		return systemText.slice(Math.max(0, end - 120), end);
+	}
+	return undefined;
+}
+
 /** What the model has been told so far: a print of each skill line and of each notes file. */
 interface Told {
 	items: Record<string, string>;

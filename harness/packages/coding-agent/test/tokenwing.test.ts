@@ -336,6 +336,14 @@ describe("tokenwing engine provider", () => {
 		expect(post.body?.return_progress).toBe(true);
 		expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
 		expect(post.body?.cache_disk_save).toBeUndefined();
+		expect(post.body).not.toHaveProperty("cache_disk_opening");
+
+		// The end of the part every chat begins with goes along, so the engine saves it once.
+		captured.length = 0;
+		const systemPrompt = "Hello.\n\n<docs>\nPaths\n</docs>\n\n<cwd>\n/home/me\n</cwd>";
+		await runtime.streamSimple(qwen, { ...context, systemPrompt }, { sessionId: "sess-1" }).result();
+		const opened = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(opened.body?.cache_disk_opening).toBe("Hello.\n\n<docs>\nPaths\n</docs>");
 
 		// Without a thinking object in set_engine, nothing is sent (the Flint case).
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });

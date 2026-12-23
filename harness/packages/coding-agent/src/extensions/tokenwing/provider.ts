@@ -18,6 +18,7 @@ import {
 	tokenWingChatTemplateKwargs,
 } from "./engine-state.ts";
 import { cleanInvisible } from "./invisible.ts";
+import { sharedOpeningEnd } from "./opening.ts";
 
 const PROVIDER_ID = "tokenwing";
 
@@ -247,6 +248,11 @@ function createEngineFetch(
 				// The model maker's sampling for the thinking state, over anything Pi set.
 				if (settings.sampling) Object.assign(json, settings.sampling);
 				if (sideRequest) json.cache_disk_save = false;
+				const first = (json.messages as Array<{ role?: unknown; content?: unknown }> | undefined)?.[0];
+				if (first?.role === "system" && typeof first.content === "string") {
+					const end = sharedOpeningEnd(first.content);
+					if (end) json.cache_disk_opening = end;
+				}
 				// Continuation of the trailing assistant message (steering cut into
 				// thinking): the engine rejects both flags together, so the
 				// generation prompt must be off explicitly.

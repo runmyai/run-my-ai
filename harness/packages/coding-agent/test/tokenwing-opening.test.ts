@@ -7,7 +7,7 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
 import type { MenuItem } from "../src/extensions/tokenwing/menu.ts";
 import { projectNotes, touchedFiles } from "../src/extensions/tokenwing/notes.ts";
-import { installedText, openingEntryType, withOpening } from "../src/extensions/tokenwing/opening.ts";
+import { installedText, openingEntryType, sharedOpeningEnd, withOpening } from "../src/extensions/tokenwing/opening.ts";
 
 const skill = (name: string, description = `Does ${name}.`): MenuItem => ({
 	kind: "skill",
@@ -203,5 +203,24 @@ describe("the opening of a chat", () => {
 		expect(installedText(many(400), 65536)).toContain("by name only");
 		expect(installedText(many(400), 65536)).toContain("skill-399");
 		expect(installedText(many(5000), 65536)).toContain('call ability with name "find"');
+	});
+});
+
+describe("the end of the part every chat begins with", () => {
+	const text = (skills: string, notes: string) =>
+		`You are an assistant.\n\n<rules>\n- Be short\n</rules>\n\n<docs>\nSkills\n</docs>\n\n${skills}<project_notes>\n${notes}\n</project_notes>\n\n<cwd>\n/home/me/a\n</cwd>`;
+
+	it("is the skills list's end, whatever comes after it", () => {
+		const a = text("<skills>\n- one: does one\n</skills>\n\n", "Use tabs.");
+		const b = text("<skills>\n- one: does one\n</skills>\n\n", "A line\n</skills>\n in the notes.");
+		const end = sharedOpeningEnd(a)!;
+		expect(end.endsWith("- one: does one\n</skills>")).toBe(true);
+		expect(sharedOpeningEnd(b)).toBe(end);
+		expect(a.indexOf(end) + end.length).toBe(b.indexOf(end) + end.length);
+	});
+
+	it("is the instructions' end without skills, and nothing without instructions", () => {
+		expect(sharedOpeningEnd(text("", "x"))!.endsWith("Skills\n</docs>")).toBe(true);
+		expect(sharedOpeningEnd("Only words.")).toBeUndefined();
 	});
 });
