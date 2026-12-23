@@ -23,6 +23,7 @@ class FirstRun {
     this.storeHintClosed = false,
     this.firstMessageSent = false,
     this.setupOpen = false,
+    this.setupFinished = false,
   });
 
   /// The welcome screen was closed with "Get started".
@@ -37,6 +38,9 @@ class FirstRun {
   /// The welcome screen or the engine step is still to come or open, so the main window is not showing yet. Not
   /// saved: it starts true at every start that still needs one of them.
   final bool setupOpen;
+
+  /// The setup step was finished once: if something it installed is gone later, the step asks for that only.
+  final bool setupFinished;
 
   /// The bubble at the Store shows once the first start is through (the engine installed, the main window showing).
   bool get showStoreHint => welcomeShown && !setupOpen && !storeHintClosed;
@@ -53,6 +57,7 @@ class FirstRunNotifier extends Notifier<FirstRun> {
       welcomeShown: welcomeShown,
       storeHintClosed: saved['storeHintClosed'] == true,
       firstMessageSent: saved['firstMessageSent'] == true,
+      setupFinished: saved['setupDone'] == true,
       setupOpen:
           !welcomeShown ||
           engineMissingFor(
@@ -67,12 +72,15 @@ class FirstRunNotifier extends Notifier<FirstRun> {
 
   /// The engine step is over (or was not needed): the main window shows.
   void setupDone() {
-    if (!state.setupOpen) return;
-    state = FirstRun(
-      welcomeShown: state.welcomeShown,
-      storeHintClosed: state.storeHintClosed,
-      firstMessageSent: state.firstMessageSent,
-    );
+    if (state.setupOpen) {
+      state = FirstRun(
+        welcomeShown: state.welcomeShown,
+        storeHintClosed: state.storeHintClosed,
+        firstMessageSent: state.firstMessageSent,
+        setupFinished: state.setupFinished,
+      );
+    }
+    _save(setupFinished: true);
   }
 
   void closeStoreHint() => _save(storeHintClosed: true);
@@ -80,16 +88,18 @@ class FirstRunNotifier extends Notifier<FirstRun> {
   void firstMessageDone() => _save(firstMessageSent: true);
 
   /// Sets the given flags (a flag already set changes nothing, and nothing is written).
-  void _save({bool? welcomeShown, bool? storeHintClosed, bool? firstMessageSent}) {
+  void _save({bool? welcomeShown, bool? storeHintClosed, bool? firstMessageSent, bool? setupFinished}) {
     final next = FirstRun(
       welcomeShown: welcomeShown ?? state.welcomeShown,
       storeHintClosed: storeHintClosed ?? state.storeHintClosed,
       firstMessageSent: firstMessageSent ?? state.firstMessageSent,
       setupOpen: state.setupOpen,
+      setupFinished: setupFinished ?? state.setupFinished,
     );
     if (next.welcomeShown == state.welcomeShown &&
         next.storeHintClosed == state.storeHintClosed &&
-        next.firstMessageSent == state.firstMessageSent) {
+        next.firstMessageSent == state.firstMessageSent &&
+        next.setupFinished == state.setupFinished) {
       return;
     }
     state = next;
@@ -98,6 +108,7 @@ class FirstRunNotifier extends Notifier<FirstRun> {
       'sharingAsked': next.welcomeShown,
       'storeHintClosed': next.storeHintClosed,
       'firstMessageSent': next.firstMessageSent,
+      'setupDone': next.setupFinished,
     });
   }
 }

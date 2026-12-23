@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
-/// How far one part of the setup is.
-enum PartPhase { waiting, working, done, failed }
+/// How far one part of the setup is ([missing]: it was there before and is gone; the user starts its download).
+enum PartPhase { waiting, missing, working, done, failed }
 
 /// One part of the setup: its phase, how much of its download came (0..1, null when not known) and, when it failed,
 /// why.
@@ -71,12 +71,12 @@ class SetupStatus {
   );
 }
 
-/// The setup's status, kept by the harness manager; [retry] runs a failed part again, [installGit] asks the system to
+/// The setup's status, kept by the harness manager; [retry] runs a missing or failed part, [installGit] asks the system to
 /// install Git (both set by the setup).
 class SetupProgress extends ValueNotifier<SetupStatus> {
   SetupProgress() : super(const SetupStatus());
 
-  /// Runs the failed parts again (the tools' download, Python).
+  /// Gets a missing part, or runs a failed one again (the tools' download, Python).
   VoidCallback? retry;
 
   /// Installs Git through the system's package manager and its own password window, then looks again.

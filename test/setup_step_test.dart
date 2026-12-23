@@ -5,6 +5,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/backend/dummy_backend.dart';
@@ -140,9 +141,11 @@ void main() {
     }
     expect(find.byKey(const Key('engine-setup')), findsOneWidget);
     expect(find.byKey(const Key('setup-tools')), findsOneWidget);
+    expect(Storage(dir).readFirstRun()['setupDone'], isNot(true));
     manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.done), python: const SetupPart(PartPhase.done)));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('engine-setup')), findsNothing);
+    expect(Storage(dir).readFirstRun()['setupDone'], isTrue);
   });
 
   testWidgets('an app with everything there never shows the step, not even for a moment at start', (tester) async {
@@ -176,4 +179,32 @@ void main() {
     }
   });
 
+  testWidgets('set up before and something gone: only that is listed, with a Download button', (tester) async {
+    Storage(dir).writeFirstRun(const {'welcomeShown': true, 'sharingAsked': true, 'setupDone': true});
+    var got = 0;
+    manager.setup
+      ..retry = (() => got++)
+      ..update(
+        (s) => s.copyWith(
+          tools: const SetupPart(PartPhase.done),
+          python: const SetupPart(PartPhase.missing),
+          git: GitPhase.present,
+          looked: true,
+        ),
+      );
+    await open(tester);
+    expect(find.text('Something is missing'), findsOneWidget);
+    expect(text('setup-python'), 'Not installed');
+    for (final there in ['engine-installed', 'setup-tools', 'setup-git']) {
+      expect(find.byKey(Key(there)), findsNothing, reason: '$there was there already');
+    }
+    await tester.tap(find.byKey(const Key('setup-python-get')));
+    expect(got, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('engine-setup')), findsOneWidget, reason: 'there is no way past it');
+    manager.setup.update((s) => s.copyWith(python: const SetupPart(PartPhase.done)));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('engine-setup')), findsNothing);
+  });
 }

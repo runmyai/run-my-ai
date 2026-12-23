@@ -69,6 +69,10 @@ class RuntimePaths {
   /// local file, never the network).
   String get pythonArchive => _join(runtimePythonRel(os));
 
+  /// Whether the signed build has all it needs: the programs, and Python or the archive it is installed from. If not,
+  /// the build is downloaded again (only what is missing).
+  bool get buildWhole => runnable && uvReady && (pythonReady || File(pythonArchive).existsSync());
+
   /// The installed-build record (`build.json`, written by the installer).
   String get buildRecord => _baseJoin('build${Platform.pathSeparator}$installedFileName');
 

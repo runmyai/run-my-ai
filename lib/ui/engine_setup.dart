@@ -66,10 +66,23 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
   /// engine: listed below it, and the step closes only when the engine and all of it are there. Null elsewhere.
   SetupProgress? _setup;
 
+  /// The setup was finished before and something is gone since: only that is listed, not what was there when the step
+  /// opened ([_there]).
+  var _repair = false;
+  late final ({bool engine, bool tools, bool python, bool git}) _there;
+
   @override
   void initState() {
     super.initState();
     _setup = widget.firstStart ? ref.read(harnessManagerProvider)?.setup : null;
+    _repair = _setup != null && ref.read(firstRunProvider).setupFinished;
+    final now = _setup?.value;
+    _there = (
+      engine: _repair && !engineMissing(ref),
+      tools: _repair && now!.tools.done,
+      python: _repair && now!.python.done,
+      git: _repair && now!.git == GitPhase.present,
+    );
     _setup?.addListener(_setupChanged);
     if (_setup != null && !engineMissing(ref)) {
       _phase = _Phase.installed;
@@ -207,8 +220,10 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
 
     final setup = _setup?.value;
     final body = <Widget>[
-      if (setup != null) _partTitle('TokenWing engine', c),
-      if (_phase == _Phase.installed)
+      if (setup != null && !_there.engine) _partTitle('TokenWing engine', c),
+      if (_there.engine)
+        const SizedBox.shrink()
+      else if (_phase == _Phase.installed)
         Text('Installed', key: const Key('engine-installed'), style: small)
       else if (_phase == _Phase.looking)
         Text('Looking for the engine for this PC...', style: small)
@@ -334,12 +349,18 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                setup != null ? 'Set up Run My AI' : 'Download the TokenWing engine',
+                _repair
+                    ? 'Something is missing'
+                    : setup != null
+                    ? 'Set up Run My AI'
+                    : 'Download the TokenWing engine',
                 style: TextStyle(fontSize: FontSizes.heading, fontWeight: FontWeight.w600, color: c.text),
               ),
               const SizedBox(height: 6),
               Text(
-                setup != null
+                _repair
+                    ? 'Run My AI needs this before it can open.'
+                    : setup != null
                     ? 'The engine runs the models on your PC; the assistant\'s tools let it work with your files and '
                           'commands. They are downloaded once; updates replace them.'
                     : 'The engine runs the models on your PC. It is downloaded once; updates replace it.',
@@ -385,7 +406,10 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
 
   Widget _partTitle(String title, AppColors c, {double top = 0}) => Padding(
     padding: EdgeInsets.only(top: top, bottom: 6),
-    child: Text(title, style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w500, color: c.text)),
+    child: Text(
+      title,
+      style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w500, color: c.text),
+    ),
   );
 
   Widget _bar(double? fraction, AppColors c) => Padding(
@@ -407,70 +431,92 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
       padding: const EdgeInsets.only(top: 8),
       child: AppButton(key: Key(key), label: 'Try again', onTap: () => setup.retry?.call()),
     );
+    Widget get(String key) => Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: MainButton(key: Key(key), label: 'Download', onTap: () => setup.retry?.call()),
+    );
     final percent = s.tools.fraction == null ? '' : ' · ${(s.tools.fraction! * 100).floor()} %';
     return [
-      _partTitle('Assistant\'s tools (Node, ripgrep, uv)', c, top: 18),
-      ...switch (s.tools.phase) {
-        PartPhase.waiting => [Text('Waiting...', key: const Key('setup-tools'), style: small)],
-        PartPhase.working => [
-          _bar(s.tools.fraction, c),
-          Text('Downloading$percent', key: const Key('setup-tools'), style: small),
-        ],
-        PartPhase.done => [Text('Installed', key: const Key('setup-tools'), style: small)],
-        PartPhase.failed => [
-          Text(s.tools.message ?? 'The download failed.', key: const Key('setup-tools'), style: danger),
-          again('setup-tools-retry'),
-        ],
-      },
-      _partTitle('Python 3.14', c, top: 14),
-      ...switch (s.python.phase) {
-        PartPhase.waiting => [Text('Waiting for the tools...', key: const Key('setup-python'), style: small)],
-        PartPhase.working => [_bar(null, c), Text('Setting up...', key: const Key('setup-python'), style: small)],
-        PartPhase.done => [Text('Installed', key: const Key('setup-python'), style: small)],
-        PartPhase.failed => [
-          Text(s.python.message ?? 'Python could not be set up.', key: const Key('setup-python'), style: danger),
-          again('setup-python-retry'),
-        ],
-      },
-      _partTitle('Git', c, top: 14),
-      ...switch (s.git) {
-        GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
-        GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
-        GitPhase.installing => [
-          _bar(null, c),
-          Text(
-            'Installing... If your system asks for your password, enter it in its window.',
-            key: const Key('setup-git'),
-            style: small,
-          ),
-        ],
-        GitPhase.missing || GitPhase.failed => [
-          Text(
-            s.git == GitPhase.failed && s.gitMessage != null
-                ? s.gitMessage!
-                : s.canInstallGit
-                ? 'Not installed. Git keeps track of changes to your files.'
-                : 'Not installed. Install Git with your system\'s software installer, then check again.',
-            key: const Key('setup-git'),
-            style: s.git == GitPhase.failed ? danger : small,
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Row(
-              spacing: 8,
-              children: [
-                if (s.canInstallGit)
-                  MainButton(
-                    key: const Key('setup-git-install'),
-                    label: 'Install Git',
-                    onTap: () => setup.installGit?.call(),
-                  ),
-                AppButton(key: const Key('setup-git-check'), label: 'Check again', onTap: () => setup.checkGit?.call()),
-              ],
+      if (!_there.tools) ...[
+        _partTitle('Assistant\'s tools (Node, ripgrep, uv)', c, top: 18),
+        ...switch (s.tools.phase) {
+          PartPhase.missing => [
+            Text('Not installed', key: const Key('setup-tools'), style: small),
+            get('setup-tools-get'),
+          ],
+          PartPhase.waiting => [Text('Waiting...', key: const Key('setup-tools'), style: small)],
+          PartPhase.working => [
+            _bar(s.tools.fraction, c),
+            Text('Downloading$percent', key: const Key('setup-tools'), style: small),
+          ],
+          PartPhase.done => [Text('Installed', key: const Key('setup-tools'), style: small)],
+          PartPhase.failed => [
+            Text(s.tools.message ?? 'The download failed.', key: const Key('setup-tools'), style: danger),
+            again('setup-tools-retry'),
+          ],
+        },
+      ],
+      if (!_there.python) ...[
+        _partTitle('Python 3.14', c, top: 14),
+        ...switch (s.python.phase) {
+          PartPhase.missing => [
+            Text('Not installed', key: const Key('setup-python'), style: small),
+            get('setup-python-get'),
+          ],
+          PartPhase.waiting => [Text('Waiting for the tools...', key: const Key('setup-python'), style: small)],
+          PartPhase.working => [_bar(null, c), Text('Setting up...', key: const Key('setup-python'), style: small)],
+          PartPhase.done => [Text('Installed', key: const Key('setup-python'), style: small)],
+          PartPhase.failed => [
+            Text(s.python.message ?? 'Python could not be set up.', key: const Key('setup-python'), style: danger),
+            again('setup-python-retry'),
+          ],
+        },
+      ],
+      if (!_there.git) ...[
+        _partTitle('Git', c, top: 14),
+        ...switch (s.git) {
+          GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
+          GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
+          GitPhase.installing => [
+            _bar(null, c),
+            Text(
+              'Installing... If your system asks for your password, enter it in its window.',
+              key: const Key('setup-git'),
+              style: small,
             ),
-          ),
-        ],
-      },
+          ],
+          GitPhase.missing || GitPhase.failed => [
+            Text(
+              s.git == GitPhase.failed && s.gitMessage != null
+                  ? s.gitMessage!
+                  : s.canInstallGit
+                  ? 'Not installed. Git keeps track of changes to your files.'
+                  : 'Not installed. Install Git with your system\'s software installer, then check again.',
+              key: const Key('setup-git'),
+              style: s.git == GitPhase.failed ? danger : small,
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                spacing: 8,
+                children: [
+                  if (s.canInstallGit)
+                    MainButton(
+                      key: const Key('setup-git-install'),
+                      label: 'Install Git',
+                      onTap: () => setup.installGit?.call(),
+                    ),
+                  AppButton(
+                    key: const Key('setup-git-check'),
+                    label: 'Check again',
+                    onTap: () => setup.checkGit?.call(),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        },
+      ],
     ];
   }
 }

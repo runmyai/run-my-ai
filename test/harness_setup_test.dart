@@ -6,8 +6,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/engine/runtime_install.dart';
 import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/harness_setup.dart';
+import 'package:runmyai/harness/setup_progress.dart';
 
 void main() {
   late Directory dir;
@@ -65,5 +67,28 @@ void main() {
     expect(manager.state.phase, HarnessPhase.error);
     expect(manager.state.message, contains('could not be started'));
     expect(manager.running, isFalse);
+  });
+
+  test('tools gone from a finished setup are told as missing, and nothing is downloaded before the user asks', () async {
+    final bundle = folder('harness');
+    final storage = Storage(folder('data'))..writeFirstRun(const {'setupDone': true});
+    final manager = startHarnessSetup(storage, environment: {'RUNMYAI_HARNESS_BUNDLE': bundle.path}, executableFolder: dir.path);
+    addTearDown(manager.dispose);
+    for (var i = 0; i < 100 && !manager.setup.value.looked; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(manager.setup.value.tools.phase, PartPhase.missing);
+    expect(manager.setup.value.python.phase, PartPhase.waiting);
+    expect(manager.running, isFalse);
+  });
+
+  test('a build whose Python and its archive are both gone is not whole: it is downloaded again', () {
+    final paths = RuntimePaths(folder('runtime').path, 'linux');
+    void put(String path) => File(path)..createSync(recursive: true);
+    [paths.node, paths.uv, paths.ripgrep].forEach(put);
+    expect(paths.runnable, isTrue);
+    expect(paths.buildWhole, isFalse);
+    put(paths.pythonArchive);
+    expect(paths.buildWhole, isTrue);
   });
 }

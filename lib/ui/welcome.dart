@@ -38,6 +38,7 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
     if (f.welcomeShown && !f.setupOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (await _setupMissing() && mounted) await showEngineSetup(context, firstStart: true);
+        if (mounted) ref.read(firstRunProvider.notifier).setupDone();
       });
     }
   }
@@ -54,8 +55,9 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
 
   /// The setup step if the engine or anything the harness needs is missing, then the chat section of the main window.
   Future<void> _afterWelcome() async {
-    if (engineMissing(ref) || await _setupMissing()) {
-      if (!mounted) return;
+    final missing = await _setupMissing();
+    if (!mounted) return;
+    if (missing || engineMissing(ref)) {
       await showEngineSetup(context, firstStart: true);
     }
     if (!mounted) return;
@@ -130,7 +132,11 @@ class _Welcome extends StatelessWidget {
                 Text(
                   'Simple, private, fast and models beyond your memory. This is an early version, getting better every '
                   "week. We're here to provide you the best local AI experience. We'd love to hear from you anytime.",
-                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
                 ),
                 const SizedBox(height: 28),
                 MainButton(
@@ -171,11 +177,18 @@ class _Sharing extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(shareTitle, style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text)),
+                Text(
+                  shareTitle,
+                  style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text),
+                ),
                 const SizedBox(height: 14),
                 Text(
                   shareWhy,
-                  style: TextStyle(fontSize: FontSizes.heading, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
                 ),
                 const SizedBox(height: 22),
                 const SharingChoices(large: true),
@@ -195,13 +208,26 @@ class _Sharing extends ConsumerWidget {
                           onContinue();
                         },
                       ),
-                      AppButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                      AppButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
                     ] else
-                      MainButton(key: const Key('share-continue'), label: 'Continue', padding: padding, onTap: onContinue),
+                      MainButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
                   ],
                 ),
                 const SizedBox(height: 18),
-                Text(shareLater, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
+                Text(
+                  shareLater,
+                  style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
+                ),
               ],
             ),
           ),

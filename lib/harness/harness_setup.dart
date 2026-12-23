@@ -14,8 +14,7 @@ import 'skills_env.dart';
 import 'setup_progress.dart';
 import 'term_helper.dart';
 
-String _join(String folder, String name) =>
-    '$folder${Platform.pathSeparator}$name';
+String _join(String folder, String name) => '$folder${Platform.pathSeparator}$name';
 
 /// The folder holding the built harness bundle (`cli.js`): the first of
 /// [setting] (the `harnessBundlePath` setting), the
@@ -103,17 +102,23 @@ HarnessManager startHarnessSetup(
   }
   unawaited(cleanupSkillTempFolders(dataDir));
   ensureExistingSkillNodeLinks(dataDir, paths);
-  unawaited(_setup(storage, manager, paths));
+  unawaited(_setup(storage, manager, paths, ask: storage.readFirstRun()['setupDone'] == true));
   return manager;
 }
 
-Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths) async {
+/// With [ask] (the setup was finished once, so something went missing since), nothing is downloaded or installed until
+/// the user starts it in the setup step.
+Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths, {bool ask = false}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   final progress = manager.setup
     ..retry = () {
-      if (manager.setup.value.tools.phase == PartPhase.failed) {
+      final now = manager.setup.value;
+      if (now.tools.phase == PartPhase.failed) {
         manager.retry();
-      } else if (manager.setup.value.python.phase == PartPhase.failed) {
+      } else if (now.tools.phase == PartPhase.missing) {
+        manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.working)));
+        unawaited(_setup(storage, manager, paths));
+      } else if (now.python.phase case PartPhase.failed || PartPhase.missing) {
         unawaited(_setUpPython(storage, paths, manager.setup));
       }
     }
@@ -144,20 +149,36 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
       applied = null;
     }
     if (applied != null) writeRuntimeState(storage.dir, applied);
-    if (paths.runnable) {
+    if (paths.buildWhole) {
       // The installed runtime can run the harness: start at once, without
       // asking the network anything. The refresh check runs afterwards in
       // the background and only stages a changed build for the next start.
       progress.update(
         (s) => s.copyWith(
           tools: const SetupPart(PartPhase.done),
-          python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.working),
+          python: SetupPart(
+            paths.pythonReady
+                ? PartPhase.done
+                : ask
+                ? PartPhase.missing
+                : PartPhase.working,
+          ),
         ),
       );
       looked();
       await manager.start();
       unawaited(_backgroundRefresh(paths));
-      unawaited(_setUpPython(storage, paths, progress));
+      if (paths.pythonReady || !ask) unawaited(_setUpPython(storage, paths, progress));
+      return;
+    }
+    if (ask) {
+      progress.update(
+        (s) => s.copyWith(
+          tools: const SetupPart(PartPhase.missing),
+          python: SetupPart(paths.pythonReady ? PartPhase.done : PartPhase.waiting),
+        ),
+      );
+      looked();
       return;
     }
     // First setup: no runnable runtime yet, so installing waits for the
@@ -173,7 +194,12 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
       release = null; // offline or GitHub down: nothing runnable to start
     }
     if (release == null) {
-      _toolsFailed(manager, storage, paths, 'No engine release was found, so the assistant\'s tools were not installed.');
+      _toolsFailed(
+        manager,
+        storage,
+        paths,
+        'No engine release was found, so the assistant\'s tools were not installed.',
+      );
       return;
     }
     final status = await ensureRuntime(
@@ -194,7 +220,12 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     );
     writeRuntimeState(storage.dir, status);
     if (!status.requiredReady) {
-      _toolsFailed(manager, storage, paths, 'Node and ripgrep are required for the harness, but they are not installed.');
+      _toolsFailed(
+        manager,
+        storage,
+        paths,
+        'Node and ripgrep are required for the harness, but they are not installed.',
+      );
       return;
     }
     progress.update(
@@ -208,7 +239,7 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
     await manager.start();
   } on DownloadFailure catch (e) {
     // An installed runtime starts anyway; only a missing one is an error.
-    if (paths.runnable) {
+    if (paths.buildWhole) {
       manager.setup.update((s) => s.copyWith(tools: const SetupPart(PartPhase.done)));
       await manager.start();
       unawaited(_backgroundRefresh(paths));
@@ -256,7 +287,9 @@ Future<void> _setUpPython(Storage storage, RuntimePaths paths, SetupProgress pro
       ),
     );
   } catch (e) {
-    progress.update((s) => s.copyWith(python: SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up: $e')));
+    progress.update(
+      (s) => s.copyWith(python: SetupPart(PartPhase.failed, message: 'Python 3.14 could not be set up: $e')),
+    );
   }
 }
 
@@ -267,6 +300,7 @@ Future<void> _checkGit(SetupProgress progress) async {
     return;
   }
   final canInstall = Platform.isLinux && await gitPackageManager() != null;
+  if (progress.value.git == GitPhase.installing) return;
   progress.update((s) => s.copyWith(git: GitPhase.missing, canInstallGit: canInstall));
 }
 
@@ -295,13 +329,7 @@ Future<void> _backgroundRefresh(RuntimePaths paths) async {
   try {
     final release = await latestEngineRelease(client, engineReleases);
     if (release == null) return;
-    await stageRuntimeRefresh(
-      client: client,
-      release: release,
-      folder: paths.folder,
-      os: paths.os,
-      arch: thisArch,
-    );
+    await stageRuntimeRefresh(client: client, release: release, folder: paths.folder, os: paths.os, arch: thisArch);
   } catch (_) {
     // Offline or the release is unreachable: the next start checks again.
   } finally {
