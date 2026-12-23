@@ -7,7 +7,13 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { estimateTextTokens } from "../src/extensions/tokenwing/context-fit.ts";
 import type { MenuItem } from "../src/extensions/tokenwing/menu.ts";
 import { projectNotes, touchedFiles } from "../src/extensions/tokenwing/notes.ts";
-import { installedText, openingEntryType, withOpening } from "../src/extensions/tokenwing/opening.ts";
+import {
+	installedText,
+	openingEntryType,
+	sharedOpeningEnds,
+	userInstructions,
+	withOpening,
+} from "../src/extensions/tokenwing/opening.ts";
 
 const skill = (name: string, description = `Does ${name}.`): MenuItem => ({
 	kind: "skill",
@@ -23,6 +29,7 @@ describe("the opening of a chat", () => {
 	let manager: SessionManager;
 	let items: MenuItem[];
 	let clock: number;
+	let instructions: string | undefined;
 
 	beforeEach(() => {
 		root = realpathSync(mkdtempSync(join(tmpdir(), "pi-opening-")));
@@ -32,6 +39,7 @@ describe("the opening of a chat", () => {
 		manager = SessionManager.inMemory(project);
 		items = [skill("alpha"), skill("beta")];
 		clock = 1000;
+		instructions = undefined;
 	});
 	afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -67,6 +75,7 @@ describe("the opening of a chat", () => {
 			messages: [head, ...manager.buildSessionContext().messages],
 			branch,
 			items,
+			instructions,
 			notes: projectNotes({
 				mainFolder: project,
 				kind: "code",
@@ -122,6 +131,56 @@ describe("the opening of a chat", () => {
 		const third = read();
 		expect(third.startsWith(second)).toBe(true);
 		expect(third.slice(second.length)).not.toContain("gamma");
+	});
+
+	it("has the user's own instructions between the skills and the project notes, and tells a change at the end", () => {
+		instructions = "Answer in French.";
+		user("hello");
+		const first = read();
+		const order = ["RULES", "</skills>", "<user_instructions>", "Answer in French.", "<project_notes>", "CWD"];
+		const places = order.map((part) => first.indexOf(part));
+		expect(places).toEqual([...places].sort((a, b) => a - b));
+		expect(places).not.toContain(-1);
+		user("and now?");
+		expect(read().startsWith(first.trimEnd())).toBe(true);
+
+		instructions = "Answer in German.";
+		user("again");
+		const changed = read();
+		expect(changed.startsWith(first.trimEnd())).toBe(true);
+		expect(changed.split("Answer in German.")).toHaveLength(2);
+		expect(read()).toBe(changed);
+
+		// Emptied: nothing is said, nor when the same text comes back; the next opening is without them.
+		instructions = undefined;
+		user("once more");
+		const emptied = read();
+		expect(emptied.startsWith(changed.trimEnd())).toBe(true);
+		expect(emptied.slice(changed.trimEnd().length)).not.toContain("instructions");
+		instructions = "Answer in German.";
+		user("and again");
+		expect(read().split("Answer in German.")).toHaveLength(2);
+	});
+
+	it("tells a chat from before there were instructions about them", () => {
+		user("hello");
+		const first = read();
+		instructions = "Be brief.";
+		user("and now?");
+		const next = read();
+		expect(next.startsWith(first.trimEnd())).toBe(true);
+		expect(next).toContain("The user updated their instructions. They now say:\\nBe brief.");
+	});
+
+	it("reads the instructions from their file: trimmed, never more than the box takes", () => {
+		const path = join(root, "instructions.md");
+		expect(userInstructions(path)).toBeUndefined();
+		writeFileSync(path, " \n ");
+		expect(userInstructions(path)).toBeUndefined();
+		writeFileSync(path, "Be brief.\n");
+		expect(userInstructions(path)).toBe("Be brief.");
+		writeFileSync(path, "a".repeat(9000));
+		expect(userInstructions(path)).toHaveLength(8000);
 	});
 
 	it("waits with news while a paused reply goes on: that reply stays the last message", () => {
@@ -203,5 +262,27 @@ describe("the opening of a chat", () => {
 		expect(installedText(many(400), 65536)).toContain("by name only");
 		expect(installedText(many(400), 65536)).toContain("skill-399");
 		expect(installedText(many(5000), 65536)).toContain('call ability with name "find"');
+	});
+});
+
+describe("the ends of the part every chat begins with", () => {
+	const text = (middle: string, notes: string) =>
+		`You are an assistant.\n\n<rules>\n- Be short\n</rules>\n\n<docs>\nSkills\n</docs>\n\n${middle}<project_notes>\n${notes}\n</project_notes>\n\n<cwd>\n/home/me/a\n</cwd>`;
+	const skills = "<skills>\n- one: does one\n</skills>\n\n";
+	const own = "<user_instructions>\nBe brief.\n</user_instructions>\n\n";
+
+	it("are the rules, the skills list and the user's instructions, in that order, whatever comes after", () => {
+		const a = text(skills + own, "Use tabs.");
+		const ends = sharedOpeningEnds(a);
+		expect(ends.map((e) => e.split("\n").at(-1))).toEqual(["</docs>", "</skills>", "</user_instructions>"]);
+		const places = ends.map((e) => a.indexOf(e) + e.length);
+		expect(places).toEqual([...places].sort((x, y) => x - y));
+		expect(sharedOpeningEnds(text(skills + own, "A line\n</skills>\n in the notes."))).toEqual(ends);
+	});
+
+	it("are only those there are", () => {
+		expect(sharedOpeningEnds(text("", "x"))).toHaveLength(1);
+		expect(sharedOpeningEnds(text(own, "x")).at(-1)!.endsWith("Be brief.\n</user_instructions>")).toBe(true);
+		expect(sharedOpeningEnds("Only words.")).toEqual([]);
 	});
 });

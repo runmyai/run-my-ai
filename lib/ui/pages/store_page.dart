@@ -374,7 +374,7 @@ class _StorePageState extends ConsumerState<StorePage> {
           Wrap(
             spacing: 14,
             runSpacing: 14,
-            children: [for (final m in lab.value) _ModelCard(model: m)],
+            children: [for (final m in lab.value) _ModelCard(key: Key('model-card-${m.id}'), model: m)],
           ),
         ],
       ],
@@ -1020,7 +1020,7 @@ class _StoreCard extends StatelessWidget {
 }
 
 class _ModelCard extends StatelessWidget {
-  const _ModelCard({required this.model});
+  const _ModelCard({super.key, required this.model});
 
   final CatalogModel model;
 
@@ -1028,7 +1028,8 @@ class _ModelCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.colors;
     return Container(
-      width: 400,
+      // (wide enough for Downloaded, Tune and Delete on one line)
+      width: 420,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         border: Border.all(color: c.border),
@@ -1136,7 +1137,12 @@ class _FileRow extends ConsumerWidget {
     final deletable = file.repo == null || folders.folderWith(file.parts) == folders.models;
     final tune = ref.watch(
       tuningRunsProvider.select(
-        (t) => (now: t.tuning == file.id, waiting: t.waiting.contains(file.id), busy: t.busy.contains(file.id)),
+        (t) => (
+          now: t.tuning == file.id,
+          waiting: t.waiting.contains(file.id),
+          preparing: t.preparing == file.id,
+          busy: t.busy.contains(file.id),
+        ),
       ),
     );
     final tunable = ref.watch(backendProvider) is TuneControl;
@@ -1144,7 +1150,7 @@ class _FileRow extends ConsumerWidget {
     final engineBusy =
         ref.watch(chatsProvider.select((s) => s.replyingId != null)) ||
         ref.watch(benchmarkProvider.select((s) => s.running));
-    final tuning = downloaded && (tune.now || tune.waiting);
+    final tuning = downloaded && (tune.now || tune.waiting || tune.preparing);
 
     final List<Widget> actions;
     if (removing) {
@@ -1238,7 +1244,7 @@ class _FileRow extends ConsumerWidget {
           ),
           if (tuning) ...[
             const SizedBox(height: 8),
-            if (tune.now)
+            if (tune.now || tune.preparing)
               LinearProgressIndicator(
                 minHeight: 5,
                 borderRadius: BorderRadius.circular(3),
@@ -1247,7 +1253,11 @@ class _FileRow extends ConsumerWidget {
               ),
             const SizedBox(height: 4),
             Text(
-              tune.now ? 'Tuning for your PC...' : 'Tuning for your PC when the engine is free...',
+              tune.preparing
+                  ? 'Preparing...'
+                  : tune.now
+                  ? 'Tuning for your PC...'
+                  : 'Tuning for your PC when the engine is free...',
               key: Key('tune-status-${file.id}'),
               style: TextStyle(fontSize: FontSizes.small, color: c.textSecondary),
             ),

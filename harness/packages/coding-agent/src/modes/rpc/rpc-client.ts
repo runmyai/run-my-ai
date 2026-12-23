@@ -242,6 +242,12 @@ export class RpcClient {
 		return this.getData(response);
 	}
 
+	/** Take one waiting follow-up back by its text; `taken: false` when it was already delivered. */
+	async takeBackFollowUp(message: string): Promise<{ taken: boolean }> {
+		const response = await this.send({ type: "take_back_follow_up", message });
+		return this.getData(response);
+	}
+
 	/**
 	 * Start a new session, optionally with parent tracking.
 	 * @param parentSession - Optional parent session path for lineage tracking

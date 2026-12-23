@@ -312,7 +312,7 @@ describe("steering during visible text", () => {
 				textOf(m).startsWith("The user sent a new message while you were working: 'change course'."),
 		);
 		expect(steerIdx).toBeGreaterThan(messages.indexOf(aborted!));
-		expect(textOf(messages[steerIdx])).toContain("Already done before it arrived: nothing.");
+		expect(textOf(messages[steerIdx])).not.toContain("Already done");
 		expect(textOf(messages[steerIdx])).toContain("Planned but not run yet: nothing.");
 		// The session layer is told the user's own words for the note-carrying entry (its persisted text
 		// stays the note; the screen shows what was typed, recorded separately).
@@ -415,6 +415,13 @@ describe("held tool calls", () => {
 			toolCalls: [{ id: "e2", name: "edit", arguments: { run_held: "h1" } }],
 		});
 		expect(seen.filter((s) => s.startsWith("edit:"))).toEqual(['edit:{"path":"b.py","content":"new"}']);
+	});
+
+	it("runs an ordinary call whose run_held names no held step ('true')", async () => {
+		const { seen } = await heldScenario({
+			toolCalls: [{ id: "e2", name: "edit", arguments: { path: "c.py", content: "x", run_held: "true" } }],
+		});
+		expect(seen.filter((s) => s.startsWith("edit:"))).toEqual(['edit:{"path":"c.py","content":"x"}']);
 	});
 
 	it("reports an unknown held id without executing anything", async () => {
@@ -638,6 +645,25 @@ describe("resuming a paused reply", () => {
 		expect(deltas.filter((d) => d.type === "text_delta").map((d) => (d as { delta: string }).delta)).toEqual([
 			" lived a fox.",
 		]);
+	});
+
+	it("keeps when each part began, the pause left out", async () => {
+		const paused = assistantMsg(
+			[
+				{ type: "thinking", thinking: "A short story.", thinkingSignature: "reasoning_content" },
+				{ type: "text", text: "Once upon a time there" },
+				{ type: "toolCall", id: "t1", name: "read", arguments: { path: "half" } },
+			],
+			"aborted",
+		);
+		// Thought from 1 s on, wrote from 5 s on, paused at 9 s.
+		const agent = resumeAgent([{ text: [" lived a fox."] }], []);
+		await agent.resume({ ...paused, durationMs: 9000, partsMs: [1000, 5000, 8000] }, "content");
+		expect((agent.state.messages.at(-1) as AssistantMessage).partsMs).toEqual([-8000, -4000]);
+		// A paused reply from before the times were kept.
+		const old = resumeAgent([{ text: [" lived a fox."] }], []);
+		await old.resume(paused, "content");
+		expect(old.state.messages.at(-1)).not.toHaveProperty("partsMs");
 	});
 
 	it("continues a reply paused in its thinking in the thinking", async () => {

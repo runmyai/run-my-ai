@@ -110,13 +110,19 @@ class ChatsState {
     this.takenSteering = 0,
     this.pendingFollowUps = const [],
     this.turnSteps = const [],
+    this.earlierSteps = const {},
+    this.answerStartedAt,
     this.promptProgress,
     this.contextAt,
     this.toolDraft,
     this.readPercent,
     this.replyStartedAt,
+    this.wordsSince,
+    this.draftSince,
     this.waitingQuestion,
     this.compacting = false,
+    this.compactReading = false,
+    this.idleCompacting,
     this.retrying,
     this.newChatFolders = const (main: null, extras: <String>[]),
   });
@@ -172,6 +178,13 @@ class ChatsState {
   /// empty when no reply is being written (finished turns read theirs from the chat file).
   final List<StepData> turnSteps;
 
+  /// The steps of the running reply's answers above a message sent into it, by the answer's number: each answer keeps
+  /// its own ([StepData.textBefore] counts in its text).
+  final Map<int, List<StepData>> earlierSteps;
+
+  /// Since when the answer under the last message sent into the running reply is worked on; null for the reply's first.
+  final DateTime? answerStartedAt;
+
   /// How far the engine is in reading the prompt of the reply being written (processed of
   /// total tokens); null when not reading.
   final ({int processed, int total})? promptProgress;
@@ -193,12 +206,27 @@ class ChatsState {
   /// already worked before a Pause (a Resume goes on counting). Null when no reply is written.
   final DateTime? replyStartedAt;
 
+  /// Since when the words after the reply's latest work are being written; null before any and once new work began.
+  final DateTime? wordsSince;
+
+  /// Since when the steps after the reply's latest words (or work) are being written; null once the first of them runs.
+  final DateTime? draftSince;
+
   /// The question a waiting moment is asking right now (a password prompt's tail, a stuck
   /// note's text); null when nothing is waiting.
   final String? waitingQuestion;
 
   /// A compaction (automatic or manual) is running for the reply being written.
   final bool compacting;
+
+  /// The compaction (in a reply or not) is at its last part: the model reads the shortened chat.
+  final bool compactReading;
+
+  /// The chat whose Compact now runs while nothing replies, and since when.
+  final ({String chatId, DateTime since})? idleCompacting;
+
+  /// The open chat is being compacted, in a reply or not.
+  bool get compactingHere => compacting || (openId != null && idleCompacting?.chatId == openId);
 
   /// The reply failed and is being tried again by itself: which try of how many.
   final ({int attempt, int max})? retrying;
@@ -266,13 +294,19 @@ class ChatsState {
     int? takenSteering,
     List<String>? pendingFollowUps,
     List<StepData>? turnSteps,
+    Map<int, List<StepData>>? earlierSteps,
+    DateTime? Function()? answerStartedAt,
     ({int processed, int total})? Function()? promptProgress,
     ({String chatId, int tokens, int written})? Function()? contextAt,
     ({String name, String argsJson})? Function()? toolDraft,
     double? Function()? readPercent,
     DateTime? Function()? replyStartedAt,
+    DateTime? Function()? wordsSince,
+    DateTime? Function()? draftSince,
     String? Function()? waitingQuestion,
     bool? compacting,
+    bool? compactReading,
+    ({String chatId, DateTime since})? Function()? idleCompacting,
     ({int attempt, int max})? Function()? retrying,
     ({String? main, List<String> extras})? newChatFolders,
   }) =>
@@ -292,13 +326,19 @@ class ChatsState {
         takenSteering: takenSteering ?? this.takenSteering,
         pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
         turnSteps: turnSteps ?? this.turnSteps,
+        earlierSteps: earlierSteps ?? this.earlierSteps,
+        answerStartedAt: answerStartedAt != null ? answerStartedAt() : this.answerStartedAt,
         promptProgress: promptProgress != null ? promptProgress() : this.promptProgress,
         contextAt: contextAt != null ? contextAt() : this.contextAt,
         toolDraft: toolDraft != null ? toolDraft() : this.toolDraft,
         readPercent: readPercent != null ? readPercent() : this.readPercent,
         replyStartedAt: replyStartedAt != null ? replyStartedAt() : this.replyStartedAt,
+        wordsSince: wordsSince != null ? wordsSince() : this.wordsSince,
+        draftSince: draftSince != null ? draftSince() : this.draftSince,
         waitingQuestion: waitingQuestion != null ? waitingQuestion() : this.waitingQuestion,
         compacting: compacting ?? this.compacting,
+        compactReading: compactReading ?? this.compactReading,
+        idleCompacting: idleCompacting != null ? idleCompacting() : this.idleCompacting,
         retrying: retrying != null ? retrying() : this.retrying,
         newChatFolders: newChatFolders ?? this.newChatFolders,
       );
@@ -486,9 +526,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
     return at < 0 ? null : from.removeAt(at);
   }
 
-  /// Texts dismissed from the above-the-box list with their ✕ (local only).
-  final _dismissedPending = <String>{};
-
   /// The reply being written has more than one assistant message (a steering cut or a follow-up inside
   /// the same run): its live bubbles are closed/opened at the run's breaks, saved segment by segment at
   /// [_finish], and the open chat is then re-read from the file so it equals it exactly.
@@ -642,6 +679,26 @@ class ChatsNotifier extends Notifier<ChatsState> {
   /// [chatId]'s real size after its last engine request, as its file says (read when it was opened).
   int? savedContextTokens(String chatId) => _savedContext[chatId];
 
+  final _ranThinking = <String, String?>{};
+  final _agreedThinking = <String, String>{};
+
+  /// Whether [choice] of thinking makes the model read the open chat again: the level is at the very start of what it
+  /// reads. False for a chat without messages, for the level the chat last ran with, and once the user agreed to it.
+  bool rereadsWith(String choice, {bool whenUnknown = true}) {
+    final id = state.openId;
+    if (id == null || (state.open?.messages.isEmpty ?? false)) return false;
+    final ran = _ranThinking[id];
+    return ran == null ? whenUnknown && _agreedThinking[id] != choice : ran != choice && _agreedThinking[id] != choice;
+  }
+
+  /// The thinking the open chat last ran with; null when not known.
+  String? get ranThinking => _ranThinking[state.openId];
+
+  /// The user agreed that the open chat is read again for [choice].
+  void agreeThinking(String choice) {
+    if (state.openId case final id?) _agreedThinking[id] = choice;
+  }
+
   /// A new Projects chat in [folder] (its main folder; null: a Default chat, which gets a folder of its own).
   void newChatIn(String? folder) {
     newChat();
@@ -706,6 +763,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (!await file.exists()) return path;
       final parsed = ChatFile.parse(await file.readAsString(), decodeImages: false);
       _savedContext[info.id] = parsed.contextTokens;
+      _ranThinking.putIfAbsent(info.id, () => parsed.ranThinking);
       // Keep only extras belonging to the version on screen: the file's shown choices can
       // lag the index's (a flip whose harness write is still pending), and a note/run for a
       // version not shown must not attach to the wrong message.
@@ -890,12 +948,68 @@ class ChatsNotifier extends Notifier<ChatsState> {
   String _cwdOf(ChatInfo info) =>
       info.kind == ChatKind.code && info.mainFolder != null ? info.mainFolder! : _filesDirOf(info);
 
+  /// The folder [info]'s chat works in (its own folder in the chats folder when none was picked).
+  String workFolderOf(ChatInfo info) => _cwdOf(info);
+
   /// Opens the harness on [chatId] if it is not there yet (the context ring's Compact now
   /// binds before compacting, never on another chat's session).
   Future<bool> ensureHarnessOnChat(String chatId) async {
     final info = state.byId(chatId);
     return info != null && await _ensureHarnessOnChat(info);
   }
+
+  /// The Compact now that runs while nothing replies: a turn begun meanwhile waits for it.
+  Future<void>? _idleCompact;
+
+  /// Compacts [chatId]'s context while nothing replies, and has the model read what is left (loading it when it is not
+  /// loaded), so the next message reads only itself. Throws when the harness could not do it.
+  Future<void> compactIdle(String chatId) {
+    state = state.copyWith(idleCompacting: () => (chatId: chatId, since: DateTime.now()));
+    return _idleCompact = () async {
+      bool here() => ref.mounted && state.openId == chatId;
+      try {
+        await endOpenings();
+        // (the chat may have been switched while the harness opened it: only the chat still open is compacted)
+        if (await ensureHarnessOnChat(chatId) && here()) {
+          try {
+            final info = state.byId(chatId);
+            final model = info == null ? null : _modelOf(info);
+            // (the engine busy with a benchmark or hosting: the next message reads the chat)
+            if (model != null && !_benchmarking) {
+              await _ensureEngine(model, ref.read(profilesProvider.notifier).runFor(model, _contextFor(info!, model)));
+              await _bindEngineForChat(chatId);
+              final thinking = _thinkingOf(model);
+              _ranThinking[chatId] = thinking.on ? thinking.effort ?? 'on' : 'off';
+            }
+          } catch (e) {
+            // (shortening the chat needs no model)
+            debugPrint('Run My AI: the model was not loaded for a compaction: $e');
+          }
+          if (here()) await _harness?.compact(onRead: _onCompactRead);
+        }
+      } finally {
+        _idleCompact = null;
+        if (ref.mounted) {
+          state = state.copyWith(
+              idleCompacting: () => null, compactReading: false, promptProgress: () => null, readPercent: () => null);
+          // (its line in the chat, or why there is none)
+          unawaited(reloadFromFile(chatId));
+        }
+      }
+    }();
+  }
+
+  void _onCompactRead(ReplyProgress? progress) {
+    if (!ref.mounted || state.idleCompacting == null) return;
+    if (progress == null) {
+      state = state.copyWith(compactReading: true, promptProgress: () => null, readPercent: () => null);
+    } else if (state.compactReading && progress.total > 0) {
+      _readProgress(progress);
+    }
+  }
+
+  ModelFile? _modelOf(ChatInfo info) =>
+      ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
 
   /// Where [chatId]'s session works (its relative links and `@` paths resolve there);
   /// null for an unknown chat.
@@ -960,6 +1074,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _replying = chat;
     _turnRows = [if (sent != null && sent.rows.isNotEmpty) (text: sent.modelText, rows: sent.rows)];
     _turnSteps = [];
+    _draftStarts.clear();
     _failedReply = null;
     _turnModel = model;
     _turnThinking = thinking.on;
@@ -978,6 +1093,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       failure: () => (_failures..remove(chat.id))[onScreen ? chat.id : state.openId],
       speed: () => null,
       turnSteps: const [],
+      earlierSteps: const {},
+      answerStartedAt: () => null,
       promptProgress: () => null,
       contextAt: () => null,
       toolDraft: () => null,
@@ -986,6 +1103,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // (A Resume goes on from the time the paused reply already worked.)
       replyStartedAt: () => now.subtract(Duration(
           milliseconds: resume ? (chat.messages.last.stats?.workedMillis ?? 0).round() : 0)),
+      // (a reply paused in its words goes on under them)
+      wordsSince: () => resume && chat.messages.last.text.isNotEmpty ? now : null,
+      draftSince: () => null,
       waitingQuestion: () => null,
       compacting: false,
     );
@@ -1263,6 +1383,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       // this turn's numbers follow it.
       await _abortDone;
       await _fileSync[chat.id];
+      await _idleCompact?.catchError((Object _) {});
+      await endOpenings();
       if (!current()) return;
       await _ensureEngine(model, run);
       if (!current()) return;
@@ -1287,6 +1409,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       if (!current()) return;
       await _bindEngine(chat, model, run, chat.conversationId, thinking, effort);
       if (!current()) return;
+      _ranThinking[chat.id] = thinking ? effort ?? 'on' : 'off';
+      _agreedThinking.remove(chat.id);
       _turnEntryBase = _messageEntries(await client.getEntries()).length;
       if (!current()) return;
     } catch (e) {
@@ -1431,11 +1555,10 @@ class ChatsNotifier extends Notifier<ChatsState> {
   }
 
   void _publishPending() {
-    List<String> visible(List<String> raw) => [for (final t in raw) if (!_dismissedPending.contains(t)) t];
     state = state.copyWith(
-      pendingSteering: visible([..._steerInFlight, ..._rawSteering]),
-      takenSteering: visible(_steerInFlight).length,
-      pendingFollowUps: visible(_rawFollowUps),
+      pendingSteering: [..._steerInFlight, ..._rawSteering],
+      takenSteering: _steerInFlight.length,
+      pendingFollowUps: _rawFollowUps,
     );
   }
 
@@ -1450,10 +1573,34 @@ class ChatsNotifier extends Notifier<ChatsState> {
     state = state.copyWith(waitingQuestion: () => question);
   }
 
-  /// Hides one pending steering/follow-up text from the above-the-box list (it still delivers).
-  void dismissPending(String text) {
-    _dismissedPending.add(text);
-    _publishPending();
+  /// A waiting message's text as it was typed: the harness lists a skill's label as the skill's whole text.
+  static String typedText(String text) {
+    final skill = RegExp(r'^<skill name="([^"]+)"[^>]*>\n[\s\S]*?\n</skill>(?:\n\n)?').firstMatch(text);
+    return skill == null ? text : '/skill:${skill[1]} ${text.substring(skill.end)}'.trim();
+  }
+
+  /// Takes the message waiting for the reply's end that is listed as [text] back, with its files and quotes: the
+  /// model never gets it. Null when the model already has it.
+  Future<ChatMessage?> takeBackFollowUp(String text) async {
+    if (_reply == null) {
+      // (The turn has not opened yet: the harness does not have it.)
+      final at = _heldQuiet.indexWhere((h) => h.followUp && h.sent.modelText == text);
+      if (at < 0) return null;
+      _heldQuiet = [..._heldQuiet]..removeAt(at);
+      _rawFollowUps = [..._rawFollowUps]..remove(text);
+      _publishPending();
+    } else {
+      try {
+        if (!await _harness!.takeBackFollowUp(text)) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    final typed = typedText(text);
+    final sent = _takeSent(_undelivered, typed) ?? ChatMessage(Role.user, typed);
+    final rows = _turnRows.indexWhere((r) => r.text == typed);
+    if (rows >= 0) _turnRows.removeAt(rows);
+    return sent;
   }
 
   /// The harness stopped this reply for repeating itself (broken-reply stop):
@@ -1529,10 +1676,12 @@ class ChatsNotifier extends Notifier<ChatsState> {
       return;
     }
     final start = state.replyStartedAt;
+    final words = state.wordsSince;
     state = state.copyWith(
       loadingModel: () => null,
       loadingSince: () => null,
       replyStartedAt: since != null && start != null ? () => start.add(now.difference(since)) : null,
+      wordsSince: since != null && words != null ? () => words.add(now.difference(since)) : null,
     );
   }
 
@@ -1555,7 +1704,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Binds the harness session to the engine for [chat]'s conversation (re-sent for every send, so an engine
   /// restart or swap since the last send is picked up).
-  Future<void> _bindEngine(Chat chat, ModelFile model, EngineRun run, String conversationId, bool thinking, String? effort) async {
+  /// (No [chat]: the making of the [openings].)
+  Future<void> _bindEngine(Chat? chat, ModelFile model, EngineRun run, String conversationId, bool thinking, String? effort,
+      {List<({bool? on, String? effort})>? openings}) async {
     final client = _harness;
     if (client == null) return;
     final backend = ref.read(backendProvider);
@@ -1591,6 +1742,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       extractText: true,
       modelName: entry?.name,
       sampling: sets == null ? null : (hasSwitch && !thinking ? sets.off : sets.thinking),
+      openings: openings,
     );
     _undoAvailable = bound.undoAvailable;
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
@@ -1603,14 +1755,92 @@ class ChatsNotifier extends Notifier<ChatsState> {
     // The safety snapshot rides every bind too (whole snapshot, from the
     // safety state alone): its reply also brings back any card still
     // waiting for this chat (the restart case).
-    unawaited(ref.read(chatSettingsProvider.notifier).pushBound(chatId: chat.id, sessionId: client.sessionId));
+    if (chat != null) {
+      unawaited(ref.read(chatSettingsProvider.notifier).pushBound(chatId: chat.id, sessionId: client.sessionId));
+    }
+  }
+
+  Future<void>? _openings;
+  StreamSubscription<ReplyEvent>? _openingsTurn;
+  bool _openingsEnd = false;
+
+  /// Has the engine save the opening of a new chat (its tools, rules, skills and the user's instructions) for every
+  /// thinking level of [model], so the first message of a chat need not wait for it: a hidden chat asks for them and
+  /// is gone after. It loads the model and unloads it again. A message sent meanwhile goes first; what is missing then
+  /// is saved with the first chats.
+  Future<void> prepareOpenings(ModelFile model) async {
+    final backend = ref.read(backendProvider);
+    final client = _harness;
+    final entry = ref.read(catalogFilesProvider)[model.id]?.model;
+    if (client == null || entry == null || backend is! EngineControl || _openings != null) return;
+    final control = backend as EngineControl;
+    bool free() => ref.mounted && !_openingsEnd && _replying == null && !_benchmarking;
+    if (!free()) return;
+    final dir = Directory('${ref.read(storageProvider).dir.path}/harness/openings');
+    final done = Completer<void>();
+    _openings = done.future;
+    try {
+      final lengths = ref.read(profilesProvider.notifier).active(model).lengths;
+      final run = ref.read(profilesProvider.notifier)
+          .runFor(model, closestContext(lengths, ref.read(libraryProvider).contextLength));
+      await control.startEngine(model, run);
+      if (!free() || !await client.waitUntilRunning()) return;
+      if (dir.existsSync()) dir.deleteSync(recursive: true);   // (left by an app that was closed meanwhile)
+      dir.createSync(recursive: true);
+      await client.newSession(
+          id: 'openings', cwd: dir.path, sessionPath: '${dir.path}/chat.jsonl', pcId: installIdIn(ref.read(storageProvider).dir));
+      _harnessChatId = null;
+      await _bindEngine(null, model, run, 'openings', true, null, openings: [
+        if (entry.thinking != ModelThinking.optional)
+          (on: null, effort: null)
+        else ...[
+          (on: false, effort: null),
+          if (entry.thinkingLevels.isEmpty) (on: true, effort: null),
+          for (final level in entry.thinkingLevels) (on: true, effort: level),
+        ],
+      ]);
+      if (!free()) return;
+      final ended = Completer<void>();
+      void end() => ended.isCompleted ? null : ended.complete();
+      _openingsTurn = client.sendPrompt(message: 'Hello').listen((_) {}, onDone: end, onError: (Object e) {
+        debugPrint('Run My AI: the openings of ${model.id} could not be saved ahead: $e');
+        end();
+      });
+      // (cancelled by a message: its stream says nothing more)
+      while (!ended.isCompleted && !_openingsEnd) {
+        await Future.any([ended.future, Future<void>.delayed(const Duration(milliseconds: 100))]);
+      }
+    } catch (e) {
+      debugPrint('Run My AI: the openings of ${model.id} could not be saved ahead: $e');
+    } finally {
+      _openingsTurn = null;
+      if (_harnessChatId == 'openings') _harnessChatId = null;
+      try {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // (left for the next time)
+      }
+      if (free()) await control.stopEngine();
+      _openings = null;
+      _openingsEnd = false;
+      done.complete();
+    }
+  }
+
+  /// Something needs the engine (a turn, hosting, a benchmark): what is still being saved ahead stops; done once it has.
+  Future<void> endOpenings() async {
+    final running = _openings;
+    if (running == null) return;
+    _openingsEnd = true;
+    await _openingsTurn?.cancel();
+    await running;
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).
   Future<void> _bindEngineForChat(String chatId) async {
     final info = state.byId(chatId);
     if (info == null) return;
-    final model = ref.read(catalogFilesProvider)[info.modelId ?? '']?.file ?? ref.read(pickedModelProvider)?.file;
+    final model = _modelOf(info);
     if (model == null) return;
     final run = ref.read(profilesProvider.notifier).runFor(model, _contextFor(info, model));
     final thinking = _thinkingOf(model);
@@ -1662,6 +1892,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       await _syncMeta(info);
       return true;
     }
+    // (opening another chat would end the compaction)
+    if ((state.idleCompacting?.chatId ?? info.id) != info.id) return false;
     try {
       final path = _chatPathOf(info);
       // A Projects chat with a main folder works in it; Chat chats and Default ones in their own files/ beside
@@ -2106,8 +2338,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
       final queued = await client.clearQueue();
       final queue = ref.read(queueProvider.notifier);
       for (final text in [...queued.steering, ...queued.followUp]) {
-        final m = _takeSent(sent, text);
-        queue.add(id, m?.text ?? text,
+        final typed = typedText(text);
+        final m = _takeSent(sent, typed);
+        queue.add(id, m?.text ?? typed,
             attachments: m?.attachments ?? const [], rows: m?.rows ?? const [], after: branch);
       }
       // (The hold from stop() only sticks once the queue has messages.)
@@ -2482,19 +2715,23 @@ class ChatsNotifier extends Notifier<ChatsState> {
           profileName: basis?.profileName,
           contextLength: basis?.contextLength,
         );
-      case ReplyProgress(:final processed, :final total, :final cached):
-        if (_replying != null && total > 0) {
-          // (A finished batch is counted here: a layer count read before it would count that batch twice. A new
-          // read, after a step's result, starts at its own 0: its percent was cleared with the last one.)
-          _readPass = null;
-          _readCached = cached;
-          state = state.copyWith(promptProgress: () => (processed: processed, total: total));
-          _setContextAt(total);
-          _publishReadPercent();
-          _askReadPass();
+      case final ReplyProgress progress:
+        // (the reading behind a compaction's notes is part of the compacting)
+        if (_replying != null && progress.total > 0 && (!state.compacting || state.compactReading)) {
+          _setContextAt(progress.total);
+          _readProgress(progress);
         }
-      case ReplyCompacting(:final active):
-        state = state.copyWith(compacting: active);
+      case ReplyCompacting(:final active, :final reading, :final compacted):
+        state = state.copyWith(
+            compacting: active, compactReading: reading, promptProgress: () => null, readPercent: () => null);
+        // (above the reply being written; once it ends the chat's file says where it was)
+        final writing = _replying;
+        if (compacted && writing != null && writing.messages.length > 1) {
+          final note = ChatFileNote.compacted(afterNode: writing.messages[writing.messages.length - 2].node);
+          _replying = writing.copyWith(notes: [...writing.notes, note]);
+          final open = state.open;
+          if (open?.id == writing.id) state = state.copyWith(open: () => open!.copyWith(notes: [...open.notes, note]));
+        }
       case ReplyRetry(:final attempt, :final maxAttempts, :final active):
         state = state.copyWith(retrying: () => active ? (attempt: attempt, max: maxAttempts) : null);
       case ReplySpeed(:final live, :final average, :final predicted):
@@ -2511,21 +2748,35 @@ class ChatsNotifier extends Notifier<ChatsState> {
         }
       case ReplyContext(:final tokens):
         _setContextAt(tokens);
-      case ReplyToolDraft(:final name, :final argsJson):
+      case ReplyToolDraft(:final callId, :final name, :final argsJson):
+        if (name != null) {
+          if (callId != null) _draftStarts.putIfAbsent(callId, DateTime.now);
+          if (state.draftSince == null) {
+            final since = DateTime.now();
+            state = state.copyWith(draftSince: () => since);
+          }
+        }
         state = state.copyWith(toolDraft: () => name == null ? null : (name: name, argsJson: argsJson));
       case ReplyUserMessage(:final text):
         _onUserMessageInRun(text);
       case ReplyNextMessage(:final interrupted):
         _onNextMessageInRun(interrupted);
       case ReplyThinking(:final text):
+        if (state.wordsSince != null || state.draftSince != null) {
+          state = state.copyWith(wordsSince: () => null, draftSince: () => null);
+        }
         _beginThinking();
         _growReply((m) => m.copyWith(thinking: m.thinking + text));
         _growThinkingStep(text);
       case ReplyText(:final text):
+        if (state.wordsSince == null || state.draftSince != null) {
+          final since = state.wordsSince ?? DateTime.now();
+          state = state.copyWith(wordsSince: () => since, draftSince: () => null);
+        }
         _closeThinkingStep();
         _growReply((m) => m.copyWith(text: m.text + text, thinkingMillis: m.thinkingMillis ?? _thinkingMillis()));
       case ReplyToolStart(:final callId, :final name, :final label, :final argsText, :final args):
-        if (state.toolDraft != null) state = state.copyWith(toolDraft: () => null);
+        state = state.copyWith(toolDraft: () => null, draftSince: () => null, wordsSince: () => null);
         _closeThinkingStep();
         _turnSteps = [
           ..._turnSteps,
@@ -2535,7 +2786,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
             label: label,
             argsText: argsText,
             args: args,
-            startedAt: DateTime.now(),
+            // (from when the model began to write it: a file's content can take minutes)
+            startedAt: _draftStarts.remove(callId) ?? DateTime.now(),
             textBefore: _replyTextLength,
           ),
         ];
@@ -2566,6 +2818,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!ref.mounted) return;
     state = state.copyWith(turnSteps: List.of(_turnSteps));
   }
+
+  /// When the model began to write each step that does not run yet, by its call.
+  final _draftStarts = <String, DateTime>{};
 
   /// The index of the still-open thinking segment, or -1.
   int get _openThinking => _turnSteps.isNotEmpty && _turnSteps.last.isThinking && _turnSteps.last.endedAt == null
@@ -2600,28 +2855,42 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _publishTurnSteps();
   }
 
-  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) {
-    final at = _turnSteps.indexWhere((s) => s.callId == callId);
-    if (at < 0) return;
-    _turnSteps[at] = _turnSteps[at].copyWith(resultText: resultText, details: details);
-    _publishTurnSteps();
-  }
+  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) =>
+      _changeStep(callId, (s) => s.copyWith(resultText: resultText, details: details));
 
   void _endStep(String callId, StepData ended) {
-    final at = _turnSteps.indexWhere((s) => s.callId == callId);
-    if (at < 0) {
-      _turnSteps = [..._turnSteps, ended];
-    } else {
-      final current = _turnSteps[at];
-      _turnSteps[at] = current.copyWith(
-        resultText: ended.resultText.isEmpty ? current.resultText : ended.resultText,
+    final known = _changeStep(
+      callId,
+      (s) => s.copyWith(
+        resultText: ended.resultText.isEmpty ? s.resultText : ended.resultText,
         isError: ended.isError,
         details: ended.details,
         endedAt: ended.endedAt,
         durationMs: ended.durationMs,
-      );
-    }
+      ),
+    );
+    if (known) return;
+    _turnSteps = [..._turnSteps, ended];
     _publishTurnSteps();
+  }
+
+  /// Changes the running reply's step [callId], in the answer it belongs to; false when there is none.
+  bool _changeStep(String callId, StepData Function(StepData) change) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at >= 0) {
+      _turnSteps[at] = change(_turnSteps[at]);
+      _publishTurnSteps();
+      return true;
+    }
+    for (final MapEntry(:key, :value) in state.earlierSteps.entries) {
+      if (!value.any((s) => s.callId == callId)) continue;
+      state = state.copyWith(earlierSteps: {
+        ...state.earlierSteps,
+        key: [for (final s in value) s.callId == callId ? change(s) : s],
+      });
+      return true;
+    }
+    return false;
   }
 
   /// Publishes [grown] as the reply being written (and on screen, unless the user looks elsewhere).
@@ -2669,6 +2938,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!_awaitingNextAssistant) {
       final last = msgs.last;
       final base = last.node ?? msgs.length - 1;
+      // The work so far stays with the answer above the message: the one under it begins with none.
+      final now = DateTime.now();
+      state = state.copyWith(
+        turnSteps: const [],
+        earlierSteps: _turnSteps.isEmpty ? null : {...state.earlierSteps, base: _turnSteps},
+        answerStartedAt: () => now,
+        wordsSince: () => null,
+        draftSince: () => null,
+      );
+      _turnSteps = [];
       msgs.add(shown(base + 1, last.conv));
       msgs.add(ChatMessage(Role.assistant, '', node: base + 2, conv: last.conv));
     } else {
@@ -2711,6 +2990,17 @@ class ChatsNotifier extends Notifier<ChatsState> {
   ({int layer, int layers, int tokens})? _readPass;
   Timer? _readAsk;
 
+  /// How far the engine has read, for "Reading 45 %".
+  void _readProgress(ReplyProgress progress) {
+    // (A finished batch is counted here: a layer count read before it would count that batch twice. A new
+    // read, after a step's result, starts at its own 0: its percent was cleared with the last one.)
+    _readPass = null;
+    _readCached = progress.cached;
+    state = state.copyWith(promptProgress: () => (processed: progress.processed, total: progress.total));
+    _publishReadPercent();
+    _askReadPass();
+  }
+
   void _publishReadPercent() {
     final pp = state.promptProgress;
     if (pp == null) return;
@@ -2729,7 +3019,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     final insight = backend as EngineInsight;
     var asking = false;
     _readAsk = Timer.periodic(const Duration(milliseconds: 500), (t) async {
-      if (!ref.mounted || state.promptProgress == null || _replying == null) {
+      if (!ref.mounted || state.promptProgress == null || (_replying == null && state.idleCompacting == null)) {
         t.cancel();
         if (identical(_readAsk, t)) _readAsk = null;
         return;
@@ -2848,6 +3138,11 @@ class ChatsNotifier extends Notifier<ChatsState> {
         debugPrint('Run My AI: the reply records of chat $chatId could not be written: $e');
       }
     }
+    await reloadFromFile(chatId);
+  }
+
+  /// Reads [chatId]'s file again, for the screen too when the chat is open and no reply is written in it.
+  Future<void> reloadFromFile(String chatId) async {
     final path = await ref.read(chatStoreProvider).refreshFromFile(chatId);
     if (!ref.mounted) return;
     _entryIds.remove(chatId);
@@ -2901,6 +3196,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       })());
     }
     _turnSteps = [];
+    _draftStarts.clear();
     _reply = null;
     _clientEventsSub?.cancel();
     _clientEventsSub = null;
@@ -2943,7 +3239,6 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _rawSteering = const [];
     _steerInFlight = const [];
     _rawFollowUps = const [];
-    _dismissedPending.clear();
     _forgetReply();
     if (chat != null) {
       state = state.copyWith(
@@ -2951,6 +3246,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
             ? null
             : ShownSpeed(chatId: chat.id, tokensPerSecond: average, done: true, node: chat.messages.last.node),
         turnSteps: const [],
+        earlierSteps: const {},
+        answerStartedAt: () => null,
       );
     }
     if (chat == null) {
@@ -2963,13 +3260,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
         takenSteering: 0,
         pendingFollowUps: const [],
         turnSteps: const [],
+        earlierSteps: const {},
+        answerStartedAt: () => null,
         promptProgress: () => null,
         toolDraft: () => null,
       readPercent: () => null,
       retrying: () => null,
         replyStartedAt: () => null,
+        wordsSince: () => null,
+        draftSince: () => null,
         waitingQuestion: () => null,
         compacting: false,
+        compactReading: false,
       );
       return;
     }
@@ -3017,13 +3319,18 @@ class ChatsNotifier extends Notifier<ChatsState> {
       takenSteering: 0,
       pendingFollowUps: const [],
       turnSteps: const [],
+      earlierSteps: const {},
+      answerStartedAt: () => null,
       promptProgress: () => null,
       toolDraft: () => null,
       readPercent: () => null,
       retrying: () => null,
       replyStartedAt: () => null,
+      wordsSince: () => null,
+      draftSince: () => null,
       waitingQuestion: () => null,
       compacting: false,
+      compactReading: false,
       open: state.openId == chat.id && !away ? () => done : null,
     );
 

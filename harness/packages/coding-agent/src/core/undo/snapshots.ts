@@ -435,6 +435,29 @@ export class ShadowSnapshots {
 		return /^[0-9a-f]{40}$/.test(out) ? out : undefined;
 	}
 
+	/** Stores [bytes] as a version of [relPath] beside the copies and answers its blob id; undefined when git cannot. */
+	store(relPath: string, bytes: Buffer): string | undefined {
+		// (no `init`: a chat that only reads needs no walk over the folder, and the first copy still makes it)
+		if (!existsSync(join(this.repoDir, "HEAD"))) {
+			mkdirSync(this.repoDir, { recursive: true });
+			if (spawnSync("git", ["init", "-q", "--bare", this.repoDir]).status !== 0) return undefined;
+		}
+		const r = spawnSync(
+			"git",
+			["--git-dir", this.repoDir, "--work-tree", this.workTree, "hash-object", "-w", "--path", relPath, "--stdin"],
+			{ env: { ...process.env, GIT_INDEX_FILE: this.indexFile }, input: bytes },
+		);
+		const blob = (r.stdout ?? "").toString().trim();
+		return r.status === 0 && /^[0-9a-f]{40}$/.test(blob) ? blob : undefined;
+	}
+
+	/** The diff hunks between two stored versions (blob ids); undefined when either is not text. */
+	hunks(from: string, to: string): string | undefined {
+		const out = this.gitRaw(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U2", from, to]);
+		const start = out.search(/^@@ /m);
+		return start < 0 ? undefined : out.slice(start).trimEnd();
+	}
+
 	/** Named-status diff between two commits (renames read as delete + add). */
 	diffEntries(from: string, to: string): Array<{ path: string; kind: "added" | "modified" | "deleted" }> {
 		if (from === to) return [];

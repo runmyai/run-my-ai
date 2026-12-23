@@ -190,15 +190,72 @@ describe("when a chat compacts", () => {
 		await harness.session.compactAtNextPause();
 		expect(reasons(harness)).toEqual(["manual", "manual"]);
 	});
+
+	it("is dropped when the reply is paused before that pause came", async () => {
+		const harness = await chat(100_000);
+		let asked: Promise<void> | undefined;
+		harness.setResponses([
+			step(0.3),
+			async (_context: Context, options: { signal?: AbortSignal } | undefined) => {
+				asked = harness.session.compactAtNextPause();
+				void harness.session.abort();
+				await new Promise<void>((resolve) => {
+					if (options?.signal?.aborted) resolve();
+					else options?.signal?.addEventListener("abort", () => resolve());
+				});
+				return fauxAssistantMessage("Cut", { stopReason: "aborted" });
+			},
+		] as never);
+		await harness.session.prompt("a task");
+		await asked;
+		expect(reasons(harness)).toEqual([]);
+	});
 });
 
 describe("a summary", () => {
 	const isSummaryCall = (context: Context): boolean =>
 		requestText(context).includes(COMPACTION_TASK_TEXT.slice(0, 60));
-	const talk = `${"Everyday words that nothing can shorten. ".repeat(300)}`;
+	const talk = `${"Everyday words that nothing can shorten. ".repeat(1000)}`;
+
+	it("is not written while the chat fills no more than 35 % of the context, however often it is compacted", async () => {
+		for (const [contextWindow, summaries] of [
+			[40_000, 0],
+			[25_000, 1],
+		] as const) {
+			const harness = await chat(contextWindow);
+			harness.setResponses([
+				fauxAssistantMessage(talk),
+				printStep(1),
+				printStep(1),
+				printStep(1),
+				fauxAssistantMessage("Ok."),
+			]);
+			await harness.session.prompt("tell me");
+			await harness.session.prompt("print");
+			harness.setResponses([fauxAssistantMessage("Talked.")]);
+			await harness.session.compact();
+			expect(compactions(harness)).toHaveLength(summaries);
+			if (summaries === 0) await harness.session.compact();
+			expect(compactions(harness)).toHaveLength(summaries);
+		}
+	});
+
+	it("goes by the engine's count where the estimate is far too low", async () => {
+		const harness = await chat(40_000);
+		const counted = { input: 30_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30_010 };
+		const last = fauxAssistantMessage("Ok.");
+		harness.setResponses([fauxAssistantMessage(talk), printStep(1), printStep(1), printStep(1), last]);
+		await harness.session.prompt("tell me");
+		await harness.session.prompt("print");
+		const kept = harness.session.messages.at(-1);
+		if (kept?.role === "assistant") Object.assign(kept.usage, counted);
+		harness.setResponses([fauxAssistantMessage("Talked.")]);
+		await harness.session.compact();
+		expect(compactions(harness)).toHaveLength(1);
+	});
 
 	it("is written when shortening is not enough, and the last three steps stay beside it", async () => {
-		const harness = await chat(200_000);
+		const harness = await chat(25_000);
 		harness.setResponses([
 			fauxAssistantMessage(talk),
 			printStep(1),

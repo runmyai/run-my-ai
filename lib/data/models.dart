@@ -482,9 +482,13 @@ String stepArgsText(String name, Map<String, Object?>? args) {
 /// A note line in a chat (a damaged-message note), shown after the message it follows
 /// ([afterNode]; null: before the first).
 class ChatFileNote {
-  const ChatFileNote(this.text, {this.afterNode});
+  const ChatFileNote(this.text, {this.afterNode}) : compacted = false;
+
+  /// The line where the chat was compacted.
+  const ChatFileNote.compacted({this.afterNode}) : text = 'Compacted', compacted = true;
 
   final String text;
+  final bool compacted;
   final int? afterNode;
 }
 

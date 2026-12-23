@@ -2,18 +2,23 @@
 // colours at the settled thresholds, and the card's settled lines.
 // Run: flutter test test/context_ring_test.dart
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/backend/dummy_backend.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/reply_stats.dart';
+import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/context_ring.dart';
 import 'package:runmyai/state/library.dart';
+import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/context_ring.dart';
+import 'package:runmyai/ui/model_picker.dart';
 
 import 'fake_harness_client.dart';
 
@@ -30,6 +35,9 @@ class _StubChats extends ChatsNotifier {
   ChatsState build() => _initial;
 
   void set(ChatsState s) => state = s;
+
+  @override
+  Future<void> reloadFromFile(String chatId) async {}
 
   /// The chats the harness was asked to open.
   final opened = <String>[];
@@ -53,9 +61,10 @@ ChatsState chatsState({
   int? lastPromptTokens,
   int? lastReplyTokens,
   ({String chatId, int tokens, int written})? contextAt,
+  bool paused = false,
 }) {
   final messages = lastPromptTokens == null
-      ? const <ChatMessage>[]
+      ? [if (paused) const ChatMessage(Role.assistant, 'half', stopped: true)]
       : [
           ChatMessage(
             Role.assistant,
@@ -237,6 +246,24 @@ void main() {
     expect(ring().compactQueued, isFalse);
   });
 
+  test('Compact now with nothing replying shows while it runs, cannot be started twice, and is counted after', () async {
+    setUpRig(chatsState());
+    client.sessionStatsResult = (tokens: 50000, contextWindow: 65536);
+    client.compactGate = Completer<void>();
+    final notifier = container.read(contextRingProvider.notifier);
+    await settle();
+    unawaited(notifier.requestCompact());
+    unawaited(notifier.requestCompact());
+    await settle();
+    expect(client.compactCalls, 1);
+    expect(ring().compacting, isTrue);
+    client.sessionStatsResult = (tokens: 9000, contextWindow: 65536);
+    client.compactGate!.complete();
+    await settle(60);
+    expect(ring().compacting, isFalse);
+    expect(ring().tokens, 9000);
+  });
+
   test("Compact now during another chat's reply waits for that reply to end", () async {
     setUpRig(chatsState(replyingId: 'cB'));
     client.sessionStatsResult = (tokens: 5000, contextWindow: 65536);
@@ -248,6 +275,20 @@ void main() {
     stub.set(chatsState());
     await settle(60);
     expect(client.compactCalls, 1);
+    expect(ring().compactQueued, isFalse);
+  });
+
+  test("a waiting Compact now goes with this chat's reply when that is paused before it had started", () async {
+    setUpRig(chatsState(replyingId: 'cA'));
+    stub.harness = null;
+    final notifier = container.read(contextRingProvider.notifier);
+    await settle();
+    await notifier.requestCompact();
+    expect(ring().compactQueued, isTrue);
+    expect(client.compactCalls, 0);
+    stub.set(chatsState(paused: true));
+    await settle(60);
+    expect(client.compactCalls, 0);
     expect(ring().compactQueued, isFalse);
   });
 
@@ -347,12 +388,12 @@ void main() {
       expect(find.byType(ContextCard), findsNothing);
     });
 
-    for (final (tokens, enabled) in [(24999, false), (25000, true)]) {
-      testWidgets('Compact now at $tokens tokens is ${enabled ? 'on' : 'greyed out'}', (tester) async {
+    for (final (tokens, window, enabled) in [(6553, 65536, false), (6554, 65536, true), (99999, 1000000, false), (100000, 1000000, true)]) {
+      testWidgets('Compact now at $tokens of $window tokens is ${enabled ? 'on' : 'greyed out'}', (tester) async {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
-              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: 65536))),
+              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: window))),
             ],
             child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: ContextCard())),
           ),
@@ -362,6 +403,45 @@ void main() {
         expect(button.onTap != null, enabled);
       });
     }
+
+    testWidgets('a context length the chat would fill to where it is compacted cannot be picked, its own stays', (tester) async {
+      setUpRig(chatsState());
+      final dir = Directory.systemTemp.createTempSync('runmyai-lengths-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      const file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
+      const model = CatalogModel(id: 'm', name: 'M', lab: 'L', madeBy: '', country: '', released: '', type: '', input: '', output: '', maxContext: '', parameters: '1B', activeParameters: '1B', files: [file]);
+      Future<Map<int, bool>> pickable(int? tokens, int value) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [
+              contextRingProvider.overrideWith(() => _FixedRing(ContextRingState(tokens: tokens, window: value))),
+              shownContextProvider.overrideWithValue((options: const [32768, 65536, 131072], value: value)),
+              shownModelProvider.overrideWithValue(const (model: model, file: file)),
+              catalogFilesProvider.overrideWithValue(const {}),
+              backendProvider.overrideWithValue(DummyBackend()),
+              storageProvider.overrideWithValue(Storage(dir)),
+              chatsProvider.overrideWith(() => _StubChats(chatsState())),
+            ],
+            child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: ModelPicker())),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('context-picker')));
+        await tester.pumpAndSettle();
+        return {
+          for (final n in const [32768, 65536, 131072])
+            n: tester.widget<MenuItemButton>(find.byKey(Key('context-$n'))).onPressed != null,
+        };
+      }
+
+      expect(await pickable(null, 65536), {32768: true, 65536: true, 131072: true});
+      expect(await pickable(27852, 65536), {32768: true, 65536: true, 131072: true});
+      expect(await pickable(27853, 65536), {32768: false, 65536: true, 131072: true});
+      expect(find.byTooltip('This chat is too long for 32k. Compact it first.'), findsOneWidget);
+      expect(await pickable(60000, 65536), {32768: false, 65536: true, 131072: true});
+      expect(await pickable(60000, 131072), {32768: false, 65536: false, 131072: true});
+    });
 
     Future<void> pumpCardExact(WidgetTester tester, bool exact) => tester.pumpWidget(
           ProviderScope(

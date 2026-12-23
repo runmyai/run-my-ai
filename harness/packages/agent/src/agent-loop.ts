@@ -198,7 +198,6 @@ async function runLoop(
 	let explicitContinuation = false;
 	const heldCalls: HeldToolCall[] = [];
 	let heldCounter = 0;
-	const executedNotes: string[] = [];
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -301,7 +300,6 @@ async function runLoop(
 				const cutFirst = outcome.textCutSteering[0];
 				pendingMessages = withSteeringNote(
 					outcome.textCutSteering,
-					executedNotes,
 					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
 				);
 				await noteSteeringText(config, pendingMessages, cutFirst);
@@ -402,14 +400,6 @@ async function runLoop(
 					currentContext.messages.push(result);
 					newMessages.push(result);
 				}
-				const resultById = new Map(toolResults.map((r) => [r.toolCallId, r]));
-				for (const tc of toolCalls) {
-					if (heldToolCallIds.has(tc.id)) continue;
-					const result = resultById.get(tc.id);
-					if (result) {
-						executedNotes.push(`${describeToolCall(tc)}${result.isError ? " (failed)" : ""}`);
-					}
-				}
 			}
 			// Held calls from earlier turns that were not run or re-emitted this turn are dropped.
 			for (let i = heldCalls.length - 1; i >= 0; i--) {
@@ -436,7 +426,6 @@ async function runLoop(
 				const boundaryFirst = pendingMessages[0];
 				pendingMessages = withSteeringNote(
 					pendingMessages,
-					executedNotes,
 					heldCalls.map((h) => `${describeToolCall(h.toolCall)} (held as ${h.id})`),
 				);
 				await noteSteeringText(config, pendingMessages, boundaryFirst);
@@ -468,6 +457,31 @@ async function runLoop(
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
+/** Has the model read [context] as the next request will send it; nothing is written and nothing is added. */
+export async function readContextAhead(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal,
+	streamFunction: StreamFn,
+): Promise<void> {
+	const update = await config.prepareRequest?.(
+		{ context, model: config.model, thinkingLevel: config.reasoning ?? "off" },
+		signal,
+	);
+	let messages = update?.context?.messages ?? context.messages;
+	if (config.transformContext) messages = await config.transformContext(messages, signal);
+	const model = update?.model ?? config.model;
+	const response = await streamFunction(model, normalizeContext({ messages: await config.convertToLlm(messages) }), {
+		...config,
+		apiKey: (config.getApiKey ? await config.getApiKey(model.provider) : undefined) || config.apiKey,
+		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+		signal,
+		readAhead: true,
+	});
+	const { stopReason, errorMessage } = await response.result();
+	if (stopReason === "error" || stopReason === "aborted") throw new Error(errorMessage);
+}
+
 /**
  * Declare tool loadout changes to the model.
  *
@@ -478,7 +492,7 @@ async function runLoop(
  * the executable set, so replay always yields exactly `context.tools`. Otherwise a new
  * system message is inserted before the first non-system pending message.
  */
-function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
+export function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
 	let systemIndex = -1;
 	for (let i = pendingMessages.length - 1; i >= 0; i--) {
 		if (pendingMessages[i].role === "system") {
@@ -577,6 +591,9 @@ function stableStringify(value: unknown): string {
 	return JSON.stringify(value) ?? "undefined";
 }
 
+/** What a held step is called ("h1"). */
+const HELD_ID = /^h\d+$/;
+
 function heldResultText(toolCall: AgentToolCall, heldId: string): string {
 	return `Held — not run yet. The user sent a new message while this step was being written, so it was not run. To run it exactly as written, call ${toolCall.name} again with run_held: "${heldId}" (other arguments are ignored), or send the call again, change it, or drop it.`;
 }
@@ -585,23 +602,22 @@ function unknownHeldText(heldId: string): string {
 	return `No held step "${heldId}" exists (it may already have run or been dropped). Send the call in full instead.`;
 }
 
-function steeringNote(firstText: string, done: string[], planned: string[]): string {
-	const doneText = done.length > 0 ? done.join("; ") : "nothing";
+function steeringNote(firstText: string, planned: string[]): string {
 	const plannedText = planned.length > 0 ? planned.join("; ") : "nothing";
 	return (
 		`The user sent a new message while you were working: '${firstText}'. ` +
 		"Read it and adjust your work to it. Do not drop anything you were doing or planned to do unless this message changes it. " +
-		`Already done before it arrived: ${doneText}. Planned but not run yet: ${plannedText}. ` +
+		`Planned but not run yet: ${plannedText}. ` +
 		"If the message is only a question, answer it briefly and don't change your work because of it."
 	);
 }
 
 /** Replace the first steering message's text with the steering note (which quotes it). */
-function withSteeringNote(messages: AgentMessage[], done: string[], planned: string[]): AgentMessage[] {
+function withSteeringNote(messages: AgentMessage[], planned: string[]): AgentMessage[] {
 	if (messages.length === 0) return messages;
 	const [first, ...rest] = messages;
 	if (first.role !== "user") return messages;
-	const note = steeringNote(typedTextOf(first), done, planned);
+	const note = steeringNote(typedTextOf(first), planned);
 	if (typeof first.content === "string") {
 		return [{ ...first, content: note }, ...rest];
 	}
@@ -627,23 +643,6 @@ async function noteSteeringText(
 	await config.onSteeringNote({ message: noted[0], original: originalFirst, userText: typedTextOf(originalFirst) });
 }
 
-function sumUsage(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): AssistantMessage["usage"] {
-	return {
-		input: a.input + b.input,
-		output: a.output + b.output,
-		cacheRead: a.cacheRead + b.cacheRead,
-		cacheWrite: a.cacheWrite + b.cacheWrite,
-		totalTokens: a.totalTokens + b.totalTokens,
-		cost: {
-			input: a.cost.input + b.cost.input,
-			output: a.cost.output + b.cost.output,
-			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
-			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
-			total: a.cost.total + b.cost.total,
-		},
-	};
-}
-
 /**
  * Merge a continuation attempt's partial/final message onto the base it continues from: the thinking
  * joined, and the base's text (a reply resumed in its text) joined in front of the attempt's.
@@ -653,7 +652,16 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 	const attemptThinking = attempt.content.find((b) => b.type === "thinking");
 	const thinking = `${baseThinking?.type === "thinking" ? baseThinking.thinking : ""}${attemptThinking?.type === "thinking" ? attemptThinking.thinking : ""}`;
 	const content: AssistantMessage["content"] = [];
+	// When each part began: one of the base as long before this attempt as it was before the base's end.
+	const partsMs: (number | undefined)[] = [];
+	const baseMs = (type: "thinking" | "text"): number | undefined => {
+		const ms = base.partsMs?.[base.content.findIndex((b) => b.type === type)];
+		return ms === undefined || base.durationMs === undefined ? undefined : ms - base.durationMs;
+	};
+	const attemptMs = (block: AssistantMessage["content"][number] | undefined): number | undefined =>
+		block && attempt.partsMs?.[attempt.content.indexOf(block)];
 	if (thinking) {
+		partsMs.push(baseThinking ? baseMs("thinking") : attemptMs(attemptThinking));
 		content.push({
 			type: "thinking",
 			thinking,
@@ -668,18 +676,33 @@ function mergeContinuation(base: AssistantMessage, attempt: AssistantMessage): A
 	for (const block of attempt.content) {
 		if (block.type === "thinking") continue;
 		if (!textJoined && block.type === "text") {
+			partsMs.push(baseMs("text"));
 			content.push({ ...block, text: baseText + block.text });
 			textJoined = true;
 		} else {
 			if (!textJoined && block.type === "toolCall") {
+				partsMs.push(baseMs("text"));
 				content.push({ type: "text", text: baseText });
 				textJoined = true;
 			}
+			partsMs.push(attemptMs(block));
 			content.push(block);
 		}
 	}
-	if (!textJoined) content.push({ type: "text", text: baseText });
-	return { ...attempt, content, usage: sumUsage(base.usage, attempt.usage) };
+	if (!textJoined) {
+		partsMs.push(baseMs("text"));
+		content.push({ type: "text", text: baseText });
+	}
+	const { partsMs: _attemptParts, ...rest } = attempt;
+	const timed = partsMs.every((ms): ms is number => ms !== undefined);
+	return {
+		...rest,
+		...(timed && attempt.partsMs ? { partsMs } : {}),
+		content,
+		// (the attempt's prompt holds the base already: what it read, kept and wrote is the chat's size)
+		usage: attempt.usage.totalTokens > 0 ? attempt.usage : base.usage,
+		...(attempt.cutText !== undefined ? { cutText: baseText + attempt.cutText } : {}),
+	};
 }
 
 /**
@@ -703,9 +726,10 @@ async function streamAssistantResponse(
 	if (resume) {
 		// The paused message stands in the last slot as a finished one (pi-ai's message transform drops
 		// aborted assistants before conversion); its partial tool calls go, the model writes them again.
-		const { errorMessage: _dropped, ...rest } = resume.message;
+		const { errorMessage: _dropped, cutText: _cut, partsMs, ...rest } = resume.message;
 		continuationBase = {
 			...rest,
+			...(partsMs ? { partsMs: partsMs.filter((_, i) => resume.message.content[i]?.type !== "toolCall") } : {}),
 			content: resume.message.content.filter((b) => b.type !== "toolCall"),
 			stopReason: "stop",
 		};
@@ -1266,15 +1290,20 @@ async function prepareToolCall(
 		const rawArgs = toolCall.arguments as { run_held?: unknown };
 		if (typeof rawArgs?.run_held === "string") {
 			const heldIndex = heldCalls.findIndex((h) => h.id === rawArgs.run_held);
-			if (heldIndex < 0) {
+			const { run_held: _heldId, ...ownArgs } = rawArgs as Record<string, unknown>;
+			if (heldIndex < 0 && !HELD_ID.test(rawArgs.run_held) && Object.keys(ownArgs).length > 0) {
+				// Never the id of a held step ("true"): the call is an ordinary one, written in full.
+				toolCall = { ...toolCall, arguments: ownArgs as AgentToolCall["arguments"] };
+			} else if (heldIndex < 0) {
 				return {
 					kind: "immediate",
 					result: createErrorToolResult(unknownHeldText(rawArgs.run_held)),
 					isError: true,
 				};
+			} else {
+				const held = heldCalls.splice(heldIndex, 1)[0];
+				toolCall = { ...held.toolCall, id: toolCall.id };
 			}
-			const held = heldCalls.splice(heldIndex, 1)[0];
-			toolCall = { ...held.toolCall, id: toolCall.id };
 		} else {
 			const twinIndex = heldCalls.findIndex(
 				(h) =>

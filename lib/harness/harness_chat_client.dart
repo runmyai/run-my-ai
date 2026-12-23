@@ -366,8 +366,23 @@ class HarnessChatClient {
       }
       return;
     }
-    _turn?.onEvent(msg);
+    final turn = _turn;
+    if (turn != null) return turn.onEvent(msg);
+    // (a compaction with nothing replying)
+    final session = msg['sessionId'];
+    if (_onCompactRead == null || (session != null && _sessionId != null && session != _sessionId)) return;
+    if (msg['type'] == 'compaction_reading') _onCompactRead!(null);
+    if (msg['type'] == 'engine_progress') _onCompactRead!(_progressOf(msg));
   }
+
+  void Function(ReplyProgress? progress)? _onCompactRead;
+
+  static ReplyProgress _progressOf(Map<String, Object?> msg) => ReplyProgress(
+    processed: (msg['processed'] as num?)?.toInt() ?? 0,
+    total: (msg['total'] as num?)?.toInt() ?? 0,
+    cached: (msg['cache'] as num?)?.toInt() ?? 0,
+    millis: (msg['timeMs'] as num?)?.toInt() ?? 0,
+  );
 
   void _failPending(String message) {
     for (final completer in _pending.values) {
@@ -645,6 +660,7 @@ class HarnessChatClient {
     bool? extractText,
     String? modelName,
     Map<String, num>? sampling,
+    List<({bool? on, String? effort})>? openings,
   }) async {
     final data = _dataOf(
       await _command('set_engine', {
@@ -657,6 +673,8 @@ class HarnessChatClient {
         'extractText': ?extractText,
         'modelName': ?modelName,
         if (sampling != null && sampling.isNotEmpty) 'sampling': sampling,
+        if (openings != null)
+          'openings': [for (final o in openings) {'enabled': ?o.on, 'effort': ?o.effort}],
       }),
     );
     return (
@@ -735,9 +753,15 @@ class HarnessChatClient {
   }
 
   /// Compacts the current session's context: now, or at the next pause of its running reply, which then goes on.
-  /// Returns when it is done. Throws [HarnessCommandException] when refused.
-  Future<void> compact() async {
-    _dataOf(await _command('compact', {'atNextPause': true}));
+  /// Returns when it is done, the model having read what it left. [onRead] (with nothing replying): that reading began
+  /// (null), and how far it is. Throws [HarnessCommandException] when refused.
+  Future<void> compact({void Function(ReplyProgress? progress)? onRead}) async {
+    _onCompactRead = onRead;
+    try {
+      _dataOf(await _command('compact', {'atNextPause': true}));
+    } finally {
+      _onCompactRead = null;
+    }
   }
 
   /// Whether any snapshot or outside backup changed after the message at [at] (the going-back ask).
@@ -881,6 +905,10 @@ class HarnessChatClient {
     );
   }
 
+  /// Takes the waiting message [text] (as queue_update lists it) back; false when the model already has it.
+  Future<bool> takeBackFollowUp(String text) async =>
+      _dataOf(await _command('take_back_follow_up', {'message': text}))['taken'] == true;
+
   /// Sends a message, as today's reply stream: its pieces (`content` parts verbatim when given, else the plain
   /// [message]), its thinking, prompt progress and speeds, ending with [ReplyDone] — or an [EngineFailure]
   /// stream error. Cancelling the subscription stops the reply. One turn at a time.
@@ -949,7 +977,10 @@ class _Turn {
   // The breaks inside one run: the first user message is the prompt; a user message after it (steering
   // delivered / a follow-up) is buffered until the next assistant starts, then emitted with that start,
   // so a thinking-steer (no new assistant message) never breaks the bubble it continues.
-  var _sawUserInRun = false;
+
+  /// The reply's own message has passed: any later one was sent into it. A reply that goes on (Resume), is tried
+  /// again or brings a task's news has no message of its own.
+  late var _sawOwnMessage = _command != 'prompt';
   var _assistantStarts = 0;
   final _pendingUserTexts = <String>[];
   String? _lastAssistantStop;
@@ -1042,15 +1073,13 @@ class _Turn {
       case 'agent_start':
         _text = '';
         _thinking = '';
-        _sawUserInRun = false;
         _assistantStarts = 0;
-        _pendingUserTexts.clear();
         _lastAssistantStop = null;
       case 'message_start':
         final m = msg['message'];
         if (m is Map && m['role'] == 'assistant') {
           _assistantStarts++;
-          if (_assistantStarts > 1) {
+          if (_assistantStarts > 1 || _pendingUserTexts.isNotEmpty) {
             for (final text in _pendingUserTexts) {
               _out.add(ReplyUserMessage(text));
             }
@@ -1061,12 +1090,12 @@ class _Turn {
           _text = '';
           _thinking = '';
         } else if (m is Map && m['role'] == 'user') {
-          if (_sawUserInRun) {
+          if (_sawOwnMessage) {
             // (a steering message's own words: the model reads them inside a note the screen never shows)
             final typed = msg['userText'];
             _pendingUserTexts.add(typed is String ? typed : _messageText(m));
           } else {
-            _sawUserInRun = true;
+            _sawOwnMessage = true;
           }
         }
       case 'message_end':
@@ -1091,7 +1120,7 @@ class _Turn {
               _draftName = delta['toolName'] is String ? delta['toolName'] as String : 'tool';
               _draftJson = '';
               _draftShown = DateTime.now();
-              _out.add(ReplyToolDraft(name: _draftName));
+              _out.add(ReplyToolDraft(callId: delta['id'] is String ? delta['id'] as String : null, name: _draftName));
               return;
             case 'toolcall_delta':
               final name = _draftName;
@@ -1196,19 +1225,15 @@ class _Turn {
       case 'compaction_start':
         if (!_forThisSession(msg)) return;
         _out.add(const ReplyCompacting(true));
+      case 'compaction_reading':
+        if (!_forThisSession(msg)) return;
+        _out.add(const ReplyCompacting(true, reading: true));
       case 'compaction_end':
         if (!_forThisSession(msg)) return;
-        _out.add(const ReplyCompacting(false));
+        _out.add(ReplyCompacting(false, compacted: msg['compacted'] == true));
       case 'engine_progress':
         if (!_forThisSession(msg)) return;
-        _out.add(
-          ReplyProgress(
-            processed: (msg['processed'] as num?)?.toInt() ?? 0,
-            total: (msg['total'] as num?)?.toInt() ?? 0,
-            cached: (msg['cache'] as num?)?.toInt() ?? 0,
-            millis: (msg['timeMs'] as num?)?.toInt() ?? 0,
-          ),
-        );
+        _out.add(HarnessChatClient._progressOf(msg));
       case 'engine_timings_partial':
         if (!_forThisSession(msg)) return;
         final timings = msg['timings'];

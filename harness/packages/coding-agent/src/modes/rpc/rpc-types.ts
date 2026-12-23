@@ -42,6 +42,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
+	| { id?: string; type: "take_back_follow_up"; message: string }
 	| {
 			id?: string;
 			type: "new_session";
@@ -162,6 +163,8 @@ export type RpcCommand =
 			extractText?: boolean;
 			/** The model maker's sampling settings for the thinking state (temperature, top_p, top_k, min_p, presence_penalty). */
 			sampling?: Record<string, number>;
+			/** The next prompt only makes the engine save a new chat's opening, once for each of these thinking states. */
+			openings?: { enabled?: boolean; effort?: string }[];
 	  }
 	// The app's answer to one `extract_text_request` (its `id` is the request's, not a command correlation id). No response comes back for it.
 	| { id: string; type: "extract_text_response"; text?: string; error?: string }
@@ -389,6 +392,7 @@ export type RpcResponse =
 			success: true;
 			data: { steering: string[]; followUp: string[] };
 	  }
+	| { id?: string; type: "response"; command: "take_back_follow_up"; success: true; data: { taken: boolean } }
 	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
 	| {
 			id?: string;

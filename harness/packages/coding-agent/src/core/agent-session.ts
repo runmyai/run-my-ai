@@ -27,6 +27,7 @@ import {
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	declareToolChanges,
 	type PrepareNextTurnContext,
 	runToolCall,
 	type StreamFn,
@@ -226,11 +227,15 @@ export type AgentSessionEvent =
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
+	/** The shortened chat is read now, as the last part of the compaction. */
+	| { type: "compaction_reading" }
 	| {
 			type: "compaction_end";
 			reason: "manual" | "threshold" | "overflow";
 			/** The summary written; undefined when there is none (failed, aborted, or shortening the messages was enough). */
 			result: CompactionResult | undefined;
+			/** The chat was made shorter (false: failed, stopped, or there was nothing to shorten). */
+			compacted?: boolean;
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
@@ -919,7 +924,12 @@ export class AgentSession {
 			}
 			await this._runAutoCompaction("threshold", false);
 		}
-		return { ...turn.context, messages: this.sessionManager.buildSessionProjection().messages };
+		return {
+			...turn.context,
+			messages: this.sessionManager.buildSessionProjection().messages,
+			// (the compaction may have offered one more, and declared it)
+			tools: this.agent.state.tools.slice(),
+		};
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -2910,6 +2920,16 @@ export class AgentSession {
 		return { steering, followUp };
 	}
 
+	/** Takes the waiting follow-up [text] back: the model never gets it. False when it was already taken. */
+	takeBackFollowUp(text: string): boolean {
+		const at = this._followUpMessages.indexOf(text);
+		const message = this.agent.queuedMessages().find((m) => this._queuedTexts.get(m) === text);
+		if (at === -1 || !message || !this.agent.removeFollowUp(message)) return false;
+		this._followUpMessages.splice(at, 1);
+		this._emitQueueUpdate();
+		return true;
+	}
+
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
 		return this._steeringMessages.length + this._followUpMessages.length;
@@ -2938,6 +2958,9 @@ export class AgentSession {
 		}
 		this.abortRetry();
 		this.abortCompaction();
+		// (a compaction asked for and still waiting for the reply's next pause goes with it)
+		this._requestedCompaction?.resolve();
+		this._requestedCompaction = undefined;
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();
@@ -3247,6 +3270,29 @@ export class AgentSession {
 		return result;
 	}
 
+	/** Whether a compaction also has the model read what it left (see [_settleCompacted]). */
+	readAfterCompaction = false;
+
+	/**
+	 * The last part of a compaction: the model reads the chat as it is now, so that the next request reads only what is
+	 * new. A tool offered from this compaction on is declared first: declared with the next message, it would change
+	 * the start of what was just read. What cannot be read now is read by the next request.
+	 */
+	private async _settleCompacted(signal: AbortSignal): Promise<void> {
+		if (!this.readAfterCompaction || this.model?.provider !== "tokenwing") return;
+		const { messages, tools } = this.agent.state;
+		for (const message of declareToolChanges({ messages, tools: tools.slice() }, [])) {
+			if (message.role === "system") this.sessionManager.appendMessage(message);
+		}
+		this._refreshFinalizedContext();
+		this._emit({ type: "compaction_reading" });
+		try {
+			await this.agent.readAhead(signal);
+		} catch (error) {
+			if (!signal.aborted) console.error(`The compacted chat was not read ahead: ${error}`);
+		}
+	}
+
 	private _clearManualCompactionState(): void {
 		this._compactionAbortController = undefined;
 		this._resolveIdleWaitIfIdle();
@@ -3316,12 +3362,14 @@ export class AgentSession {
 					const trimmed = this._shortenMessages(result.edits, preparation.tokensBefore);
 					if (result.failure) throw new Error(result.failure);
 					if (!result.compaction) {
+						if (result.edits.size > 0) await this._settleCompacted(this._compactionAbortController.signal);
 						this._clearManualCompactionState();
 						this._emit({
 							type: "compaction_end",
 							reason: "manual",
 							result: undefined,
 							aborted: false,
+							compacted: result.edits.size > 0,
 							willRetry: false,
 						});
 						return trimmed;
@@ -3395,6 +3443,7 @@ export class AgentSession {
 				usage,
 				details,
 			};
+			await this._settleCompacted(this._compactionAbortController.signal);
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
 			this._clearManualCompactionState();
 			this._emit({
@@ -3402,6 +3451,7 @@ export class AgentSession {
 				reason: "manual",
 				result: compactionResult,
 				aborted: false,
+				compacted: true,
 				willRetry: false,
 			});
 			return compactionResult;
@@ -3676,6 +3726,7 @@ export class AgentSession {
 					this._shortenMessages(extensionResult.edits, preparation.tokensBefore);
 					if (!extensionResult.compaction) {
 						const { failure } = extensionResult;
+						if (extensionResult.edits.size > 0) await this._settleCompacted(abortController.signal);
 						const errorMessage = failure === undefined ? undefined : `Auto-compaction failed: ${failure}`;
 						this._emit({
 							type: "compaction_end",
@@ -3684,6 +3735,7 @@ export class AgentSession {
 							aborted: false,
 							willRetry,
 							errorMessage,
+							compacted: errorMessage === undefined && extensionResult.edits.size > 0,
 						});
 						if (errorMessage !== undefined) {
 							await this._emitSessionCompactFailed({
@@ -3763,7 +3815,8 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			await this._settleCompacted(abortController.signal);
+			this._emit({ type: "compaction_end", reason, result, aborted: false, compacted: true, willRetry });
 
 			if (willRetry) return true;
 

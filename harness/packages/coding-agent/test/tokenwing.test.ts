@@ -336,6 +336,36 @@ describe("tokenwing engine provider", () => {
 		expect(post.body?.return_progress).toBe(true);
 		expect(post.body?.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
 		expect(post.body?.cache_disk_save).toBeUndefined();
+		expect(post.body).not.toHaveProperty("cache_disk_opening");
+
+		// The end of the part every chat begins with goes along, so the engine saves it once.
+		captured.length = 0;
+		const systemPrompt = "Hello.\n\n<docs>\nPaths\n</docs>\n\n<cwd>\n/home/me\n</cwd>";
+		await runtime.streamSimple(qwen, { ...context, systemPrompt }, { sessionId: "sess-1" }).result();
+		const opened = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
+		expect(opened.body?.cache_disk_opening).toEqual(["Hello.\n\n<docs>\nPaths\n</docs>"]);
+
+		// Only the openings: one request per thinking state that writes nothing, and the turn ends by itself.
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "openings",
+			openings: [{ enabled: false }, { enabled: true, effort: "low" }],
+		});
+		captured.length = 0;
+		const made = await runtime.streamSimple(qwen, { ...context, systemPrompt }, { sessionId: "sess-1" }).result();
+		expect(made.stopReason).toBe("stop");
+		expect(made.content).toMatchObject([{ type: "text", text: "ok" }]);
+		const bodies = captured
+			.filter((r) => r.method === "POST" && r.url.includes("/chat/completions"))
+			.map((r) => r.body!);
+		expect(bodies.map((b) => b.chat_template_kwargs)).toEqual([
+			{ enable_thinking: false },
+			{ enable_thinking: true, reasoning_effort: "low" },
+		]);
+		for (const b of bodies) {
+			expect(b).toMatchObject({ n_predict: 0, cache_disk_save: false, stream: false });
+			expect(b.cache_disk_opening).toHaveLength(1);
+		}
 
 		// Without a thinking object in set_engine, nothing is sent (the Flint case).
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });
@@ -887,6 +917,8 @@ describe("tokenwing engine provider", () => {
 			if (url.includes("/v1/models")) {
 				return Response.json({ data: [{ id: "flint-40b", meta: { n_ctx: 32768, n_ctx_train: 131072 } }] });
 			}
+			// (an older engine, which cannot finish a reply)
+			if (url.endsWith("/control")) return Response.json({ error: {} }, { status: 400 });
 			posts++;
 			const second = posts === 2;
 			const stream = new ReadableStream<Uint8Array>({
@@ -925,6 +957,118 @@ describe("tokenwing engine provider", () => {
 		expect(message.errorMessage).toBeUndefined();
 		expect(message.stopReason).toBe("stop");
 		expect(deletesAfterSecond).toBe(0);
+	});
+
+	it("a reply stopped while it is written ends with every word the engine wrote, and nothing is cut", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-end" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const chunk = (choice: object) =>
+			new TextEncoder().encode(
+				`data: ${JSON.stringify({ id: "c7", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, ...choice }] })}\n\n`,
+			);
+		let deletes = 0;
+		let finished: unknown;
+		let out: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const engine: typeof globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			if (init?.method === "DELETE") {
+				deletes++;
+				return new Response(null, { status: 200 });
+			}
+			if (url.endsWith("/control")) {
+				finished = JSON.parse(String(init?.body));
+				setTimeout(() => {
+					out?.enqueue(chunk({ delta: { content: " last words" } }));
+					out?.enqueue(chunk({ delta: {}, finish_reason: "length" }));
+					out?.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+					out?.close();
+				}, 50);
+				return Response.json({ success: true });
+			}
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					out = controller;
+					controller.enqueue(chunk({ delta: { content: "The" } }));
+				},
+			});
+			init?.signal?.addEventListener("abort", () => out?.error(new Error("cut")), { once: true });
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: engine,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		for (let step = await iterator.next(); step.value?.type !== "text_delta"; ) step = await iterator.next();
+		controller.abort();
+		const message = await stream.result();
+		expect(finished).toEqual({ id: "c7", action: "finish" });
+		expect([message.stopReason, message.content]).toMatchObject([
+			"aborted",
+			[{ type: "text", text: "The last words" }],
+		]);
+		expect(deletes).toBe(0);
+	});
+
+	it("a reply stopped inside a tool call keeps what the model wrote, as it wrote it", async () => {
+		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-half" });
+		const runtime = await createRuntime();
+		await runtime.refresh({ allowNetwork: true, providers: ["tokenwing"] });
+		const model = runtime.getModel("tokenwing", "flint-40b")!;
+		const chunk = (choice: object) =>
+			new TextEncoder().encode(
+				`data: ${JSON.stringify({ id: "c8", object: "chat.completion.chunk", created: 0, model: "flint-40b", choices: [{ index: 0, ...choice }] })}\n\n`,
+			);
+		const half =
+			"Here it is.\n<tool_call>\n<function=write>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\none\ntw";
+		let out: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const engine: typeof globalThis.fetch = async (input) => {
+			if (String(input).endsWith("/control")) {
+				setTimeout(() => {
+					out?.enqueue(chunk({ delta: {}, finish_reason: "length" }));
+					out?.close();
+				}, 20);
+				return Response.json({ success: true, text: `A file then.</think>${half}` });
+			}
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					out = controller;
+					controller.enqueue(chunk({ delta: { reasoning_content: "A file then." } }));
+					controller.enqueue(chunk({ delta: { content: "Here it is." } }));
+					controller.enqueue(
+						chunk({
+							delta: {
+								tool_calls: [
+									{
+										index: 0,
+										id: "t1",
+										type: "function",
+										function: { name: "write", arguments: '{"path":"a.txt","content":"one' },
+									},
+								],
+							},
+						}),
+					);
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+		const controller = new AbortController();
+		const stream = runtime.streamSimple(model, context, {
+			sessionId: "sess-1",
+			signal: controller.signal,
+			fetch: engine,
+		});
+		const iterator = stream[Symbol.asyncIterator]();
+		for (let step = await iterator.next(); step.value?.type !== "toolcall_delta"; ) step = await iterator.next();
+		controller.abort();
+		const message = await stream.result();
+		expect([message.stopReason, message.cutText]).toEqual(["aborted", half]);
+		expect(message.content.map((b) => b.type)).toEqual(["thinking", "text", "toolCall"]);
 	});
 
 	it("continues from written text via /apply-template + /completion", async () => {

@@ -32,6 +32,7 @@ import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import { FakeHelper } from "./fake-helper.ts";
 import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
+import { changesOfWhatWasRead, WENT_BACK } from "./prefix-check.ts";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
@@ -397,6 +398,8 @@ async function makeHost(options?: {
 }
 
 function send(obj: Record<string, unknown>): void {
+	if (obj.type === "rewind" || obj.type === "compact")
+		captured.push({ method: "", url: WENT_BACK, headers: {}, body: undefined });
 	rpcIo.lineHandler!(JSON.stringify(obj));
 }
 
@@ -479,6 +482,8 @@ afterEach(async () => {
 	await host?.dispose();
 	host = undefined;
 	rmSync(tempDir, { recursive: true, force: true });
+	// In every test here: nothing the engine has read changes.
+	expect(changesOfWhatWasRead(captured)).toEqual([]);
 });
 
 describe("RPC chat files surface", { timeout: 30000 }, () => {
@@ -1243,7 +1248,9 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 	});
 
 	it("rewind drops a message and what follows from the chat; the next message is shown in its place", async () => {
-		await makeHost();
+		const { chatPath, filesDir } = await makeHost();
+		send({ id: "ns1", type: "new_session", sessionId: "chat-1", cwd: filesDir, sessionPath: chatPath, pcId: "pc-1" });
+		expect((await waitResponse("ns1")).success).toBe(true);
 		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
 		await waitResponse("se1");
 		await promptAndSettle("p1", "first");
@@ -1269,6 +1276,28 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const post = captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!;
 		expect(JSON.stringify(post.body!.messages)).not.toContain("second");
 
+		// Closed and opened again right after a rewind: what is written then is still there at the next opening.
+		const reopen = async (id: string) => {
+			send({ id, type: "open_session", path: chatPath, cwd: filesDir });
+			expect((await waitResponse(id)).success).toBe(true);
+			send({ id: `${id}e`, type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+			await waitResponse(`${id}e`);
+		};
+		const third = (await entries()).filter((e) => e.type === "message" && e.message.role === "user").at(-1)!;
+		send({ id: "rw1b", type: "rewind", entryId: third.id });
+		expect((await waitResponse("rw1b")).success).toBe(true);
+		await reopen("o1");
+		expect(await shownUsers()).toEqual(["first"]);
+		await promptAndSettle("p3b", "after reopening");
+		await reopen("o2");
+		expect(await shownUsers()).toEqual(["first", "after reopening"]);
+		await promptAndSettle("p3c", "and on");
+		const asked = JSON.stringify(
+			captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!.body!.messages,
+		);
+		expect(asked).toContain("after reopening");
+		expect(asked).not.toContain("third");
+
 		// Back to before the very first message: the next one starts the chat, the old first stays hidden.
 		send({ id: "rw2", type: "rewind", entryId: users[0]!.id });
 		expect((await waitResponse("rw2")).success).toBe(true);
@@ -1280,6 +1309,108 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		const assistant = ents.find((e) => e.type === "message" && e.message.role === "assistant")!;
 		send({ id: "rw3", type: "rewind", entryId: assistant.id });
 		expect((await waitResponse("rw3")).success).toBe(false);
+	});
+
+	it("a rewind keeps a compaction made before the message, and undoes one made after it", async () => {
+		await makeHost();
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await promptAndSettle("p1", "first");
+		await promptAndSettle("p2", "second");
+		const manager = host!.session.sessionManager;
+		const reply = manager
+			.getEntries()
+			.filter((e) => e.type === "message" && e.message.role === "assistant")
+			.at(-1)!;
+		manager.appendContextEdit(reply.id, { content: [{ type: "text", text: "the short one" }] } as never);
+		await promptAndSettle("p3", "third");
+		const user = async (text: string) =>
+			(await entries()).filter((e) => e.type === "message" && JSON.stringify(e.message).includes(text)).at(-1)!;
+		const asked = () =>
+			JSON.stringify(
+				captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions")).at(-1)!.body!.messages,
+			);
+
+		send({ id: "rw1", type: "rewind", entryId: (await user("third")).id });
+		expect((await waitResponse("rw1")).success).toBe(true);
+		await promptAndSettle("p4", "fourth");
+		expect(asked()).toContain("the short one");
+		expect(asked()).not.toContain("third");
+
+		send({ id: "rw2", type: "rewind", entryId: (await user("second")).id });
+		expect((await waitResponse("rw2")).success).toBe(true);
+		await promptAndSettle("p5", "fifth");
+		expect(asked()).not.toContain("the short one");
+		expect(asked()).toContain("first");
+	});
+
+	it("a compaction also has the model read what it left: the next request only adds to it, alone and inside a reply", async () => {
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: join(tempDir, "project"),
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		await waitResponse("ns1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const posts = () => captured.filter((r) => r.method === "POST" && r.url.includes("/chat/completions"));
+		const states = () =>
+			parsedLines()
+				.map((l) => l.type as string)
+				.filter((t) => t.startsWith("compaction_"));
+		await toolTurn("p1", "print", "bash", { command: "seq 1 2000" });
+		for (const i of [2, 3, 4]) await toolTurn(`p${i}`, `small ${i}`, "bash", { command: `echo ${i}` });
+
+		send({ id: "cp1", type: "compact", atNextPause: true });
+		expect((await waitResponse("cp1")).success).toBe(true);
+		expect(states()).toEqual(["compaction_start", "compaction_reading", "compaction_end"]);
+		expect(parsedLines().find((l) => l.type === "compaction_end")!.compacted).toBe(true);
+		const read = posts().at(-1)!.body!;
+		expect([read.n_predict, read.add_generation_prompt]).toEqual([0, false]);
+		expect(read.cache_disk_save).toBeUndefined();
+		const toolNames = (body: Record<string, unknown>) => (body.tools as ParsedLine[]).map((t) => t.function.name);
+		expect(toolNames(read)).toContain("chat_search");
+		// (that it adds only: checked after every test)
+		await promptAndSettle("p5", "after it");
+		expect(posts().at(-1)!.body!.n_predict).toBeUndefined();
+		expect(toolNames(posts().at(-1)!.body!)).toEqual(toolNames(read));
+
+		// Asked for during a reply: between two steps, and a message sent into the reading does not stop it.
+		await toolTurn("p6", "print more", "bash", { command: "seq 1 2000" });
+		for (const i of [7, 8, 9]) await toolTurn(`p${i}`, `small ${i}`, "bash", { command: `echo ${i}` });
+		const engine = globalThis.fetch;
+		let release = (): void => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const answer = await engine(input, init);
+			if (String(init?.body).includes('"n_predict":0')) await gate;
+			return answer;
+		}) as typeof globalThis.fetch;
+		rpcIo.outputLines = [];
+		const before = settledCount();
+		toolCallPlan = { name: "bash", args: JSON.stringify({ command: "sleep 0.5" }) };
+		send({ id: "p10", type: "prompt", message: "a task" });
+		await waitResponse("p10");
+		send({ id: "cp2", type: "compact", atNextPause: true });
+		await vi.waitFor(() => expect(states()).toEqual(["compaction_start", "compaction_reading"]), { timeout: 10000 });
+		const asked = posts().length;
+		send({ id: "sm", type: "set_steering_mode", mode: "all" });
+		await waitResponse("sm");
+		send({ id: "st1", type: "steer", message: "one more thing" });
+		await waitResponse("st1");
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(posts()).toHaveLength(asked);
+		release();
+		await waitSettledSince(before);
+		expect(states()).toEqual(["compaction_start", "compaction_reading", "compaction_end"]);
+		expect(posts()).toHaveLength(asked + 1);
+		expect(JSON.stringify(posts().at(-1)!.body!.messages)).toContain("one more thing");
 	});
 
 	it("snapshot_changes lists a step's files with diffs; undo_file puts one back and deletes a creation", async () => {
@@ -1873,12 +2004,14 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		await promptAndSettle("p3", "again");
 		let posts = sentMessages();
 		expect(lineIn(posts.at(-1)!, "Changed outside this chat since you last saw them:")).toBe(true);
-		expect(posts.at(-1)!.some((m) => JSON.stringify(m).includes(aPath))).toBe(true);
+		// (what changed, not only where)
+		expect(JSON.stringify(posts.at(-1))).toContain(
+			JSON.stringify("a.txt (1 line added, 1 removed)\n```diff\n@@ -1 +1 @@\n-a1\n+a2-external\n```").slice(1, -1),
+		);
 
 		await promptAndSettle("p4", "third");
 		posts = sentMessages();
-		// No new report: the only copy in context is the saved custom message
-		// from the previous turn (the notice now persists by design).
+		// No new report: the one of the turn before stays where it was.
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("Changed outside this chat")),
 		).toHaveLength(1);
@@ -1898,17 +2031,167 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 					JSON.stringify(m).includes("Changed outside this chat since you last saw them:"),
 			);
 		expect(folded).toHaveLength(1);
+		// (from the version it was told of, not from the older copy)
+		expect(JSON.stringify(folded[0])).toContain("-a2-external\\n+a3-external");
 
 		await promptAndSettle("p6", "sixth");
 		posts = sentMessages();
-		// Nothing new is reported: the only copies are the saved custom
-		// messages from the two earlier reports (nothing re-fires).
+		// Nothing new is reported: the two earlier reports stay where they were.
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("The user undid some file changes")),
 		).toHaveLength(1);
 		expect(
 			posts.at(-1)!.filter((m) => JSON.stringify(m.content ?? "").includes("Changed outside this chat")),
 		).toHaveLength(2);
+	});
+
+	it("a file the model only read is known as it was then: a change is told with what changed, a file just read is no news", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const aPath = join(projectDir, "a.txt");
+		writeFileSync(aPath, "apple\nbanana\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		await waitResponse("mc1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		const notes = () =>
+			(JSON.stringify(sentMessages().at(-1)).match(/Changed outside this chat[^"]*/g) ?? []) as string[];
+		await toolTurn("p1", "read a", "read", { path: "a.txt" });
+		writeFileSync(aPath, "apple\nmango\n");
+		await promptAndSettle("p2", "what changed?");
+		expect(notes()).toHaveLength(1);
+		expect(notes()[0]).toContain("-banana\\n+mango");
+		// Changed again, and the first step of the turn reads it: told once, with the turn's first request.
+		writeFileSync(aPath, "apple\nmelon\n");
+		await toolTurn("p3", "read it again", "read", { path: "a.txt" });
+		expect(notes()).toHaveLength(2);
+		expect(notes()[1]).toContain("-mango\\n+melon");
+		// The model's own command changes it, and removes it: no news.
+		await toolTurn("p4", "change it", "bash", { command: "echo pear > a.txt" });
+		await toolTurn("p5", "remove it", "bash", { command: "rm a.txt" });
+		await promptAndSettle("p6", "and now?");
+		expect(notes()).toHaveLength(2);
+	});
+
+	it("what the app tells the model during a task, and after the chat is opened again, stays where it was told", async () => {
+		if (!undoGitAvailable()) return;
+		const { chatPath } = await makeHost({ withExtensions: true, withTools: true });
+		const projectDir = join(tempDir, "project");
+		const [aPath, bPath] = [join(projectDir, "a.txt"), join(projectDir, "b.txt")];
+		writeFileSync(aPath, "a1\n");
+		writeFileSync(bPath, "b1\n");
+		writeFileSync(join(projectDir, "AGENTS.md"), "# Notes\nUse tabs.\n");
+		const skill = join(tempDir, "skills", "bake-bread");
+		mkdirSync(skill, { recursive: true });
+		writeFileSync(join(skill, "SKILL.md"), "---\nname: bake-bread\ndescription: Use for bread.\n---\n\nKnead it.\n");
+		send({
+			id: "ns1",
+			type: "new_session",
+			sessionId: "chat-1",
+			cwd: projectDir,
+			sessionPath: chatPath,
+			pcId: "pc-1",
+		});
+		expect((await waitResponse("ns1")).success).toBe(true);
+		send({ id: "mc1", type: "set_chat_meta", patch: { kind: "code", mainFolder: projectDir } });
+		await waitResponse("mc1");
+		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se1");
+		await toolTurn("p1", "make c", "bash", { command: "printf c > c.txt" });
+		await toolTurn("p2", "read a", "read", { path: "a.txt" });
+		await toolTurn("p3", "read b", "read", { path: "b.txt" });
+		await toolTurn("p4", "open the skill", "ability", { name: "bake-bread" });
+
+		// Each of these is told with the first request of a turn that goes on for another step.
+		const engine = globalThis.fetch;
+		let during: (() => void) | undefined;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const answer = await engine(input, init);
+			if (String(input).includes("/chat/completions")) {
+				during?.();
+				during = undefined;
+			}
+			return answer;
+		}) as typeof globalThis.fetch;
+		writeFileSync(aPath, "a2\n");
+		await toolTurn("q1", "outside change before", "read", { path: "b.txt" });
+		// (changed while the step runs: told after the step's result)
+		during = () => {
+			writeFileSync(bPath, "b2\n");
+			toolCallPlan ??= { name: "read", args: JSON.stringify({ path: "a.txt" }) };
+		};
+		await toolTurn("q2", "outside change during", "read", { path: "a.txt" });
+		send({ id: "cs1", type: "set_chat_settings", sessionId: "chat-1", skillsDisabled: ["bake-bread"] });
+		await waitResponse("cs1");
+		await toolTurn("q3", "skill off", "read", { path: "a.txt" });
+		writeFileSync(join(tempDir, "instructions.md"), "Always be brief.");
+		await toolTurn("q4", "instructions", "read", { path: "a.txt" });
+		// News of a finished job starts a reply of its own, with a change of the notes and a file in the same request.
+		writeFileSync(join(projectDir, "AGENTS.md"), "# Notes\nUse spaces.\n");
+		writeFileSync(aPath, "a3\n");
+		toolCallPlan = { name: "read", args: JSON.stringify({ path: "b.txt" }) };
+		let before = settledCount();
+		await host!.session.sendCustomMessage(
+			{
+				customType: "runmyai-job-notice",
+				content: "[App note] The job ended.",
+				display: false,
+				details: { noticeIds: [], wake: true },
+			},
+			{ triggerTurn: true },
+		);
+		await waitSettledSince(before);
+		// A finished password pick (question and answer) stays too.
+		before = settledCount();
+		await host!.session.sendCustomMessage(
+			{
+				customType: "runmyai-secret-pick",
+				content: "[App note] Which one?",
+				display: false,
+				details: { pickId: "k1" },
+			},
+			{ triggerTurn: true },
+		);
+		await waitSettledSince(before);
+		host!.session.sessionManager.appendCustomEntry("runmyai-secret-pick-done", { pickId: "k1", answered: true });
+		await promptAndSettle("q5", "after the pick");
+
+		const told = JSON.stringify(sentMessages().at(-1));
+		for (const text of [
+			"-a1\\\\n+a2",
+			"-b1\\\\n+b2",
+			"-a2\\\\n+a3",
+			"was turned off",
+			"Always be brief.",
+			"Use spaces.",
+			"Which one?",
+		]) {
+			expect(told.split(JSON.parse(`"${text}"`)).length - 1, text).toBe(1);
+		}
+
+		// The app closed and opened again: the chat is sent as it was.
+		await host!.dispose();
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+		await makeHost({ withExtensions: true, withTools: true });
+		send({ id: "op2", type: "open_session", path: chatPath, cwd: projectDir });
+		expect((await waitResponse("op2")).success).toBe(true);
+		send({ id: "cs2", type: "set_chat_settings", sessionId: "chat-1", skillsDisabled: ["bake-bread"] });
+		await waitResponse("cs2");
+		send({ id: "se2", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
+		await waitResponse("se2");
+		await promptAndSettle("r1", "still the same?");
+		expect(JSON.stringify(sentMessages().at(-1)).length).toBeGreaterThan(told.length);
 	});
 
 	it("a rewind that put the files back tells the model nothing; one that kept them tells it once", async () => {
@@ -2400,6 +2683,69 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 			);
 			const ents = await entries();
 			expect(ents.find((e) => e.customType === "runmyai-interrupted")?.data).toEqual({ entryId: "a1" });
+		});
+
+		it("a new message after a Pause inside a tool call: the model reads the half call as it wrote it, and that it was stopped", async () => {
+			const { filesDir } = await makeHost();
+			const cutText = "Here it is.\n<tool_call>\n<function=write>\n<parameter=content>\none\ntw";
+			const usage = {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			const at = (n: number) => `2026-01-01T00:00:0${n}.000Z`;
+			const lines = [
+				{ type: "session", version: 3, id: "chat-3", timestamp: at(0), cwd: filesDir },
+				{
+					type: "message",
+					id: "u1",
+					parentId: null,
+					timestamp: at(1),
+					message: { role: "user", content: [{ type: "text", text: "write a file" }], timestamp: 1 },
+				},
+				{
+					type: "message",
+					id: "a1",
+					parentId: "u1",
+					timestamp: at(2),
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "A file then.", thinkingSignature: "reasoning_content" },
+							{ type: "text", text: "Here it is." },
+							{ type: "toolCall", id: "t1", name: "write", arguments: { path: "a.txt", content: "one" } },
+						],
+						cutText,
+						api: "openai-completions",
+						provider: "tokenwing",
+						model: "flint-40b",
+						usage,
+						stopReason: "aborted",
+						timestamp: 2,
+					},
+				},
+			];
+			mkdirSync(join(tempDir, "chats", "Chat", "chat-3"), { recursive: true });
+			const path = join(tempDir, "chats", "Chat", "chat-3", "chat.jsonl");
+			writeFileSync(path, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+			send({ id: "op1", type: "open_session", path, cwd: filesDir });
+			expect((await waitResponse("op1")).success).toBe(true);
+			send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-3" });
+			await waitResponse("se1");
+			await promptAndSettle("p1", "something else");
+			const sent = captured.filter((r) => r.method === "POST" && r.body?.messages).at(-1)!.body!
+				.messages as ParsedLine[];
+			const reply = sent.find((m) => m.role === "assistant")!;
+			expect([reply.reasoning_content, reply.content, reply.tool_calls]).toEqual([
+				"A file then.",
+				cutText,
+				undefined,
+			]);
+			expect(sent.some((m) => m.role === "tool")).toBe(false);
+			expect(JSON.stringify(sent)).toContain("The user paused you; this was stopped: `write a.txt`.");
 		});
 
 		it("Resume continues a half reply a crash left (only its deltas in the file)", async () => {

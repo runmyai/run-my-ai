@@ -1,14 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
+import '../data/models.dart';
 import '../engine/commands.dart';
 import '../state/benchmark.dart';
 import '../state/chats.dart';
+import '../state/context_ring.dart';
 import '../state/library.dart';
 import '../state/providers.dart';
 import '../state/section.dart';
 import '../state/serve.dart';
+import '../system/open_url.dart';
 import '../theme.dart';
 import 'watch_listenable.dart';
 import 'buttons.dart';
@@ -124,6 +130,9 @@ class _ContextPicker extends ConsumerWidget {
     final c = context.colors;
     final shown = ref.watch(shownContextProvider);
     if (shown == null) return const SizedBox.shrink();
+    final tokens = ref.watch(contextRingProvider.select((r) => r.tokens)) ?? 0;
+    // (the chat's own length stays: it is compacted there)
+    bool tooLong(int length) => length != shown.value && tokens >= length * compactsAtShare;
     return MenuAnchor(
       style: bareMenuStyle,
       clipBehavior: Clip.none,
@@ -136,13 +145,19 @@ class _ContextPicker extends ConsumerWidget {
           padding: const EdgeInsets.symmetric(vertical: 8),
           children: [
             for (final length in shown.options)
-              MenuItemButton(
-                key: Key('context-$length'),
-                onPressed: () => ref.read(chatsProvider.notifier).pickContext(length),
-                trailingIcon: length == shown.value ? Icon(Icons.check, size: 16, color: c.text) : null,
-                child: SizedBox(
-                  width: 56,
-                  child: Text(contextLabel(length), style: TextStyle(fontSize: FontSizes.body, color: c.text)),
+              Tooltip(
+                message: tooLong(length) ? 'This chat is too long for ${contextLabel(length)}. Compact it first.' : '',
+                child: MenuItemButton(
+                  key: Key('context-$length'),
+                  onPressed: tooLong(length) ? null : () => ref.read(chatsProvider.notifier).pickContext(length),
+                  trailingIcon: length == shown.value ? Icon(Icons.check, size: 16, color: c.text) : null,
+                  child: SizedBox(
+                    width: 56,
+                    child: Text(
+                      contextLabel(length),
+                      style: TextStyle(fontSize: FontSizes.body, color: tooLong(length) ? c.textMuted : c.text),
+                    ),
+                  ),
                 ),
               ),
           ],
@@ -160,6 +175,74 @@ class _ContextPicker extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// Opens a folder in the computer's file manager (tests give their own).
+@visibleForTesting
+Future<bool> Function(String path) openWorkFolder = openPath;
+
+/// The folder a Projects chat works in, next to the context length: its name, and a click opens it in the file manager.
+/// A new chat shows the folder picked for it, and nothing while none is; a chat started without one says "Default
+/// folder" (its own folder in the chats folder). It gives way in a narrow window: the name is cut.
+class WorkFolder extends ConsumerWidget {
+  const WorkFolder({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (kind, info, picked) = ref.watch(
+      chatsProvider.select((s) => (s.kind, s.openId == null ? null : s.byId(s.openId), s.openId == null ? s.newChatFolders.main : null)),
+    );
+    ref.watch(foldersProvider); // (the chats folder can be moved)
+    final String? path = info != null
+        ? (info.kind == ChatKind.code ? ref.read(chatsProvider.notifier).workFolderOf(info) : null)
+        : (kind == ChatKind.code ? picked : null);
+    if (path == null) return const SizedBox.shrink();
+    final name = info != null && info.mainFolder == null ? 'Default folder' : folderNameOf(path);
+
+    Future<void> open() async {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (!await openWorkFolder(path)) messenger?.showSnackBar(SnackBar(content: Text("Couldn't open $path")));
+    }
+
+    return _GivesWay(
+      child: Padding(
+        padding: const EdgeInsets.only(left: 4),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 280),
+          child: Tooltip(
+            message: path,
+            child: _Lift(
+              key: const Key('work-folder'),
+              onTap: () => unawaited(open()),
+              child: Text(
+                name,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: FontSizes.body, color: context.colors.textSecondary),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Asks for no width of its own, so the row it is in does not make the window's smallest width larger.
+class _GivesWay extends SingleChildRenderObjectWidget {
+  const _GivesWay({required Widget super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderGivesWay();
+}
+
+class _RenderGivesWay extends RenderProxyBox {
+  @override
+  double computeMinIntrinsicWidth(double height) => 0;
+
+  @override
+  double computeMaxIntrinsicWidth(double height) => 0;
 }
 
 /// The picker's button: plain at rest; under the pointer (and while its list is open, [raised]) it lifts at once

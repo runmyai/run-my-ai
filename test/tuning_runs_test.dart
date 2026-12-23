@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
@@ -185,12 +186,26 @@ void main() {
     expect(tuning().busy, isEmpty);
   });
 
+  test('the first chats are prepared after the tune of a download, not after a tune asked for by hand', () async {
+    final seen = <(String?, String?)>[];
+    container.listen(tuningRunsProvider, (_, t) => seen.add((t.tuning, t.preparing)));
+    container.read(libraryProvider.notifier).download(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isNotEmpty);
+    expect(seen.lastIndexWhere((s) => s.$1 != null), lessThan(seen.indexWhere((s) => s.$2 != null)), reason: 'the tune first');
+    expect(tuning().preparing, isNull);
+    seen.clear();
+    container.read(tuningRunsProvider.notifier).tuneAgain(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isEmpty);
+  });
+
   test('a model with a kept result is not tuned after its download', () async {
     backend.kept['m/f'] = {'threads': 8};
     container.read(libraryProvider.notifier).download(_file);
     await settle();
     expect(container.read(libraryProvider).downloaded, contains('m/f'));
-    expect(backend.calls, isEmpty);
+    expect(backend.calls.where((c) => c.startsWith('tune')), isEmpty);
   });
 
   test('a tune waits while a reply is being written and goes when it ends', () async {
@@ -337,6 +352,48 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     expect(find.byKey(const Key('tune-status-m/f')), findsNothing);
     expect(find.text('Downloaded'), findsOneWidget);
+  });
+
+  testWidgets("a downloaded model's card is as tall as the others: its buttons stay on one line", (tester) async {
+    await tester.runAsync(() {
+      final font = FontLoader('Noto Sans');
+      for (final f in ['Regular', 'Medium']) {
+        font.addFont(Future.value(ByteData.sublistView(File('assets/fonts/NotoSans-$f.ttf').readAsBytesSync())));
+      }
+      return font.load();
+    });
+    CatalogModel model(String id, String quantization, int gb) => CatalogModel(
+      id: id, name: id, lab: id, parameters: '35B', activeParameters: '3B', madeBy: '', country: '', released: '',
+      type: '', input: '', output: '', maxContext: '',
+      files: [ModelFile(id: '$id/f', quantization: quantization, sizeBytes: gb * 1000000000)],
+    );
+    final models = [for (final on in ['on', 'off']) ...[
+      model('ling $on', 'MXFP4', 70), model('flint $on', 'UD-Q4_K_XL', 25),
+      model('qwen3.8 $on', 'WV-v5 3.5bpw', 85), model('qwen4 $on', 'UD-Q4_K_XL', 36),
+    ]];
+    Storage(dir).writeLibrary(LibraryData(downloaded: {for (final m in models) if (m.id.endsWith(' on')) m.files.first.id}));
+    final scope = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        chatStoreProvider.overrideWithValue(store),
+        backendProvider.overrideWithValue(backend),
+        catalogProvider.overrideWith((ref) => models),
+      ],
+    );
+    addTearDown(scope.dispose);
+    tester.view.physicalSize = const Size(1400, 4000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: scope,
+        child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: StorePage())),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Delete'), findsNWidgets(4));
+    final heights = {for (final m in models) m.id: tester.getSize(find.byKey(Key('model-card-${m.id}'))).height};
+    expect(heights.values.toSet(), hasLength(1), reason: '$heights');
   });
 
   testWidgets('Tune is off while a reply is being written', (tester) async {

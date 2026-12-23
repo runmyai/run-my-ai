@@ -291,6 +291,10 @@ class ServeNotifier extends Notifier<ServeState> {
       _session.setError('The PC is being measured for a model (tuning). Host once that finishes.');
       return;
     }
+    if (ref.read(tuningRunsProvider).preparing != null) {
+      await ref.read(chatsProvider.notifier).endOpenings();
+      if (!ref.mounted || state.phase != ServePhase.idle) return;
+    }
     final reach = state.reach;
     final port = reach == ServeReach.internet ? state.internetPort : state.port;
     if (portRefused(reach, port) case final refused?) {

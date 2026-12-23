@@ -21,6 +21,7 @@ import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/notifications.dart';
+import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/queue.dart';
 import 'package:runmyai/system/folders.dart';
@@ -105,6 +106,8 @@ void main() {
     parameters: '1B',
     activeParameters: '1B',
     files: [file],
+    thinking: ModelThinking.optional,
+    thinkingLevels: ['low', 'xhigh'],
   );
 
   late Directory dir;
@@ -131,6 +134,7 @@ void main() {
         backendProvider.overrideWithValue(backend = _Backend()),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
         harnessChatClientProvider.overrideWithValue(client),
+        catalogFilesProvider.overrideWithValue({file.id: (model: model, file: file)}),
         foldersProvider.overrideWith(() => _Folders(dir.path)),
       ],
     );
@@ -207,6 +211,34 @@ void main() {
       shown.map((m) => (m.role, m.text, m.interrupted, m.node)).toList(),
       reason: 'the open chat after the run equals the file read back',
     );
+  });
+
+  test('the work before a message sent mid-task stays with the answer above it', () async {
+    expect(await chats().send('make it', file), isTrue);
+    await settle(100);
+    held
+      ..add(const ReplyText('First the plan, which is a long sentence. '))
+      ..add(const ReplyToolStart(callId: 'c1', name: 'write', label: 'Write', argsText: 'a.ts'))
+      ..add(const ReplyToolStart(callId: 'c2', name: 'bash', label: 'Bash', argsText: 'npm test'))
+      ..add(const ReplyToolEnd(callId: 'c1', name: 'write', label: 'Write', resultText: 'ok'))
+      ..add(const ReplyUserMessage('which enemies?'))
+      ..add(const ReplyNextMessage())
+      ..add(const ReplyToolEnd(callId: 'c2', name: 'bash', label: 'Bash', resultText: 'late'))
+      ..add(const ReplyText('A walker.'))
+      ..add(const ReplyToolStart(callId: 'c3', name: 'edit', label: 'Edit', argsText: 'b.ts'));
+    await settle(60);
+    final shown = state().open!.messages;
+    expect(shown.map((m) => m.text), ['make it', 'First the plan, which is a long sentence. ', 'which enemies?', 'A walker.']);
+    expect([for (final s in state().turnSteps) (s.callId, s.textBefore)], [('c3', 9)]);
+    final before = state().earlierSteps[shown[1].node]!;
+    expect([for (final s in before) (s.callId, s.resultText)], [('c1', 'ok'), ('c2', 'late')]);
+    expect(state().answerStartedAt, isNotNull);
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(100);
+    expect(state().earlierSteps, isEmpty);
+    expect(state().turnSteps, isEmpty);
+    expect(state().answerStartedAt, isNull);
   });
 
   test('a second steer after the first one is delivered is still steered, not queued', () async {
@@ -345,11 +377,177 @@ void main() {
     expect(gate.holds, baseline);
   });
 
-  test('dismissing a pending steering removes it from the above-the-box list', () async {
+  test('a waiting message taken back leaves the list with its files and quotes, and is not sent', () async {
+    client.queueUpdates = true;
     await sendHeld();
-    await chats().steer('change course');
-    chats().dismissPending('change course');
-    expect(state().pendingSteering, isEmpty);
+    const row = QuoteRow(quote: 'a line', source: 's', comment: 'why?');
+    expect(await chats().followUp('later', rows: const [row]), isTrue);
+    await settle(20);
+    final listed = state().pendingFollowUps.single;
+    final back = await chats().takeBackFollowUp(listed);
+    await settle(20);
+    expect(back!.text, 'later');
+    expect(back.rows.single.comment, 'why?');
+    expect(state().pendingFollowUps, isEmpty);
+    expect(client.followUps, isEmpty);
+  });
+
+  test('a compaction during a reply puts its line above the reply; one that made nothing shorter does not', () async {
+    await sendHeld();
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyCompacting(false));
+    await settle();
+    expect(state().open!.notes, isEmpty);
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyCompacting(false, compacted: true));
+    await settle();
+    final note = state().open!.notes.single;
+    expect([note.compacted, note.afterNode], [true, state().open!.messages.first.node]);
+    // It stays while the reply goes on.
+    held.add(const ReplyText('more words'));
+    await settle(200);
+    expect(state().open!.messages.last.text, contains('more words'));
+    expect(state().open!.notes, hasLength(1));
+  });
+
+  test('a chat is read again for another thinking level than its last turn ran with, until the user agreed', () async {
+    expect(chats().rereadsWith('low'), isFalse, reason: 'a new chat');
+    await sendHeld();
+    expect(chats().ranThinking, 'off');
+    expect(chats().rereadsWith('off'), isFalse);
+    expect(chats().rereadsWith('low'), isTrue, reason: 'after one message already');
+    chats().agreeThinking('low');
+    expect(chats().rereadsWith('low'), isFalse);
+    expect(chats().rereadsWith('xhigh'), isTrue);
+    held.add(const ReplyDone({}, finishReason: 'stop'));
+    await held.close();
+    await settle();
+    // The next turn runs with it: from then on the old one is the one that costs.
+    container.read(prefsProvider.notifier).setThinking('m', 'low');
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('two', file), isTrue);
+    await settle(100);
+    expect(chats().ranThinking, 'low');
+    expect(chats().rereadsWith('off'), isTrue);
+    chats().newChat();
+    expect(chats().rereadsWith('xhigh'), isFalse);
+  });
+
+  test('the openings of a new chat are saved ahead for every thinking level, in a hidden chat that is gone after', () async {
+    final run = chats().prepareOpenings(file);
+    await settle(150);
+    expect(client.openings.single, [(on: false, effort: null), (on: true, effort: 'low'), (on: true, effort: 'xhigh')]);
+    expect(state().chats, isEmpty);
+    expect(state().replyingId, isNull);
+    held.add(const ReplyDone({}, finishReason: 'stop'));
+    await held.close();
+    await run;
+    expect(Directory('${dir.path}/harness/openings').existsSync(), isFalse);
+    // The next chat is opened in the harness as always.
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('one', file), isTrue);
+    await settle(150);
+    expect(client.replies, hasLength(2));
+    expect(client.openings, hasLength(1), reason: 'an ordinary turn asks for none');
+  });
+
+  test('a message sent while the openings are saved ends that and goes first', () async {
+    final run = chats().prepareOpenings(file);
+    await settle(150);
+    expect(client.replies, hasLength(1));
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('first', file), isTrue);
+    await run;
+    await settle(200);
+    expect(client.replies, hasLength(2));
+    expect(state().replyingId, isNotNull);
+    expect(state().open!.messages.first.text, 'first');
+  });
+
+  test('a message sent while the chat is compacted waits for that, and goes out then', () async {
+    expect(await chats().send('one', file), isTrue);
+    await settle(100);
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(150);
+    final chatId = state().openId!;
+    client.compactGate = Completer<void>();
+    unawaited(chats().compactIdle(chatId));
+    await settle(30);
+    expect(state().idleCompacting?.chatId, chatId);
+    final before = client.replies.length;
+    held = StreamController<ReplyEvent>();
+    unawaited(chats().send('two', file));
+    await settle(150);
+    expect(client.replies, hasLength(before));
+    expect(state().compactingHere, isTrue);
+    client.compactGate!.complete();
+    await settle(150);
+    expect(client.replies, hasLength(before + 1));
+    expect(state().compactingHere, isFalse);
+    client.replies.last.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await client.replies.last.close();
+    await settle(100);
+  });
+
+  test('Compact with nothing replying: the model is loaded, then the chat is compacted and read, with how far it is', () async {
+    await sendHeld();
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(150);
+    final chatId = state().openId!;
+    await backend.stopEngine();
+    backend.loading = Completer<void>();
+    client.compactGate = Completer<void>();
+    unawaited(chats().compactIdle(chatId));
+    await settle();
+    expect([state().loadingModel, client.compactCalls], ['M', 0]);
+    backend.loading!.complete();
+    await settle();
+    expect([state().loadingModel, client.compactCalls, state().compactReading], [null, 1, false]);
+    client.onCompactRead!(const ReplyProgress(processed: 5, total: 100, cached: 0, millis: 1));
+    expect(state().readPercent, isNull, reason: 'what is read for the notes is part of the compacting');
+    client.onCompactRead!(null);
+    client.onCompactRead!(const ReplyProgress(processed: 45, total: 100, cached: 0, millis: 1));
+    expect([state().compactReading, state().readPercent], [true, 45]);
+    client.compactGate!.complete();
+    await settle();
+    expect([state().compactReading, state().readPercent, state().idleCompacting], [false, null, null]);
+  });
+
+  test('a compaction inside a reply: compacting, then how far the reading is, then its line', () async {
+    await sendHeld();
+    held
+      ..add(const ReplyCompacting(true))
+      ..add(const ReplyProgress(processed: 30, total: 100, cached: 0, millis: 1));
+    await settle();
+    expect([state().compactingHere, state().compactReading, state().readPercent], [true, false, null]);
+    held
+      ..add(const ReplyCompacting(true, reading: true))
+      ..add(const ReplyProgress(processed: 60, total: 100, cached: 0, millis: 1));
+    await settle();
+    expect([state().compactReading, state().readPercent, state().open!.notes.length], [true, 60, 0]);
+    held.add(const ReplyCompacting(false, compacted: true));
+    await settle();
+    expect([state().compactingHere, state().compactReading, state().readPercent], [false, false, null]);
+    expect(state().open!.notes, hasLength(1));
+  });
+
+  test('a waiting message the model already has is not taken back', () async {
+    client.queueUpdates = true;
+    await sendHeld();
+    await chats().followUp('later');
+    client.takesBack = false;
+    expect(await chats().takeBackFollowUp('later'), isNull);
+  });
+
+  test('a waiting skill message is shown and comes back as it was typed', () {
+    const wire = '<skill name="review" location="/s/SKILL.md">\nReferences are relative to /s.\n\nbody\n</skill>';
+    expect(ChatsNotifier.typedText('$wire\n\nthis file'), '/skill:review this file');
+    expect(ChatsNotifier.typedText(wire), '/skill:review');
+    expect(ChatsNotifier.typedText('plain <skill>'), 'plain <skill>');
   });
 
   group('reader: steer display entries and the interrupted mark', () {

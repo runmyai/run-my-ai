@@ -188,6 +188,11 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 */
 	continueFinalMessage?: "content" | "reasoning_content";
 	/**
+	 * Only have the model read the context, so that the next request goes on from there: nothing is written.
+	 * Providers that cannot do that ignore it.
+	 */
+	readAhead?: boolean;
+	/**
 	 * Do not use or record server-side continuation state for this request (for example
 	 * Anthropic message threads). Set this for replays such as cache warming, which must not
 	 * replace the state of the real conversation. Providers that do not keep continuation
@@ -544,6 +549,11 @@ export interface AssistantMessage {
 	thinkingLevel?: ModelThinkingLevel;
 	diagnostics?: AssistantMessageDiagnostic[]; // Redacted provider/runtime diagnostics for failures and recoveries.
 	usage: Usage;
+	/**
+	 * A reply that was stopped while it wrote a tool call: all it wrote after its thinking, as it wrote it. The model
+	 * reads this in place of the text and the half call, so what it has in its memory stays valid.
+	 */
+	cutText?: string;
 	stopReason: StopReason;
 	deferred?: DeferredHandle;
 	errorMessage?: string;
@@ -561,6 +571,11 @@ export interface AssistantMessage {
 	 * for deferred results fetched later.
 	 */
 	durationMs?: number;
+	/**
+	 * Milliseconds from `timestamp` at which each part of `content` began to be written, set with `durationMs`. Below
+	 * zero for a part of an earlier attempt that this response continues.
+	 */
+	partsMs?: number[];
 }
 
 /** A tool call that another tool made while it ran, for example from a codemode script. */

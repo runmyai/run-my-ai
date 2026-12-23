@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/chats.dart';
 import '../state/context_ring.dart';
 import '../theme.dart';
 import 'buttons.dart';
@@ -208,10 +209,14 @@ class ContextCard extends ConsumerWidget {
             alignment: Alignment.centerLeft,
             child: AppButton(
               key: const Key('context-compact'),
-              label: 'Compact now',
+              label: !ring.compactQueued
+                  ? 'Compact now'
+                  : (ref.watch(chatsProvider.select((s) => s.replyingId == s.openId))
+                      ? 'Compacts after this step'
+                      : 'Compacts after the other chat'),
               dense: true,
               // (greyed out while the chat is too short for a compaction to help)
-              onTap: (compacting || ring.compactQueued || tokens < compactFromTokens)
+              onTap: (compacting || ring.compactQueued || tokens < window * compactFromShare)
                   ? null
                   : () => ref.read(contextRingProvider.notifier).requestCompact(),
             ),

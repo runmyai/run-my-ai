@@ -61,11 +61,15 @@ class ChatFile {
     required this.turnSteps,
     this.resumedNodes = const {},
     this.contextTokens,
+    this.ranThinking,
   });
 
   /// The chat's real size after its last engine request on the shown path (that request's prompt and what it
   /// wrote, as the engine counted it); null before any.
   final int? contextTokens;
+
+  /// The thinking its last reply ran with: 'off', 'on' (a model without levels) or the level; null when not known.
+  final String? ranThinking;
 
   /// The `runmyai-header` format version this reader supports.
   static const supportedFormatVersion = 1;
@@ -322,8 +326,9 @@ class ChatFile {
     final attachmentsOf = <String, List<Map<String, Object?>>>{};
     final rowsOf = <String, List<QuoteRow>>{};
     final bookmarkOf = <String, bool>{};
-    // (a null choice: a rewind, nothing is shown after that place until a message made there is chosen)
+    // (a null choice: a rewind, nothing written after that place before it is shown)
     final shownOf = <String?, String?>{};
+    final rewoundAt = <String?, int>{};
     final convAt = <String, String>{};
     final partialOf = <String, (String, String)>{};
     final partialSeqOf = <String, int>{};
@@ -336,7 +341,7 @@ class ChatFile {
     final steerAfter = <String, List<String>>{};
     // Password-fill display entries, counted by the message entry they follow.
     final passwordEnteredAfter = <String, int>{};
-    for (final e in entries) {
+    for (final (at, e) in entries.indexed) {
       final data = dataOf(e);
       if (e['type'] == 'custom' && data != null) {
         switch (e['customType']) {
@@ -374,6 +379,7 @@ class ChatFile {
             final parent = data['parent'];
             if ((child is String || (child == null && data.containsKey('child'))) && (parent == null || parent is String)) {
               shownOf[parent as String?] = child as String?;
+              if (child == null) rewoundAt[parent] = at;
             }
           case 'runmyai-branch':
             final at = data['at'];
@@ -461,6 +467,16 @@ class ChatFile {
       if (!resumedIds.contains(id)) (followers[place] ??= []).add(id);
     }
     int versionOf(String id) => followers[placeOfMessage[id]]?.indexOf(id) ?? 0;
+
+    // A message written there after a rewind is shown again.
+    for (final (at, e) in entries.indexed) {
+      final id = idOf(e);
+      final place = placeOfMessage[id];
+      if (id != null && nodeOf.containsKey(id) && !resumedIds.contains(id) && shownOf.containsKey(place) &&
+          shownOf[place] == null && at > rewoundAt[place]!) {
+        shownOf.remove(place);
+      }
+    }
 
     // The choices as node numbers, for whoever rebuilds the tree from this file (a choice naming no version
     // at its place is dropped here, as the shown walk falls back to the newest there).
@@ -643,20 +659,19 @@ class ChatFile {
     }
 
     final notes = <ChatFileNote>[];
-    // Compaction blocks: each compaction entry shows as one note where
-    // it sits in the chat — its label, then the compacted part's text, opening
-    // the archive line included. A failed or stopped compaction (our custom
-    // entries) shows its reason the same way.
+    // A compaction (shortened messages, a summary, or both in a row) shows as one line where it sits in the chat; a
+    // failed or stopped one (our custom entries) says why instead.
+    bool isCompaction(Map<String, Object?> e) =>
+        e['type'] == 'compaction' || (e['type'] == 'context_edit' && e['replacement'] != null);
+    Map<String, Object?>? before;
     for (final e in entries) {
-      if (e['type'] == 'compaction' && e['summary'] is String) {
+      final previous = before;
+      before = e;
+      if (isCompaction(e)) {
+        if (previous != null && (isCompaction(previous) || isCustom(previous, 'runmyai-compact-failed'))) continue;
         final id = idOf(e);
         final after = id == null ? null : nearestMessageAncestor(id);
-        notes.add(
-          ChatFileNote(
-            'Compacted earlier messages\n\n${e['summary'] as String}',
-            afterNode: after == null ? null : nodeOf[after],
-          ),
-        );
+        notes.add(ChatFileNote.compacted(afterNode: after == null ? null : nodeOf[after]));
         continue;
       }
       if (e['type'] == 'custom' &&
@@ -801,12 +816,18 @@ class ChatFile {
           if (mm['role'] == 'assistant') {
             final content = mm['content'];
             if (content is List) {
-              for (final p in content) {
+              // When each part began to be written; null in a chat file from before that was kept.
+              final began = numberOf(mm['timestamp'])?.toInt();
+              final partsMs = mm['partsMs'];
+              DateTime? startOf(int at) => began != null && partsMs is List && at < partsMs.length && partsMs[at] is num
+                  ? DateTime.fromMillisecondsSinceEpoch(began + (partsMs[at] as num).toInt())
+                  : null;
+              for (final (at, p) in content.indexed) {
                 if (p is! Map) continue;
                 final part = p.cast<String, Object?>();
                 if (part['type'] == 'text' && part['text'] is String) {
                   // (an answer ends the thinking before it: thinking after it is a block of its own)
-                  if ((part['text'] as String).isNotEmpty) closeThinking(tsOf(e));
+                  if ((part['text'] as String).isNotEmpty) closeThinking(startOf(at) ?? tsOf(e));
                   cumText += (part['text'] as String).length;
                 } else if (part['type'] == 'thinking' && part['thinking'] is String) {
                   final text = part['thinking'] as String;
@@ -822,13 +843,15 @@ class ChatFile {
                         name: 'thinking',
                         label: 'Thinking',
                         resultText: text,
-                        startedAt: endTs != null && saved != null ? endTs.subtract(Duration(milliseconds: saved)) : endTs,
+                        startedAt: startOf(at) ??
+                            (endTs != null && saved != null ? endTs.subtract(Duration(milliseconds: saved)) : endTs),
                         textBefore: cumText,
                       ),
                     );
                   }
                 } else if (part['type'] == 'toolCall') {
-                  closeThinking(tsOf(e));
+                  final start = startOf(at) ?? tsOf(e);
+                  closeThinking(start);
                   final args = part['arguments'] is Map ? (part['arguments'] as Map).cast<String, Object?>() : null;
                   final callId = stringOf(part['id']) ?? '';
                   final name = stringOf(part['name']) ?? '';
@@ -840,7 +863,7 @@ class ChatFile {
                       label: name,
                       argsText: stepArgsText(name, args),
                       args: args,
-                      startedAt: tsOf(e),
+                      startedAt: start,
                       textBefore: cumText,
                     ),
                   );
@@ -915,6 +938,19 @@ class ChatFile {
           if (total > 0) return total;
         }
         return null;
+      }(),
+      ranThinking: () {
+        String? set, ran;
+        for (final e in entries) {
+          if (isCustom(e, 'tokenwing-engine')) {
+            final t = dataOf(e)?['thinking'];
+            final effort = t is Map ? t['effort'] : null;
+            set = t is! Map ? null : (t['enabled'] == true ? (effort is String ? effort : 'on') : 'off');
+          }
+          final m = e['message'];
+          if (m is Map && m['role'] == 'assistant') ran = set;
+        }
+        return ran;
       }(),
     );
   }

@@ -61,9 +61,10 @@ class ReplyNextMessage extends ReplyEvent {
 }
 
 /// A step the model is writing right now, before it runs ([name]: its tool; [argsJson]: its arguments so far, as
-/// written); a draft with no [name] ends the one being written.
+/// written; [callId]: its call); a draft with no [name] ends the one being written.
 class ReplyToolDraft extends ReplyEvent {
-  const ReplyToolDraft({this.name, this.argsJson = ''});
+  const ReplyToolDraft({this.callId, this.name, this.argsJson = ''});
+  final String? callId;
   final String? name;
   final String argsJson;
 }
@@ -133,8 +134,14 @@ class ReplyToolEnd extends ReplyEvent {
 
 /// A compaction (automatic or manual) started or ended while the reply is written.
 class ReplyCompacting extends ReplyEvent {
-  const ReplyCompacting(this.active);
+  const ReplyCompacting(this.active, {this.reading = false, this.compacted = false});
   final bool active;
+
+  /// Its last part: the model reads the shortened chat.
+  final bool reading;
+
+  /// It ended and the chat was made shorter.
+  final bool compacted;
 }
 
 /// The reply failed and is being tried again by itself ([attempt] of [maxAttempts]); [active] false: the retrying ended.

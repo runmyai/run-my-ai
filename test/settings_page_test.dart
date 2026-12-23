@@ -122,6 +122,23 @@ void main() {
     expect(find.text('Passwords & sign-ins'), findsOneWidget);
   });
 
+  testWidgets('Instructions are saved as they are typed, also when Settings closes right after, and are there again', (tester) async {
+    final file = File('${dir.path}/instructions.md');
+    await show(tester);
+    expect(file.existsSync(), isFalse);
+    await tester.enterText(find.byKey(const Key('instructions')), 'Keep answers short.');
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(file.readAsStringSync(), 'Keep answers short.');
+    await tester.enterText(find.byKey(const Key('instructions')), 'I use Python.');
+    await tester.pumpWidget(const SizedBox());
+    expect(file.readAsStringSync(), 'I use Python.');
+    await show(tester);
+    expect(find.text('I use Python.'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('instructions')), '');
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(file.readAsStringSync(), isEmpty);
+  });
+
   testWidgets('there is no Send feedback section (it is in the top bar)', (tester) async {
     await show(tester);
     expect(find.text('Send feedback'), findsNothing);

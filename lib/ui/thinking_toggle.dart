@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models.dart';
+import '../state/chats.dart';
+import '../state/context_ring.dart';
 import '../state/prefs.dart';
 import '../theme.dart';
 import 'buttons.dart';
+import 'context_ring.dart' show groupedInt;
 import 'menu_panel.dart';
 
 /// A thinking level as the menu and the tooltip show it ('xhigh' keeps the model's own name).
@@ -15,6 +18,38 @@ String thinkingLabel(String choice) => switch (choice) {
   _ when choice.isEmpty => choice,
   _ => choice[0].toUpperCase() + choice.substring(1),
 };
+
+/// Asks before the open chat is read again for thinking at [choice]: when it is picked, or ([sending]) when a message
+/// goes out in a chat that last ran with another one (each model keeps its choice across chats). True: go on.
+Future<bool> confirmThinking(BuildContext context, WidgetRef ref, String choice, {bool sending = false}) async {
+  final chats = ref.read(chatsProvider.notifier);
+  if (!chats.rereadsWith(choice, whenUnknown: !sending)) return true;
+  final tokens = ref.read(contextRingProvider).tokens;
+  final label = thinkingLabel(choice);
+  final about = tokens == null || tokens <= 0 ? '' : ' (about ${groupedInt(tokens)} tokens)';
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      constraints: const BoxConstraints(maxWidth: 400),
+      title: Text(sending ? 'Send with thinking set to $label?' : 'Change thinking to $label?'),
+      content: Text(
+        '${sending ? 'This chat last ran with thinking set to ${thinkingLabel(chats.ranThinking!)}. ' : ''}'
+        'The model has to read this whole chat again$about, so the next reply will take longer to start.',
+      ),
+      actions: [
+        TextButton(key: const Key('thinking-cancel'), onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+        TextButton(
+          key: const Key('thinking-confirm'),
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(sending ? 'Send' : 'Change'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true) return false;
+  chats.agreeThinking(choice);
+  return true;
+}
 
 /// The bulb: whether [model] thinks before it answers, and how much. A model with levels fills it a part per level
 /// (the base, then a third of the rest per level of three: XHigh all of it) and picks them from a menu; a model with only on / off switches with a
@@ -41,6 +76,12 @@ class ThinkingToggle extends ConsumerWidget {
         ? 'Thinking is on. Click to turn it off.'
         : 'Thinking is off. Click to turn it on.';
     final prefs = ref.read(prefsProvider.notifier);
+    Future<void> pick(String option) async {
+      if (option == choice || !await confirmThinking(context, ref, option)) return;
+      ref.read(chatsProvider.notifier).agreeThinking(option);
+      prefs.setThinking(model.id, option);
+    }
+
     Widget bulb(VoidCallback? onTap) => AppIconButton(
       key: const Key('thinking-toggle'),
       tooltip: tooltip,
@@ -62,7 +103,7 @@ class ThinkingToggle extends ConsumerWidget {
       child: !canChoose
           ? bulb(null)
           : levels.isEmpty
-          ? bulb(() => prefs.setThinking(model.id, on ? 'off' : 'on'))
+          ? bulb(() => pick(on ? 'off' : 'on'))
           : MenuAnchor(
               style: bareMenuStyle,
               alignmentOffset: const Offset(0, 4),
@@ -80,7 +121,7 @@ class ThinkingToggle extends ConsumerWidget {
                         for (final option in ['off', ...levels])
                           MenuItemButton(
                             key: Key('thinking-$option'),
-                            onPressed: () => prefs.setThinking(model.id, option),
+                            onPressed: () => pick(option),
                             trailingIcon: option == choice ? Icon(Icons.check, size: 14, color: c.text) : null,
                             child: Padding(
                               padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 4),

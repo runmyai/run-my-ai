@@ -24,9 +24,11 @@ import 'package:runmyai/state/today.dart';
 import 'package:runmyai/system/watch.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
+import 'package:runmyai/ui/live_reply.dart';
 import 'package:runmyai/ui/markdown/md_view.dart';
 import 'package:runmyai/ui/pages/chat_page.dart' show quoteNeedsCommentText;
 import 'package:runmyai/ui/shell.dart';
+import 'package:runmyai/ui/step_block.dart';
 import 'package:runmyai/ui/welcome.dart';
 
 import 'fake_harness_client.dart';
@@ -470,6 +472,159 @@ void main() {
       expect(container.read(draftRowsProvider)[key] ?? const <QuoteRow>[], isEmpty, reason: 'the steer took the rows');
       await finishTurn(tester);
       await tester.pump(const Duration(milliseconds: 600)); // flush the draft-save debounce
+    });
+
+    testWidgets('while a reply is written its live block is the last thing, under the words before a step too', (tester) async {
+      await pumpApp(tester);
+      final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+      unawaited(container.read(chatsProvider.notifier).send('hello', dummy));
+      for (var i = 0; i < 60 && client.replies.isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+      }
+      final reply = client.replies.single;
+      Future<void> add(ReplyEvent e) async {
+        reply.add(e);
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+
+      Finder words(String part) => find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText().contains(part));
+      List<StepBlock> blocks() => tester.widgetList<StepBlock>(find.byType(StepBlock)).toList();
+      double top(StepBlock b) => tester.getTopLeft(find.byWidget(b)).dy;
+      void liveIsLast(String part, {required int closed}) {
+        final all = blocks();
+        expect([for (final b in all) b.live], [for (var i = 0; i < closed; i++) false, true], reason: part);
+        final live = find.byType(LiveReply);
+        final end = live.evaluate().isNotEmpty && tester.widget<LiveReply>(live.last).text.contains(part)
+            ? tester.getRect(live.last)
+            : tester.getRect(words(part).last);
+        expect(top(all.last), greaterThanOrEqualTo(end.bottom - 1), reason: part);
+        expect(top(all.first), lessThan(end.top + 1), reason: part);
+      }
+
+      await add(const ReplyThinking('First a plan.'));
+      expect(blocks().single.live, isTrue);
+      await add(const ReplyText('Now the fix:'));
+      liveIsLast('Now the fix', closed: 1);
+      await add(const ReplyToolDraft(name: 'edit', argsJson: '{"path":"a.ts"'));
+      // (a state word stays at least 0.6 s, by the real clock)
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 700)));
+      await tester.pump(const Duration(milliseconds: 250));
+      liveIsLast('Now the fix', closed: 1);
+      expect(find.textContaining('Editing'), findsOneWidget);
+      final before = top(blocks().last);
+      await add(const ReplyToolStart(callId: 'c1', name: 'edit', label: 'Edit', argsText: 'a.ts'));
+      liveIsLast('Now the fix', closed: 1);
+      expect(top(blocks().last), closeTo(before, 1), reason: 'it does not move when the step starts');
+      await add(const ReplyToolEnd(callId: 'c1', name: 'edit', label: 'Edit', resultText: 'ok'));
+      await add(const ReplyText('All done.'));
+      liveIsLast('All done', closed: 2);
+      reply.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await reply.close();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(blocks().any((b) => b.live), isFalse);
+    });
+
+    for (final (how, key) in [('its X', 'pending-followup-edit-0'), ('a click', 'pending-followup-0')]) {
+      testWidgets('$how puts a waiting message back into the box', (tester) async {
+        await pumpApp(tester);
+        client.queueUpdates = true;
+        final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+        final notifier = container.read(chatsProvider.notifier);
+        unawaited(notifier.send('make a game', dummy));
+        Future<void> wait() async {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+
+        for (var i = 0; i < 30 && client.replies.isEmpty; i++) {
+          await wait();
+        }
+        await wait();
+        await tester.runAsync(() => notifier.followUp('host it somewhere'));
+        await wait();
+        expect(find.byKey(const Key('pending-followups')), findsOneWidget);
+        final at = tester.getRect(find.byKey(Key(key)));
+        await tester.tapAt(key.contains('edit') ? at.center : at.centerLeft + const Offset(20, 0));
+        await wait();
+        await wait();
+        expect(find.byKey(const Key('pending-followups')), findsNothing);
+        expect(client.followUps, isEmpty);
+        expect(tester.widgetList<EditableText>(find.byType(EditableText)).map((e) => e.controller.text), contains('host it somewhere'));
+        client.replies.single.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+        await client.replies.single.close();
+        await wait();
+        await tester.pump(const Duration(milliseconds: 600));
+      });
+    }
+
+    testWidgets('Compact now with nothing replying has its line at the end of the chat while it runs', (tester) async {
+      await pumpApp(tester);
+      Future<void> wait() async {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      final notifier = container.read(chatsProvider.notifier);
+      unawaited(notifier.send('make a game', container.read(catalogFilesProvider)['dummy/test']!.file));
+      for (var i = 0; i < 30 && client.replies.isEmpty; i++) {
+        await wait();
+      }
+      client.replies.single
+        ..add(const ReplyText('Done.'))
+        ..add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await client.replies.single.close();
+      for (var i = 0; i < 6; i++) {
+        await wait();
+      }
+      client.compactGate = Completer<void>();
+      unawaited(notifier.compactIdle(container.read(chatsProvider).openId!));
+      await wait();
+      await wait();
+      expect(find.byKey(const Key('idle-compacting')), findsOneWidget);
+      expect(find.textContaining('Compacting', findRichText: true), findsWidgets);
+      client.compactGate!.complete();
+      await wait();
+      await wait();
+      expect(find.byKey(const Key('idle-compacting')), findsNothing);
+      await tester.pump(const Duration(milliseconds: 600));
+    });
+
+    testWidgets('the work before a message sent mid-task is drawn above it, never inside the answer under it', (tester) async {
+      await pumpApp(tester);
+      final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+      unawaited(container.read(chatsProvider.notifier).send('make a game', dummy));
+      for (var i = 0; i < 60 && client.replies.isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+      }
+      const table = 'Here:\n\n| Type | Wave |\n|---|---|\n| Walker | 1 |\n| Runner | 3 |\n| Brute | 5 |\n';
+      client.replies.single
+        ..add(ReplyText('A long plan. ' * 4))
+        ..add(const ReplyToolStart(callId: 'c1', name: 'write', label: 'Write', argsText: 'a.ts'))
+        ..add(const ReplyToolEnd(callId: 'c1', name: 'write', label: 'Write', resultText: 'ok'))
+        ..add(const ReplyUserMessage('which enemies?'))
+        ..add(const ReplyNextMessage())
+        ..add(const ReplyText(table));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      final blocks = tester.widgetList<StepBlock>(find.byType(StepBlock)).toList();
+      final asked = tester.getTopLeft(find.text('which enemies?')).dy;
+      final placed = [for (final b in blocks) (b.steps.length, b.live, tester.getTopLeft(find.byWidget(b)).dy < asked)];
+      expect(placed.first, (1, false, true), reason: 'the work above the message');
+      expect(placed.last, (0, true, false), reason: 'the live line under the new answer');
+      expect([for (final p in placed) if (p.$1 > 0) p], hasLength(1));
+      expect(tester.widget<LiveReply>(find.byType(LiveReply)).text, table, reason: 'in one piece');
+      client.replies.single.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await client.replies.single.close();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 150)));
+      await tester.pump(const Duration(milliseconds: 600));
     });
 
     /// Ends the turn that is the [count]th reply the fake held open, with [text].

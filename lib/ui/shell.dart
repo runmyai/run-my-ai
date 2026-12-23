@@ -112,8 +112,8 @@ class Shell extends ConsumerWidget {
   }
 }
 
-/// The page's part of the window's top row: the model picker and the search matches bar (in Chat and Projects), the feedback button,
-/// the bell and the window buttons.
+/// The page's part of the window's top row: the model picker, a Projects chat's folder and the search matches bar (in Chat and Projects), the
+/// feedback button, the bell and the window buttons.
 class _PageTopRow extends StatelessWidget {
   const _PageTopRow({required this.showPicker});
 
@@ -131,16 +131,16 @@ class _PageTopRow extends StatelessWidget {
             child: Row(
               children: [
               if (showPicker) const Padding(padding: EdgeInsets.only(left: 16), child: ModelPicker()),
-              // The stand-in backend's reply speed (a test control; not there with a real engine), in the free room.
-              if (showPicker && devBuild)
-                const Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(padding: EdgeInsets.only(left: 12), child: DevSpeedControl()),
-                  ),
-                )
-              else
-                const Spacer(),
+              // In the free room: the chat's folder and the stand-in backend's reply speed (a test control; not there with
+              // a real engine).
+              Expanded(
+                child: Row(
+                  children: [
+                    if (showPicker) const Flexible(child: WorkFolder()),
+                    if (showPicker && devBuild) const Padding(padding: EdgeInsets.only(left: 12), child: DevSpeedControl()),
+                  ],
+                ),
+              ),
               if (showPicker) const Padding(padding: EdgeInsets.only(right: 12), child: FindBar()),
               const UpdateButton(),
               const Padding(padding: EdgeInsets.only(right: 6), child: FeedbackButton()),

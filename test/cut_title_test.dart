@@ -4,7 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/theme.dart';
-import 'package:runmyai/ui/chat_list.dart';
+import 'package:runmyai/ui/cut_text.dart';
 
 void main() {
   Future<void> show(WidgetTester tester, String title) => tester.pumpWidget(
@@ -14,7 +14,7 @@ void main() {
         alignment: Alignment.centerLeft,
         child: SizedBox(
           width: 200,
-          child: CutTitle(TextSpan(text: title, style: const TextStyle(fontSize: 14)), full: title),
+          child: CutTitle(TextSpan(text: title, style: const TextStyle(fontSize: 14)), full: title, place: rightOfRow),
         ),
       ),
     ),

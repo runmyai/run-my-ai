@@ -1,5 +1,6 @@
 import {
 	type Api,
+	type AssistantMessage,
 	type AssistantMessageEventStream,
 	createAssistantMessageEventStream,
 	type Model,
@@ -18,6 +19,7 @@ import {
 	tokenWingChatTemplateKwargs,
 } from "./engine-state.ts";
 import { cleanInvisible } from "./invisible.ts";
+import { sharedOpeningEnds } from "./opening.ts";
 
 const PROVIDER_ID = "tokenwing";
 
@@ -169,6 +171,43 @@ function stoppedWhenEngineGone(
 	return stream;
 }
 
+/** A reply of [stream] that the engine ended because [signal] stopped it is a stopped one, not one at its end. */
+function endedWhenStopped(
+	stream: AssistantMessageEventStream,
+	signal: AbortSignal | undefined,
+	/** The reply as the model wrote it, once the engine ended it. */
+	written: () => Promise<string | undefined> | undefined,
+): AssistantMessageEventStream {
+	const push = stream.push.bind(stream);
+	const end = stream.end.bind(stream);
+	let stopped: Promise<void> | undefined;
+	stream.push = (event) => {
+		if (event.type !== "done" || !signal?.aborted) return push(event);
+		stopped = Promise.resolve(written()).then((text) => {
+			const message = event.message;
+			message.stopReason = "aborted";
+			message.errorMessage = "Request was aborted";
+			const cut =
+				text && message.content.some((b) => b.type === "toolCall") ? afterThinking(message, text) : undefined;
+			if (cut) message.cutText = cut;
+			push({ type: "error", reason: "aborted", error: message });
+		});
+	};
+	stream.end = (result) => {
+		if (stopped) void stopped.then(() => end(result));
+		else end(result);
+	};
+	return stream;
+}
+
+/** What [written] (the whole reply of [message], as the model wrote it) holds after its thinking. */
+function afterThinking(message: AssistantMessage, written: string): string | undefined {
+	const thinking = message.content.find((b) => b.type === "thinking")?.thinking.trim();
+	if (!thinking) return written;
+	const at = written.indexOf(thinking);
+	return at < 0 ? undefined : written.slice(at + thinking.length).replace(/^\s*<\/\w+>/, "");
+}
+
 /** Tell the engine to stop its work on this chat at once (its stream DELETE). */
 export async function stopTokenWingStream(
 	settings: TokenWingEngineSettings,
@@ -183,6 +222,33 @@ export async function stopTokenWingStream(
 		// The engine may already be gone; stopping is best-effort.
 	}
 }
+
+/**
+ * Ask the engine to end the reply it is writing now, with every word written so far: the reply as the model wrote it
+ * ("" from an engine that does not say), or undefined when it does not end it.
+ */
+async function finishTokenWingReply(
+	settings: TokenWingEngineSettings,
+	id: string,
+	fetchFn: typeof globalThis.fetch,
+): Promise<string | undefined> {
+	try {
+		const answer = await fetchFn(engineUrl(settings.baseUrl, "/v1/chat/completions/control"), {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ id, action: "finish" }),
+			signal: AbortSignal.timeout(1_000),
+		});
+		if (!answer.ok || !answer.headers.get("content-type")?.includes("json")) return undefined;
+		const { success, text } = (await answer.json()) as { success?: unknown; text?: unknown };
+		return success === true ? (typeof text === "string" ? text : "") : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** How long a stopped reply's last words are waited for. */
+const LAST_WORDS_MS = 1_500;
 
 interface EngineChunkInfo {
 	progress?: { processed?: number; total?: number; cache?: number; time_ms?: number };
@@ -217,7 +283,10 @@ function createEngineFetch(
 	sideRequest: boolean,
 	onTimingsDone: (timings: Record<string, unknown>) => void,
 	onTapDone: () => void,
+	/** The reply's id, with its first word. */
+	onWriting: (id: string) => void,
 	continueFinalMessage?: "content" | "reasoning_content",
+	readAhead?: boolean,
 ): typeof globalThis.fetch {
 	return async (input, init) => {
 		let body = init?.body;
@@ -247,6 +316,13 @@ function createEngineFetch(
 				// The model maker's sampling for the thinking state, over anything Pi set.
 				if (settings.sampling) Object.assign(json, settings.sampling);
 				if (sideRequest) json.cache_disk_save = false;
+				// (read and saved, nothing written; not the start of an answer either: a message can come before it)
+				if (readAhead) Object.assign(json, { n_predict: 0, add_generation_prompt: false });
+				const first = (json.messages as Array<{ role?: unknown; content?: unknown }> | undefined)?.[0];
+				if (first?.role === "system" && typeof first.content === "string") {
+					const ends = sharedOpeningEnds(first.content);
+					if (ends.length > 0) json.cache_disk_opening = ends;
+				}
 				// Continuation of the trailing assistant message (steering cut into
 				// thinking): the engine rejects both flags together, so the
 				// generation prompt must be off explicitly.
@@ -261,11 +337,54 @@ function createEngineFetch(
 		}
 		const headers = new Headers(init?.headers);
 		headers.set("X-Conversation-Id", settings.conversationId);
+		if (settings.openings && typeof body === "string") {
+			for (const { enabled, effort } of settings.openings) {
+				const thinking = enabled === undefined ? undefined : { enabled, effort };
+				const response = await baseFetch(input, {
+					...init,
+					headers,
+					body: JSON.stringify({
+						...JSON.parse(body),
+						chat_template_kwargs: tokenWingChatTemplateKwargs({ ...settings, thinking }),
+						cache_disk_save: false,
+						stream: false,
+						n_predict: 0,
+					}),
+				});
+				if (!response.ok) return response;
+				await response.arrayBuffer();
+			}
+			const chunk = (delta: object, finish: string | null) =>
+				`data: ${JSON.stringify({ id: "openings", object: "chat.completion.chunk", created: 0, model: model.id, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+			return new Response(
+				`${chunk({ role: "assistant", content: "ok" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
+				{
+					headers: { "Content-Type": "text/event-stream" },
+				},
+			);
+		}
 		const response = await baseFetch(input, { ...init, body, headers });
 		if (response.ok && response.body && typeof response.body.tee === "function") {
 			const [primary, tap] = response.body.tee();
 			void tapEngineStream(tap, model, sessionId, onTimingsDone, onTapDone);
-			return new Response(primary, {
+			const decoder = new TextDecoder();
+			let writing = false;
+			const watched = primary.pipeThrough(
+				new TransformStream<Uint8Array, Uint8Array>({
+					transform(bytes, controller) {
+						if (!writing) {
+							const text = decoder.decode(bytes, { stream: true });
+							const id = /"id":"([^"]+)"/.exec(text)?.[1];
+							if (id && /"(content|reasoning_content|arguments)":"[^"]/.test(text)) {
+								writing = true;
+								onWriting(id);
+							}
+						}
+						controller.enqueue(bytes);
+					},
+				}),
+			);
+			return new Response(watched, {
 				status: response.status,
 				statusText: response.statusText,
 				headers: response.headers,
@@ -377,9 +496,11 @@ export function createTokenWingProvider(): Provider {
 				);
 			}
 			const baseFetch = options?.fetch ?? globalThis.fetch;
+			const readAhead = (options as SimpleStreamOptions | undefined)?.readAhead;
 			let timingsEmitted = false;
 			const emitTimings = (timings: Record<string, unknown>) => {
-				if (timingsEmitted) return;
+				// (reading ahead is no reply: its numbers are nobody's)
+				if (timingsEmitted || readAhead) return;
 				timingsEmitted = true;
 				emitTokenWingEngineEvent({
 					type: "engine_timings",
@@ -407,9 +528,16 @@ export function createTokenWingProvider(): Provider {
 				sideRequest,
 				emitTimings,
 				resolveTapDone,
+				(id) => {
+					replyId = id;
+				},
 				options?.continueFinalMessage,
+				readAhead,
 			);
 			const signal = options?.signal;
+			// The request's own signal: a reply that is stopped while it is written still gets its last words (see onAbort).
+			const cut = new AbortController();
+			let replyId: string | undefined;
 			// Stop must land: with X-Conversation-Id the engine ignores a closed
 			// connection, and a DELETE arriving before the engine registered the
 			// request cancels nothing (with no reply cap it would run to the end
@@ -427,7 +555,9 @@ export function createTokenWingProvider(): Provider {
 					deleteInFlight = undefined;
 				});
 			};
+			let finishing: Promise<string | undefined> | undefined;
 			const endStop = async (): Promise<void> => {
+				if ((await finishing) !== undefined) return;
 				if (stopTimer) clearInterval(stopTimer);
 				stopTimer = undefined;
 				if (endStopOfChat.get(settings.conversationId) === endStop) endStopOfChat.delete(settings.conversationId);
@@ -444,7 +574,20 @@ export function createTokenWingProvider(): Provider {
 						endStopOfChat.delete(settings.conversationId);
 				}
 			};
-			const onAbort = () => {
+			// The engine ends a reply it is writing with all its words: what the chat keeps is then what the engine's memory
+			// holds, and nothing is read again by the next request. Anything else (still reading, an older engine) is cut.
+			const onAbort = async () => {
+				if (replyId) {
+					finishing = finishTokenWingReply(settings, replyId, baseFetch);
+					endStopOfChat.set(settings.conversationId, endStop);
+					if ((await finishing) !== undefined) {
+						if (endStopOfChat.get(settings.conversationId) === endStop)
+							endStopOfChat.delete(settings.conversationId);
+						setTimeout(() => cut.abort(), LAST_WORDS_MS).unref?.();
+						return;
+					}
+				}
+				cut.abort();
 				stopDeadline = Date.now() + 5000;
 				sendStopDelete();
 				if (!stopTimer) {
@@ -453,9 +596,11 @@ export function createTokenWingProvider(): Provider {
 					endStopOfChat.set(settings.conversationId, endStop);
 				}
 			};
+			if (signal?.aborted) cut.abort();
 			signal?.addEventListener("abort", onAbort, { once: true });
 			const requestOptions = {
 				...options,
+				...(signal ? { signal: cut.signal } : {}),
 				// The app's cap (if any) replaces whatever the caller carried;
 				// createEngineFetch enforces it exactly on the wire.
 				maxTokens: settings.maxOutputTokens,
@@ -495,7 +640,8 @@ export function createTokenWingProvider(): Provider {
 						sendStopDelete();
 					}
 				});
-			return sideRequest ? result : stoppedWhenEngineGone(result, settings, baseFetch);
+			const ended = endedWhenStopped(result, signal, () => finishing);
+			return sideRequest ? ended : stoppedWhenEngineGone(ended, settings, baseFetch);
 		}) as StreamFunction<TApi>;
 	};
 

@@ -158,6 +158,7 @@ class FakeHarnessClient extends HarnessChatClient {
     List<HarnessPromptPart>? content,
     List<ChatAttachment> attachments = const [],
   }) {
+    if (_openingsOnly && heldOf == null) return Stream.value(const ReplyDone({}, finishReason: 'stop'));
     onPrompt?.call(message);
     promptTexts.add(message);
     contents.add(content);
@@ -227,9 +228,13 @@ class FakeHarnessClient extends HarnessChatClient {
   Future<({int tokens, int contextWindow, bool exact, int instructions, int? earlier, int chat, int files})>
       contextUsage() async => contextUsageResult;
 
+  /// What the last compact was told to report its reading to.
+  void Function(ReplyProgress? progress)? onCompactRead;
+
   @override
-  Future<void> compact() async {
+  Future<void> compact({void Function(ReplyProgress? progress)? onRead}) async {
     compactCalls++;
+    onCompactRead = onRead;
     await compactGate?.future;
   }
 
@@ -461,8 +466,11 @@ class FakeHarnessClient extends HarnessChatClient {
     bool? extractText,
     String? modelName,
     Map<String, num>? sampling,
+    List<({bool? on, String? effort})>? openings,
   }) async {
     commands.add('set_engine');
+    if (openings != null) this.openings.add(openings);
+    _openingsOnly = openings != null;
     setEngineCalls.add((
       baseUrl: baseUrl,
       conversationId: conversationId,
@@ -565,6 +573,24 @@ class FakeHarnessClient extends HarnessChatClient {
       await Future<void>.delayed(Duration.zero);
     }
     return 'queued';
+  }
+
+  /// The thinking levels the openings of a new chat were asked for, per request.
+  final openings = <List<({bool? on, String? effort})>>[];
+
+  /// The next turn only saves openings (it ends by itself, unless [heldOf] holds it).
+  var _openingsOnly = false;
+
+  /// What takeBackFollowUp answers: false when the model already has the message.
+  bool takesBack = true;
+
+  @override
+  Future<bool> takeBackFollowUp(String text) async {
+    commands.add('take_back_follow_up');
+    if (!takesBack) return false;
+    followUps.remove(text);
+    emitEvent({'type': 'queue_update', 'steering': <String>[], 'followUp': [...followUps]});
+    return true;
   }
 
   /// When set, steer / followUp send Pi's queue_update before answering (the real order).

@@ -920,8 +920,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			);
 		const cut = record?.type === "custom" ? (record.data as { cut?: unknown } | undefined)?.cut : undefined;
 		const items = Array.isArray(cut) ? cut.filter((c): c is string => typeof c === "string" && c !== "") : [];
+		return pauseNote(items);
+	};
+
+	const pauseNote = (items: readonly string[]): string | undefined => {
 		if (items.length === 0) return undefined;
 		return `The user paused you; ${items.length === 1 ? "this was" : "these were"} stopped: ${items.map((i) => `\`${i}\``).join(", ")}.`;
+	};
+
+	/** A step as a pause line names it: a command by its command line, other steps by their tool. */
+	const stepText = (tool: string, args: unknown): string => {
+		const { command, path } = (args ?? {}) as Record<string, unknown>;
+		const detail = typeof command === "string" ? command : typeof path === "string" ? path : "";
+		const name = session.getToolDefinition(tool)?.label ?? tool;
+		const step = tool === "bash" && detail ? detail : detail ? `${name} ${detail}` : name;
+		return step.replace(/\s+/g, " ").trim().slice(0, 200);
 	};
 
 	// The steps running at this moment (a command in its first wait, a connector
@@ -934,12 +947,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (message.role !== "assistant") continue;
 			for (const block of message.content) {
 				if (block.type !== "toolCall" || !pending.has(block.id)) continue;
-				const args = (block.arguments ?? {}) as Record<string, unknown>;
-				const detail =
-					typeof args.command === "string" ? args.command : typeof args.path === "string" ? args.path : "";
-				const name = session.getToolDefinition(block.name)?.label ?? block.name;
-				const step = block.name === "bash" && detail ? detail : detail ? `${name} ${detail}` : name;
-				steps.push(step.replace(/\s+/g, " ").trim().slice(0, 200));
+				steps.push(stepText(block.name, block.arguments));
 			}
 		}
 		return steps;
@@ -1094,30 +1102,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let snapshotStep = 0;
 	/** Whether this reply's "before" (the whole folders) is taken yet. */
 	let turnBaseTaken = false;
-
-	/**
-	 * A rewind's place, until the next message written there is chosen as the shown one: the rewind's "nothing
-	 * after this place" choice would hide it otherwise. Settled at the first event after that message is in the
-	 * file (listeners hear message_end before the session writes it).
-	 */
-	let rewound: { sessionId: string; place: string | null; entriesBefore: number } | undefined;
-
-	const settleRewound = (event: AgentSessionEvent): void => {
-		if (!rewound) return;
-		if (rewound.sessionId !== session.sessionId) {
-			rewound = undefined;
-			return;
-		}
-		if (event.type !== "message_start" && event.type !== "tool_execution_start" && event.type !== "agent_end") return;
-		// (only a message written after the rewind: the rewound one is still in the file, at the same place)
-		const entries = session.sessionManager.getEntries();
-		const user = entries.slice(rewound.entriesBefore).find((e) => e.type === "message" && e.message.role === "user");
-		if (!user) return;
-		const byId = new Map(entries.map((e) => [e.id, e] as const));
-		if ((nearestMessageAncestorId(byId, user) ?? null) !== rewound.place) return;
-		session.sessionManager.appendCustomEntry("runmyai-shown", { parent: rewound.place, child: user.id });
-		rewound = undefined;
-	};
 
 	const latestUserEntryId = (): string | undefined => {
 		const entries = session.sessionManager.getEntries();
@@ -1631,6 +1615,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const rebindSession = async (): Promise<void> => {
 		const previousJobSessionId = session.sessionId;
 		session = runtimeHost.session;
+		session.readAfterCompaction = true;
 		partialTurn = undefined;
 		snapshotRepos.clear();
 		snapshotStep = 0;
@@ -1682,7 +1667,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe = session.subscribe((event) => {
 			trackPartialEvent(event);
 			trackSnapshotEvent(event);
-			settleRewound(event);
 			const jsonEvent = toJsonEvent(event);
 			if (
 				event.type === "tool_execution_start" ||
@@ -1853,7 +1837,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (!session.isStreaming) {
 					const entries = session.sessionManager.getEntries();
 					const paused = pausedReply(entries);
-					const note = paused ? pauseNoteFor(entries, paused.id) : undefined;
+					const message =
+						paused?.type === "message" && paused.message.role === "assistant" ? paused.message : undefined;
+					// (stopped inside a call it was writing: the last one)
+					const half =
+						message?.cutText !== undefined ? message.content.findLast((c) => c.type === "toolCall") : undefined;
+					const note =
+						(paused && pauseNoteFor(entries, paused.id)) ||
+						(half && pauseNote([stepText(half.name, half.arguments)]));
 					if (note) {
 						void session.sendCustomMessage(
 							{ customType: "runmyai-pause-note", content: appNote(note), display: false },
@@ -1863,11 +1854,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					// A new message after a paused reply works as steering that cut it: what the reply had written stays
 					// (marked interrupted) and the model reads it with this message.
 					if (
-						paused?.type === "message" &&
-						paused.message.role === "assistant" &&
-						paused.message.content.some(
-							(c) => (c.type === "text" && c.text !== "") || (c.type === "thinking" && c.thinking !== ""),
-						)
+						paused &&
+						message &&
+						(message.cutText !== undefined ||
+							message.content.some(
+								(c) => (c.type === "text" && c.text !== "") || (c.type === "thinking" && c.thinking !== ""),
+							))
 					) {
 						session.sessionManager.appendCustomEntry("runmyai-interrupted", { entryId: paused.id });
 						session.refreshContext();
@@ -1942,6 +1934,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "clear_queue": {
 				return success(id, "clear_queue", session.clearQueue());
+			}
+
+			case "take_back_follow_up": {
+				return success(id, "take_back_follow_up", { taken: session.takeBackFollowUp(command.message) });
 			}
 
 			case "new_session": {
@@ -2177,17 +2173,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 				const byId = new Map(session.sessionManager.getEntries().map((e) => [e.id, e] as const));
 				const place = nearestMessageAncestorId(byId, target) ?? null;
-				if (place) session.sessionManager.branch(place);
+				// (a compaction made between that place and the message stays: the chat before it is still the short one)
+				let kept = target.parentId ? byId.get(target.parentId) : undefined;
+				while (kept && kept.id !== place && kept.type !== "compaction" && kept.type !== "context_edit") {
+					kept = kept.parentId ? byId.get(kept.parentId) : undefined;
+				}
+				const at = kept?.id ?? place;
+				if (at) session.sessionManager.branch(at);
 				else session.sessionManager.resetLeaf();
-				// "Nothing shown after this place" until the next message is written there (see rewound).
+				// "Nothing shown after this place" until the next message is written there.
 				session.sessionManager.appendCustomEntry("runmyai-shown", { parent: place, child: null });
 				// (a chat gone back to its start remembers no file)
 				if (command.filesKept && place) session.sessionManager.appendCustomEntry(filesKeptEntryType, {});
-				rewound = {
-					sessionId: session.sessionId,
-					place,
-					entriesBefore: session.sessionManager.getEntries().length,
-				};
 				session.refreshContext();
 				return success(id, "rewind", { leafId: place });
 			}
@@ -3200,6 +3197,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					...(command.vision !== undefined ? { vision: command.vision } : {}),
 					...(command.modelName?.trim() ? { modelName: command.modelName.trim() } : {}),
 					...(Object.keys(sampling).length > 0 ? { sampling } : {}),
+					...(Array.isArray(command.openings) && command.openings.length > 0
+						? { openings: command.openings }
+						: {}),
 				};
 				setTokenWingEngine(session.sessionId, settings);
 				// Saved in the chat's session file so the binding survives a

@@ -127,6 +127,48 @@ describe("job registry", () => {
 		expect(registry.pendingNotices("sess-1")).toEqual([]);
 	});
 
+	it("hands over what a quick command printed before its call waited for it, ended or still running", async () => {
+		const registry = makeRegistry();
+		registry.registerSession(handle());
+		await registry.start();
+		fake.burstOnSpawn = true;
+		const quick = await spawnVia(registry, "echo burst");
+		const chunks: Buffer[] = [];
+		const outcome = await registry.waitForJob(quick.jobId, 5000, { onData: (c) => chunks.push(c) });
+		expect(outcome.status).toBe("exited");
+		expect(Buffer.concat(chunks).toString()).toBe("burst\n");
+		fake.burstOnSpawn = false;
+		fake.onSpawnRequest = (jobId) => fake.emitOutput(jobId, "first\n");
+		const longer = await spawnVia(registry);
+		const later: Buffer[] = [];
+		const waited = registry.waitForJob(longer.jobId, 5000, { onData: (c) => later.push(c) });
+		fake.emitOutput(longer.jobId, "second\n");
+		fake.emitExit(longer.jobId, 0);
+		await waited;
+		expect(Buffer.concat(later).toString()).toBe("first\nsecond\n");
+	});
+
+	it("a port is told only for a command that goes on in the background", async () => {
+		const registry = makeRegistry();
+		registry.registerSession(handle());
+		await registry.start();
+		const seen = (jobId: string) => waitFor(() => expect(registry.getJob(jobId)?.listeningPorts).toEqual([5188]));
+		const ended = await spawnVia(registry);
+		const waited = registry.waitForJob(ended.jobId, 5000);
+		fake.emitListening(ended.jobId, 5188);
+		await seen(ended.jobId);
+		fake.emitExit(ended.jobId, 0);
+		await waited;
+		expect(registry.pendingNotices("sess-1")).toEqual([]);
+		const server = await spawnVia(registry);
+		const first = registry.waitForJob(server.jobId, 200);
+		fake.emitListening(server.jobId, 5188);
+		await seen(server.jobId);
+		expect(registry.pendingNotices("sess-1")).toEqual([]);
+		expect((await first).status).toBe("background");
+		expect(registry.pendingNotices("sess-1").map((n) => n.kind)).toEqual(["listening"]);
+	});
+
 	it("a deleted chat's jobs are stopped and forgotten, with no news left; another chat's go on", async () => {
 		const registry = makeRegistry();
 		registry.registerSession(handle());

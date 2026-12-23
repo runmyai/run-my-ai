@@ -392,12 +392,18 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     // compacting, a try again), so the page is drawn again for them too.
     ref.watch(chatsProvider.select((s) => (
           s.turnSteps,
+          s.earlierSteps,
+          s.answerStartedAt,
           s.toolDraft,
           s.readPercent,
           s.waitingQuestion,
           s.compacting,
+          s.compactReading,
+          s.idleCompacting,
           s.retrying,
           s.replyStartedAt,
+          s.wordsSince,
+          s.draftSince,
           s.loadingSince,
         )));
     final model = ref.watch(shownModelProvider);
@@ -537,7 +543,9 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           }
         }
       }
-      final turnList = live ? chatsNow.turnSteps : chat?.turnSteps[message.node];
+      // An answer of the running reply above a message sent into it: its steps are not in the chat's file view yet.
+      final earlier = !live && writingShown ? chatsNow.earlierSteps[message.node] : null;
+      final turnList = live ? chatsNow.turnSteps : earlier ?? chat?.turnSteps[message.node];
       Widget Function(StepData)? stepDetailBuilder;
       if (chat != null && turnUserNode != null && turnList != null) {
         final userNode = turnUserNode;
@@ -613,14 +621,16 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                         (message.role == Role.assistant && message.thinking.isNotEmpty
                             ? _thinkingOnlySteps(message)
                             : null)),
-                liveSteps: live ? chatsNow.turnSteps : null,
+                liveSteps: live ? chatsNow.turnSteps : earlier,
                 mutedUpdate: mutedNodes.contains(message.node),
                 waitingQuestion: live ? chatsNow.waitingQuestion : null,
                 toolDraft: live ? chatsNow.toolDraft : null,
                 promptPercent: live && chatsNow.promptProgress != null ? chatsNow.readPercent : null,
-                compacting: live && chatsNow.compacting,
+                compacting: live && chatsNow.compactingHere && !chatsNow.compactReading,
                 retrying: live ? chatsNow.retrying : null,
-                startedAt: live ? chatsNow.replyStartedAt : null,
+                startedAt: live ? chatsNow.answerStartedAt ?? chatsNow.replyStartedAt : null,
+                wordsSince: live ? chatsNow.wordsSince : null,
+                draftSince: live ? chatsNow.draftSince : null,
                 heldAt: live ? chatsNow.loadingSince : null,
                 stepMaxHeight: stepCap,
                 stepDetailBuilder: stepDetailBuilder,
@@ -661,7 +671,10 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
         ...?notesAt[index],
       ];
       final unread = index == messages.length - 1 ? steeringHere : const <String>[];
-      if (rows.isEmpty && noteRows.isEmpty && unread.isEmpty) return bubble;
+      final compacting = index == messages.length - 1 && !writingShown && chatsNow.idleCompacting?.chatId == chat.id
+          ? chatsNow.idleCompacting
+          : null;
+      if (rows.isEmpty && noteRows.isEmpty && unread.isEmpty && compacting == null) return bubble;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -701,10 +714,46 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                 padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
-                  child: Text(
-                    note.text,
-                    key: const Key('chat-note'),
-                    style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
+                  child: note.compacted
+                      ? Row(
+                          key: const Key('compacted-line'),
+                          children: [
+                            Expanded(child: Divider(height: 1, color: c.border)),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Text(note.text, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
+                            ),
+                            Expanded(child: Divider(height: 1, color: c.border)),
+                          ],
+                        )
+                      : Text(
+                          note.text,
+                          key: const Key('chat-note'),
+                          style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted),
+                        ),
+                ),
+              ),
+            ),
+          // Compact now with nothing replying: the line a reply has at its end.
+          if (compacting != null)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: ChatPage.contentWidth),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: StepBlock(
+                      key: const Key('idle-compacting'),
+                      chatId: chat.id,
+                      index: -1,
+                      steps: const [],
+                      live: true,
+                      startedAt: compacting.since,
+                      loadingModel: chatsNow.loadingModel,
+                      compacting: chatsNow.loadingModel == null && !chatsNow.compactReading,
+                      promptPercent: chatsNow.promptProgress == null ? null : chatsNow.readPercent,
+                    ),
                   ),
                 ),
               ),
@@ -916,8 +965,7 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     if (chat == null || node == null) return;
     final changed = await notifier.filesChangedSinceNode(chat.id, node);
     if (!mounted) return;
-    // (no files changed since: nothing to ask, the rewind happens at once)
-    final undoFiles = changed ? await showRewindDialog(context) : false;
+    final undoFiles = await showRewindDialog(context, filesChanged: changed);
     if (undoFiles == null || !mounted) return;
     final outcome = await notifier.rewind(index, undoFiles: undoFiles, filesKept: changed && !undoFiles);
     if (!mounted) return;
@@ -1217,6 +1265,8 @@ class _Message extends StatelessWidget {
     this.toolDraft,
     this.promptPercent,
     this.startedAt,
+    this.wordsSince,
+    this.draftSince,
     this.heldAt,
     this.compacting = false,
     this.retrying,
@@ -1285,6 +1335,10 @@ class _Message extends StatelessWidget {
 
   /// When the reply being written started counting (see ChatsState.replyStartedAt).
   final DateTime? startedAt;
+
+  /// Since when the words after its latest work, or the step after them, are being written (see ChatsState).
+  final DateTime? wordsSince;
+  final DateTime? draftSince;
 
   /// While the model loads: since when (the time shown stands still).
   final DateTime? heldAt;
@@ -1357,14 +1411,16 @@ class _Message extends StatelessWidget {
           );
     if (message.role == Role.assistant) {
       // A reply breaks only where the model wrote an answer: while it is written, each answer so far sits under
-      // the closed block of the work before it, and the newest work is the live block (the answer being written
-      // under it); finished, each answer is its own message with its block (see the chat file's steps).
+      // the closed block of the work before it, and the live block (what the model does now) is always the last
+      // thing, under the answer being written too; finished, each answer is its own message with its block (see the
+      // chat file's steps).
       final liveList = liveSteps;
-      final showLiveBlock = live && liveList != null;
+      final segmented = liveList != null;
+      final showLiveBlock = live && segmented;
       final closed = <({List<StepData> steps, String text})>[];
       var liveGroup = <StepData>[];
       var segAt = 0;
-      if (showLiveBlock) {
+      if (segmented) {
         for (final s in liveList) {
           final at = s.textBefore.clamp(0, message.text.length);
           if (at > segAt) {
@@ -1375,22 +1431,48 @@ class _Message extends StatelessWidget {
           liveGroup.add(s);
         }
       }
-      final currentSegment = message.text.substring(showLiveBlock ? segAt : 0);
+      final currentSegment = message.text.substring(segAt);
       final firstKey = blockNode ?? message.node ?? index;
       final closedBlocks = closed.where((p) => p.steps.isNotEmpty).length;
-      // The reply being written has its block (Loading, Reading, Thinking, steps...) until it answers after its
-      // last work: then the answer goes on under the closed block above it.
-      final liveBlockShown = showLiveBlock && (liveGroup.isNotEmpty || closedBlocks == 0 || currentSegment.isEmpty);
+      // Words are being written: the work before them is closed above them, and the live block is new, under them.
+      final wordsLast = showLiveBlock && currentSegment.isNotEmpty;
+      final liveOrdinal = closedBlocks + (wordsLast && liveGroup.isNotEmpty ? 1 : 0);
+      Widget liveBlock() => StepBlock(
+            key: ValueKey('block-$liveOrdinal'),
+            chatId: chatId,
+            // (By the message's number, so each version of a reply has its own block.)
+            index: blockKey(firstKey, liveOrdinal)!,
+            steps: wordsLast ? const [] : liveGroup,
+            live: true,
+            waitingQuestion: waitingQuestion,
+            promptPercent: promptPercent,
+            // (the reply's first block counts from Enter; one under words from those, or from the step being written
+            // after them; any other from its own first step)
+            startedAt: wordsLast
+                ? (draftSince ?? wordsSince)
+                : (closedBlocks == 0 ? startedAt : null),
+            heldAt: heldAt,
+            compacting: compacting,
+            writing: wordsLast,
+            drafting: toolDraft,
+            loadingModel: loading,
+            // (until the first token: the image is read, the vision file loaded with the first image)
+            readingImage: readingImage && message.text.isEmpty && message.thinking.isEmpty,
+            retrying: retrying,
+            maxOpenHeight: stepMaxHeight,
+            detailBuilder: stepDetailBuilder,
+          );
       return Align(
         alignment: Alignment.centerLeft,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (showLiveBlock) ...[
+            if (segmented) ...[
               for (final (k, part) in closed.indexed) ...[
                 if (part.steps.isNotEmpty)
                   StepBlock(
+                    key: ValueKey('block-${closed.sublist(0, k).where((p) => p.steps.isNotEmpty).length}'),
                     chatId: chatId,
                     index: blockKey(firstKey, closed.sublist(0, k).where((p) => p.steps.isNotEmpty).length)!,
                     steps: part.steps,
@@ -1400,27 +1482,29 @@ class _Message extends StatelessWidget {
                   ),
                 if (part.text.isNotEmpty) MarkdownView(text: part.text, style: style, linkBasePath: linkBasePath),
               ],
-              if (liveBlockShown) StepBlock(
-                chatId: chatId,
-                // (By the message's number, so each version of a reply has its own block.)
-                index: blockKey(firstKey, closedBlocks)!,
-                steps: liveGroup,
-                live: true,
-                waitingQuestion: waitingQuestion,
-                promptPercent: promptPercent,
-                // (the reply's first block counts from Enter; a later one from its own first step)
-                startedAt: closedBlocks == 0 ? startedAt : null,
-                heldAt: heldAt,
-                compacting: compacting,
-                writing: currentSegment.isNotEmpty,
-                drafting: toolDraft,
-                loadingModel: loading,
-                // (until the first token: the image is read, the vision file loaded with the first image)
-                readingImage: readingImage && message.text.isEmpty && message.thinking.isEmpty,
-                retrying: retrying,
-                maxOpenHeight: stepMaxHeight,
-                detailBuilder: stepDetailBuilder,
-              ),
+              if (showLiveBlock && !wordsLast)
+                liveBlock()
+              else if (liveGroup.isNotEmpty)
+                StepBlock(
+                  key: ValueKey('block-$closedBlocks'),
+                  chatId: chatId,
+                  index: blockKey(firstKey, closedBlocks)!,
+                  steps: liveGroup,
+                  live: false,
+                  maxOpenHeight: stepMaxHeight,
+                  detailBuilder: stepDetailBuilder,
+                )
+              // (words with no work before them: the time until the first one, as the finished reply has its time there)
+              else if (wordsLast && closed.isEmpty && wordsSince != null && startedAt != null)
+                StepBlock(
+                  key: const ValueKey('block-before-words'),
+                  chatId: chatId,
+                  index: blockKey(firstKey, 999)!,
+                  steps: const [],
+                  live: false,
+                  workedMillis: max(0, wordsSince!.difference(startedAt!).inMilliseconds).toDouble(),
+                  maxOpenHeight: stepMaxHeight,
+                ),
             ] else if ((steps != null && steps!.isNotEmpty) ||
                 (!midReply && firstBlock && message.stats?.workedMillis != null))
               // A done line for the work before each answer ("Worked for 3 s", or "Paused after" for a paused
@@ -1451,10 +1535,11 @@ class _Message extends StatelessWidget {
                   motion: motion)
             // (The inner `if` is spread in its own list: a bare nested `if` would take the `else` below and
             // draw nothing for every finished reply but the newest.)
-            else if (showLiveBlock) ...[
+            else if (segmented) ...[
               if (currentSegment.isNotEmpty) MarkdownView(text: currentSegment, style: style, linkBasePath: linkBasePath),
             ] else
               text,
+            if (wordsLast) liveBlock(),
             if (message.interrupted && !live)
               Text('Interrupted', key: Key('reply-interrupted-${message.node}'), style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
             if (lastReply) _ReplySpeedLine(node: message.node),
@@ -2009,12 +2094,10 @@ class _FolderChooserDialog extends StatelessWidget {
   }
 }
 
-/// Going back to an earlier message whose files changed since: put the files back too, or keep them
-/// as they are. Dismissing (or tapping outside) sends nothing.
 /// Asks before a rewind; [filesChanged]: files were added, changed or deleted after the message, so the box offers
 /// to undo them too (ticked at first). Answers whether to undo the files, or null when not rewinding.
-Future<bool?> showRewindDialog(BuildContext context) {
-  var undoFiles = true;
+Future<bool?> showRewindDialog(BuildContext context, {required bool filesChanged}) {
+  var undoFiles = filesChanged;
   return showDialog<bool>(
     context: context,
     builder: (_) => StatefulBuilder(
@@ -2025,9 +2108,11 @@ Future<bool?> showRewindDialog(BuildContext context) {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('This message and everything after it leave the chat. Your message goes back into the message box.'),
-            const SizedBox(height: 12),
-            CheckboxListTile(
+            const Text(
+              'This message and everything after it leave the chat. Your message goes back into the message box. The '
+              'model has to read the chat again up to this point, so the next reply will take longer to start.',
+            ),
+            if (filesChanged) ...[const SizedBox(height: 12), CheckboxListTile(
               key: const Key('rewind-undo-files'),
               value: undoFiles,
               onChanged: (v) => setState(() => undoFiles = v ?? false),
@@ -2035,7 +2120,7 @@ Future<bool?> showRewindDialog(BuildContext context) {
               controlAffinity: ListTileControlAffinity.leading,
               contentPadding: EdgeInsets.zero,
               dense: true,
-            ),
+            )],
           ],
         ),
         actions: [
@@ -2884,11 +2969,14 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     if (!await _folderChosenForSend()) return;
     if (text.trim().isEmpty && attachments.isEmpty && rows.isEmpty) {
       // An empty box and a queue on hold: Enter starts the queue again.
-      if (ref.read(queueProvider)[chats.openId]?.hold != null) ref.read(chatsProvider.notifier).sendQueued(model.file);
+      if (ref.read(queueProvider)[chats.openId]?.hold != null && await _thinkingAgreed()) {
+        ref.read(chatsProvider.notifier).sendQueued(model.file);
+      }
       return;
     }
     // (An opened chat whose messages are still on their way cannot take a message yet: the text stays.)
     if (chats.openId != null && chats.open == null) return;
+    if (!await _thinkingAgreed()) return;
     // Emptied first, so the draft it came from (a new chat's, which becomes this chat) is gone too; it comes back if
     // the message is not taken. The attachments stay until it is.
     _text.clear();
@@ -2912,6 +3000,18 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
     }
     ref.read(firstRunProvider.notifier).firstMessageDone();
     _focusBox();
+  }
+
+  /// Whether a turn of the open chat may begin with the model's thinking as it is now (see [confirmThinking]). Nothing
+  /// goes when another chat was opened while it asked.
+  Future<bool> _thinkingAgreed() async {
+    final model = ref.read(shownModelProvider)?.model;
+    if (model == null || model.thinking != ModelThinking.optional) return true;
+    final id = ref.read(chatsProvider).openId;
+    final ok = await confirmThinking(context, ref, ref.read(prefsProvider).thinkingChoice(model), sending: true);
+    if (!mounted) return false;
+    if (!ok) _focusBox();
+    return ok && ref.read(chatsProvider).openId == id;
   }
 
   /// Whether the open Projects chat can be sent in: extras that are gone were just dropped
@@ -3041,13 +3141,17 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   /// A waiting message clicked: it comes back to the box to be changed (after anything already typed there).
   void _editQueued(String chatId, QueuedMessage message) {
     ref.read(queueProvider.notifier).remove(chatId, message.id);
-    ref.read(draftAttachmentsProvider.notifier).addAll(_draft, message.attachments);
-    final rowsNotifier = ref.read(draftRowsProvider.notifier);
-    rowsNotifier.set(_draft, [...rowsNotifier.of(_draft), for (final r in message.rows) r.copyWith(saved: true)]);
-    final typed = _text.text;
-    _text.text = typed.trim().isEmpty ? message.text : '$typed\n${message.text}';
-    _text.selection = TextSelection.collapsed(offset: _text.text.length);
-    _focusBox();
+    _putBack(ChatMessage(Role.user, message.text, attachments: message.attachments, rows: message.rows));
+  }
+
+  /// The same for one the harness holds until the reply's end ([text] as listed).
+  Future<void> _editFollowUp(String text) async {
+    final chatId = ref.read(chatsProvider).openId;
+    final message = await ref.read(chatsProvider.notifier).takeBackFollowUp(text);
+    if (message == null || chatId == null || !mounted) return;
+    if (ref.read(chatsProvider).openId == chatId) return _putBack(message);
+    // (Another chat was opened meanwhile: it waits in its own.)
+    ref.read(queueProvider.notifier).add(chatId, message.text, attachments: message.attachments, rows: message.rows);
   }
 
   /// A rewound message comes back into the box, as a waiting message clicked does.
@@ -3160,17 +3264,15 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
         if (failure != null) _EngineFailureCard(failure),
         // (Unread steering shows in the chat, faded; only messages waiting for the reply's end stay here.)
         if (chats.pendingFollowUps.isNotEmpty)
-          _PendingSteeringRows(
-            steering: const [],
-            followUps: chats.pendingFollowUps,
-            onDismiss: (text) => ref.read(chatsProvider.notifier).dismissPending(text),
-          ),
+          _PendingFollowUpRows(followUps: chats.pendingFollowUps, onEdit: (text) => unawaited(_editFollowUp(text))),
         if (chats.openId != null && queue != null)
           _QueueRows(
             chatId: chats.openId!,
             queue: queue,
             canSend: model != null && chats.replyingId == null && !benchmarking && !hosting,
-            onSendNext: () => ref.read(chatsProvider.notifier).sendQueued(model!.file),
+            onSendNext: () async {
+              if (await _thinkingAgreed()) ref.read(chatsProvider.notifier).sendQueued(model!.file);
+            },
             onEdit: (message) => _editQueued(chats.openId!, message),
           ),
         Padding(
@@ -3452,7 +3554,9 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
                                   look: IconButtonLook.main,
                                   round: true,
                                   onTap: !legacyOpen && busy == null && hint == null
-                                      ? () => ref.read(chatsProvider.notifier).resume(model!.file)
+                                      ? () async {
+                                          if (await _thinkingAgreed()) ref.read(chatsProvider.notifier).resume(model!.file);
+                                        }
                                       : null,
                                 );
                               }
@@ -3488,52 +3592,58 @@ class _MessageBoxState extends ConsumerState<_MessageBox> {
   }
 }
 
-/// Steering/follow-up messages sent during the reply and not yet read by the model, one line each above
-/// the box. X hides one from this list (it still delivers); delivery itself removes the line.
-class _PendingSteeringRows extends StatelessWidget {
-  const _PendingSteeringRows({required this.steering, required this.followUps, required this.onDismiss});
+/// Messages the harness holds until the reply's end, one line each above the box: a click or its X brings one back
+/// to the box, and the model never gets it; delivery itself removes the line.
+class _PendingFollowUpRows extends StatelessWidget {
+  const _PendingFollowUpRows({required this.followUps, required this.onEdit});
 
-  final List<String> steering;
   final List<String> followUps;
-  final ValueChanged<String> onDismiss;
+  final ValueChanged<String> onEdit;
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    Widget row(String text, bool isFollowUp, int index) => Padding(
-      key: Key(isFollowUp ? 'pending-followup-$index' : 'pending-steering-$index'),
+    Widget row(String text, int index) => Padding(
+      key: Key('pending-followup-$index'),
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => onEdit(text),
+                child: Text(
+                  ChatsNotifier.typedText(text),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
+                ),
+              ),
             ),
           ),
           IconButton(
-            key: Key(isFollowUp ? 'pending-followup-dismiss-$index' : 'pending-steering-dismiss-$index'),
+            key: Key('pending-followup-edit-$index'),
             icon: const Icon(Icons.close, size: 14),
             color: c.textMuted,
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-            onPressed: () => onDismiss(text),
+            onPressed: () => onEdit(text),
           ),
         ],
       ),
     );
     return Column(
-      key: const Key('pending-steering'),
+      key: const Key('pending-followups'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: [for (var i = 0; i < steering.length; i++) row(steering[i], false, i), for (var i = 0; i < followUps.length; i++) row(followUps[i], true, i)],
+      children: [for (var i = 0; i < followUps.length; i++) row(followUps[i], i)],
     );
   }
 }
 
-/// The messages waiting for their turn, one line each: X removes one, a click brings it back to the box, dragging
+/// The messages waiting for their turn, one line each: a click or its X brings one back to the box, dragging
 /// changes the order. On hold, a small line says so and offers Send next.
 class _QueueRows extends ConsumerWidget {
   const _QueueRows({
@@ -3602,7 +3712,6 @@ class _QueueRows extends ConsumerWidget {
                 child: _QueueRow(
                   message: messages[i],
                   onTap: () => onEdit(messages[i]),
-                  onRemove: () => notifier.remove(chatId, messages[i].id),
                 ),
               ),
             ),
@@ -3614,11 +3723,10 @@ class _QueueRows extends ConsumerWidget {
 }
 
 class _QueueRow extends StatelessWidget {
-  const _QueueRow({required this.message, required this.onTap, required this.onRemove});
+  const _QueueRow({required this.message, required this.onTap});
 
   final QueuedMessage message;
   final VoidCallback onTap;
-  final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
@@ -3655,15 +3763,15 @@ class _QueueRow extends StatelessWidget {
               ),
               const SizedBox(width: 6),
               AppIconButton(
-                key: Key('queued-remove-${message.id}'),
-                tooltip: 'Remove',
+                key: Key('queued-edit-${message.id}'),
+                tooltip: 'Edit',
                 icon: Icons.close,
                 round: true,
                 muted: true,
                 size: 24,
                 iconSize: 14,
                 tooltipWait: const Duration(milliseconds: 1500),
-                onTap: onRemove,
+                onTap: onTap,
               ),
             ],
           ),

@@ -248,19 +248,7 @@ describe("a chat on disk", () => {
 		return manager;
 	}
 
-	it("is measured once: mostly tool output is enough, mostly talk is not", () => {
-		const outputs = chatOf([
-			user("go"),
-			assistant("", [{ id: "1", name: "bash", arguments: {} }]),
-			result("1", "bash", lines(2000)),
-			assistant("done"),
-		]);
-		expect(shortenChat(outputs.buildSessionProjection()).enough).toBe(true);
-		const talk = chatOf([user(lines(2000)), assistant("fine"), user("and?"), assistant("done")]);
-		expect(shortenChat(talk.buildSessionProjection())).toMatchObject({ enough: false, edits: new Map() });
-	});
-
-	it("measures what is there now, so an already shortened chat is not enough again", () => {
+	it("finds nothing more in an already shortened chat", () => {
 		const manager = chatOf([
 			user("go"),
 			assistant("", [{ id: "1", name: "bash", arguments: {} }]),
@@ -268,9 +256,7 @@ describe("a chat on disk", () => {
 			assistant("done"),
 		]);
 		for (const [id, edit] of shortenChat(manager.buildSessionProjection()).edits) manager.appendContextEdit(id, edit);
-		const again = shortenChat(manager.buildSessionProjection());
-		expect(again.enough).toBe(false);
-		expect(again.edits.size).toBe(0);
+		expect(shortenChat(manager.buildSessionProjection()).edits.size).toBe(0);
 		expect(manager.getEntries().filter((e) => e.type === "message")[2]).toMatchObject({
 			message: { content: [{ text: lines(2000) }] },
 		});

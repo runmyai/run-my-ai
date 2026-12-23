@@ -117,6 +117,36 @@ void main() {
       dir.deleteSync(recursive: true);
     });
 
+    test('steps count from when the model began to write them, and the time does not start again between two', () async {
+      expect(await chats().send('hi', file), isTrue);
+      await settle(100);
+      final reply = client.replies.last;
+      reply.add(const ReplyText('Now two files:'));
+      await settle(40);
+      reply.add(const ReplyToolDraft(callId: 'c1', name: 'write'));
+      await settle(60);
+      final since = state().draftSince;
+      expect(since, isNotNull);
+      reply.add(const ReplyToolDraft());
+      await settle(20);
+      expect(state().draftSince, since, reason: 'between two steps');
+      reply.add(const ReplyToolDraft(callId: 'c2', name: 'write'));
+      await settle(60);
+      expect(state().draftSince, since);
+      reply.add(const ReplyToolDraft());
+      reply.add(const ReplyToolStart(callId: 'c1', name: 'write', label: 'Write', argsText: 'a'));
+      reply.add(const ReplyToolStart(callId: 'c2', name: 'write', label: 'Write', argsText: 'b'));
+      await settle(20);
+      expect(state().draftSince, isNull);
+      final [first, second] = state().turnSteps;
+      expect(first.startedAt!.difference(since!).inMilliseconds.abs(), lessThan(15));
+      expect(second.startedAt!.difference(first.startedAt!).inMilliseconds, greaterThan(50));
+      expect(DateTime.now().difference(second.startedAt!).inMilliseconds, greaterThan(50));
+      reply.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await reply.close();
+      await settle(80);
+    });
+
     test('tool events accumulate as turn steps (thinking interleaved), cleared at finish', () async {
       expect(await chats().send('hi', file), isTrue);
       await settle(100);

@@ -9,7 +9,6 @@ import {
 	countMessageTokens,
 	estimateTextTokens,
 	restoreUnfinishedReply,
-	stripSecretPicks,
 } from "../src/extensions/tokenwing/context-fit.ts";
 import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions/tokenwing/engine-state.ts";
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
@@ -316,22 +315,19 @@ describe("context hook: long chats and attempts", () => {
 			}
 		});
 
-		describe("context_with_system: the undo notice is also saved as a custom message", () => {
-			it("injects the undo line now and persists it via sendMessage, once", async () => {
+		describe("context_with_system: the undo notice is saved with its place", () => {
+			it("tells the undo line now, and at the same place in every later request", async () => {
 				const manager = SessionManager.inMemory(tempDir);
 				manager.appendCustomEntry("runmyai-chat", { kind: "chat", mainFolder: null });
 				manager.appendMessage(userMsg("question"));
 				manager.appendCustomEntry("runmyai-undo", { files: ["/proj/a.txt"] });
 
-				const sent: Array<Record<string, unknown>> = [];
 				const appended: Array<{ type: string; data: unknown }> = [];
 				let systemHandler: ((e: unknown, c: unknown) => unknown) | undefined;
 				const pi = {
 					registerProvider: vi.fn(),
 					registerTool: vi.fn(),
-					sendMessage: vi.fn(async (message: Record<string, unknown>) => {
-						sent.push(message);
-					}),
+					sendMessage: vi.fn(),
 					appendEntry: vi.fn((type: string, data: unknown) => {
 						appended.push({ type, data });
 					}),
@@ -356,64 +352,18 @@ describe("context hook: long chats and attempts", () => {
 				const out = (await systemHandler({ messages }, ctx)) as { messages: Array<Record<string, unknown>> };
 				const texts = out.messages.map((m) => String(m.content ?? ""));
 				expect(texts.some((t) => t.includes("The user undid some file changes"))).toBe(true);
-				// Persisted for later turns (a saved custom message), exactly once.
-				expect(sent).toHaveLength(1);
-				expect(String(sent[0]!.content)).toContain("The user undid some file changes");
-
-				// With the marker recorded, the next call neither re-injects nor re-sends.
 				const marker = appended.find((a) => a.type === "runmyai-outside");
 				expect(marker).toBeDefined();
 				manager.appendCustomEntry("runmyai-outside", marker!.data);
-				const again = (await systemHandler({ messages }, ctx)) as
-					| { messages: Array<Record<string, unknown>> }
-					| undefined;
-				// Only the date line is added now; the undo line is not.
-				expect(
-					again?.messages.some((m) => String(m.content ?? "").includes("The user undid some file changes")),
-				).toBe(false);
-				expect(sent).toHaveLength(1);
+				const later = [...messages, { role: "assistant", content: "ok", timestamp: 1 }];
+				const again = (await systemHandler({ messages: later }, ctx)) as {
+					messages: Array<Record<string, unknown>>;
+				};
+				expect(JSON.stringify(again.messages.slice(0, out.messages.length))).toBe(JSON.stringify(out.messages));
+				expect(again.messages).toHaveLength(out.messages.length + 1);
+				expect(appended.filter((a) => a.type === "runmyai-outside")).toHaveLength(1);
+				expect(pi.sendMessage).not.toHaveBeenCalled();
 			});
 		});
-	});
-});
-
-describe("secret pick strip", () => {
-	const pickMessage = {
-		role: "custom" as const,
-		customType: "runmyai-secret-pick",
-		content:
-			"A command needs a password (Password:, from git fetch). Saved passwords:\n0. None of these\n1. One\nAnswer with just the number.",
-		display: false,
-		details: { pickId: "pick-1", jobId: "j1" },
-		timestamp: 1,
-	};
-	const doneEntry = (answered: boolean) =>
-		({
-			type: "custom",
-			customType: "runmyai-secret-pick-done",
-			id: "done-1",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			data: { pickId: "pick-1", jobId: "j1", entryId: "e1", answered },
-		}) as never;
-
-	it("drops a finished question+answer pair, prefix untouched", () => {
-		const messages = [
-			userMsg("before"),
-			assistantMsg("earlier reply", "stop"),
-			pickMessage,
-			assistantMsg("1", "stop"),
-			userMsg("after"),
-		] as never[];
-		const stripped = stripSecretPicks(messages, [doneEntry(true)]);
-		expect(stripped.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-		expect(stripped).toEqual([messages[0], messages[1], messages[4]]);
-	});
-
-	it("keeps an unfinished pick, and an unanswered done pick drops only the question", () => {
-		const messages = [userMsg("before"), pickMessage, assistantMsg("unrelated later reply", "stop")] as never[];
-		expect(stripSecretPicks(messages, [])).toBe(messages);
-		const stripped = stripSecretPicks(messages, [doneEntry(false)]);
-		expect(stripped.map((m) => m.role)).toEqual(["user", "assistant"]);
 	});
 });

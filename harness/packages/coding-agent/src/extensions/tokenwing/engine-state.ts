@@ -30,6 +30,11 @@ export interface TokenWingEngineSettings {
 	modelName?: string;
 	/** The model maker's sampling settings for the chat's thinking state (temperature, top_p, top_k, min_p, presence_penalty). */
 	sampling?: Record<string, number>;
+	/**
+	 * Only make the engine save the opening of a new chat, for each of these thinking states: a request reads the
+	 * opening and writes nothing, and the turn ends with a word of our own. (`{}`: a model without a thinking switch)
+	 */
+	openings?: Partial<TokenWingThinking>[];
 }
 
 export type TokenWingEngineEvent =

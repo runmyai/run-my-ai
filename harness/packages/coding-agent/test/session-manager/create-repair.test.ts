@@ -146,6 +146,29 @@ describe("repairSessionFile", () => {
 		expect(shownMessagePath(entries).map((e) => e.id)).toEqual(["u1", "a2"]);
 	});
 
+	it("shows after a rewind only what was written there since, with no choice saved for it", () => {
+		const path = join(tempDir(), "chat.jsonl");
+		const rewind = {
+			type: "custom",
+			id: "r1",
+			parentId: "a1",
+			timestamp: "2026-01-01T00:00:00.000Z",
+			customType: "runmyai-shown",
+			data: { parent: "a1", child: null },
+		};
+		const before = [
+			header(),
+			messageEntry("u1", null, "user", "question"),
+			messageEntry("a1", "u1", "assistant", "answer"),
+			messageEntry("u2", "a1", "user", "rewound"),
+			rewind,
+		];
+		writeEntries(path, before);
+		expect(shownMessagePath(loadEntriesFromFile(path)).map((e) => e.id)).toEqual(["u1", "a1"]);
+		writeEntries(path, [...before, messageEntry("u3", "a1", "user", "sent after the app was opened again")]);
+		expect(shownMessagePath(loadEntriesFromFile(path)).map((e) => e.id)).toEqual(["u1", "a1", "u3"]);
+	});
+
 	it("synthesizes a header when the first line is damaged", () => {
 		const dir = tempDir();
 		const path = join(dir, "chat.jsonl");

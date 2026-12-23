@@ -81,7 +81,8 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 	afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 	const notice = (extra: unknown[]) => {
-		const entries = [userEntry(), ...extra] as never[];
+		// (the user's next message: the files were read a while ago)
+		const entries = [userEntry(), ...extra, userEntry("u2")] as never[];
 		return computeUndoNotice({
 			allEntries: entries,
 			contextEntries: entries,
@@ -111,7 +112,8 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 		shadows.snapshot("before");
 		const fresh = join(work, "fresh.txt");
 		writeFileSync(fresh, "created by the user after the snapshot\n");
-		expect(notice(readRound("fresh.txt", "tc1"))).toBeUndefined();
+		const first = notice(readRound("fresh.txt", "tc1"))!;
+		expect([first.content, first.marker.files]).toEqual(["", []]);
 	});
 
 	it.skipIf(!undoGitAvailable())(
@@ -139,6 +141,52 @@ describe("undo/outside notice comparisons", { timeout: 60000 }, () => {
 			const rewound = notice([...readRound("a.txt", "tc1"), { ...undoEntry, data: { files: [file], told: false } }]);
 			expect(rewound!.content).toBe("");
 			expect(rewound!.marker).toMatchObject({ files: [], undoEntryIds: ["undo1"] });
+		},
+	);
+
+	it.skipIf(!undoGitAvailable())(
+		"shows what changed as far as it fits, the rest by name; deleted and not-text files by name",
+		() => {
+			const shadows = new ShadowSnapshots(join(undoRoot, snapshotRepoName(work)), work);
+			const names = ["a.txt", "long.txt", "gone.txt", "pic.bin", "md.md"];
+			writeFileSync(join(work, "a.txt"), "one\ntwo\nthree\nfour\nfive\n");
+			writeFileSync(join(work, "long.txt"), "x\n");
+			writeFileSync(join(work, "gone.txt"), "x\n");
+			writeFileSync(join(work, "pic.bin"), Buffer.from([0, 1, 2]));
+			writeFileSync(join(work, "md.md"), "text\n");
+			shadows.snapshot("before");
+			writeFileSync(join(work, "a.txt"), "one\ntwo\nTHREE\nfour\nfive\n");
+			writeFileSync(join(work, "long.txt"), `${Array.from({ length: 400 }, (_, i) => `line ${i}`).join("\n")}\n`);
+			rmSync(join(work, "gone.txt"));
+			writeFileSync(join(work, "pic.bin"), Buffer.from([0, 9, 9]));
+			writeFileSync(join(work, "md.md"), "text\n```js\n1\n```\n");
+			const reads = names.flatMap((n) => readRound(n, `tc-${n}`));
+			const first = notice(reads)!;
+			expect(first.content).toBe(
+				[
+					"Changed outside this chat since you last saw them:",
+					"a.txt (1 line added, 1 removed)\n```diff\n@@ -1,5 +1,5 @@\n one\n two\n-three\n+THREE\n four\n five\n```",
+					"long.txt (400 lines added, 1 removed; too long to show here)",
+					"gone.txt (deleted)",
+					"pic.bin (changed)",
+					"md.md (3 lines added)\n````diff\n@@ -1 +1,4 @@\n text\n+```js\n+1\n+```\n````",
+				].join("\n"),
+			);
+			const marker = (data: unknown) => ({
+				id: "m1",
+				type: "custom",
+				customType: "runmyai-outside",
+				parentId: "u1",
+				timestamp: "",
+				data,
+			});
+			expect(notice([...reads, marker(first.marker)])).toBeUndefined();
+			// Put back as it was: told as well, from the version it was told of.
+			writeFileSync(join(work, "a.txt"), "one\ntwo\nthree\nfour\nfive\n");
+			const back = notice([...reads, marker(first.marker)])!;
+			expect(back.content).toContain("-THREE\n+three");
+			expect(back.marker.files).toEqual([join(work, "a.txt")]);
+			expect(notice([...reads, marker(first.marker), marker(back.marker)])).toBeUndefined();
 		},
 	);
 });

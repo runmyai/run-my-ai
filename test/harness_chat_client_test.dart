@@ -284,6 +284,14 @@ void main() {
       expect([for (final e in events.whereType<ReplyText>()) e.text].join(), 'done');
     });
 
+    test('a message sent into a reply that goes on after a pause reaches the chat', () async {
+      final f = await _fake();
+      final events = await f.client.resume().toList();
+      expect(events.whereType<ReplyUserMessage>().map((e) => e.text), ['mouse and keyboard']);
+      expect(events.whereType<ReplyNextMessage>(), hasLength(1));
+      expect([for (final e in events.whereType<ReplyText>()) e.text], ['more work. ', 'Got it']);
+    });
+
     test('the parsed event stream carries the turns lines', () async {
       final f = await _fake();
       final seen = <String>[];

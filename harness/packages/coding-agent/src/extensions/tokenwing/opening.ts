@@ -1,22 +1,25 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
+import { getAgentDir } from "../../config.ts";
 import { appNote } from "../../core/app-note.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { estimateTextTokens } from "./context-fit.ts";
 import { type MenuItem, menuBudgetTokens } from "./menu.ts";
 import { fitNotesFiles, type ProjectNotes, projectNotesText } from "./notes.ts";
+import { messageAt, openingChangeType, type Place, placeAtEnd } from "./place.ts";
 
 /**
- * The parts of the opening that belong to one chat: the installed skills and the project notes. The engine keeps
- * what it has read only up to the first word that changed, so the opening stays as it was at the chat's start (or
- * at its last compaction), and a change since then is told once at the end of the chat, as an app note.
+ * The parts of the opening that can change: the installed skills, the user's own instructions and the project notes.
+ * The engine keeps what it has read only up to the first word that changed, so the opening stays as it was at the
+ * chat's start (or at its last compaction), and a change since then is told once at the end of the chat, as an app
+ * note.
  */
 
 /** The custom entry behind the opening: its start, then one entry per change. */
 export const openingEntryType = "runmyai-opening";
-/** The custom message type of a change; it is built per call and never saved as a message. */
-export const openingChangeType = "runmyai-opening-change";
 
 const skillsHeading =
 	"Your installed skills. To use one, call ability with its name first, then follow its instructions:";
@@ -31,19 +34,52 @@ const newNotesText = (path: string, body: string): string => `Project notes in $
 const changedNotesText = (path: string, body: string): string =>
 	`The project notes in ${path} changed. They now say:\n${body}`;
 const goneNotesText = (path: string): string => `The project notes in ${path} were removed.`;
+const instructionsText = (text: string): string =>
+	`These are the user's instructions. Make sure to follow them, unless the user's new messages or the project notes say otherwise:\n${text}`;
+const changedInstructionsText = (text: string): string => `The user updated their instructions. They now say:\n${text}`;
 
-/** What the model has been told so far: a print of each skill line and of each notes file. */
+/** The most of the user's own instructions a chat gets (the app's box takes no more). */
+const instructionsMaxChars = 8000;
+
+/** What the user wrote in Settings for every chat, read from the app's data folder; undefined when there is nothing. */
+export function userInstructions(path = join(dirname(dirname(getAgentDir())), "instructions.md")): string | undefined {
+	try {
+		return readFileSync(path, "utf-8").trim().slice(0, instructionsMaxChars) || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The last words of each piece of the part every chat begins with, before the project notes and the folder: the tools
+ * and rules, then the skills list, then the user's own instructions. The engine saves what it has read up to each of
+ * them once, and a new chat goes on from the longest one that still fits.
+ */
+export function sharedOpeningEnds(systemText: string): string[] {
+	const ends: string[] = [];
+	for (const tags of [["</docs>", "</rules>"], ["</skills>"], ["</user_instructions>"]]) {
+		const tag = tags.find((t) => systemText.includes(`\n${t}`));
+		if (!tag) continue;
+		const end = systemText.indexOf(`\n${tag}`) + 1 + tag.length;
+		ends.push(systemText.slice(Math.max(0, end - 120), end));
+	}
+	return ends;
+}
+
+/** What the model has been told so far: a print of each skill line, each notes file and the user's instructions. */
 interface Told {
 	items: Record<string, string>;
 	files: Record<string, string>;
+	instructions?: string;
 }
 
 /** The first entry (no `at`) holds the opening's texts, a later one a change and the message it was told with. */
 interface OpeningRecord {
 	told: Told;
 	skills?: string;
+	instructions?: string;
 	notes?: string;
-	at?: { role: string; timestamp: number };
+	at?: Place;
 	text?: string;
 }
 
@@ -90,6 +126,8 @@ export interface OpeningInput {
 	/** The chat's entries on the shown path, in order. */
 	branch: readonly SessionEntry[];
 	items: readonly MenuItem[];
+	/** The user's own instructions for every chat. */
+	instructions?: string;
 	/** The notes files that apply right now; undefined for a chat without project notes. */
 	notes: ProjectNotes | undefined;
 	/** Whether a notes file told earlier is still there. */
@@ -112,6 +150,11 @@ function changesSince(told: Told, input: OpeningInput, recordIndex: number): { t
 	const gone = Object.keys(told.items).filter((name) => !(name in items) && !input.reported?.includes(name));
 	if (gone.length > 0) parts.push(goneSkillsText(gone.join(", ")));
 
+	// (emptied: an open chat keeps what it was told, the next one starts without)
+	const instructions = input.instructions ? print(input.instructions) : told.instructions;
+	if (input.instructions && instructions !== told.instructions)
+		parts.push(changedInstructionsText(input.instructions));
+
 	const files = { ...told.files };
 	const touched = input.touchedSince(recordIndex);
 	if (input.notes) {
@@ -130,10 +173,11 @@ function changesSince(told: Told, input: OpeningInput, recordIndex: number): { t
 		delete files[path];
 		if (!touched.has(path)) parts.push(goneNotesText(path));
 	}
-	return { told: { items, files }, text: parts.join("\n\n") };
+	return { told: { items, files, instructions }, text: parts.join("\n\n") };
 }
 
 const sameTold = (a: Told, b: Told): boolean =>
+	a.instructions === b.instructions &&
 	[
 		[a.items, b.items],
 		[a.files, b.files],
@@ -160,10 +204,12 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		const told: Told = {
 			items: Object.fromEntries(input.items.map((i) => [i.name, print(i.line)])),
 			files: Object.fromEntries((input.notes?.candidates ?? []).map(({ file }) => [file.path, print(file.content)])),
+			instructions: input.instructions && print(input.instructions),
 		};
 		const start: OpeningRecord = {
 			told,
 			skills: installedText(input.items, input.contextWindow),
+			instructions: input.instructions && instructionsText(input.instructions),
 			notes: input.notes && projectNotesText(input.notes),
 		};
 		input.save(start);
@@ -172,10 +218,11 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		const change = changesSince(last.record.told, input, last.index);
 		const lastMessage = input.messages.at(-1);
 		// (a paused reply that goes on must stay the last message: the news waits for the next call)
-		if (lastMessage && lastMessage.role !== "assistant" && !sameTold(change.told, last.record.told)) {
+		const at = placeAtEnd(input.messages);
+		if (at && lastMessage?.role !== "assistant" && !sameTold(change.told, last.record.told)) {
 			const record: OpeningRecord = {
 				told: change.told,
-				at: { role: lastMessage.role, timestamp: lastMessage.timestamp },
+				at,
 				...(change.text ? { text: change.text } : {}),
 			};
 			input.save(record);
@@ -183,12 +230,13 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 		}
 	}
 
-	const { skills, notes } = records[0]!.record;
+	const { skills, instructions, notes } = records[0]!.record;
 	const current = getCurrentSystemMessage(input.messages);
 	const { cwd, ...before } = current?.sections ?? {};
 	const sections: Record<string, string | null> = {
 		...before,
 		...(skills ? { skills: `<skills>\n${skills}\n</skills>` } : {}),
+		...(instructions ? { user_instructions: `<user_instructions>\n${instructions}\n</user_instructions>` } : {}),
 		...(notes ? { project_notes: `<project_notes>\n${notes}\n</project_notes>` } : {}),
 		...(cwd ? { cwd } : {}),
 	};
@@ -198,10 +246,11 @@ export function withOpening(input: OpeningInput): AgentMessage[] {
 	for (const { record } of records.slice(1)) {
 		const { at, text } = record;
 		if (!at || !text) continue;
-		const index = out.findLastIndex((m) => m.role === at.role && m.timestamp === at.timestamp);
+		const message = messageAt(input.messages, at);
+		const index = message ? out.indexOf(message) : -1;
 		if (index < 0) continue;
 		// (before the user's own message, so that what the user asks is read last)
-		out.splice(at.role === "user" ? index : index + 1, 0, {
+		out.splice(message!.role === "user" ? index : index + 1, 0, {
 			role: "custom",
 			customType: openingChangeType,
 			content: appNote(text),

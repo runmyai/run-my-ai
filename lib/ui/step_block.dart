@@ -303,8 +303,8 @@ String? latestFinishedSentence(String text) {
 /// final answer when done. Closed it shows the state word (sweeping light band) and one
 /// detail line, timed by [StepPairTimer]; tapped it opens the 240px window (capped by
 /// [maxOpenHeight]) with thinking and steps in order, each step opening to [detailBuilder]
-/// (file diffs and command output mount there). Open state is remembered by message (the thinking
-/// provider, as the thinking block's was); a running bash step opens itself.
+/// (file diffs and command output mount there). It opens only when tapped; open state is remembered by message (the
+/// thinking provider, as the thinking block's was). In the open window a running command shows its output.
 class StepBlock extends ConsumerStatefulWidget {
   const StepBlock({
     super.key,
@@ -388,17 +388,23 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   final _openSteps = <String>{};
   var _wasOpen = false;
 
+  /// A long block's open window builds only the steps in view: up from this one and down from it. The newest step
+  /// when the window opened, so it shows the end without building all before it, and stays put as steps come.
+  int? _from;
+  final _fromKey = GlobalKey();
+
+  /// Whether the steps surely fill more than the window (then its height is known without building them).
+  bool get _long =>
+      widget.steps.length > 16 || widget.steps.fold(0, (n, s) => n + (s.isThinking ? s.resultText.length : 0)) > 6000;
+
   /// The open window is at its last line, so it stays there as words appear (a scroll up lets go).
   var _atEnd = true;
+  double? _end;
 
   DateTime get _clock => ref.read(stepClockProvider)();
 
   ThinkingKey get _key => (chatId: widget.chatId, index: widget.index);
-  bool get _userOpen => ref.read(thinkingProvider)[_key]?.open ?? false;
-  bool get _runningBashOpen => widget.steps.any(
-        (s) => s.name == 'bash' && s.running && !_closedBash.contains(s.callId),
-      );
-  bool get _effectiveOpen => _userOpen || _runningBashOpen;
+  bool get _open => ref.read(thinkingProvider)[_key]?.open ?? false;
 
   StepPair get _candidate => stepCandidate(
         steps: widget.steps,
@@ -430,6 +436,7 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
       _timer.reset();
       _closedBash.clear();
       _openSteps.clear();
+      _from = null;
     }
     _now = _clock;
     _shown = _timer.decide(_candidate, _now, reduceMotion: _reduceMotion());
@@ -471,15 +478,7 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   }
 
   void _toggle() {
-    if (_effectiveOpen && !_userOpen) {
-      // Closing what opened itself: remember per running bash step.
-      setState(() {
-        for (final s in widget.steps) {
-          if (s.name == 'bash' && s.running) _closedBash.add(s.callId);
-        }
-      });
-      return;
-    }
+    _from = null;
     ref.read(thinkingProvider.notifier).toggle(_key);
   }
 
@@ -556,11 +555,11 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
   @override
   Widget build(BuildContext context) {
     ref.watch(thinkingProvider.select((m) => m[_key]?.open ?? false));
-    if (_effectiveOpen && !_wasOpen) _follow();
-    _wasOpen = _effectiveOpen;
+    if (_open && !_wasOpen) _follow();
+    _wasOpen = _open;
     final c = context.colors;
     final reduce = _reduceMotion();
-    final open = _effectiveOpen;
+    final open = _open;
     final style = TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.textMuted, fontFeatures: const [FontFeature.tabularFigures()]);
     final pair = _shown ?? _candidate;
     final done = !widget.live;
@@ -628,7 +627,10 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
                   overflow: TextOverflow.ellipsis,
                   style: style.copyWith(
                     fontSize: FontSizes.ui,
-                    color: pair.outputKind == null ? null : outputLineColor(pair.outputKind!, c),
+                    // (a passed line keeps the line's own grey here; the open window has its colour)
+                    color: pair.outputKind == null || pair.outputKind == OutputLineKind.pass
+                        ? null
+                        : outputLineColor(pair.outputKind!, c),
                   ),
                 ),
               ),
@@ -662,17 +664,24 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
                 },
                 // Words appear between updates, so the content can grow without one.
                 child: NotificationListener<ScrollMetricsNotification>(
-                  onNotification: (_) {
-                    if (widget.live && _atEnd) _follow(force: true);
+                  onNotification: (n) {
+                    // (only when the end itself moved: a long list also reports steps built further up)
+                    final moved = n.metrics.maxScrollExtent != _end;
+                    _end = n.metrics.maxScrollExtent;
+                    if (moved && widget.live && _atEnd) _follow(force: true);
                     return false;
                   },
-                  child: SingleChildScrollView(
-                    controller: _scroll,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [for (var i = 0; i < widget.steps.length; i++) _stepRow(widget.steps[i], i, c, reduce)],
-                    ),
-                  ),
+                  child: _long
+                      ? _longList(c, reduce)
+                      : SingleChildScrollView(
+                          controller: _scroll,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              for (var i = 0; i < widget.steps.length; i++) _stepRow(widget.steps[i], i, c, reduce),
+                            ],
+                          ),
+                        ),
                 ),
               ),
             ),
@@ -697,6 +706,23 @@ class _StepBlockState extends ConsumerState<StepBlock> with TickerProviderStateM
             alignment: Alignment.topLeft,
             child: window,
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _longList(AppColors c, bool reduce) {
+    final from = (_from ??= widget.steps.length - 1).clamp(0, widget.steps.length - 1);
+    Widget row(int i) => Align(alignment: Alignment.topLeft, child: _stepRow(widget.steps[i], i, c, reduce));
+    return SizedBox(
+      height: min(240.0, widget.maxOpenHeight),
+      child: CustomScrollView(
+        controller: _scroll,
+        anchor: 1,
+        center: _fromKey,
+        slivers: [
+          SliverList.builder(itemCount: from, itemBuilder: (_, i) => row(from - 1 - i)),
+          SliverList.builder(key: _fromKey, itemCount: widget.steps.length - from, itemBuilder: (_, i) => row(from + i)),
         ],
       ),
     );

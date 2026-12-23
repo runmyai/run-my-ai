@@ -13,7 +13,7 @@ import {
 	type Transport,
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { readContextAhead, runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -169,6 +169,19 @@ class PendingMessageQueue {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
 		return first ? [first] : [];
+	}
+
+	/** Every waiting message, also those the next drain would leave. */
+	all(): AgentMessage[] {
+		return this.messages.slice();
+	}
+
+	/** Takes [message] out; false when it no longer waits. */
+	remove(message: AgentMessage): boolean {
+		const at = this.messages.indexOf(message);
+		if (at === -1) return false;
+		this.messages.splice(at, 1);
+		return true;
 	}
 
 	drain(): AgentMessage[] {
@@ -336,12 +349,17 @@ export class Agent {
 		this.followUpQueue.clear();
 	}
 
-	/** Remove all queued steering and follow-up messages. */
 	/** Every message waiting in either queue (steering first). */
 	queuedMessages(): AgentMessage[] {
-		return [...this.steeringQueue.peek(), ...this.followUpQueue.peek()];
+		return [...this.steeringQueue.all(), ...this.followUpQueue.all()];
 	}
 
+	/** Takes the follow-up [message] back before it runs; false when it no longer waits. */
+	removeFollowUp(message: AgentMessage): boolean {
+		return this.followUpQueue.remove(message);
+	}
+
+	/** Remove all queued steering and follow-up messages. */
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
@@ -455,6 +473,11 @@ export class Agent {
 				{ message, continueFinalMessage },
 			);
 		});
+	}
+
+	/** Has the model read the transcript as the next request will send it (see [readContextAhead]). */
+	async readAhead(signal: AbortSignal): Promise<void> {
+		await readContextAhead(this.createContextSnapshot(), this.createLoopConfig(), signal, this.streamFunction);
 	}
 
 	private normalizePromptInput(

@@ -214,6 +214,17 @@ void main() {
     db.refreshFromFile('chat-w');
     expect(db.path('chat-w').messages, isEmpty);
 
+    // A message sent after the rewind, never chosen (the app was closed in between): shown, the old one not.
+    file.writeAsStringSync([
+      ...base,
+      line(shown('s1', 'a1', 'a1', null)),
+      line(msg('u3', 's1', 'user', 'third')),
+      line(msg('a3', 'u3', 'assistant', 'A3')),
+    ].map((l) => '$l\n').join());
+    expect(ChatFile.parse(file.readAsStringSync()).path.messages.map((m) => m.text), ['first', 'A1', 'third', 'A3']);
+    db.refreshFromFile('chat-w');
+    expect(db.path('chat-w').messages.map((m) => m.text), ['first', 'A1', 'third', 'A3']);
+
     // A message sent after the rewind, chosen as shown there.
     file.writeAsStringSync([
       ...base,

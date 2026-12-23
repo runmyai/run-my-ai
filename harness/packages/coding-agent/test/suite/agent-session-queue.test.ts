@@ -228,6 +228,53 @@ describe("AgentSession queue characterization", () => {
 		expect(getAssistantTexts(harness)).toEqual(["", "handled steer 1", "handled steer 2"]);
 	});
 
+	it("never delivers a follow-up that was taken back", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("turn complete"),
+			fauxAssistantMessage("kept answered"),
+		]);
+
+		await waitForToolStart;
+		await harness.session.followUp("kept");
+		await harness.session.followUp("taken back");
+		expect(harness.session.takeBackFollowUp("taken back")).toBe(true);
+		expect(harness.session.getFollowUpMessages()).toEqual(["kept"]);
+		expect(harness.session.takeBackFollowUp("taken back")).toBe(false);
+		releaseToolExecution();
+		await promptPromise;
+
+		expect(getUserTexts(harness)).toEqual(["start", "kept"]);
+		expect(harness.session.takeBackFollowUp("kept")).toBe(false);
+	});
+
+	it("keeps queued news behind a waiting message when the queue is cleared", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("turn complete"),
+			fauxAssistantMessage("next"),
+		]);
+
+		await waitForToolStart;
+		await harness.session.followUp("mine");
+		await harness.session.sendCustomMessage(
+			{ customType: "queue-test", content: "news", display: true, details: {} },
+			{ deliverAs: "followUp" },
+		);
+		expect(harness.session.clearQueue().followUp).toEqual(["mine"]);
+		releaseToolExecution();
+		await promptPromise;
+		await harness.session.prompt("again");
+
+		expect(harness.session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+	});
+
 	it("delivers multiple follow-up messages in order in one-at-a-time mode", async () => {
 		const waiting = await createWaitingHarness();
 		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
