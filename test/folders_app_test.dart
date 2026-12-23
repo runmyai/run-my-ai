@@ -29,9 +29,11 @@ import 'package:runmyai/system/watch.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/chat_list.dart';
 import 'package:file_selector/file_selector.dart' show getDirectoryPath;
+import 'package:runmyai/ui/model_picker.dart';
 import 'package:runmyai/ui/pages/chat_page.dart';
 import 'package:runmyai/ui/shell.dart';
 import 'package:runmyai/ui/welcome.dart';
+import 'package:runmyai/window/min_width.dart';
 
 import 'fake_harness_client.dart';
 
@@ -659,6 +661,74 @@ void main() {
       await container.read(chatsProvider.notifier).send('hello code', dummy);
       await finishTurn(tester);
       expect(find.byKey(const Key('folder-button')), findsNothing);
+      await closeApp(tester);
+    });
+
+    testWidgets("the top row names a Projects chat's folder at once and opens it; \"Default folder\" without one", (tester) async {
+      final opened = <String>[];
+      final real = openWorkFolder;
+      openWorkFolder = (path) async {
+        opened.add(path);
+        return true;
+      };
+      addTearDown(() => openWorkFolder = real);
+      final name = find.byKey(const Key('work-folder'));
+      void shows(String text) => expect(find.descendant(of: name, matching: find.text(text)), findsOneWidget);
+      Future<void> click() async {
+        await tester.tap(name);
+        await tester.pump();
+      }
+
+      await pumpApp(tester);
+      final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+      await chats().send('hello chat', dummy);
+      await finishTurn(tester);
+      expect(name, findsNothing, reason: 'a Chat chat has no folder');
+
+      container.read(sectionProvider.notifier).select(Section.code);
+      await tester.pump();
+      expect(name, findsNothing, reason: 'a new chat, nothing picked');
+      final (one, two) = (picked('one'), picked('two'));
+      chats().addNewChatFolders([one.path]);
+      await tester.pump();
+      shows('one');
+      chats().addNewChatFolders([two.path]);
+      await tester.pump();
+      shows('two');
+      await click();
+      chats().removeNewChatFolder(two.path);
+      await tester.pump();
+      expect(name, findsNothing);
+      chats().addNewChatFolders([two.path]);
+      await chats().send('hello code', dummy);
+      await tester.pump();
+      shows('two');
+      await finishTurn(tester);
+      shows('two');
+      await click();
+      expect(opened, [two.path, two.path]);
+
+      chats().newChat();
+      await tester.pump();
+      expect(name, findsNothing);
+      await chats().send('hello again', dummy);
+      await finishTurn(tester);
+      shows('Default folder');
+      await click();
+      expect(opened.last, '${dir.path}/main/chats/Projects/Default/${state().openId}/files');
+      expect(Directory(opened.last).existsSync(), isTrue);
+
+      // A long name is cut: the window can be as narrow as without it.
+      chats().newChat();
+      await tester.pump();
+      final needed = WindowMinWidth.needed;
+      chats().addNewChatFolders([picked('a very long project folder name ' * 4).path]);
+      await tester.pump();
+      expect(name, findsOneWidget);
+      expect(WindowMinWidth.needed, needed);
+      tester.view.physicalSize = Size(needed, 800);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
       await closeApp(tester);
     });
 

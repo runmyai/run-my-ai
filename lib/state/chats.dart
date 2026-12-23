@@ -948,6 +948,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
   String _cwdOf(ChatInfo info) =>
       info.kind == ChatKind.code && info.mainFolder != null ? info.mainFolder! : _filesDirOf(info);
 
+  /// The folder [info]'s chat works in (its own folder in the chats folder when none was picked).
+  String workFolderOf(ChatInfo info) => _cwdOf(info);
+
   /// Opens the harness on [chatId] if it is not there yet (the context ring's Compact now
   /// binds before compacting, never on another chat's session).
   Future<bool> ensureHarnessOnChat(String chatId) async {
