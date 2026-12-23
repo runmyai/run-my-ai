@@ -185,12 +185,26 @@ void main() {
     expect(tuning().busy, isEmpty);
   });
 
+  test('the first chats are prepared after the tune of a download, not after a tune asked for by hand', () async {
+    final seen = <(String?, String?)>[];
+    container.listen(tuningRunsProvider, (_, t) => seen.add((t.tuning, t.preparing)));
+    container.read(libraryProvider.notifier).download(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isNotEmpty);
+    expect(seen.lastIndexWhere((s) => s.$1 != null), lessThan(seen.indexWhere((s) => s.$2 != null)), reason: 'the tune first');
+    expect(tuning().preparing, isNull);
+    seen.clear();
+    container.read(tuningRunsProvider.notifier).tuneAgain(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isEmpty);
+  });
+
   test('a model with a kept result is not tuned after its download', () async {
     backend.kept['m/f'] = {'threads': 8};
     container.read(libraryProvider.notifier).download(_file);
     await settle();
     expect(container.read(libraryProvider).downloaded, contains('m/f'));
-    expect(backend.calls, isEmpty);
+    expect(backend.calls.where((c) => c.startsWith('tune')), isEmpty);
   });
 
   test('a tune waits while a reply is being written and goes when it ends', () async {

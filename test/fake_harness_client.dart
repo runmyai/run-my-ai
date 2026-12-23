@@ -158,6 +158,7 @@ class FakeHarnessClient extends HarnessChatClient {
     List<HarnessPromptPart>? content,
     List<ChatAttachment> attachments = const [],
   }) {
+    if (_openingsOnly && heldOf == null) return Stream.value(const ReplyDone({}, finishReason: 'stop'));
     onPrompt?.call(message);
     promptTexts.add(message);
     contents.add(content);
@@ -461,8 +462,11 @@ class FakeHarnessClient extends HarnessChatClient {
     bool? extractText,
     String? modelName,
     Map<String, num>? sampling,
+    List<({bool? on, String? effort})>? openings,
   }) async {
     commands.add('set_engine');
+    if (openings != null) this.openings.add(openings);
+    _openingsOnly = openings != null;
     setEngineCalls.add((
       baseUrl: baseUrl,
       conversationId: conversationId,
@@ -566,6 +570,12 @@ class FakeHarnessClient extends HarnessChatClient {
     }
     return 'queued';
   }
+
+  /// The thinking levels the openings of a new chat were asked for, per request.
+  final openings = <List<({bool? on, String? effort})>>[];
+
+  /// The next turn only saves openings (it ends by itself, unless [heldOf] holds it).
+  var _openingsOnly = false;
 
   /// What takeBackFollowUp answers: false when the model already has the message.
   bool takesBack = true;

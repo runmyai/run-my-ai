@@ -936,6 +936,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
     state = state.copyWith(idleCompacting: () => (chatId: chatId, since: DateTime.now()));
     return _idleCompact = () async {
       try {
+        await endOpenings();
         // (the chat may have been switched while the harness opened it: only the chat still open is compacted)
         if (await ensureHarnessOnChat(chatId) && ref.mounted && state.openId == chatId) {
           await ref.read(harnessChatClientProvider)?.compact();
@@ -1324,6 +1325,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       await _abortDone;
       await _fileSync[chat.id];
       await _idleCompact?.catchError((Object _) {});
+      await endOpenings();
       if (!current()) return;
       await _ensureEngine(model, run);
       if (!current()) return;
@@ -1641,7 +1643,9 @@ class ChatsNotifier extends Notifier<ChatsState> {
 
   /// Binds the harness session to the engine for [chat]'s conversation (re-sent for every send, so an engine
   /// restart or swap since the last send is picked up).
-  Future<void> _bindEngine(Chat chat, ModelFile model, EngineRun run, String conversationId, bool thinking, String? effort) async {
+  /// (No [chat]: the making of the [openings].)
+  Future<void> _bindEngine(Chat? chat, ModelFile model, EngineRun run, String conversationId, bool thinking, String? effort,
+      {List<({bool? on, String? effort})>? openings}) async {
     final client = _harness;
     if (client == null) return;
     final backend = ref.read(backendProvider);
@@ -1677,6 +1681,7 @@ class ChatsNotifier extends Notifier<ChatsState> {
       extractText: true,
       modelName: entry?.name,
       sampling: sets == null ? null : (hasSwitch && !thinking ? sets.off : sets.thinking),
+      openings: openings,
     );
     _undoAvailable = bound.undoAvailable;
     // The engine serves one model: select it for the session (set_engine only refreshes the list).
@@ -1689,7 +1694,85 @@ class ChatsNotifier extends Notifier<ChatsState> {
     // The safety snapshot rides every bind too (whole snapshot, from the
     // safety state alone): its reply also brings back any card still
     // waiting for this chat (the restart case).
-    unawaited(ref.read(chatSettingsProvider.notifier).pushBound(chatId: chat.id, sessionId: client.sessionId));
+    if (chat != null) {
+      unawaited(ref.read(chatSettingsProvider.notifier).pushBound(chatId: chat.id, sessionId: client.sessionId));
+    }
+  }
+
+  Future<void>? _openings;
+  StreamSubscription<ReplyEvent>? _openingsTurn;
+  bool _openingsEnd = false;
+
+  /// Has the engine save the opening of a new chat (its tools, rules, skills and the user's instructions) for every
+  /// thinking level of [model], so the first message of a chat need not wait for it: a hidden chat asks for them and
+  /// is gone after. It loads the model and unloads it again. A message sent meanwhile goes first; what is missing then
+  /// is saved with the first chats.
+  Future<void> prepareOpenings(ModelFile model) async {
+    final backend = ref.read(backendProvider);
+    final client = _harness;
+    final entry = ref.read(catalogFilesProvider)[model.id]?.model;
+    if (client == null || entry == null || backend is! EngineControl || _openings != null) return;
+    final control = backend as EngineControl;
+    bool free() => ref.mounted && !_openingsEnd && _replying == null && !_benchmarking;
+    if (!free()) return;
+    final dir = Directory('${ref.read(storageProvider).dir.path}/harness/openings');
+    final done = Completer<void>();
+    _openings = done.future;
+    try {
+      final lengths = ref.read(profilesProvider.notifier).active(model).lengths;
+      final run = ref.read(profilesProvider.notifier)
+          .runFor(model, closestContext(lengths, ref.read(libraryProvider).contextLength));
+      await control.startEngine(model, run);
+      if (!free() || !await client.waitUntilRunning()) return;
+      if (dir.existsSync()) dir.deleteSync(recursive: true);   // (left by an app that was closed meanwhile)
+      dir.createSync(recursive: true);
+      await client.newSession(
+          id: 'openings', cwd: dir.path, sessionPath: '${dir.path}/chat.jsonl', pcId: installIdIn(ref.read(storageProvider).dir));
+      _harnessChatId = null;
+      await _bindEngine(null, model, run, 'openings', true, null, openings: [
+        if (entry.thinking != ModelThinking.optional)
+          (on: null, effort: null)
+        else ...[
+          (on: false, effort: null),
+          if (entry.thinkingLevels.isEmpty) (on: true, effort: null),
+          for (final level in entry.thinkingLevels) (on: true, effort: level),
+        ],
+      ]);
+      if (!free()) return;
+      final ended = Completer<void>();
+      void end() => ended.isCompleted ? null : ended.complete();
+      _openingsTurn = client.sendPrompt(message: 'Hello').listen((_) {}, onDone: end, onError: (Object e) {
+        debugPrint('Run My AI: the openings of ${model.id} could not be saved ahead: $e');
+        end();
+      });
+      // (cancelled by a message: its stream says nothing more)
+      while (!ended.isCompleted && !_openingsEnd) {
+        await Future.any([ended.future, Future<void>.delayed(const Duration(milliseconds: 100))]);
+      }
+    } catch (e) {
+      debugPrint('Run My AI: the openings of ${model.id} could not be saved ahead: $e');
+    } finally {
+      _openingsTurn = null;
+      if (_harnessChatId == 'openings') _harnessChatId = null;
+      try {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      } on FileSystemException {
+        // (left for the next time)
+      }
+      if (free()) await control.stopEngine();
+      _openings = null;
+      _openingsEnd = false;
+      done.complete();
+    }
+  }
+
+  /// Something needs the engine (a turn, hosting, a benchmark): what is still being saved ahead stops; done once it has.
+  Future<void> endOpenings() async {
+    final running = _openings;
+    if (running == null) return;
+    _openingsEnd = true;
+    await _openingsTurn?.cancel();
+    await running;
   }
 
   /// Re-binds after an engine (re)start, for the chat the harness is on (its current conversation).

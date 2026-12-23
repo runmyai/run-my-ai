@@ -374,6 +374,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       // (Stopped during the checks before it: no model is loaded.)
       if (stopped()) return;
       final loadClock = Stopwatch()..start();
+      await ref.read(chatsProvider.notifier).endOpenings();
       await control.startEngine(file, run);
       final loadMillis = loadClock.elapsedMilliseconds;
       if (stopped()) return;

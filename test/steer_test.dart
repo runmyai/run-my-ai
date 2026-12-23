@@ -105,6 +105,8 @@ void main() {
     parameters: '1B',
     activeParameters: '1B',
     files: [file],
+    thinking: ModelThinking.optional,
+    thinkingLevels: ['low', 'xhigh'],
   );
 
   late Directory dir;
@@ -131,6 +133,7 @@ void main() {
         backendProvider.overrideWithValue(backend = _Backend()),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
         harnessChatClientProvider.overrideWithValue(client),
+        catalogFilesProvider.overrideWithValue({file.id: (model: model, file: file)}),
         foldersProvider.overrideWith(() => _Folders(dir.path)),
       ],
     );
@@ -386,6 +389,37 @@ void main() {
     expect(back.rows.single.comment, 'why?');
     expect(state().pendingFollowUps, isEmpty);
     expect(client.followUps, isEmpty);
+  });
+
+  test('the openings of a new chat are saved ahead for every thinking level, in a hidden chat that is gone after', () async {
+    final run = chats().prepareOpenings(file);
+    await settle(150);
+    expect(client.openings.single, [(on: false, effort: null), (on: true, effort: 'low'), (on: true, effort: 'xhigh')]);
+    expect(state().chats, isEmpty);
+    expect(state().replyingId, isNull);
+    held.add(const ReplyDone({}, finishReason: 'stop'));
+    await held.close();
+    await run;
+    expect(Directory('${dir.path}/harness/openings').existsSync(), isFalse);
+    // The next chat is opened in the harness as always.
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('one', file), isTrue);
+    await settle(150);
+    expect(client.replies, hasLength(2));
+    expect(client.openings, hasLength(1), reason: 'an ordinary turn asks for none');
+  });
+
+  test('a message sent while the openings are saved ends that and goes first', () async {
+    final run = chats().prepareOpenings(file);
+    await settle(150);
+    expect(client.replies, hasLength(1));
+    held = StreamController<ReplyEvent>();
+    expect(await chats().send('first', file), isTrue);
+    await run;
+    await settle(200);
+    expect(client.replies, hasLength(2));
+    expect(state().replyingId, isNotNull);
+    expect(state().open!.messages.first.text, 'first');
   });
 
   test('a message sent while the chat is compacted waits for that, and goes out then', () async {

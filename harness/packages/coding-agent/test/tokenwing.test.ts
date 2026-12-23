@@ -343,7 +343,29 @@ describe("tokenwing engine provider", () => {
 		const systemPrompt = "Hello.\n\n<docs>\nPaths\n</docs>\n\n<cwd>\n/home/me\n</cwd>";
 		await runtime.streamSimple(qwen, { ...context, systemPrompt }, { sessionId: "sess-1" }).result();
 		const opened = captured.find((r) => r.method === "POST" && r.url.includes("/chat/completions"))!;
-		expect(opened.body?.cache_disk_opening).toBe("Hello.\n\n<docs>\nPaths\n</docs>");
+		expect(opened.body?.cache_disk_opening).toEqual(["Hello.\n\n<docs>\nPaths\n</docs>"]);
+
+		// Only the openings: one request per thinking state that writes nothing, and the turn ends by itself.
+		setTokenWingEngine("sess-1", {
+			baseUrl: "http://engine.test",
+			conversationId: "openings",
+			openings: [{ enabled: false }, { enabled: true, effort: "low" }],
+		});
+		captured.length = 0;
+		const made = await runtime.streamSimple(qwen, { ...context, systemPrompt }, { sessionId: "sess-1" }).result();
+		expect(made.stopReason).toBe("stop");
+		expect(made.content).toMatchObject([{ type: "text", text: "ok" }]);
+		const bodies = captured
+			.filter((r) => r.method === "POST" && r.url.includes("/chat/completions"))
+			.map((r) => r.body!);
+		expect(bodies.map((b) => b.chat_template_kwargs)).toEqual([
+			{ enable_thinking: false },
+			{ enable_thinking: true, reasoning_effort: "low" },
+		]);
+		for (const b of bodies) {
+			expect(b).toMatchObject({ n_predict: 0, cache_disk_save: false, stream: false });
+			expect(b.cache_disk_opening).toHaveLength(1);
+		}
 
 		// Without a thinking object in set_engine, nothing is sent (the Flint case).
 		setTokenWingEngine("sess-1", { baseUrl: "http://engine.test", conversationId: "chat-1" });

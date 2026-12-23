@@ -3180,6 +3180,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					...(command.vision !== undefined ? { vision: command.vision } : {}),
 					...(command.modelName?.trim() ? { modelName: command.modelName.trim() } : {}),
 					...(Object.keys(sampling).length > 0 ? { sampling } : {}),
+					...(Array.isArray(command.openings) && command.openings.length > 0
+						? { openings: command.openings }
+						: {}),
 				};
 				setTokenWingEngine(session.sessionId, settings);
 				// Saved in the chat's session file so the binding survives a

@@ -645,6 +645,7 @@ class HarnessChatClient {
     bool? extractText,
     String? modelName,
     Map<String, num>? sampling,
+    List<({bool? on, String? effort})>? openings,
   }) async {
     final data = _dataOf(
       await _command('set_engine', {
@@ -657,6 +658,8 @@ class HarnessChatClient {
         'extractText': ?extractText,
         'modelName': ?modelName,
         if (sampling != null && sampling.isNotEmpty) 'sampling': sampling,
+        if (openings != null)
+          'openings': [for (final o in openings) {'enabled': ?o.on, 'effort': ?o.effort}],
       }),
     );
     return (

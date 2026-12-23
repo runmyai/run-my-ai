@@ -163,6 +163,8 @@ export type RpcCommand =
 			extractText?: boolean;
 			/** The model maker's sampling settings for the thinking state (temperature, top_p, top_k, min_p, presence_penalty). */
 			sampling?: Record<string, number>;
+			/** The next prompt only makes the engine save a new chat's opening, once for each of these thinking states. */
+			openings?: { enabled?: boolean; effort?: string }[];
 	  }
 	// The app's answer to one `extract_text_request` (its `id` is the request's, not a command correlation id). No response comes back for it.
 	| { id: string; type: "extract_text_response"; text?: string; error?: string }

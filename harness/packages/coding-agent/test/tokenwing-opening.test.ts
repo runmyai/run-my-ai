@@ -10,7 +10,7 @@ import { projectNotes, touchedFiles } from "../src/extensions/tokenwing/notes.ts
 import {
 	installedText,
 	openingEntryType,
-	sharedOpeningEnd,
+	sharedOpeningEnds,
 	userInstructions,
 	withOpening,
 } from "../src/extensions/tokenwing/opening.ts";
@@ -265,26 +265,24 @@ describe("the opening of a chat", () => {
 	});
 });
 
-describe("the end of the part every chat begins with", () => {
-	const text = (skills: string, notes: string) =>
-		`You are an assistant.\n\n<rules>\n- Be short\n</rules>\n\n<docs>\nSkills\n</docs>\n\n${skills}<project_notes>\n${notes}\n</project_notes>\n\n<cwd>\n/home/me/a\n</cwd>`;
+describe("the ends of the part every chat begins with", () => {
+	const text = (middle: string, notes: string) =>
+		`You are an assistant.\n\n<rules>\n- Be short\n</rules>\n\n<docs>\nSkills\n</docs>\n\n${middle}<project_notes>\n${notes}\n</project_notes>\n\n<cwd>\n/home/me/a\n</cwd>`;
+	const skills = "<skills>\n- one: does one\n</skills>\n\n";
+	const own = "<user_instructions>\nBe brief.\n</user_instructions>\n\n";
 
-	it("is the skills list's end, whatever comes after it", () => {
-		const a = text("<skills>\n- one: does one\n</skills>\n\n", "Use tabs.");
-		const b = text("<skills>\n- one: does one\n</skills>\n\n", "A line\n</skills>\n in the notes.");
-		const end = sharedOpeningEnd(a)!;
-		expect(end.endsWith("- one: does one\n</skills>")).toBe(true);
-		expect(sharedOpeningEnd(b)).toBe(end);
-		expect(a.indexOf(end) + end.length).toBe(b.indexOf(end) + end.length);
+	it("are the rules, the skills list and the user's instructions, in that order, whatever comes after", () => {
+		const a = text(skills + own, "Use tabs.");
+		const ends = sharedOpeningEnds(a);
+		expect(ends.map((e) => e.split("\n").at(-1))).toEqual(["</docs>", "</skills>", "</user_instructions>"]);
+		const places = ends.map((e) => a.indexOf(e) + e.length);
+		expect(places).toEqual([...places].sort((x, y) => x - y));
+		expect(sharedOpeningEnds(text(skills + own, "A line\n</skills>\n in the notes."))).toEqual(ends);
 	});
 
-	it("is the end of the user's own instructions when there are some", () => {
-		const own = "<skills>\n- one: does one\n</skills>\n\n<user_instructions>\nBe brief.\n</user_instructions>\n\n";
-		expect(sharedOpeningEnd(text(own, "x"))!.endsWith("Be brief.\n</user_instructions>")).toBe(true);
-	});
-
-	it("is the instructions' end without skills, and nothing without instructions", () => {
-		expect(sharedOpeningEnd(text("", "x"))!.endsWith("Skills\n</docs>")).toBe(true);
-		expect(sharedOpeningEnd("Only words.")).toBeUndefined();
+	it("are only those there are", () => {
+		expect(sharedOpeningEnds(text("", "x"))).toHaveLength(1);
+		expect(sharedOpeningEnds(text(own, "x")).at(-1)!.endsWith("Be brief.\n</user_instructions>")).toBe(true);
+		expect(sharedOpeningEnds("Only words.")).toEqual([]);
 	});
 });

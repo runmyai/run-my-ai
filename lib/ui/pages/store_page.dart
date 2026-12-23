@@ -1136,7 +1136,12 @@ class _FileRow extends ConsumerWidget {
     final deletable = file.repo == null || folders.folderWith(file.parts) == folders.models;
     final tune = ref.watch(
       tuningRunsProvider.select(
-        (t) => (now: t.tuning == file.id, waiting: t.waiting.contains(file.id), busy: t.busy.contains(file.id)),
+        (t) => (
+          now: t.tuning == file.id,
+          waiting: t.waiting.contains(file.id),
+          preparing: t.preparing == file.id,
+          busy: t.busy.contains(file.id),
+        ),
       ),
     );
     final tunable = ref.watch(backendProvider) is TuneControl;
@@ -1144,7 +1149,7 @@ class _FileRow extends ConsumerWidget {
     final engineBusy =
         ref.watch(chatsProvider.select((s) => s.replyingId != null)) ||
         ref.watch(benchmarkProvider.select((s) => s.running));
-    final tuning = downloaded && (tune.now || tune.waiting);
+    final tuning = downloaded && (tune.now || tune.waiting || tune.preparing);
 
     final List<Widget> actions;
     if (removing) {
@@ -1238,7 +1243,7 @@ class _FileRow extends ConsumerWidget {
           ),
           if (tuning) ...[
             const SizedBox(height: 8),
-            if (tune.now)
+            if (tune.now || tune.preparing)
               LinearProgressIndicator(
                 minHeight: 5,
                 borderRadius: BorderRadius.circular(3),
@@ -1247,7 +1252,11 @@ class _FileRow extends ConsumerWidget {
               ),
             const SizedBox(height: 4),
             Text(
-              tune.now ? 'Tuning for your PC...' : 'Tuning for your PC when the engine is free...',
+              tune.preparing
+                  ? 'Preparing...'
+                  : tune.now
+                  ? 'Tuning for your PC...'
+                  : 'Tuning for your PC when the engine is free...',
               key: Key('tune-status-${file.id}'),
               style: TextStyle(fontSize: FontSizes.small, color: c.textSecondary),
             ),

@@ -18,7 +18,7 @@ import {
 	tokenWingChatTemplateKwargs,
 } from "./engine-state.ts";
 import { cleanInvisible } from "./invisible.ts";
-import { sharedOpeningEnd } from "./opening.ts";
+import { sharedOpeningEnds } from "./opening.ts";
 
 const PROVIDER_ID = "tokenwing";
 
@@ -250,8 +250,8 @@ function createEngineFetch(
 				if (sideRequest) json.cache_disk_save = false;
 				const first = (json.messages as Array<{ role?: unknown; content?: unknown }> | undefined)?.[0];
 				if (first?.role === "system" && typeof first.content === "string") {
-					const end = sharedOpeningEnd(first.content);
-					if (end) json.cache_disk_opening = end;
+					const ends = sharedOpeningEnds(first.content);
+					if (ends.length > 0) json.cache_disk_opening = ends;
 				}
 				// Continuation of the trailing assistant message (steering cut into
 				// thinking): the engine rejects both flags together, so the
@@ -267,6 +267,32 @@ function createEngineFetch(
 		}
 		const headers = new Headers(init?.headers);
 		headers.set("X-Conversation-Id", settings.conversationId);
+		if (settings.openings && typeof body === "string") {
+			for (const { enabled, effort } of settings.openings) {
+				const thinking = enabled === undefined ? undefined : { enabled, effort };
+				const response = await baseFetch(input, {
+					...init,
+					headers,
+					body: JSON.stringify({
+						...JSON.parse(body),
+						chat_template_kwargs: tokenWingChatTemplateKwargs({ ...settings, thinking }),
+						cache_disk_save: false,
+						stream: false,
+						n_predict: 0,
+					}),
+				});
+				if (!response.ok) return response;
+				await response.arrayBuffer();
+			}
+			const chunk = (delta: object, finish: string | null) =>
+				`data: ${JSON.stringify({ id: "openings", object: "chat.completion.chunk", created: 0, model: model.id, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+			return new Response(
+				`${chunk({ role: "assistant", content: "ok" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
+				{
+					headers: { "Content-Type": "text/event-stream" },
+				},
+			);
+		}
 		const response = await baseFetch(input, { ...init, body, headers });
 		if (response.ok && response.body && typeof response.body.tee === "function") {
 			const [primary, tap] = response.body.tee();

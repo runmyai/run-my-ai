@@ -52,17 +52,19 @@ export function userInstructions(path = join(dirname(dirname(getAgentDir())), "i
 }
 
 /**
- * The last words of the part every chat begins with: the instructions, the skills list and the user's own
- * instructions, before the project notes and the folder. The engine saves what it has read up to there once, and a new chat goes on from it.
+ * The last words of each piece of the part every chat begins with, before the project notes and the folder: the tools
+ * and rules, then the skills list, then the user's own instructions. The engine saves what it has read up to each of
+ * them once, and a new chat goes on from the longest one that still fits.
  */
-export function sharedOpeningEnd(systemText: string): string | undefined {
-	for (const tag of ["</user_instructions>", "</skills>", "</docs>", "</rules>"]) {
-		const at = systemText.indexOf(`\n${tag}`);
-		if (at < 0) continue;
-		const end = at + 1 + tag.length;
-		return systemText.slice(Math.max(0, end - 120), end);
+export function sharedOpeningEnds(systemText: string): string[] {
+	const ends: string[] = [];
+	for (const tags of [["</docs>", "</rules>"], ["</skills>"], ["</user_instructions>"]]) {
+		const tag = tags.find((t) => systemText.includes(`\n${t}`));
+		if (!tag) continue;
+		const end = systemText.indexOf(`\n${tag}`) + 1 + tag.length;
+		ends.push(systemText.slice(Math.max(0, end - 120), end));
 	}
-	return undefined;
+	return ends;
 }
 
 /** What the model has been told so far: a print of each skill line, each notes file and the user's instructions. */
