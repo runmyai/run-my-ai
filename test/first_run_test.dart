@@ -26,6 +26,7 @@ import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/section.dart';
 import 'package:runmyai/state/today.dart';
+import 'package:runmyai/state/user_message.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
@@ -480,6 +481,43 @@ void main() {
       expect(container.read(prefsProvider).showSpeed, isFalse);
       container.read(prefsProvider.notifier).setShowSpeed(true);
       expect(Storage(dir).readPrefs().showSpeed, isTrue);
+      await end(tester);
+    });
+
+    testWidgets('our message to everyone: in the corner of every page, before the star card, never over the message box', (tester) async {
+      final message = find.byKey(const Key('user-message'));
+      final container = await open(tester, seen: seen, starForced: true);
+      expect(card, findsOneWidget);
+      void show(String text) => container.read(userMessageProvider.notifier).state = UserMessage(
+        sent: DateTime.now(),
+        title: 'Hello',
+        text: text,
+        button: 'Open',
+        link: 'https://runmyai.org/faq',
+      );
+      show('A long message. ' * 60);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(message, findsOneWidget);
+      expect(card, findsNothing);
+      expect(tester.getBottomLeft(message).dy, lessThan(tester.getTopLeft(find.byType(TextField)).dy));
+      for (final section in [Section.store, Section.settings, Section.community, Section.engine]) {
+        container.read(sectionProvider.notifier).select(section);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(message, findsOneWidget, reason: '$section');
+        expect(tester.takeException(), isNull, reason: '$section');
+      }
+      await tester.tap(find.byKey(const Key('user-message-button')));
+      await tester.pump();
+      expect(opened, ['https://runmyai.org/faq']);
+      expect(message, findsNothing);
+      show('Another');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('user-message-close')));
+      await tester.pump();
+      expect(message, findsNothing);
+      expect(DateTime.tryParse('${Storage(dir).readUserMessage()['closed']}'), isNotNull);
       await end(tester);
     });
 

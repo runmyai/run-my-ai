@@ -54,7 +54,7 @@ import '../live_reply.dart';
 import '../look.dart';
 import '../marked_text.dart';
 import '../markdown/md_view.dart';
-import '../community_links.dart';
+import '../corner_card.dart';
 import '../password_box.dart';
 import '../quote_rows.dart';
 import '../command_output.dart';
@@ -938,8 +938,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                         ),
                 ),
               ),
-              // The one-time star card, above the message box at the right.
-              const Positioned(right: 24, bottom: 16, child: StarCard()),
+              // Our message to everyone or the one-time star card, above the message box at the right.
+              const Positioned(right: 24, bottom: 16, child: CornerCards(star: true)),
             ],
           ),
         ),
