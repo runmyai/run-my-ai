@@ -241,6 +241,9 @@ void main() {
       await seedEntry();
       jobStarted('j1', 'git fetch');
       passwordWait('j1', "Password for 'https://github.com':");
+      for (var i = 0; i < 100 && client.passwordInputs.isEmpty; i++) {
+        await settle(20);
+      }
       await settle(80);
 
       expect(client.passwordInputs, [(jobId: 'j1', value: 'saved-value')]);

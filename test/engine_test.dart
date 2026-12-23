@@ -337,7 +337,8 @@ void main() {
         oom.waitUntilReady(),
         throwsA(isA<EngineFailure>().having((e) => e.message, 'message', 'The engine ran out of memory and stopped.')),
       );
-      expect(oom.log.last, '[the engine ended with exit code 1]', reason: 'the exit code goes into the log a bug report carries');
+      // (its last words may come out of the pipe after its end)
+      expect(oom.log, contains('[the engine ended with exit code 1]'), reason: 'the exit code goes into the log a bug report carries');
     });
 
     test('the reason: out of memory, a crash, or the plain words; the last error line, never an ordinary one', () {
