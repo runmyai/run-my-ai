@@ -209,6 +209,34 @@ void main() {
     );
   });
 
+  test('the work before a message sent mid-task stays with the answer above it', () async {
+    expect(await chats().send('make it', file), isTrue);
+    await settle(100);
+    held
+      ..add(const ReplyText('First the plan, which is a long sentence. '))
+      ..add(const ReplyToolStart(callId: 'c1', name: 'write', label: 'Write', argsText: 'a.ts'))
+      ..add(const ReplyToolStart(callId: 'c2', name: 'bash', label: 'Bash', argsText: 'npm test'))
+      ..add(const ReplyToolEnd(callId: 'c1', name: 'write', label: 'Write', resultText: 'ok'))
+      ..add(const ReplyUserMessage('which enemies?'))
+      ..add(const ReplyNextMessage())
+      ..add(const ReplyToolEnd(callId: 'c2', name: 'bash', label: 'Bash', resultText: 'late'))
+      ..add(const ReplyText('A walker.'))
+      ..add(const ReplyToolStart(callId: 'c3', name: 'edit', label: 'Edit', argsText: 'b.ts'));
+    await settle(60);
+    final shown = state().open!.messages;
+    expect(shown.map((m) => m.text), ['make it', 'First the plan, which is a long sentence. ', 'which enemies?', 'A walker.']);
+    expect([for (final s in state().turnSteps) (s.callId, s.textBefore)], [('c3', 9)]);
+    final before = state().earlierSteps[shown[1].node]!;
+    expect([for (final s in before) (s.callId, s.resultText)], [('c1', 'ok'), ('c2', 'late')]);
+    expect(state().answerStartedAt, isNotNull);
+    held.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+    await held.close();
+    await settle(100);
+    expect(state().earlierSteps, isEmpty);
+    expect(state().turnSteps, isEmpty);
+    expect(state().answerStartedAt, isNull);
+  });
+
   test('a second steer after the first one is delivered is still steered, not queued', () async {
     final id = await sendHeld();
     expect(await chats().steer('first change'), isTrue);

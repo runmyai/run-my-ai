@@ -529,6 +529,39 @@ void main() {
       expect(blocks().any((b) => b.live), isFalse);
     });
 
+    testWidgets('the work before a message sent mid-task is drawn above it, never inside the answer under it', (tester) async {
+      await pumpApp(tester);
+      final dummy = container.read(catalogFilesProvider)['dummy/test']!.file;
+      unawaited(container.read(chatsProvider.notifier).send('make a game', dummy));
+      for (var i = 0; i < 60 && client.replies.isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+      }
+      const table = 'Here:\n\n| Type | Wave |\n|---|---|\n| Walker | 1 |\n| Runner | 3 |\n| Brute | 5 |\n';
+      client.replies.single
+        ..add(ReplyText('A long plan. ' * 4))
+        ..add(const ReplyToolStart(callId: 'c1', name: 'write', label: 'Write', argsText: 'a.ts'))
+        ..add(const ReplyToolEnd(callId: 'c1', name: 'write', label: 'Write', resultText: 'ok'))
+        ..add(const ReplyUserMessage('which enemies?'))
+        ..add(const ReplyNextMessage())
+        ..add(const ReplyText(table));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      final blocks = tester.widgetList<StepBlock>(find.byType(StepBlock)).toList();
+      final asked = tester.getTopLeft(find.text('which enemies?')).dy;
+      final placed = [for (final b in blocks) (b.steps.length, b.live, tester.getTopLeft(find.byWidget(b)).dy < asked)];
+      expect(placed.first, (1, false, true), reason: 'the work above the message');
+      expect(placed.last, (0, true, false), reason: 'the live line under the new answer');
+      expect([for (final p in placed) if (p.$1 > 0) p], hasLength(1));
+      expect(tester.widget<LiveReply>(find.byType(LiveReply)).text, table, reason: 'in one piece');
+      client.replies.single.add(const ReplyDone({'predicted_n': 1, 'predicted_ms': 100}, finishReason: 'stop'));
+      await client.replies.single.close();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 150)));
+      await tester.pump(const Duration(milliseconds: 600));
+    });
+
     /// Ends the turn that is the [count]th reply the fake held open, with [text].
     Future<void> answer(WidgetTester tester, int count, String text) async {
       for (var i = 0; i < 60 && client.replies.length < count; i++) {

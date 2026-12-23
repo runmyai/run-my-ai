@@ -392,6 +392,8 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
     // compacting, a try again), so the page is drawn again for them too.
     ref.watch(chatsProvider.select((s) => (
           s.turnSteps,
+          s.earlierSteps,
+          s.answerStartedAt,
           s.toolDraft,
           s.readPercent,
           s.waitingQuestion,
@@ -539,7 +541,9 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
           }
         }
       }
-      final turnList = live ? chatsNow.turnSteps : chat?.turnSteps[message.node];
+      // An answer of the running reply above a message sent into it: its steps are not in the chat's file view yet.
+      final earlier = !live && writingShown ? chatsNow.earlierSteps[message.node] : null;
+      final turnList = live ? chatsNow.turnSteps : earlier ?? chat?.turnSteps[message.node];
       Widget Function(StepData)? stepDetailBuilder;
       if (chat != null && turnUserNode != null && turnList != null) {
         final userNode = turnUserNode;
@@ -615,14 +619,14 @@ class _ChatPageState extends ConsumerState<ChatPage> with TickerProviderStateMix
                         (message.role == Role.assistant && message.thinking.isNotEmpty
                             ? _thinkingOnlySteps(message)
                             : null)),
-                liveSteps: live ? chatsNow.turnSteps : null,
+                liveSteps: live ? chatsNow.turnSteps : earlier,
                 mutedUpdate: mutedNodes.contains(message.node),
                 waitingQuestion: live ? chatsNow.waitingQuestion : null,
                 toolDraft: live ? chatsNow.toolDraft : null,
                 promptPercent: live && chatsNow.promptProgress != null ? chatsNow.readPercent : null,
                 compacting: live && chatsNow.compacting,
                 retrying: live ? chatsNow.retrying : null,
-                startedAt: live ? chatsNow.replyStartedAt : null,
+                startedAt: live ? chatsNow.answerStartedAt ?? chatsNow.replyStartedAt : null,
                 wordsSince: live ? chatsNow.wordsSince : null,
                 draftSince: live ? chatsNow.draftSince : null,
                 heldAt: live ? chatsNow.loadingSince : null,
@@ -1371,11 +1375,12 @@ class _Message extends StatelessWidget {
       // thing, under the answer being written too; finished, each answer is its own message with its block (see the
       // chat file's steps).
       final liveList = liveSteps;
-      final showLiveBlock = live && liveList != null;
+      final segmented = liveList != null;
+      final showLiveBlock = live && segmented;
       final closed = <({List<StepData> steps, String text})>[];
       var liveGroup = <StepData>[];
       var segAt = 0;
-      if (showLiveBlock) {
+      if (segmented) {
         for (final s in liveList) {
           final at = s.textBefore.clamp(0, message.text.length);
           if (at > segAt) {
@@ -1386,7 +1391,7 @@ class _Message extends StatelessWidget {
           liveGroup.add(s);
         }
       }
-      final currentSegment = message.text.substring(showLiveBlock ? segAt : 0);
+      final currentSegment = message.text.substring(segAt);
       final firstKey = blockNode ?? message.node ?? index;
       final closedBlocks = closed.where((p) => p.steps.isNotEmpty).length;
       // Words are being written: the work before them is closed above them, and the live block is new, under them.
@@ -1423,7 +1428,7 @@ class _Message extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (showLiveBlock) ...[
+            if (segmented) ...[
               for (final (k, part) in closed.indexed) ...[
                 if (part.steps.isNotEmpty)
                   StepBlock(
@@ -1437,7 +1442,7 @@ class _Message extends StatelessWidget {
                   ),
                 if (part.text.isNotEmpty) MarkdownView(text: part.text, style: style, linkBasePath: linkBasePath),
               ],
-              if (!wordsLast)
+              if (showLiveBlock && !wordsLast)
                 liveBlock()
               else if (liveGroup.isNotEmpty)
                 StepBlock(
@@ -1450,7 +1455,7 @@ class _Message extends StatelessWidget {
                   detailBuilder: stepDetailBuilder,
                 )
               // (words with no work before them: the time until the first one, as the finished reply has its time there)
-              else if (closed.isEmpty && wordsSince != null && startedAt != null)
+              else if (wordsLast && closed.isEmpty && wordsSince != null && startedAt != null)
                 StepBlock(
                   key: const ValueKey('block-before-words'),
                   chatId: chatId,
@@ -1490,7 +1495,7 @@ class _Message extends StatelessWidget {
                   motion: motion)
             // (The inner `if` is spread in its own list: a bare nested `if` would take the `else` below and
             // draw nothing for every finished reply but the newest.)
-            else if (showLiveBlock) ...[
+            else if (segmented) ...[
               if (currentSegment.isNotEmpty) MarkdownView(text: currentSegment, style: style, linkBasePath: linkBasePath),
             ] else
               text,

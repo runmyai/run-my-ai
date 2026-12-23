@@ -110,6 +110,8 @@ class ChatsState {
     this.takenSteering = 0,
     this.pendingFollowUps = const [],
     this.turnSteps = const [],
+    this.earlierSteps = const {},
+    this.answerStartedAt,
     this.promptProgress,
     this.contextAt,
     this.toolDraft,
@@ -173,6 +175,13 @@ class ChatsState {
   /// The reply being written's accumulated steps (thinking segments and tool calls, in order);
   /// empty when no reply is being written (finished turns read theirs from the chat file).
   final List<StepData> turnSteps;
+
+  /// The steps of the running reply's answers above a message sent into it, by the answer's number: each answer keeps
+  /// its own ([StepData.textBefore] counts in its text).
+  final Map<int, List<StepData>> earlierSteps;
+
+  /// Since when the answer under the last message sent into the running reply is worked on; null for the reply's first.
+  final DateTime? answerStartedAt;
 
   /// How far the engine is in reading the prompt of the reply being written (processed of
   /// total tokens); null when not reading.
@@ -274,6 +283,8 @@ class ChatsState {
     int? takenSteering,
     List<String>? pendingFollowUps,
     List<StepData>? turnSteps,
+    Map<int, List<StepData>>? earlierSteps,
+    DateTime? Function()? answerStartedAt,
     ({int processed, int total})? Function()? promptProgress,
     ({String chatId, int tokens, int written})? Function()? contextAt,
     ({String name, String argsJson})? Function()? toolDraft,
@@ -302,6 +313,8 @@ class ChatsState {
         takenSteering: takenSteering ?? this.takenSteering,
         pendingFollowUps: pendingFollowUps ?? this.pendingFollowUps,
         turnSteps: turnSteps ?? this.turnSteps,
+        earlierSteps: earlierSteps ?? this.earlierSteps,
+        answerStartedAt: answerStartedAt != null ? answerStartedAt() : this.answerStartedAt,
         promptProgress: promptProgress != null ? promptProgress() : this.promptProgress,
         contextAt: contextAt != null ? contextAt() : this.contextAt,
         toolDraft: toolDraft != null ? toolDraft() : this.toolDraft,
@@ -991,6 +1004,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       failure: () => (_failures..remove(chat.id))[onScreen ? chat.id : state.openId],
       speed: () => null,
       turnSteps: const [],
+      earlierSteps: const {},
+      answerStartedAt: () => null,
       promptProgress: () => null,
       contextAt: () => null,
       toolDraft: () => null,
@@ -2636,28 +2651,42 @@ class ChatsNotifier extends Notifier<ChatsState> {
     _publishTurnSteps();
   }
 
-  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) {
-    final at = _turnSteps.indexWhere((s) => s.callId == callId);
-    if (at < 0) return;
-    _turnSteps[at] = _turnSteps[at].copyWith(resultText: resultText, details: details);
-    _publishTurnSteps();
-  }
+  void _updateStep(String callId, {String? resultText, Map<String, Object?>? details}) =>
+      _changeStep(callId, (s) => s.copyWith(resultText: resultText, details: details));
 
   void _endStep(String callId, StepData ended) {
-    final at = _turnSteps.indexWhere((s) => s.callId == callId);
-    if (at < 0) {
-      _turnSteps = [..._turnSteps, ended];
-    } else {
-      final current = _turnSteps[at];
-      _turnSteps[at] = current.copyWith(
-        resultText: ended.resultText.isEmpty ? current.resultText : ended.resultText,
+    final known = _changeStep(
+      callId,
+      (s) => s.copyWith(
+        resultText: ended.resultText.isEmpty ? s.resultText : ended.resultText,
         isError: ended.isError,
         details: ended.details,
         endedAt: ended.endedAt,
         durationMs: ended.durationMs,
-      );
-    }
+      ),
+    );
+    if (known) return;
+    _turnSteps = [..._turnSteps, ended];
     _publishTurnSteps();
+  }
+
+  /// Changes the running reply's step [callId], in the answer it belongs to; false when there is none.
+  bool _changeStep(String callId, StepData Function(StepData) change) {
+    final at = _turnSteps.indexWhere((s) => s.callId == callId);
+    if (at >= 0) {
+      _turnSteps[at] = change(_turnSteps[at]);
+      _publishTurnSteps();
+      return true;
+    }
+    for (final MapEntry(:key, :value) in state.earlierSteps.entries) {
+      if (!value.any((s) => s.callId == callId)) continue;
+      state = state.copyWith(earlierSteps: {
+        ...state.earlierSteps,
+        key: [for (final s in value) s.callId == callId ? change(s) : s],
+      });
+      return true;
+    }
+    return false;
   }
 
   /// Publishes [grown] as the reply being written (and on screen, unless the user looks elsewhere).
@@ -2705,6 +2734,16 @@ class ChatsNotifier extends Notifier<ChatsState> {
     if (!_awaitingNextAssistant) {
       final last = msgs.last;
       final base = last.node ?? msgs.length - 1;
+      // The work so far stays with the answer above the message: the one under it begins with none.
+      final now = DateTime.now();
+      state = state.copyWith(
+        turnSteps: const [],
+        earlierSteps: _turnSteps.isEmpty ? null : {...state.earlierSteps, base: _turnSteps},
+        answerStartedAt: () => now,
+        wordsSince: () => null,
+        draftSince: () => null,
+      );
+      _turnSteps = [];
       msgs.add(shown(base + 1, last.conv));
       msgs.add(ChatMessage(Role.assistant, '', node: base + 2, conv: last.conv));
     } else {
@@ -2988,6 +3027,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
             ? null
             : ShownSpeed(chatId: chat.id, tokensPerSecond: average, done: true, node: chat.messages.last.node),
         turnSteps: const [],
+        earlierSteps: const {},
+        answerStartedAt: () => null,
       );
     }
     if (chat == null) {
@@ -3000,6 +3041,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
         takenSteering: 0,
         pendingFollowUps: const [],
         turnSteps: const [],
+        earlierSteps: const {},
+        answerStartedAt: () => null,
         promptProgress: () => null,
         toolDraft: () => null,
       readPercent: () => null,
@@ -3056,6 +3099,8 @@ class ChatsNotifier extends Notifier<ChatsState> {
       takenSteering: 0,
       pendingFollowUps: const [],
       turnSteps: const [],
+      earlierSteps: const {},
+      answerStartedAt: () => null,
       promptProgress: () => null,
       toolDraft: () => null,
       readPercent: () => null,
