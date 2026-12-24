@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
+
 import '../backend/engine_backend.dart';
 import '../data/storage.dart';
 import '../engine/engine_download.dart' show engineProgram;
@@ -37,9 +39,17 @@ Commands:
   runmyai version             the version''';
 
 /// Whether someone can answer questions here: stdin is a terminal. (Dart's own check calls any character device a
-/// terminal, /dev/null too, so the system's isatty decides.)
+/// terminal, /dev/null too, so the system decides: isatty, on Windows whether it has a console's settings.)
 final bool _interactive = () {
   try {
+    if (Platform.isWindows) {
+      final kernel = DynamicLibrary.open('kernel32.dll');
+      final handle = kernel.lookupFunction<IntPtr Function(Uint32), int Function(int)>('GetStdHandle');
+      final mode = kernel.lookupFunction<Int32 Function(IntPtr, Pointer<Uint32>), int Function(int, Pointer<Uint32>)>(
+        'GetConsoleMode',
+      );
+      return using((arena) => mode(handle(0xFFFFFFF6), arena<Uint32>()) != 0); // STD_INPUT_HANDLE
+    }
     final isatty = DynamicLibrary.process().lookupFunction<Int32 Function(Int32), int Function(int)>('isatty');
     return isatty(0) == 1;
   } on Object {
@@ -50,11 +60,11 @@ final bool _interactive = () {
 /// Exit codes: 0 done, 1 it did not work, 2 the command was not understood, 3 the window app is open.
 Future<int> runCli(List<String> argv, {Map<String, String>? environment}) async {
   final env = environment ?? Platform.environment;
-  if (!Platform.isLinux) {
-    stderr.writeln('The Run My AI command line runs on Linux for now.');
+  if (!Platform.isLinux && !Platform.isWindows) {
+    stderr.writeln('The Run My AI command line runs on Linux and Windows for now.');
     return 1;
   }
-  final dir = Storage.customDir(env) ?? Storage.linuxDataDir(env);
+  final dir = Storage.customDir(env) ?? (Platform.isWindows ? Storage.windowsDataDir(env) : Storage.linuxDataDir(env));
   if (argv.firstOrNull == '__service') return _service(dir, env);
   final (:args, :options, :bad) = parseCliArgs(argv);
   if (bad != null) {

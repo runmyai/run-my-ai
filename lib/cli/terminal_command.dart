@@ -1,4 +1,9 @@
+import 'dart:ffi';
 import 'dart:io';
+
+import 'package:ffi/ffi.dart';
+
+import '../data/storage.dart';
 
 /// Makes `runmyai` work in every terminal, without admin rights, the way uv and JetBrains Toolbox do it: a link in the
 /// user's own command folder (`$XDG_BIN_HOME`, else `~/.local/bin`) to the command line in the app's folder
@@ -6,11 +11,17 @@ import 'dart:io';
 /// that name - and, when that folder is not on the PATH, one marked line in the login shell's settings file
 /// (terminals opened after it find the command). Done at each start, so a moved or updated app is followed; nothing
 /// keeps running. A `runmyai` the user made (a file, or a link to something that is not Run My AI) is left alone, and
-/// so are the shell's settings then. [appDir]: the app's folder; [env]: for tests.
-void linkTerminalCommand({String? appDir, Map<String, String>? env}) {
-  // shortcut: Linux only; Windows (the user's PATH) and macOS (~/.zprofile) in their round.
-  if (!Platform.isLinux) return;
+/// so are the shell's settings then. On Windows the command line's folder itself is on the user's own PATH (links need
+/// admin rights there), and the entry follows the app. [appDir]: the app's folder; [env], [userPath]: for tests.
+void linkTerminalCommand({String? appDir, Map<String, String>? env, UserPath? userPath}) {
+  // shortcut: Linux and Windows; macOS (~/.zprofile) in its round.
   final e = env ?? Platform.environment;
+  if (Platform.isWindows) {
+    // (a test copy of the app with its own data folder leaves the user's command alone)
+    if (Storage.customDir(e) != null) return;
+    return _addToUserPath(appDir ?? File(Platform.resolvedExecutable).parent.path, userPath ?? const UserPath());
+  }
+  if (!Platform.isLinux) return;
   final home = e['HOME'];
   final cli = '${appDir ?? File(Platform.resolvedExecutable).parent.path}/cli/bin/runmyai';
   if (home == null || !home.startsWith('/') || !File(cli).existsSync()) return;
@@ -74,3 +85,76 @@ void _addToShell({required String home, required String bin, String? shell}) {
 }
 
 String _trim(String path) => path.length > 1 && path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+
+/// Puts the command line's folder in [appDir] on the user's PATH, in the place of an older version's.
+void _addToUserPath(String appDir, UserPath userPath) {
+  final bin = '$appDir\\cli\\bin';
+  if (!File('$bin\\runmyai.exe').existsSync()) return;
+  final now = userPath.read();
+  if (now == null) return; // it can't be read: left as it is
+  final entries = now.split(';');
+  final old = RegExp(r'\\RunMyAI\\app\\[^\\]+\\cli\\bin\\?$', caseSensitive: false);
+  final kept = [
+    for (final entry in entries)
+      if (entry.toLowerCase() != bin.toLowerCase() && !old.hasMatch(entry)) entry,
+  ];
+  if (entries.length == kept.length + 1 && entries.any((entry) => entry.toLowerCase() == bin.toLowerCase())) return;
+  while (kept.isNotEmpty && kept.last.isEmpty) {
+    kept.removeLast();
+  }
+  userPath.write([...kept, bin].join(';'));
+}
+
+/// The user's own part of the PATH on Windows (HKEY_CURRENT_USER\Environment), as it is written there: its %NAMES% stay.
+class UserPath {
+  const UserPath();
+
+  static const _user = 0x80000001, _name = 'Path';
+
+  /// Empty when there is none; null when it can't be read.
+  String? read() => using((arena) {
+    final get = DynamicLibrary.open('advapi32.dll')
+        .lookupFunction<
+          Int32 Function(IntPtr, Pointer<Utf16>, Pointer<Utf16>, Uint32, Pointer<Uint32>, Pointer<Void>, Pointer<Uint32>),
+          int Function(int, Pointer<Utf16>, Pointer<Utf16>, int, Pointer<Uint32>, Pointer<Void>, Pointer<Uint32>)
+        >('RegGetValueW');
+    final size = arena<Uint32>()..value = 65536;
+    final text = arena<Uint16>(32768);
+    // text of either kind (0x2, 0x4), its %NAMES% not replaced (0x10000000)
+    final got = get(
+      _user,
+      'Environment'.toNativeUtf16(allocator: arena),
+      _name.toNativeUtf16(allocator: arena),
+      0x10000006,
+      nullptr,
+      text.cast(),
+      size,
+    );
+    return switch (got) {
+      0 => text.cast<Utf16>().toDartString(),
+      2 => '', // there is none
+      _ => null,
+    };
+  });
+
+  /// Saves [path], and tells running programs, so that new terminals have it.
+  void write(String path) => using((arena) {
+    final set = DynamicLibrary.open('advapi32.dll')
+        .lookupFunction<
+          Int32 Function(IntPtr, Pointer<Utf16>, Pointer<Utf16>, Uint32, Pointer<Utf16>, Uint32),
+          int Function(int, Pointer<Utf16>, Pointer<Utf16>, int, Pointer<Utf16>, int)
+        >('RegSetKeyValueW');
+    final environment = 'Environment'.toNativeUtf16(allocator: arena);
+    final name = _name.toNativeUtf16(allocator: arena);
+    const withNames = 2; // REG_EXPAND_SZ
+    final bytes = (path.length + 1) * 2;
+    if (set(_user, environment, name, withNames, path.toNativeUtf16(allocator: arena), bytes) != 0) return;
+    final tell = DynamicLibrary.open('user32.dll')
+        .lookupFunction<
+          IntPtr Function(IntPtr, Uint32, IntPtr, Pointer<Utf16>, Uint32, Uint32, Pointer<IntPtr>),
+          int Function(int, int, int, Pointer<Utf16>, int, int, Pointer<IntPtr>)
+        >('SendMessageTimeoutW');
+    // every window (0xFFFF), WM_SETTINGCHANGE, skipping ones that hang
+    tell(0xFFFF, 0x1A, 0, environment, 2, 100, arena<IntPtr>());
+  });
+}
