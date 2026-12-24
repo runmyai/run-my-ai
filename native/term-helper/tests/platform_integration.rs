@@ -252,6 +252,21 @@ fn echo_off_then_on_fires() {
 }
 
 #[test]
+fn a_program_that_reads_key_by_key_asks_for_a_password_only_when_it_says_so() {
+    let mut h = Helper::start(&[], false);
+    let reply = h.spawn(
+        "k1",
+        vec![s("/bin/bash"), s("-c"), s("stty -icanon -echo; printf 'package name: '; sleep 1.5; printf '\\nPassword: '; sleep 1.5; stty icanon echo; sleep 1")],
+    );
+    assert_eq!(reply.get("ok").and_then(Value::as_bool), Some(true), "spawn: {reply:?}");
+    let v = h.recv_until("echo_off", |v| v.get("type").and_then(Value::as_str) == Some("echo_off"));
+    let tail = v.get("tailText").and_then(Value::as_str).unwrap_or_default().to_string();
+    assert!(tail.ends_with("Password: "), "taken for a password: {tail:?}");
+    h.recv_until("echo_on", |v| v.get("type").and_then(Value::as_str) == Some("echo_on"));
+    h.wait_exit("k1");
+}
+
+#[test]
 fn listening_port_fires_once() {
     // Find a free port, then hand it to the job script.
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

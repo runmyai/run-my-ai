@@ -127,6 +127,7 @@ export class HelperClient {
 		if (!this.configured) throw new Error("terminal helper is not configured (RUNMYAI_TERM_HELPER unset)");
 		const socket = connect(this.address);
 		this.socket = socket;
+		this.buffer = ""; // (a line the last connection broke off in)
 		socket.setEncoding("utf8");
 		socket.on("data", (chunk: string) => this.onData(chunk));
 		const closed = new Promise<never>((_resolve, reject) => {

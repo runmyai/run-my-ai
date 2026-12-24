@@ -24,6 +24,7 @@ import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/state/about.dart';
 import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/jobs.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/serve.dart';
@@ -34,6 +35,7 @@ import 'package:runmyai/system/relaunch.dart';
 import 'package:runmyai/system/signature.dart';
 import 'package:runmyai/system/updater.dart';
 import 'package:runmyai/theme.dart';
+import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/update_page.dart';
 import 'package:runmyai/system/watch.dart';
 
@@ -60,6 +62,23 @@ class _Chime extends Chime {
 class _Hosting extends ServeNotifier {
   @override
   ServeState build() => const ServeState(phase: ServePhase.hosting);
+}
+
+class _Task extends JobsNotifier {
+  @override
+  JobsState build() => JobsState(
+    jobs: {
+      'j': JobRow(
+        jobId: 'j',
+        kind: 'command',
+        command: 'npm run dev',
+        sessionId: 's',
+        state: 'running',
+        startedAt: 1,
+        backgrounded: true,
+      ),
+    },
+  );
 }
 
 class _Measuring extends BenchmarkNotifier {
@@ -629,6 +648,15 @@ void main() {
       );
     });
 
+    test('Update waits while a model is loaded or a background task runs, and says so', () async {
+      final c = make();
+      backend._engine.value = const EngineState(EnginePhase.ready, modelId: 'm');
+      await refused(c, 'The model is loaded. Unload it in a chat first.');
+      backend._engine.value = const EngineState(EnginePhase.stopped);
+      expect(c.read(updateBusyProvider), isNull);
+      await refused(make(extra: [jobsProvider.overrideWith(_Task.new)]), 'A background task is running. Stop it first.');
+    });
+
     test('Update puts everything in place: the engine, the model, then the AppImage and a restart', () async {
       final c = make();
       await c.read(updatesProvider.notifier).check();
@@ -678,7 +706,13 @@ void main() {
       expect(find.textContaining('Model · '), findsOneWidget);
       expect(find.text('better data', findRichText: true), findsOneWidget);
       expect(tester.getTopLeft(second.first).dy, lessThan(tester.getTopLeft(first.first).dy));
-      expect(find.byKey(const Key('update-now')), findsOneWidget);
+      MainButton now() => tester.widget(find.byKey(const Key('update-now')));
+      expect(now().onTap, isNotNull);
+      expect(find.byKey(const Key('update-busy')), findsNothing);
+      backend._engine.value = const EngineState(EnginePhase.ready, modelId: 'm');
+      await tester.pump();
+      expect(now().onTap, isNull);
+      expect(find.text('The model is loaded. Unload it in a chat first.'), findsOneWidget);
     });
 
     testWidgets('a tool whose version we changed: named with both versions, and Update replaces it alone', (tester) async {

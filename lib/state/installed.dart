@@ -359,7 +359,12 @@ Future<void> cleanupSkillTempFolders(Directory dataDir, {Duration maxTrashAge = 
     try {
       for (final e in updating.listSync()) {
         try {
-          if (e is Directory) {
+          // (an update the app's end cut short: the skill as it was goes back)
+          final name = e.path.split(RegExp(r'[/\\]')).last.replaceFirst(RegExp(r'-\d+$'), '');
+          final place = Directory('${oursSkillsDir(dataDir).path}${Platform.pathSeparator}$name');
+          if (e is Directory && !place.existsSync()) {
+            await e.rename(place.path);
+          } else if (e is Directory) {
             await deleteSkillFolder(e.path);
           } else {
             await e.delete();
@@ -820,6 +825,10 @@ class StoreActions {
           for (final comp in oldCompanions) {
             final compFolder = '${ours.path}${Platform.pathSeparator}${comp.folder}';
             if (comp.folder == added || !Directory(compFolder).existsSync()) continue;
+            if (!await ref.read(skillPrintsProvider).unchanged(compFolder)) {
+              if (!merged.any((c) => c.folder == comp.folder)) merged.add(comp); // edited by the user: left as it is
+              continue;
+            }
             if (comp.path != null && comp.path!.isNotEmpty) {
               try {
                 final gitRef = sanitizeGitRef(newMeta.commit?.isNotEmpty == true ? newMeta.commit : newMeta.ref);

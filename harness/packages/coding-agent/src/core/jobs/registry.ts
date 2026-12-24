@@ -1236,7 +1236,13 @@ export class JobRegistry {
 	/** Nobody answered [record]'s password prompt in time: stopped like a Cancel, and the model is told so. */
 	private async passwordUnanswered(record: JobRecord): Promise<void> {
 		record.passwordTimer = undefined;
-		if (record.exit || !record.waiting) return;
+		if (record.exit) return;
+		if (!record.waiting) {
+			// It wrote on without an answer: no password prompt after all, so its wait goes on.
+			const waiter = this.waiters.get(record.jobId);
+			if (waiter) this.releaseWaiter(waiter);
+			return;
+		}
 		record.passwordUnanswered = true;
 		const line = passwordUnansweredNoticeText(record.command, Math.round(this.passwordAnswerMs / 60_000));
 		if (this.waiters.has(record.jobId)) this.notePassword(record.jobId, line);
@@ -1305,6 +1311,13 @@ export class JobRegistry {
 			entries: opts.entries,
 		});
 		await handle.appendSecretPick(text, { pickId, jobId: opts.jobId });
+		// The model reads the question once its reply ends, and the reply waits for a command still in its call: it
+		// goes on in the background, or neither would ever move.
+		this.settleWaiter(opts.jobId, {
+			status: "background",
+			reason: "waiting",
+			elapsedMs: this.now() - record.startedAt,
+		});
 		return pickId;
 	}
 

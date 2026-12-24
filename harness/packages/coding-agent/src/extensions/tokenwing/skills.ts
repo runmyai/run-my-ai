@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { parseCommandArgs, substituteArgs } from "../../core/prompt-templates.ts";
 import { loadSkillsFromDir, type Skill } from "../../core/skills.ts";
 import { getResourcePathKey, type SourceInfo } from "../../core/source-info.ts";
@@ -580,13 +580,20 @@ const FALLBACK_PYTHON_STDLIB: ReadonlySet<string> = new Set(
 
 const stdlibCache = new Map<string, { mtimeMs: number; names: ReadonlySet<string> }>();
 
+/** The file names a program named [name] can have on the PATH. */
+function programFiles(name: string): string[] {
+	return process.platform === "win32" ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`] : [name];
+}
+
 function resolvePythonExecutable(pythonPath: string): string | undefined {
 	if (pythonPath.includes("/") || pythonPath.includes("\\")) return pythonPath;
-	for (const dir of (process.env.PATH ?? "").split(":").filter(Boolean)) {
-		const candidate = join(dir, pythonPath);
-		try {
-			if (statSync(candidate).isFile()) return candidate;
-		} catch {}
+	for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+		for (const name of programFiles(pythonPath)) {
+			const candidate = join(dir, name);
+			try {
+				if (statSync(candidate).isFile()) return candidate;
+			} catch {}
+		}
 	}
 	return undefined;
 }
@@ -1013,7 +1020,7 @@ function pythonModuleInstalled(module: string, pythonPath: string): boolean {
  * by their `_repo/<path>` file.
  */
 export async function checkSkillNeeds(needs: SkillNeeds, options: SkillNeedsOptions): Promise<SkillNeedsCheck> {
-	const baseDirs = options.pathDirs ?? (process.env.PATH ?? "").split(":").filter(Boolean);
+	const baseDirs = options.pathDirs ?? (process.env.PATH ?? "").split(delimiter).filter(Boolean);
 	const dirs = [...baseDirs];
 	if (!options.pathDirs) {
 		if (options.pythonPath) dirs.push(dirname(options.pythonPath));
@@ -1022,7 +1029,7 @@ export async function checkSkillNeeds(needs: SkillNeeds, options: SkillNeedsOpti
 		if (process.env.RUNMYAI_SKILLS_PYTHON && existsSync(uvBin)) dirs.push(uvBin);
 	}
 	const missingPrograms = needs.programs.filter((program) => {
-		const names = process.platform === "win32" ? [program, `${program}.exe`] : [program];
+		const names = programFiles(program);
 		return !dirs.some((dir) => names.some((name) => existsSync(join(dir, name))));
 	});
 	const missingPython = needs.python.filter((n) => {

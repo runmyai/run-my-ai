@@ -322,7 +322,7 @@ Future<void> _checkGit(SetupProgress progress, RuntimePaths paths) async {
     progress.update((s) => s.copyWith(git: GitPhase.present));
     return;
   }
-  final canInstall = Platform.isWindows ? thisArch == 'x64' : Platform.isLinux && await gitPackageManager() != null;
+  final canInstall = Platform.isWindows || Platform.isLinux && await gitPackageManager() != null;
   if (progress.value.git == GitPhase.installing) return;
   progress.update((s) => s.copyWith(git: GitPhase.missing, canInstallGit: canInstall));
 }
