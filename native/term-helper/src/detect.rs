@@ -56,14 +56,14 @@ fn pending_fragment(tail: &[u8]) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 fn syscall_is_read(pid: u32) -> Option<bool> {
-    // /proc/<pid>/syscall first field is the syscall number (0 = read), or
+    // /proc/<pid>/syscall first field is the syscall number (read is 0 on x86-64, 63 on ARM64), or
     // "-1" when the kernel cannot report it (running/unreadable).
     let text = std::fs::read_to_string(format!("/proc/{pid}/syscall")).ok()?;
     let first = text.split_whitespace().next()?;
+    let read = if cfg!(target_arch = "x86_64") { "0" } else { "63" };
     match first {
-        "0" => Some(true),
         "-1" => None,
-        _ => Some(false),
+        _ => Some(first == read),
     }
 }
 
