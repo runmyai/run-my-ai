@@ -497,10 +497,14 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
         ...switch (s.git) {
           GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
           GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
+          GitPhase.installing when !s.gitFetched => _download('setup-git', s.gitProgress, c, small, paused: false),
+          GitPhase.missing when s.gitProgress != null => _download('setup-git', s.gitProgress, c, small, paused: true),
           GitPhase.installing => [
             _bar(null, c),
             Text(
-              'Installing... If your system asks for your password, enter it in its window.',
+              s.gitProgress != null
+                  ? 'Setting up...'
+                  : 'Installing... If your system asks for your password, enter it in its window.',
               key: const Key('setup-git'),
               style: small,
             ),

@@ -1,6 +1,6 @@
 name: Tools
 
-# The tools the app installs for itself (Node, uv, ripgrep, Python), as tool/tools/versions.json says. A change there is
+# The tools the app installs for itself (Node, uv, ripgrep, Python, Git for Windows), as tool/tools/versions.json says. A change there is
 # checked on every kind of PC; "publish" then signs the list and puts it, with the archives, where the app looks once a
 # day: every user gets the changed versions with the next click on Update.
 

@@ -148,7 +148,7 @@ void main() {
           return ProcessResult(1, fails ? 1 : 0, '', '');
         },
       );
-      List<String> there() => [for (final e in Directory(paths.pythonDir).listSync()) e.path.split('/').last]..sort();
+      List<String> there() => [for (final e in Directory(paths.pythonDir).listSync()) e.path.split(RegExp(r'[/\\]')).last]..sort();
       putPython(paths);
       expect(await install(), isTrue);
       File(paths.skillsPython).createSync(recursive: true);

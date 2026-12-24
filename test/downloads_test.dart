@@ -385,29 +385,29 @@ void main() {
       server: hub.uri,
       free: (_) async => 1 << 40,
       retryDelay: Duration.zero,
-      apart: 'own.bin',
+      apart: const ['own.bin'],
       onProgress: seen.add,
     );
     final first = two();
     final stopped = first.run();
-    while (seen.isEmpty || seen.last.apart!.done == 0) {
+    while (seen.isEmpty || seen.last.apart['own.bin']!.done == 0) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     first.stop();
     expect(await stopped, isFalse);
-    expect(seen.last.apart!.done, lessThan(200000));
+    expect(seen.last.apart['own.bin']!.done, lessThan(200000));
     seen.clear();
     expect(await two().run(), isTrue);
-    expect(seen.first.apart!.done, greaterThan(0), reason: 'what the first run wrote');
+    expect(seen.first.apart['own.bin']!.done, greaterThan(0), reason: 'what the first run wrote');
     var before = 0;
     for (final p in seen) {
-      final own = p.apart!;
+      final own = p.apart['own.bin']!;
       expect(own.total, 200000);
       expect(own.done, inInclusiveRange(before, own.total));
       expect(p.done - own.done, inInclusiveRange(0, 300000), reason: 'the rest is the other file');
       before = own.done;
     }
-    expect(seen.last.apart!.done, 200000);
+    expect(seen.last.apart['own.bin']!.done, 200000);
   });
 
   test('every file comes with one request, is checked, and only then gets its name', () async {
@@ -415,7 +415,7 @@ void main() {
     expect(await download(onProgress: (p) => checked |= p.checking).run(), isTrue);
     expect(File('${dir.path}/models/m.gguf').readAsBytesSync(), _weights);
     expect(File('${dir.path}/models/m.vram-experts.json').readAsBytesSync(), _data);
-    expect(Directory('${dir.path}/models').listSync().map((e) => e.path.split('/').last).toSet(), {
+    expect(Directory('${dir.path}/models').listSync().map((e) => e.path.split(RegExp(r'[/\\]')).last).toSet(), {
       'm.gguf',
       'm.vram-experts.json',
     });

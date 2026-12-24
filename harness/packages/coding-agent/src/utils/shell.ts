@@ -161,7 +161,13 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 			return getBashShellConfig(gitBash);
 		}
 
-		// 4. Fallback: search bash.exe on PATH (Cygwin, MSYS2, WSL, etc.)
+		// 4. The Git the app brought for a PC without one.
+		const ownBash = process.env.RUNMYAI_GIT_BASH;
+		if (ownBash && shellPathExists(ownBash)) {
+			return getBashShellConfig(ownBash);
+		}
+
+		// 5. Fallback: search bash.exe on PATH (Cygwin, MSYS2, WSL, etc.)
 		const bashOnPath = findExecutableOnPath("bash.exe");
 		if (bashOnPath) {
 			return getBashShellConfig(bashOnPath);

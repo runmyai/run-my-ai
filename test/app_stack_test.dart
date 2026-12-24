@@ -241,6 +241,6 @@ void main() {
     Directory('${kv.path}/$pid-0').createSync();
     File('${kv.path}/mine.txt').createSync();
     await app.backend.removeKvLeftovers();
-    expect({for (final e in kv.listSync()) e.path.split('/').last}, {'$pid-0', 'mine.txt'});
+    expect({for (final e in kv.listSync()) e.path.split(RegExp(r'[/\\]')).last}, {'$pid-0', 'mine.txt'});
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 1)));
 }

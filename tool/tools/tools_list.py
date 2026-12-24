@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""The signed list of the tools Run My AI installs for itself: Node, uv, ripgrep and Python.
+"""The signed list of the tools Run My AI installs for itself: Node, uv, ripgrep, Python and, on Windows, Git.
 
     python3 tools_list.py <out> [--platform linux-x64 ...] [--store URL] [--key PEM] [--upload <hf repo>] [--check]
 
 versions.json beside this script says which version of each tool the app uses, with each official archive's address and
 checksum. To change a tool, change it there; to go back, put the old version back. Its `sets` are in order, the newest first:
 an app takes the first set whose `needsApp` is not newer than itself, so a set for a newer app never reaches an older one.
-`gitAtLeast` is the oldest Git the app works with (null: any); Git is the PC's own.
+`gitAtLeast` is the oldest Git the app works with (null: any); Git is the PC's own, and the list's only for a Windows PC
+without one.
 
 Downloads every archive once into <out>/files, named by its SHA-256, and refuses one whose checksum is not the one written
 down. Writes <out>/tools.json (what the app reads) and, with --key, <out>/tools.json.sig (Ed25519, base64). With --check the
@@ -27,7 +28,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-TOOLS = ("node", "uv", "ripgrep", "python")
+TOOLS = ("node", "uv", "ripgrep", "python", "git")
 PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64")
 
 
@@ -59,6 +60,8 @@ def make(sets, platforms, files_folder, store):
             t = s["tools"][name]
             files = {}
             for p in platforms:
+                if name == "git" and p not in t["files"]:
+                    continue
                 url, digest = t["files"][p]
                 path = fetch(url, digest, files_folder)
                 files[p] = {
@@ -93,12 +96,17 @@ def check(tools_list, files_folder):
     win = p.startswith("windows")
     for name in TOOLS:
         t = tools_list["sets"][0]["tools"][name]
-        f = t["files"][p]
+        f = t["files"].get(p)
+        if f is None:
+            continue
         with tempfile.TemporaryDirectory() as tmp:
             archive = os.path.join(tmp, f["name"])
             shutil.copy(os.path.join(files_folder, f["sha256"]), archive)
             top = os.path.join(tmp, "in")
-            shutil.unpack_archive(archive, top)
+            if archive.endswith(".7z.exe"):
+                subprocess.run([archive, "-y", "-gm2", f"-o{top}"], check=True)
+            else:
+                shutil.unpack_archive(archive, top)
             inside = os.listdir(top)
             if len(inside) == 1 and os.path.isdir(os.path.join(top, inside[0])):
                 top = os.path.join(top, inside[0])
@@ -109,11 +117,13 @@ def check(tools_list, files_folder):
                 "uv": [[os.path.join(top, "uv.exe" if win else "uv")]],
                 "ripgrep": [[os.path.join(top, "rg.exe" if win else "rg")]],
                 "python": [[os.path.join(top, "python.exe" if win else "bin/python3.14")]],
+                "git": [[os.path.join(top, "cmd", "git.exe")], [os.path.join(top, "bin", "bash.exe")]],
             }[name]
             for i, program in enumerate(programs):
                 said = subprocess.run(program + ["--version"], check=True, capture_output=True, text=True).stdout
                 print(f"{p} {name}: {said.splitlines()[0]}")
-                if i == 0 and t["version"] not in said:
+                # (Git says 2.56.1.windows.2 for 2.56.1.2)
+                if i == 0 and t["version"] not in said.replace(".windows.", "."):
                     sys.exit(f"{name} says {said!r}, versions.json says {t['version']}")
 
 

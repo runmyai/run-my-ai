@@ -112,6 +112,8 @@ class HarnessManager {
     required this.agentDir,
     required this.homeDir,
     this.pathEntries = const [],
+    this.gitCmd,
+    this.gitBash,
     this.termHelper,
     this.uvEnvironment,
     this.skillsPython,
@@ -147,6 +149,10 @@ class HarnessManager {
   /// prepended to PATH: commands the model runs see the user's normal
   /// PATH.
   final List<String> pathEntries;
+
+  /// Where the app's own Git and its shell are on Windows (they may come later): last on PATH, so the PC's own is used
+  /// first.
+  final String? gitCmd, gitBash;
 
   /// The terminal helper's owner, when setup created one. The harness
   /// process is told its address; stopping the harness does not stop the
@@ -341,9 +347,10 @@ class HarnessManager {
       // its logins, like Claude Code / Codex. Only cache-type folders are
       // redirected into our own folder (cacheRedirectEnvironment).
       'HOME': realHomeOf(homeDir),
-      // PATH stays exactly the user's: the pinned runtime is
+      // PATH stays exactly the user's (only a PC without Git gets the app's): the pinned runtime is
       // for the harness itself and reaches its own tools by name.
-      'PATH': Platform.environment['PATH'] ?? '',
+      'PATH': [Platform.environment['PATH'] ?? '', ?gitCmd].join(Platform.isWindows ? ';' : ':'),
+      'RUNMYAI_GIT_BASH': ?gitBash,
       if (pathEntries.isNotEmpty)
         'RUNMYAI_RUNTIME_BIN': pathEntries.join(Platform.isWindows ? ';' : ':'),
       'RUNMYAI_TERM_HELPER': termHelperAddress(agentDir),

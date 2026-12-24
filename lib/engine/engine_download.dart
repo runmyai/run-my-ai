@@ -619,6 +619,9 @@ typedef StagedEngineFiles = ({String listSha256, String stagingDir, List<EngineF
 }
 
 /// Unpacks a .tar.gz or .zip into [folder], keeping the programs' permissions and links (in its own isolate: it takes
-/// a while).
-Future<void> unpackArchive(String archive, String folder) =>
-    Isolate.run(() => extractFileToDisk(archive, folder, verify: true));
+/// a while). A .7z.exe (Git's official archive for Windows) unpacks itself.
+Future<void> unpackArchive(String archive, String folder) async {
+  if (!archive.endsWith('.7z.exe')) return Isolate.run(() => extractFileToDisk(archive, folder, verify: true));
+  final done = await Process.run(archive, ['-y', '-gm2', '-o$folder']);
+  if (done.exitCode != 0) throw FileSystemException('It could not be unpacked (${done.exitCode})', archive);
+}

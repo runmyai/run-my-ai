@@ -4,6 +4,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/engine/engine_download.dart' show thisArch;
 import 'package:runmyai/engine/runtime_install.dart';
 import 'package:runmyai/engine/tools_list.dart';
 import 'package:runmyai/system/downloads.dart';
@@ -56,7 +57,7 @@ void main() {
     expect(changedTools(paths, await fetch()), unorderedEquals(firstTools.keys));
     await install();
     expect((said(paths.node), said(paths.uv), said(paths.ripgrep)), ('node 24.1.0', 'uv 0.1.0', 'ripgrep 16.0.0'));
-    expect(File(paths.node).statSync().modeString(), startsWith('rwx'));
+    if (!Platform.isWindows) expect(File(paths.node).statSync().modeString(), startsWith('rwx'));
     expect(Directory('${paths.toolFolder('node')}/include').existsSync(), isFalse);
     expect(paths.pythonReady, isTrue);
     expect({for (final e in installedTools(paths).entries) e.key: e.value.version}, firstTools);
@@ -88,10 +89,33 @@ void main() {
     expect(of('0.5.0')?.tools['node']?.version, '24.1.0');
     expect(of('0.5.0')?.gitAtLeast, '2.40');
     expect(of('0.3.2'), isNull);
-    expect(parseTools(server.list, app: '0.5.0', os: 'windows'), isNull, reason: 'nothing for that PC');
+    expect(parseTools(server.list, app: '0.5.0', os: 'macos'), isNull, reason: 'nothing for that PC');
     for (final bad in ['', '[]', '{"format": 2}', '{"format": 1, "store": "x", "sets": []}']) {
       expect(parseTools(bad), isNull);
     }
+  });
+
+  test("Windows' own Git: only where the list has it and the PC has none", () async {
+    final list = server.set({...firstTools, 'git': '2.56.1.2'});
+    (((list['tools']! as Map)['git'] as Map)['files'] as Map).remove('linux-$thisArch');
+    server.put([list]);
+    final linux = parseTools(server.list, os: 'linux')!, set = parseTools(server.list, os: 'windows')!;
+    expect(linux.tools.keys, unorderedEquals(firstTools.keys), reason: 'Linux installs its own');
+    final windows = RuntimePaths('${dir.path}/runtime', 'windows');
+    expect(changedTools(windows, set), isNot(contains('git')), reason: "the PC's own is in use");
+    expect(await ToolsDownload(windows, set, ['git'], free: (_) async => 1 << 40).run(), isTrue);
+    await putToolsInPlace(
+      windows,
+      unpack: (archive, folder) async {
+        for (final program in ['bin/bash.exe', 'cmd/git.exe']) {
+          File('$folder/$program').createSync(recursive: true);
+        }
+      },
+    );
+    expect(windows.hasTool('git'), isTrue);
+    expect(changedTools(windows, set), isNot(contains('git')));
+    recordTool(windows, 'git', version: '2.55.0', sha256: '0' * 64);
+    expect(changedTools(windows, set), contains('git'), reason: "the app's own is updated like the others");
   });
 
   test('a list we did not sign installs nothing', () async {
