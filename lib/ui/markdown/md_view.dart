@@ -8,12 +8,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 
 import '../../search/chat_search.dart' show Span;
-import '../../system/open_url.dart';
+import '../../system/open_target.dart';
 import '../../theme.dart';
 import '../buttons.dart';
 import 'md_parse.dart';
 import 'md_style.dart';
 import 'reveal_text.dart';
+
+/// Absolute paths as written bare in text (`/…`, `~/…`, `C:\…`): tappable when they are there.
+final _barePathRe = RegExp(r'~/[^\s]+|/[^\s]+|[a-zA-Z]:\\[^\s]+');
 
 /// The theme's colours; a plain light or dark set where the app's theme is not in place (some tests).
 AppColors mdColors(BuildContext context) {
@@ -25,12 +28,33 @@ AppColors mdColors(BuildContext context) {
 /// can be copied, and the parts in [marks] (places in [text], from search) drawn in [markStyle]. Read and built once
 /// per text, look and marks, not again on every rebuild of the chat.
 class MarkdownView extends StatefulWidget {
-  const MarkdownView({super.key, required this.text, required this.style, this.marks = const [], this.markStyle});
+  const MarkdownView({
+    super.key,
+    required this.text,
+    required this.style,
+    this.marks = const [],
+    this.markStyle,
+    this.pathProbe,
+    this.linkBasePath,
+    this.onQuoteSelection,
+  });
 
   final String text;
   final TextStyle style;
   final List<Span> marks;
   final TextStyle? markStyle;
+
+  /// Shows an "Ask about this" button above a selection of this text and hands the selected plain text and
+  /// where the selection starts (0 at the top of the text, 1 at the bottom) when it is pressed; null: no button.
+  final void Function(String selected, int? from, int? to)? onQuoteSelection;
+
+  /// The folder relative links and paths resolve against (the chat's folder in a chat);
+  /// null: the app's working directory.
+  final String? linkBasePath;
+
+  /// Where bare paths in the text ask whether they are there (tests inject their own);
+  /// null: the session's shared [openPathCache].
+  final OpenPathCache? pathProbe;
 
   @override
   State<MarkdownView> createState() => _MarkdownViewState();
@@ -39,14 +63,134 @@ class MarkdownView extends StatefulWidget {
 class _MarkdownViewState extends State<MarkdownView> {
   final _taps = <GestureRecognizer>[];
   String? _text;
+  String? _linkBasePath;
   List<MdBlock> _blocks = const [];
   MdLook? _look;
   List<Span>? _marks;
   TextStyle? _markStyle;
   Widget? _built;
+  final _area = GlobalKey<SelectionAreaState>();
+  String _selected = '';
+  Offset? _buttonAt;
+  // The selection's top-right corner and the bottom-right of its last line; the button sits over the first, or
+  // under the second when the selection is at the top of the chat's visible area (no room above it there).
+  Offset? _topAt;
+  Offset? _bottomAt;
+  var _below = false;
+  final _portal = OverlayPortalController();
+  final _link = LayerLink();
+  ScrollPosition? _scroll;
+  var _out = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = Scrollable.maybeOf(context)?.position;
+    if (next == _scroll) return;
+    _scroll?.removeListener(_scrolled);
+    _scroll = next?..addListener(_scrolled);
+  }
+
+  /// The button goes with the selection when the chat scrolls it out of view, and moves under the selection when
+  /// there is no room above it in the visible area.
+  void _scrolled() {
+    final topAt = _topAt;
+    final bottomAt = _bottomAt;
+    final box = context.findRenderObject() as RenderBox?;
+    final view = Scrollable.maybeOf(context)?.context.findRenderObject() as RenderBox?;
+    if (topAt == null || bottomAt == null || box == null || !box.attached || view == null) return;
+    final viewTop = view.localToGlobal(Offset.zero).dy;
+    final viewBottom = viewTop + view.size.height;
+    final below = box.localToGlobal(topAt).dy - viewTop < _buttonRoom;
+    final at = below ? bottomAt : topAt;
+    final y = box.localToGlobal(at).dy;
+    final out = below ? y > viewBottom - _buttonRoom || y < viewTop : y < viewTop || y > viewBottom;
+    if (out != _out || below != _below || at != _buttonAt) {
+      setState(() {
+        _out = out;
+        _below = below;
+        _buttonAt = at;
+      });
+    }
+    _sync();
+  }
+
+  /// The height the button needs above (or below) the selection.
+  static const _buttonRoom = 40.0;
+
+  /// The space between the selected text and the button.
+  static const _buttonGap = 3.0;
+
+  void _sync() {
+    final show = _buttonAt != null && !_out;
+    if (show != _portal.isShowing) show ? _portal.show() : _portal.hide();
+  }
+
+  void _onSelectionChanged(SelectedContent? content) {
+    _selected = content?.plainText ?? '';
+    // The selection's geometry is only current after this frame has laid out.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _placeButton());
+  }
+
+  void _placeButton() {
+    // (The selection can change as the view goes away: a frame later there is no context to place the button in.)
+    if (!mounted) return;
+    final region = _area.currentState?.selectableRegion;
+    Offset? at;
+    final self = context.findRenderObject() as RenderBox?;
+    if (mounted && widget.onQuoteSelection != null && _selected.trim().isNotEmpty && region != null && self != null) {
+      // The selected text's own outline (the boxes of its characters), not its lines' full width: the button sits at
+      // its top-right (or under its bottom-right).
+      final box = _selectedOutline(self);
+      if (box != null) {
+        // (a small gap, so the button never covers the selected text)
+        at = box.topRight.translate(0, -_buttonGap);
+        _bottomAt = box.bottomRight.translate(0, _buttonGap);
+      }
+    }
+    _topAt = at;
+    if (at == null) {
+      _out = false;
+      _below = false;
+      _bottomAt = null;
+    }
+    if (at != _buttonAt) setState(() => _buttonAt = at);
+    _scrolled();
+    _sync();
+  }
+
+  /// The outline of the selected characters drawn by this view, in its own coordinates; null when none is selected.
+  Rect? _selectedOutline(RenderBox self) {
+    Rect? outline;
+    void visit(RenderObject o) {
+      if (o is RenderParagraph && o.attached) {
+        // ignore: invalid_use_of_visible_for_testing_member
+        for (final s in o.selections) {
+          if (s.isCollapsed) continue;
+          for (final b in o.getBoxesForSelection(s)) {
+            final r = MatrixUtils.transformRect(o.getTransformTo(self), b.toRect());
+            outline = outline == null ? r : outline!.expandToInclude(r);
+          }
+        }
+      }
+      o.visitChildren(visit);
+    }
+
+    self.visitChildren(visit);
+    return outline;
+  }
+
+  void _quote() {
+    final root = context.findRenderObject();
+    final range = root == null ? null : markdownSelectedSource(root);
+    assert(range != null, 'the selected text could not be placed in the reply');
+    widget.onQuoteSelection!(_selected, range?.$1, range?.$2);
+    _area.currentState?.selectableRegion.clearSelection();
+  }
 
   @override
   void dispose() {
+    _scroll?.removeListener(_scrolled);
     _dropTaps();
     super.dispose();
   }
@@ -75,9 +219,23 @@ class _MarkdownViewState extends State<MarkdownView> {
       _markStyle = widget.markStyle;
       _built = null;
     }
+    if (_linkBasePath != widget.linkBasePath) {
+      _linkBasePath = widget.linkBasePath;
+      _built = null;
+    }
     if (_built == null) {
       _dropTaps();
-      final b = MdBuilder(text: widget.text, marks: widget.marks, markStyle: widget.markStyle, taps: _taps);
+      final b = MdBuilder(
+        text: widget.text,
+        marks: widget.marks,
+        markStyle: widget.markStyle,
+        taps: _taps,
+        linkBasePath: widget.linkBasePath,
+        pathProbe: widget.pathProbe ?? openPathCache,
+        onPathResolved: () {
+          if (mounted) setState(() => _built = null);
+        },
+      );
       // Footnotes go at the end, whatever place they were written in.
       final body = [
         for (final x in _blocks)
@@ -92,9 +250,32 @@ class _MarkdownViewState extends State<MarkdownView> {
           mdColumn(b.blocks(body, look), look.gap, empty: b.leaf(const [], look.base, 0, look)),
         if (notes.isNotEmpty) mdNotes(b.blocks(notes, look), look),
       ];
-      _built = SelectionArea(child: parts.length == 1 ? parts.single : mdColumn(parts, look.gap));
+      _built = SelectionArea(
+        key: _area,
+        onSelectionChanged: _onSelectionChanged,
+        contextMenuBuilder: (context, state) => const SizedBox.shrink(),
+        child: parts.length == 1 ? parts.single : mdColumn(parts, look.gap),
+      );
     }
-    return _built!;
+    if (widget.onQuoteSelection == null) return _built!;
+    // The button lives in the overlay (a reply's first line has no room above it inside the reply), pinned to the
+    // reply by a layer link; it sits over the top-right corner of the highlighted text.
+    return OverlayPortal(
+      controller: _portal,
+      overlayChildBuilder: (_) => Positioned(
+        left: 0,
+        top: 0,
+        child: CompositedTransformFollower(
+          link: _link,
+          showWhenUnlinked: false,
+          targetAnchor: Alignment.topLeft,
+          followerAnchor: _below ? Alignment.topRight : Alignment.bottomRight,
+          offset: _buttonAt ?? Offset.zero,
+          child: AppButton(key: const Key('ask-about-this'), label: 'Ask about this', dense: true, onTap: _quote),
+        ),
+      ),
+      child: CompositedTransformTarget(link: _link, child: _built!),
+    );
   }
 }
 
@@ -140,12 +321,24 @@ class MdBuilder {
     this.reveal,
     this.liveEnd,
     this.finished,
-  });
+    OpenPathCache? pathProbe,
+    this.onPathResolved,
+    this.linkBasePath,
+  }) : pathProbe = pathProbe ?? openPathCache;
 
   final String text;
   final List<Span> marks;
   final TextStyle? markStyle;
   final List<GestureRecognizer>? taps;
+
+  /// The folder relative links and bare paths resolve against; null: the app's cwd.
+  final String? linkBasePath;
+
+  /// The bare-path existence cache (build only peeks it; see [OpenPathCache]).
+  final OpenPathCache pathProbe;
+
+  /// Called when an unknown bare path resolves as existing here (rebuild so it turns tappable).
+  final VoidCallback? onPathResolved;
   final Reveal? reveal;
   final int? liveEnd;
 
@@ -261,7 +454,7 @@ class MdBuilder {
 
   TextStyle _runStyle(MdRun r, TextStyle style, MdLook look) {
     var s = look.styleFor(r.style, style);
-    if (r.link != null) s = s.copyWith(decoration: TextDecoration.underline, decorationColor: look.colors.textMuted);
+    if (r.link != null) s = s.copyWith(color: look.colors.link, decoration: TextDecoration.underline, decorationColor: look.colors.link);
     if (r.scope != null) {
       final scope = r.scope!;
       final dot = scope.indexOf('.');
@@ -311,25 +504,84 @@ class MdBuilder {
           );
         case RunKind.text:
           final s = _runStyle(r, style, look);
-          GestureRecognizer? tap;
-          final link = r.link;
-          if (link != null && taps != null) {
-            tap = TapGestureRecognizer()..onTap = () => openUrl(link);
+          if (r.link != null && taps != null) {
+            // A markdown link: a web address in the browser, a path by the open rule (a program
+            // file's folder, not the file).
+            final tap = TapGestureRecognizer()
+              ..onTap = () => unawaited(openTargetForTap(r.link!, cwd: linkBasePath));
             taps!.add(tap);
+            var at = r.from;
+            for (final m in marks) {
+              final a = m.start.clamp(r.from, r.to), b = m.end.clamp(r.from, r.to);
+              if (b <= a || a < at) continue;
+              if (a > at) out.add(TextSpan(text: text.substring(at, a), style: s, recognizer: tap, mouseCursor: SystemMouseCursors.click));
+              out.add(
+                TextSpan(text: text.substring(a, b), style: s.merge(markStyle), recognizer: tap, mouseCursor: SystemMouseCursors.click),
+              );
+              at = b;
+            }
+            if (at < r.to) {
+              out.add(TextSpan(text: text.substring(at, r.to), style: s, recognizer: tap, mouseCursor: SystemMouseCursors.click));
+            }
+            break;
           }
-          final cursor = tap == null ? MouseCursor.defer : SystemMouseCursors.click;
-          var at = r.from;
+          // Bare absolute paths written in the text are tappable too, but only ones that are
+          // there (a program file's folder opens, as for links). Building never asks the disk:
+          // a path is tappable only when an earlier async check ([OpenPathCache]) already said
+          // it exists; an unknown one stays plain text and its check runs off the build path
+          // (the tap itself re-checks through openTargetForTap).
+          final cuts = <int>{r.from, r.to};
+          final pathAt = <int, String>{};
+          if (taps != null) {
+            final seg = text.substring(r.from, r.to);
+            for (final m in _barePathRe.allMatches(seg)) {
+              var end = m.end;
+              var cand = seg.substring(m.start, m.end);
+              while (cand.isNotEmpty && '.,;:!?'.contains(cand[cand.length - 1])) {
+                cand = cand.substring(0, cand.length - 1);
+                end--;
+              }
+              if (cand.endsWith(')') && !cand.contains('(')) {
+                cand = cand.substring(0, cand.length - 1);
+                end--;
+              }
+              if (cand.isEmpty) continue;
+              final exists = pathProbe.peek(cand);
+              if (exists == true) {
+                cuts.add(r.from + m.start);
+                cuts.add(r.from + end);
+                pathAt[r.from + m.start] = cand;
+              } else if (exists == null) {
+                unawaited(
+                  pathProbe.resolve(cand).then((ok) {
+                    if (ok) onPathResolved?.call();
+                  }),
+                );
+              }
+            }
+          }
           for (final m in marks) {
-            final a = m.start.clamp(r.from, r.to), b = m.end.clamp(r.from, r.to);
-            if (b <= a || a < at) continue;
-            if (a > at) out.add(TextSpan(text: text.substring(at, a), style: s, recognizer: tap, mouseCursor: cursor));
-            out.add(
-              TextSpan(text: text.substring(a, b), style: s.merge(markStyle), recognizer: tap, mouseCursor: cursor),
-            );
-            at = b;
+            cuts.add(m.start.clamp(r.from, r.to));
+            cuts.add(m.end.clamp(r.from, r.to));
           }
-          if (at < r.to) {
-            out.add(TextSpan(text: text.substring(at, r.to), style: s, recognizer: tap, mouseCursor: cursor));
+          final bounds = cuts.toList()..sort();
+          for (var i = 0; i + 1 < bounds.length; i++) {
+            final a = bounds[i], b = bounds[i + 1];
+            if (b <= a) continue;
+            final target = pathAt[a];
+            GestureRecognizer? tap;
+            var segStyle = s;
+            var cursor = MouseCursor.defer;
+            if (target != null) {
+              tap = TapGestureRecognizer()..onTap = () => unawaited(openTargetForTap(target, cwd: linkBasePath));
+              taps!.add(tap);
+              cursor = SystemMouseCursors.click;
+              segStyle = s.copyWith(decoration: TextDecoration.underline, decorationColor: look.colors.textMuted);
+            }
+            for (final mk in marks) {
+              if (a >= mk.start && b <= mk.end && markStyle != null) segStyle = segStyle.merge(markStyle!);
+            }
+            out.add(TextSpan(text: text.substring(a, b), style: segStyle, recognizer: tap, mouseCursor: cursor));
           }
       }
     }
@@ -637,7 +889,7 @@ class _CodeBoxState extends State<_CodeBox> {
                 Expanded(
                   child: Text(
                     widget.language.isEmpty ? 'code' : widget.language,
-                    style: TextStyle(fontSize: 12, color: look.colors.textMuted),
+                    style: TextStyle(fontSize: FontSizes.small, color: look.colors.textMuted),
                   ),
                 ),
                 AppIconButton(
@@ -678,6 +930,22 @@ class _SourceLeaf extends SingleChildRenderObjectWidget {
 class _RenderSourceLeaf extends RenderProxyBox {
   _RenderSourceLeaf(this.runs);
   List<MdRun> runs;
+
+  /// The reply's text offset of the place [plain] in the drawn text; for a range's [end] the end of the place before
+  /// it. A line break, a formula and raised text are one place each (as in [markdownOffsetTop]).
+  int? _sourceAt(int plain, {required bool end}) {
+    var at = 0;
+    for (final r in runs) {
+      final whole = r.kind == RunKind.text && !_raised(r);
+      final n = whole ? r.to - r.from : 1;
+      if (end ? plain <= at + n && plain > at : plain >= at && plain < at + n) {
+        if (whole) return r.from + plain - at;
+        return end ? r.to : r.from;
+      }
+      at += n;
+    }
+    return null;
+  }
 }
 
 /// Where the text at [offset] of a reply drawn by [MarkdownView] under [root] is on screen: the global top of its
@@ -725,4 +993,39 @@ double? markdownOffsetTop(RenderObject root, int offset) {
   }
   final caret = paragraph.getOffsetForCaret(TextPosition(offset: plain), Rect.zero);
   return paragraph.localToGlobal(caret).dy;
+}
+
+/// The part of the reply's text, as (from, to) offsets, that is selected in the reply drawn by [MarkdownView] under
+/// [root]; null when no selected drawn text maps to it.
+(int, int)? markdownSelectedSource(RenderObject root) {
+  int? from, to;
+  void visit(RenderObject o) {
+    if (o is _RenderSourceLeaf) {
+      RenderParagraph? text;
+      void down(RenderObject c) {
+        if (text != null) return;
+        if (c is RenderParagraph) {
+          text = c;
+        } else {
+          c.visitChildren(down);
+        }
+      }
+
+      down(o);
+      // ignore: invalid_use_of_visible_for_testing_member
+      for (final s in text?.selections ?? const <TextSelection>[]) {
+        final a = min(s.baseOffset, s.extentOffset), b = max(s.baseOffset, s.extentOffset);
+        if (a == b) continue;
+        final start = o._sourceAt(a, end: false), end = o._sourceAt(b, end: true);
+        if (start == null || end == null) continue;
+        from = from == null ? start : min(from!, start);
+        to = to == null ? end : max(to!, end);
+      }
+    } else {
+      o.visitChildren(visit);
+    }
+  }
+
+  visit(root);
+  return from == null || to == null ? null : (from!, to!);
 }

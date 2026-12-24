@@ -7,7 +7,10 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../search/chat_search.dart';
 import 'attachments.dart';
+import 'chat_file.dart';
+import 'kept_files.dart';
 import 'models.dart';
+import 'quote_row.dart';
 import 'reply_stats.dart';
 
 /// The chats: one file per chat in the chats folder (the real store, see "The chat files" below), and an index of
@@ -37,6 +40,8 @@ import 'reply_stats.dart';
 ///   files          each chat's file: its path in the chats folder ("Chat/Title.json"), its time and size when it was
 ///                  last read or written (a file that differs was changed outside the app), and dirty (1: the chat
 ///                  has changes its file does not have yet).
+///   display_entries display-only lines (a password fill's "Password entered", a steering message's typed
+///                  text), each after the message it followed, for the shown path.
 ///   messages_fts   the word index: for each message, its words as the search splits them. It keeps no copy of
 ///                  the text (contentless) and only which messages hold which words (detail=none, the smallest
 ///                  kind): the search checks the order and closeness of the words itself. It also keeps every
@@ -247,6 +252,60 @@ class ChatDb {
       _db.execute('ALTER TABLE messages ADD COLUMN attachments TEXT');
       _db.userVersion = 14;
     }
+    // Version 15: a reply cut by steering is marked interrupted (1; NULL = not one), like stopped.
+    // (Guarded like version 6's chapter check: a crash between the ALTER and the version bump must not
+    // wedge the next open on a duplicate column.)
+    if (_db.userVersion < 15) {
+      if (_db.select("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'interrupted'").isEmpty) {
+        _db.execute('ALTER TABLE messages ADD COLUMN interrupted INTEGER');
+      }
+      _db.userVersion = 15;
+    }
+    // Version 16: each chat's folders (its main folder and the extras it may also work in), from its snapshot.
+    // (Guarded the same way.)
+    if (_db.userVersion < 16) {
+      for (final column in ['main_folder', 'extra_folders']) {
+        if (_db.select("SELECT 1 FROM pragma_table_info('chats') WHERE name = ?", [column]).isEmpty) {
+          _db.execute('ALTER TABLE chats ADD COLUMN $column TEXT');
+        }
+      }
+      _db.userVersion = 16;
+    }
+    // Version 17: each chat's `@` read allowances (canonical paths, as a JSON list), from its snapshot.
+    // (Guarded the same way.)
+    if (_db.userVersion < 17) {
+      if (_db.select("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'allowed_reads'").isEmpty) {
+        _db.execute('ALTER TABLE chats ADD COLUMN allowed_reads TEXT');
+      }
+      _db.userVersion = 17;
+    }
+    // Version 18: display-only lines (a password fill's "Password entered", a steering
+    // message's typed text) carried through the index: ordered by row id within their
+    // chat, each following the message [after_id] (NULL: before the first message).
+    // (Guarded the same way: CREATE IF NOT EXISTS survives a crash before the bump.)
+    if (_db.userVersion < 18) {
+      _db.execute('''
+        CREATE TABLE IF NOT EXISTS display_entries (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat TEXT NOT NULL,
+          after_id INTEGER,
+          role INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          conv TEXT,
+          note INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS display_entries_chat ON display_entries (chat, id);
+      ''');
+      _db.userVersion = 18;
+    }
+    // Version 19: the passages of replies quoted with a sent message (JSON array).
+    // (Guarded the same way.)
+    if (_db.userVersion < 19) {
+      if (_db.select("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'quote_rows'").isEmpty) {
+        _db.execute('ALTER TABLE messages ADD COLUMN quote_rows TEXT');
+      }
+      _db.userVersion = 19;
+    }
     _db.execute(
         'CREATE TABLE IF NOT EXISTS files (chat TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER, dirty INTEGER)');
     // The benchmark runs are kept apart from the index, which can be made again from the chat files while they
@@ -272,7 +331,8 @@ class ChatDb {
   /// All chats (of both sections), the most recently used first.
   List<ChatInfo> chats() => [
         for (final r in _db.select(
-            'SELECT id, title, created, updated, kind, sort, archived, model, context FROM chats ORDER BY updated DESC, id DESC'))
+            'SELECT id, title, created, updated, kind, sort, archived, model, context, main_folder, extra_folders, '
+            'allowed_reads FROM chats ORDER BY updated DESC, id DESC'))
           ChatInfo(
             id: r['id'] as String,
             title: r['title'] as String,
@@ -283,6 +343,9 @@ class ChatDb {
             archivedAt: r['archived'] == null ? null : DateTime.fromMillisecondsSinceEpoch(r['archived'] as int),
             modelId: r['model'] as String?,
             contextLength: r['context'] as int?,
+            mainFolder: r['main_folder'] as String?,
+            extraFolders: _readFolders(r['extra_folders'] as String?),
+            allowedReads: _readFolders(r['allowed_reads'] as String?),
           ),
       ];
 
@@ -323,34 +386,60 @@ class ChatDb {
     final shown = <(int, int, int)>[]; // id, version, versions
     var at = _start;
     for (var versions = followers[at]; versions != null && shown.length <= _placeMask; versions = followers[at]) {
+      // (-1: a rewind, nothing is shown after this place)
+      if (chosen[at] == -1) break;
       final pick = versions.contains(chosen[at]) ? chosen[at]! : versions.last;
       shown.add((pick, versions.indexOf(pick), versions.length));
       at = pick;
     }
     final read = _db.prepare(
-        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, conv, stats, attachments FROM messages WHERE id = ?');
+        'SELECT role, text, bookmark, thinking, thinking_ms, stopped, interrupted, conv, stats, attachments, quote_rows FROM messages WHERE id = ?');
+    final built = <ChatMessage>[];
     try {
-      return ChatPath([
-        for (final (id, version, versions) in shown)
-          if (read.select([id]).firstOrNull case final r?)
-            ChatMessage(
-              Role.values[r['role'] as int],
-              r['text'] as String,
-              bookmark: r['bookmark'] != null,
-              thinking: r['thinking'] as String? ?? '',
-              thinkingMillis: r['thinking_ms'] as int?,
-              stopped: r['stopped'] != null,
-              node: id & _placeMask,
-              version: version,
-              versions: versions,
-              conv: r['conv'] as String?,
-              stats: _readStats(r['stats'] as String?),
-              attachments: _readAttachments(r['attachments'] as String?),
-            ),
-      ], next);
+      for (final (id, version, versions) in shown) {
+        if (read.select([id]).firstOrNull case final r?) {
+          built.add(ChatMessage(
+            Role.values[r['role'] as int],
+            r['text'] as String,
+            bookmark: r['bookmark'] != null,
+            thinking: r['thinking'] as String? ?? '',
+            thinkingMillis: r['thinking_ms'] as int?,
+            stopped: r['stopped'] != null,
+            interrupted: r['interrupted'] != null,
+            node: id & _placeMask,
+            version: version,
+            versions: versions,
+            conv: r['conv'] as String?,
+            stats: _readStats(r['stats'] as String?),
+            attachments: _readAttachments(r['attachments'] as String?),
+            rows: _readRows(r['quote_rows'] as String?),
+          ));
+        }
+      }
     } finally {
       read.close();
     }
+    // Display-only lines ride along after the message they followed (the index
+    // carries them, as the file parse does; see display_entries).
+    final displayByAfter = <int?, List<ChatMessage>>{};
+    for (final r in _db.select('SELECT after_id, role, text, conv, note FROM display_entries WHERE chat = ? ORDER BY id',
+        [chatId])) {
+      (displayByAfter[r['after_id'] as int?] ??= []).add(ChatMessage(
+        Role.values[r['role'] as int],
+        r['text'] as String,
+        conv: r['conv'] as String?,
+        note: r['note'] != null,
+      ));
+    }
+    if (displayByAfter.isEmpty) return ChatPath(built, next);
+    final spliced = <ChatMessage>[
+      ...?displayByAfter[null],
+      for (final m in built) ...[
+        m,
+        if (m.node != null) ...?displayByAfter[_first(num) | m.node!],
+      ],
+    ];
+    return ChatPath(spliced, next);
   }
 
   /// Makes message [node] the version shown at its place, and every message it follows the version shown at theirs,
@@ -417,10 +506,23 @@ class ChatDb {
 
   // ---- Changes ---------------------------------------------------------------------------------------------------
 
-  void createChat(ChatInfo chat) {
+  /// With [harness] the chat's file is the harness's chat.jsonl: the index records that at once, so no old-format
+  /// file is ever written for it (the converter would later replace the real chat.jsonl with that file) and a
+  /// restart before the harness has written the file keeps the chat.
+  void createChat(ChatInfo chat, {bool harness = false}) {
     if (_num.containsKey(chat.id)) return;
     _insertChat(
         chat.id, chat.title, chat.createdAt.millisecondsSinceEpoch, chat.updatedAt.millisecondsSinceEpoch, chat.kind);
+    if (harness) {
+      // Where the harness writes it, with no mtime: never seen on the disk yet.
+      _db.execute('INSERT OR REPLACE INTO files (chat, path, mtime, size, dirty) VALUES (?, ?, NULL, NULL, 0)',
+          [chat.id, '${chat.kind == ChatKind.chat ? 'Chat' : 'Projects/Default'}/${chat.id}/chat.jsonl']);
+    }
+    // A chat created with its folders already known keeps them (the caller need not re-set them).
+    if (chat.mainFolder != null || chat.extraFolders.isNotEmpty) {
+      setFolders(chat.id, chat.mainFolder, chat.extraFolders);
+    }
+    if (chat.allowedReads.isNotEmpty) setAllowedReads(chat.id, chat.allowedReads);
     _changed(chat.id);
   }
 
@@ -445,21 +547,23 @@ class ChatDb {
     final id = _first(num) | pos;
     final thinking = message.thinking.isEmpty ? null : message.thinking;
     final stopped = message.stopped ? 1 : null;
+    final interrupted = message.interrupted ? 1 : null;
     final stats = message.stats == null || message.stats!.isEmpty ? null : jsonEncode(message.stats!.toJson());
     final attachments = message.attachments.isEmpty
         ? null
         : jsonEncode([for (final a in message.attachments) a.toJson()]);
+    final rows = _encodeRows(message.rows);
     _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
     if (_db.select('SELECT 1 FROM messages WHERE id = ?', [id]).isNotEmpty) {
       // (The stats stay as they are when the message comes without them: a reply is saved again as it grows.)
       _db.execute(
-          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, stats = COALESCE(?, stats), attachments = COALESCE(?, attachments) WHERE id = ?',
-          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, stats, attachments, id]);
+          'UPDATE messages SET role = ?, text = ?, thinking = ?, thinking_ms = ?, stopped = ?, interrupted = ?, stats = COALESCE(?, stats), attachments = COALESCE(?, attachments), quote_rows = COALESCE(?, quote_rows) WHERE id = ?',
+          [message.role.index, message.text, thinking, message.thinkingMillis, stopped, interrupted, stats, attachments, rows, id]);
     } else {
       final after = parent == noParent || (parent == null && pos == 0) ? null : _first(num) | (parent ?? pos - 1);
       _db.execute(
-          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, parent, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, after, message.conv, stats, attachments]);
+          'INSERT INTO messages (id, role, text, thinking, thinking_ms, stopped, interrupted, parent, conv, stats, attachments, quote_rows) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [id, message.role.index, message.text, thinking, message.thinkingMillis, stopped, interrupted, after, message.conv, stats, attachments, rows]);
       // The new message is the version shown at its place.
       if (after == null) {
         _db.execute('UPDATE chats SET sel = ? WHERE id = ?', [id, chatId]);
@@ -490,6 +594,17 @@ class ChatDb {
   /// How many benchmark runs are kept (each with its graphs).
   static const maxBenchmarks = 60;
 
+  /// The extra folders as the index keeps them (one JSON list); none for a damaged list.
+  static List<String> _readFolders(String? json) {
+    if (json == null || json.isEmpty) return const [];
+    try {
+      final list = jsonDecode(json);
+      return list is List ? [for (final f in list) if (f is String) f] : const [];
+    } on FormatException {
+      return const [];
+    }
+  }
+
   static ReplyStats? _readStats(String? json) {
     if (json == null) return null;
     try {
@@ -513,6 +628,18 @@ class ChatDb {
     }
   }
 
+  static List<QuoteRow> _readRows(String? json) {
+    if (json == null || json.isEmpty) return const [];
+    try {
+      return quoteRowsFromJson(jsonDecode(json));
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  static String? _encodeRows(List<QuoteRow> rows) =>
+      rows.isEmpty ? null : jsonEncode([for (final r in rows) r.toJson()]);
+
   static String _indexText(String text, List<ChatAttachment> attachments) {
     if (attachments.isEmpty) return text;
     final buf = StringBuffer(text);
@@ -525,6 +652,22 @@ class ChatDb {
   /// The model file and context length the chat uses.
   void setChoices(String chatId, String? modelId, int? contextLength) {
     _db.execute('UPDATE chats SET model = ?, context = ? WHERE id = ?', [modelId, contextLength, chatId]);
+    _changed(chatId);
+  }
+
+  /// The chat's folders: its main folder (Projects only) and its extras.
+  void setFolders(String chatId, String? mainFolder, List<String> extraFolders) {
+    _db.execute('UPDATE chats SET main_folder = ?, extra_folders = ? WHERE id = ?', [
+      mainFolder,
+      jsonEncode(extraFolders),
+      chatId,
+    ]);
+    _changed(chatId);
+  }
+
+  /// The chat's `@` read allowances (canonical paths, deduped).
+  void setAllowedReads(String chatId, List<String> allowedReads) {
+    _db.execute('UPDATE chats SET allowed_reads = ? WHERE id = ?', [jsonEncode(allowedReads), chatId]);
     _changed(chatId);
   }
 
@@ -548,6 +691,7 @@ class ChatDb {
         final attached = _db.select('SELECT attachments FROM messages WHERE id = ?', [id]).firstOrNull?['attachments'];
         if (attached is String) images.addAll(_pathsIn(attached));
         _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
+        _db.execute('DELETE FROM display_entries WHERE after_id = ?', [id]);
         _db.execute('DELETE FROM messages WHERE id = ?', [id]);
       }
     });
@@ -592,13 +736,33 @@ class ChatDb {
     _changed(chatId);
   }
 
-  /// Deletes the chat: its file, its messages and their words in the index, and its attached images.
+  /// Deletes the chat: its files, its messages and their words in the index, and its attached images.
   void delete(String chatId) {
     final path = _db.select('SELECT path FROM files WHERE chat = ?', [chatId]).firstOrNull?['path'] as String?;
     final images = {..._imageFiles(chatId), ..._imageFilesIn(chatId)};
     _forget(chatId);
-    if (path != null && File(_onDisk(path)).existsSync()) File(_onDisk(path)).deleteSync();
+    if (path != null) _deleteChatFiles(chatId, path);
     dropImageFiles(images);
+  }
+
+  /// Removes a chat from the disk: a chat in its own folder (`Chat/<id>/` or `Projects/<project>/<id>/`) takes that
+  /// folder, but never files that are still in it (they are moved out before, see keepFiles). Anything else (an old-format file, a chat file placed in a project's own folder)
+  /// is only its chat file, so the project's and the shared folders are never touched.
+  void _deleteChatFiles(String chatId, String path) {
+    final parts = path.split('/');
+    final ownFolder = parts.last == 'chat.jsonl' &&
+        parts[parts.length - 2] == chatId &&
+        ((parts.length == 3 && parts.first == 'Chat') || (parts.length == 4 && parts.first == 'Projects'));
+    // The chat file first: without it the chat never comes back, whatever else in its folder is still in use.
+    final file = File(_onDisk(path));
+    if (file.existsSync()) file.deleteSync();
+    if (!ownFolder) return;
+    try {
+      removeChatFolder(file.parent);
+    } on FileSystemException catch (e) {
+      // (A task of the chat still runs in it: the app removes the rest once the task has ended.)
+      stderr.writeln('Run My AI: the folder of the deleted chat $chatId is still in use: $e');
+    }
   }
 
   /// The folder attached images are kept in (`<chat id>/<file>` in it); null without a chats folder (tests).
@@ -673,6 +837,7 @@ class ChatDb {
       }
       _db.execute('DELETE FROM chats WHERE id = ?', [chatId]);
       _db.execute('DELETE FROM files WHERE chat = ?', [chatId]);
+      _db.execute('DELETE FROM display_entries WHERE chat = ?', [chatId]);
     });
   }
 
@@ -890,10 +1055,17 @@ class ChatDb {
   }
 
   /// Writes every chat's file that is behind the index. A file that cannot be written stays marked, for the next try.
+  /// A chat.jsonl is written only by the harness: index changes for such a chat are never written back as a
+  /// legacy file (that would leave two files for one chat).
   void writeFiles() {
     _writeTimer?.cancel();
     _writeTimer = null;
     for (final id in [..._dirty]) {
+      final path = _db.select('SELECT path FROM files WHERE chat = ?', [id]).firstOrNull?['path'] as String?;
+      if (path != null && path.endsWith('/chat.jsonl')) {
+        _dirty.remove(id);
+        continue;
+      }
       try {
         _writeFile(id);
         _dirty.remove(id);
@@ -903,9 +1075,23 @@ class ChatDb {
     }
   }
 
+  /// Whether a chat.jsonl for [chatId] is already on the disk (in any of the places the scan reads one): such
+  /// a chat is written only by the harness, even before the scan has recorded its path.
+  bool _hasJsonl(String chatId) {
+    bool exists(String indexPath) => File(_onDisk(indexPath)).existsSync();
+    if (exists('Chat/$chatId/chat.jsonl') || exists('Projects/Default/$chatId/chat.jsonl')) return true;
+    final projects = Directory(_onDisk('Projects'));
+    if (!projects.existsSync()) return false;
+    return projects
+        .listSync()
+        .whereType<Directory>()
+        .any((proj) => exists('Projects/${proj.path.substring(projects.path.length + 1)}/$chatId/chat.jsonl'));
+  }
+
   void _writeFile(String chatId) {
     final c = _db.select('SELECT * FROM chats WHERE id = ?', [chatId]).firstOrNull;
     if (c == null) return;
+    if (_hasJsonl(chatId)) return;
     final num = c['num'] as int;
     String? time(Object? ms) =>
         ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms as int, isUtc: true).toIso8601String();
@@ -922,6 +1108,11 @@ class ChatDb {
       if (c['sort'] != null) 'sort': c['sort'],
       if (c['model'] != null) 'model': c['model'],
       if (c['context'] != null) 'context': c['context'],
+      if (c['main_folder'] != null) 'mainFolder': c['main_folder'],
+      if (_readFolders(c['extra_folders'] as String?).isNotEmpty)
+        'extraFolders': _readFolders(c['extra_folders'] as String?),
+      if (_readFolders(c['allowed_reads'] as String?).isNotEmpty)
+        'allowedReads': _readFolders(c['allowed_reads'] as String?),
       if (c['sel'] != null) 'shown': (c['sel'] as int) & _placeMask,
       'messages': [
         for (final m in _db.select('SELECT * FROM messages WHERE id BETWEEN ? AND ? ORDER BY id', [_first(num), _last(num)]))
@@ -935,11 +1126,24 @@ class ChatDb {
             if (m['thinking_ms'] != null) 'thinkingMillis': m['thinking_ms'],
             if (m['bookmark'] != null) 'bookmark': true,
             if (m['stopped'] != null) 'stopped': true,
+            if (m['interrupted'] != null) 'interrupted': true,
             if (m['conv'] != null) 'conv': m['conv'],
             if (m['stats'] case final String stats) 'stats': jsonDecode(stats),
             if (m['attachments'] case final String att) 'attachments': jsonDecode(att),
           },
       ],
+      if (_db.select('SELECT 1 FROM display_entries WHERE chat = ? LIMIT 1', [chatId]).isNotEmpty)
+        'display': [
+          for (final d in _db.select('SELECT after_id, role, text, conv, note FROM display_entries WHERE chat = ? ORDER BY id',
+              [chatId]))
+            {
+              if (d['after_id'] != null) 'after': (d['after_id'] as int) & _placeMask,
+              'role': Role.values[d['role'] as int].name,
+              'text': d['text'],
+              if (d['conv'] != null) 'conv': d['conv'],
+              if (d['note'] != null) 'note': true,
+            },
+        ],
     };
     final had = _db.select('SELECT path FROM files WHERE chat = ?', [chatId]).firstOrNull?['path'] as String?;
     final path = _pathFor(chatId, kind, c['title'] as String, had);
@@ -952,6 +1156,19 @@ class ChatDb {
     tmp.writeAsStringSync(_fileJson.convert(json), flush: true);
     tmp.renameSync(file.path);
     _record(chatId, path, file.statSync());
+  }
+
+  /// Saves [rows] as the chat's display-only lines, in order (see display_entries).
+  void _insertDisplay(String chatId, List<({int? after, Role role, String text, String? conv, bool note})> rows) {
+    if (rows.isEmpty) return;
+    final insert = _db.prepare('INSERT INTO display_entries (chat, after_id, role, text, conv, note) VALUES (?, ?, ?, ?, ?, ?)');
+    try {
+      for (final r in rows) {
+        insert.execute([chatId, r.after, r.role.index, r.text, r.conv, r.note ? 1 : null]);
+      }
+    } finally {
+      insert.close();
+    }
   }
 
   void _record(String chatId, String path, FileStat stat, {bool dirty = false}) => _db.execute(
@@ -1004,6 +1221,29 @@ class ChatDb {
         }
       }
     }
+    // The chat.jsonl files: Chat/<id>/chat.jsonl, and Code chats under Projects (<name>/chat.jsonl and
+    // <name>/<id>/chat.jsonl; Default is the project converted Code chats land in).
+    void addJsonl(Directory dir, String indexPath, ChatKind kind) {
+      final file = File('${dir.path}${Platform.pathSeparator}chat.jsonl');
+      if (file.existsSync()) onDisk[indexPath] = (file.statSync(), kind);
+    }
+
+    final chatTop = Directory(_onDisk('Chat'));
+    if (chatTop.existsSync()) {
+      for (final sub in chatTop.listSync().whereType<Directory>()) {
+        addJsonl(sub, 'Chat/${sub.path.substring(chatTop.path.length + 1)}/chat.jsonl', ChatKind.chat);
+      }
+    }
+    final projects = Directory(_onDisk('Projects'));
+    if (projects.existsSync()) {
+      for (final proj in projects.listSync().whereType<Directory>()) {
+        final name = proj.path.substring(projects.path.length + 1);
+        addJsonl(proj, 'Projects/$name/chat.jsonl', ChatKind.code);
+        for (final sub in proj.listSync().whereType<Directory>()) {
+          addJsonl(sub, 'Projects/$name/${sub.path.substring(proj.path.length + 1)}/chat.jsonl', ChatKind.code);
+        }
+      }
+    }
     final records = _db.select('SELECT chat, path, mtime, size FROM files WHERE path IS NOT NULL');
     final pathOf = {for (final r in records) r['chat'] as String: r['path'] as String};
     final known = {for (final r in records) r['path'] as String: r};
@@ -1021,8 +1261,44 @@ class ChatDb {
         changed.add(path);
       }
     }
+    String resolvedId(String fileId, String path) {
+      var id = fileId;
+      final at = pathOf[id];
+      if (at != null && at != path && owner[at] == id) {
+        // The same chat in a second file: it becomes a chat of its own.
+        id = '${DateTime.now().microsecondsSinceEpoch}';
+        while (_num.containsKey(id)) {
+          id = '${int.parse(id) + 1}';
+        }
+      }
+      return id;
+    }
+
     for (final path in changed..sort()) {
       final (stat, kind) = onDisk[path]!;
+      if (path.endsWith('/chat.jsonl')) {
+        final ChatFile chat;
+        try {
+          final text = File(_onDisk(path)).readAsStringSync();
+          // The info first (it carries the format guard): a newer file is left out without reading its
+          // messages. The index needs the messages but not their image bytes.
+          ChatFile.parseInfo(text);
+          chat = ChatFile.parse(text, decodeImages: false);
+        } on ChatFileTooNewException {
+          stderr.writeln('Run My AI: the chat file $path was saved by a newer version of the app and is left out');
+          unreadable.add(path);
+          continue;
+        } catch (e) {
+          stderr.writeln('Run My AI: the chat file $path could not be read and is left out: $e');
+          unreadable.add(path);
+          continue;
+        }
+        final id = resolvedId(chat.info.id, path);
+        _importJsonl(chat, id, path, kind, stat);
+        pathOf[id] = path;
+        owner[path] = id;
+        continue;
+      }
       final _ChatFile chat;
       try {
         chat = _ChatFile.parse(File(_onDisk(path)).readAsStringSync());
@@ -1036,21 +1312,14 @@ class ChatDb {
         unreadable.add(path);
         continue;
       }
-      var id = chat.id;
-      final at = pathOf[id];
-      if (at != null && at != path && owner[at] == id) {
-        // The same chat in a second file: it becomes a chat of its own.
-        id = '${DateTime.now().microsecondsSinceEpoch}';
-        while (_num.containsKey(id)) {
-          id = '${int.parse(id) + 1}';
-        }
-      }
+      final id = resolvedId(chat.id, path);
       _import(chat, id, path, kind, stat);
       pathOf[id] = path;
       owner[path] = id;
     }
     // Chats whose files are gone (deleted, or replaced by another chat's file).
-    for (final r in _db.select('SELECT chat, path FROM files WHERE path IS NOT NULL')) {
+    // (A harness chat whose file the harness has not written yet - no mtime - is not gone.)
+    for (final r in _db.select('SELECT chat, path FROM files WHERE path IS NOT NULL AND mtime IS NOT NULL')) {
       if (owner[r['path'] as String] != r['chat']) _forget(r['chat'] as String);
     }
     _dirty.addAll([
@@ -1076,20 +1345,22 @@ class ChatDb {
         _db.execute('DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE id BETWEEN ? AND ?)',
             [_first(num), _last(num)]);
         _db.execute('DELETE FROM messages WHERE id BETWEEN ? AND ?', [_first(num), _last(num)]);
+        _db.execute('DELETE FROM display_entries WHERE chat = ?', [id]);
       }
       final first = _first(num);
       _db.execute(
           'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
-          'context = ?, sel = ? WHERE id = ?',
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ?, allowed_reads = ? WHERE id = ?',
           [title, chat.created, chat.updated, kind.index, chat.pin, chat.sort, chat.archived, chat.model,
-              chat.context, chat.shown == null ? null : first | chat.shown!, id]);
-      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, parent, '
-          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+              chat.context, chat.shown == null ? null : first | chat.shown!, chat.mainFolder,
+              jsonEncode(chat.extraFolders), jsonEncode(chat.allowedReads), id]);
+      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
+          'sel, conv, stats, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
       try {
         for (final m in chat.messages) {
           insert.execute([first | m.node, m.role.index, m.text, m.bookmark ? 1 : null, m.thinking, m.thinkingMillis,
-              m.stopped ? 1 : null, m.parent == null ? null : first | m.parent!, m.shown == null ? null : first | m.shown!,
+              m.stopped ? 1 : null, m.interrupted ? 1 : null, m.parent == null ? null : first | m.parent!, m.shown == null ? null : first | m.shown!,
               conv(m.conv), m.stats, m.attachments]);
           words.execute([first | m.node, searchWords(_indexText(m.text, _readAttachments(m.attachments)))]);
         }
@@ -1097,10 +1368,168 @@ class ChatDb {
         insert.close();
         words.close();
       }
+      _insertDisplay(id, [
+        for (final d in chat.display)
+          (after: d.after == null ? null : first | d.after!, role: d.role, text: d.text, conv: conv(d.conv), note: d.note),
+      ]);
       // (A chat given a new id, or a new title from its file's name, is written again at once.)
       _record(id, path, stat, dirty: id != chat.id || title != chat.title);
     });
     if (id != chat.id || title != chat.title) _dirty.add(id);
+  }
+
+  /// Puts [chat], read from its chat.jsonl at [path], into the index as chat [id] (see [_import] for the
+  /// legacy file). The messages carry no image bytes here: the index keeps their records, the bytes stay
+  /// in the file for when the chat is opened.
+  /// Puts [chatId] back into the index from its chat.jsonl, which the harness writes: after a reply the file holds
+  /// what the turn really wrote (each assistant message of a tool turn, the stopped mark, the app's records), and
+  /// the index must equal it. Answers the chat's shown path; the index is left as it was when there is no
+  /// readable file (then the answer is null).
+  ChatPath? refreshFromFile(String chatId) {
+    final recorded = _db.select('SELECT path FROM files WHERE chat = ?', [chatId]).firstOrNull?['path'] as String?;
+    String? path = recorded != null && recorded.endsWith('/chat.jsonl') && File(_onDisk(recorded)).existsSync()
+        ? recorded
+        : null;
+    if (path == null) {
+      final candidates = ['Chat/$chatId/chat.jsonl', 'Projects/Default/$chatId/chat.jsonl'];
+      final projects = Directory(_onDisk('Projects'));
+      if (projects.existsSync()) {
+        for (final proj in projects.listSync().whereType<Directory>()) {
+          candidates.add('Projects/${proj.path.substring(projects.path.length + 1)}/$chatId/chat.jsonl');
+        }
+      }
+      path = candidates.where((c) => File(_onDisk(c)).existsSync()).firstOrNull;
+    }
+    if (path == null) return null;
+    final file = File(_onDisk(path));
+    try {
+      final chat = ChatFile.parse(file.readAsStringSync(), decodeImages: false);
+      if (chat.info.id != chatId) return null;
+      _importJsonl(chat, chatId, path, path.startsWith('Chat/') ? ChatKind.chat : ChatKind.code, file.statSync());
+    } catch (e) {
+      stderr.writeln('Run My AI: the chat file $path could not be read again: $e');
+      return null;
+    }
+    return this.path(chatId);
+  }
+
+  void _importJsonl(ChatFile chat, String id, String path, ChatKind kind, FileStat stat) {
+    final info = chat.info;
+    // A chat given a new id gets new conversation ids too, so the engine's saved states of the two are not mixed.
+    String? conv(String? c) =>
+        id != info.id && c != null && c.startsWith(info.id) ? '$id${c.substring(info.id.length)}' : c;
+    _inTransaction(() {
+      var num = _num[id];
+      if (num == null) {
+        num = _insertChat(id, info.title, info.createdAt.millisecondsSinceEpoch,
+            info.updatedAt.millisecondsSinceEpoch, kind);
+      } else {
+        _db.execute('DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE id BETWEEN ? AND ?)',
+            [_first(num), _last(num)]);
+        _db.execute('DELETE FROM messages WHERE id BETWEEN ? AND ?', [_first(num), _last(num)]);
+        _db.execute('DELETE FROM display_entries WHERE chat = ?', [id]);
+      }
+      final first = _first(num);
+      _db.execute(
+          'UPDATE chats SET title = ?, created = ?, updated = ?, kind = ?, pin = ?, sort = ?, archived = ?, model = ?, '
+          'context = ?, sel = ?, main_folder = ?, extra_folders = ?, allowed_reads = ? WHERE id = ?',
+          [
+            info.title,
+            info.createdAt.millisecondsSinceEpoch,
+            info.updatedAt.millisecondsSinceEpoch,
+            kind.index,
+            chat.pin,
+            info.sort,
+            info.archivedAt?.millisecondsSinceEpoch,
+            info.modelId,
+            info.contextLength,
+            // (a chat rewound to before its first message shows nothing: -1, as for a place's own choice)
+            chat.path.messages.isEmpty ? (chat.messages.isEmpty ? null : -1) : first | chat.path.messages.first.node!,
+            info.mainFolder,
+            jsonEncode(info.extraFolders),
+            jsonEncode(info.allowedReads),
+            id
+          ]);
+      final insert = _db.prepare('INSERT INTO messages (id, role, text, bookmark, thinking, thinking_ms, stopped, interrupted, parent, '
+          'sel, conv, stats, attachments, quote_rows) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      final words = _db.prepare('INSERT INTO messages_fts (rowid, words) VALUES (?, ?)');
+      try {
+        for (var i = 0; i < chat.messages.length; i++) {
+          final m = chat.messages[i];
+          // A paused reply a Resume continued is no version of its own (the continued reply stands for it).
+          if (chat.resumedNodes.contains(m.node)) continue;
+          final parent = chat.parents[i];
+          final shown = chat.shownByPlace[m.node];
+          final stats = m.stats == null || m.stats!.isEmpty ? null : jsonEncode(m.stats!.toJson());
+          final attachments = m.attachments.isEmpty ? null : jsonEncode([for (final a in m.attachments) a.toJson()]);
+          insert.execute([
+            first | m.node!,
+            m.role.index,
+            m.text,
+            m.bookmark ? 1 : null,
+            m.thinking.isEmpty ? null : m.thinking,
+            m.thinkingMillis,
+            m.stopped ? 1 : null,
+            m.interrupted ? 1 : null,
+            parent == null ? null : first | parent,
+            shown == null ? null : (shown < 0 ? -1 : first | shown),
+            conv(m.conv),
+            stats,
+            attachments,
+            _encodeRows(m.rows)
+          ]);
+          words.execute([first | m.node!, searchWords(_indexText(m.text, m.attachments))]);
+        }
+        // A reply cut off mid-way is shown by the file reader as a stopped reply after its user message, with the
+        // node number after the file's messages; it is stored the same way, so the index shows it too.
+        final pathMessages = chat.path.messages;
+        final half = pathMessages.indexWhere((m) => m.node == chat.messages.length);
+        if (half > 0) {
+          final m = pathMessages[half];
+          final parent = pathMessages.sublist(0, half).lastWhere((p) => p.node != null).node!;
+          insert.execute([
+            first | m.node!,
+            m.role.index,
+            m.text,
+            null,
+            m.thinking.isEmpty ? null : m.thinking,
+            null,
+            1,
+            null,
+            first | parent,
+            null,
+            conv(m.conv),
+            null,
+            null,
+            null,
+          ]);
+          words.execute([first | m.node!, searchWords(_indexText(m.text, m.attachments))]);
+        }
+      } finally {
+        insert.close();
+        words.close();
+      }
+      // Display-only lines of the shown path (node-less messages), each after the
+      // last node-bearing message before it.
+      var afterNode = -1;
+      final display = <({int? after, Role role, String text, String? conv, bool note})>[];
+      for (final m in chat.path.messages) {
+        if (m.node != null) {
+          afterNode = m.node!;
+        } else {
+          display.add((
+            after: afterNode < 0 ? null : first | afterNode,
+            role: m.role,
+            text: m.text,
+            conv: conv(m.conv),
+            note: m.note,
+          ));
+        }
+      }
+      _insertDisplay(id, display);
+      _record(id, path, stat, dirty: id != info.id);
+    });
+    if (id != info.id) _dirty.add(id);
   }
 
   /// The title of the chat in the file at [path]: [title], the one inside the file, while the file's name still fits it
@@ -1132,7 +1561,7 @@ class ChatDb {
     }
     _inTransaction(() {
       for (final chat in chats) {
-        createChat(chat.info);
+        createChat(chat.newInfo);
         for (var i = 0; i < chat.messages.length; i++) {
           _addMessage(chat.id, i, chat.messages[i]);
         }
@@ -1200,8 +1629,12 @@ class _ChatFile {
         sort = (json['sort'] as num?)?.toDouble(),
         model = json['model'] as String?,
         context = json['context'] as int?,
+        mainFolder = json['mainFolder'] as String?,
+        extraFolders = [for (final f in json['extraFolders'] as List? ?? const []) f as String],
+        allowedReads = [for (final f in json['allowedReads'] as List? ?? const []) f as String],
         shown = _node(json['shown']),
-        messages = [for (final m in json['messages'] as List) _FileMessage((m as Map).cast<String, Object?>())];
+        messages = [for (final m in json['messages'] as List) _FileMessage((m as Map).cast<String, Object?>())],
+        display = [for (final d in json['display'] as List? ?? const []) _FileDisplay((d as Map).cast<String, Object?>())];
 
   factory _ChatFile.parse(String text) => _ChatFile._((jsonDecode(text) as Map).cast<String, Object?>());
 
@@ -1215,8 +1648,14 @@ class _ChatFile {
   final double? sort;
   final String? model;
   final int? context;
+  final String? mainFolder;
+  final List<String> extraFolders;
+  final List<String> allowedReads;
   final int? shown;
   final List<_FileMessage> messages;
+
+  /// Display-only lines, each after the message number [after] (null: before the first).
+  final List<_FileDisplay> display;
 
   static int? _time(Object? t) => t == null ? null : DateTime.parse(t as String).millisecondsSinceEpoch;
 
@@ -1225,6 +1664,22 @@ class _ChatFile {
     if (n is! int || n < 0 || n > ChatDb._placeMask) throw FormatException('not a message number: $n');
     return n;
   }
+}
+
+/// One display-only line in a legacy chat file (see display_entries).
+class _FileDisplay {
+  _FileDisplay(Map<String, Object?> m)
+      : after = _ChatFile._node(m['after']),
+        role = Role.values.byName(m['role'] as String),
+        text = m['text'] as String,
+        conv = m['conv'] as String?,
+        note = m['note'] as bool? ?? false;
+
+  final int? after;
+  final Role role;
+  final String text;
+  final String? conv;
+  final bool note;
 }
 
 class _FileMessage {
@@ -1238,6 +1693,7 @@ class _FileMessage {
         thinkingMillis = m['thinkingMillis'] as int?,
         bookmark = m['bookmark'] as bool? ?? false,
         stopped = m['stopped'] as bool? ?? false,
+        interrupted = m['interrupted'] as bool? ?? false,
         conv = m['conv'] as String?,
         stats = m['stats'] is Map ? jsonEncode(m['stats']) : null,
         attachments = m['attachments'] is List ? jsonEncode(m['attachments']) : null;
@@ -1251,6 +1707,7 @@ class _FileMessage {
   final int? thinkingMillis;
   final bool bookmark;
   final bool stopped;
+  final bool interrupted;
   final String? conv;
   final String? stats;
   final String? attachments;

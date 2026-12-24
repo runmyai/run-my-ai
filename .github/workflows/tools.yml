@@ -1,0 +1,59 @@
+name: Tools
+
+# The tools the app installs for itself (Node, uv, ripgrep, Python, Git for Windows), as tool/tools/versions.json says. A change there is
+# checked on every kind of PC; "publish" then signs the list and puts it, with the archives, where the app looks once a
+# day: every user gets the changed versions with the next click on Update.
+
+on:
+  pull_request:
+    paths: ['tool/tools/**', '.github/workflows/tools.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the list to all users'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: windows-2022
+            platform: windows-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download, compare the checksums, start every tool
+        run: python tool/tools/tools_list.py tools-out --platform ${{ matrix.platform }} --check
+
+  publish:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Sign and publish
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          python -m pip install --no-cache-dir huggingface_hub==2.4.0
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          trap 'rm -f "$RUNNER_TEMP/key.pem"' EXIT
+          python tool/tools/tools_list.py tools-out --key "$RUNNER_TEMP/key.pem" --upload runmyai/tokenwing-files

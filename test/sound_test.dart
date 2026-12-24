@@ -137,12 +137,16 @@ void main() {
     await tester.tap(find.byKey(const Key('sound-on')));
     await tester.pump();
     expect(container.read(prefsProvider).bell, isTrue);
+    await tester.ensureVisible(find.byKey(const Key('sound-play')));
+    await tester.pump();
     await tester.tap(find.byKey(const Key('sound-play')));
     await tester.pump();
     expect(player.played, ['reply-done.mp3']);
     container.read(prefsProvider.notifier).setSound('ding.mp3', 'sounds/custom.mp3');
     await tester.pump();
     expect(find.text('Sound: ding.mp3', findRichText: true), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('sound-reset')));
+    await tester.pump();
     await tester.tap(find.byKey(const Key('sound-reset')));
     await tester.pump();
     expect(find.text('Sound: Default', findRichText: true), findsOneWidget);

@@ -1,0 +1,36 @@
+[
+  {
+    "id": "ling-3.0-flash", "name": "Ling 3.0 Flash", "lab": "inclusionAI", "parameters": "124B", "activeParameters": "5.1B",
+    "madeBy": "Ant Group", "country": "China", "released": "July 2026", "type": "General-purpose", "input": "Text",
+    "output": "Text", "maxContext": "262k tokens", "thinking": "optional", "thinkingLevels": [], "thinkingSwitch": true,
+    "files": [{ "id": "ling-3.0-flash/MXFP4_MOE", "quantization": "MXFP4", "sizeBytes": 70147512048,
+      "repo": "runmyai/Ling-3.0-Flash-TokenWing", "parts": ["Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf"], "extraParts": [] }],
+    "dataFlags": [], "cardDataFlags": []
+  },
+  {
+    "id": "flint-40b", "name": "Flint 40B", "lab": "Recursive", "parameters": "40B", "activeParameters": "2.5B",
+    "madeBy": "Recursive", "country": "United States", "released": "October 2026", "type": "Agentic and coding",
+    "input": "Text", "output": "Text", "maxContext": "262k tokens", "thinking": "always", "thinkingLevels": [],
+    "thinkingSwitch": false,
+    "files": [{ "id": "flint-40b/UD-Q4_K_XL", "quantization": "UD-Q4_K_XL", "sizeBytes": 25055397324,
+      "repo": "runmyai/Flint-40B-TokenWing", "parts": ["flint-UD-Q4_K_XL.tokenwing.gguf"], "extraParts": [] }],
+    "dataFlags": [], "cardDataFlags": []
+  },
+  {
+    "id": "qwen3.8-flash-next", "name": "Qwen3.8 Flash Next", "lab": "Qwen", "parameters": "180B", "activeParameters": "6B",
+    "madeBy": "Alibaba (Qwen team)", "country": "China", "released": "August 2026", "type": "General-purpose",
+    "input": "Text, image, video", "output": "Text", "maxContext": "262k tokens", "thinking": "optional",
+    "thinkingLevels": ["low", "medium", "xhigh"], "thinkingSwitch": true, "kvStore": true,
+    "visionFile": "Qwen3.8-Flash-Next-mmproj-BF16.gguf",
+    "files": [{ "id": "qwen3.8-flash-next/WV-v5-3.5bpw", "quantization": "WV-v5 3.5bpw",
+      "sizeBytes": 85392886496, "repo": "runmyai/Qwen3.8-Flash-Next-TokenWing",
+      "parts": ["Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf",
+        "Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00002-of-00002.gguf",
+        "Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction",
+        "Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json",
+        "Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf.usage-seed.json"],
+      "extraParts": ["Qwen3.8-Flash-Next-mmproj-BF16.gguf"] }],
+    "dataFlags": ["--moe-stream-correction {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction"],
+    "cardDataFlags": ["--moe-stream-vram-experts-file {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json"]
+  }
+]

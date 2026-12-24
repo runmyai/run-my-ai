@@ -75,7 +75,7 @@ class _BenchmarkTabState extends ConsumerState<_BenchmarkTab> {
           _View.history => _Panel(
             title: 'History',
             child: state.history.isEmpty
-                ? Text('Finished runs are kept here.', style: TextStyle(fontSize: 13, color: context.colors.textMuted))
+                ? Text('Finished runs are kept here.', style: TextStyle(fontSize: FontSizes.ui, color: context.colors.textMuted))
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -175,7 +175,7 @@ class _Steps extends StatelessWidget {
                   ),
                   child: passed && !isCurrent
                       ? Icon(Icons.check, size: 14, color: circleColor)
-                      : Text('${_View.values.indexOf(view) + 1}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: circleColor)),
+                      : Text('${_View.values.indexOf(view) + 1}', style: TextStyle(fontSize: FontSizes.small, fontWeight: FontWeight.w600, color: circleColor)),
                 ),
                 const SizedBox(width: 8),
                 Column(
@@ -184,12 +184,12 @@ class _Steps extends StatelessWidget {
                     Text(
                       name,
                       style: TextStyle(
-                        fontSize: 13,
+                        fontSize: FontSizes.ui,
                         fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
                         color: enabled ? c.text : c.textMuted,
                       ),
                     ),
-                    if (sub != null) Text(sub, style: TextStyle(fontSize: 10.5, color: c.textMuted)),
+                    if (sub != null) Text(sub, style: TextStyle(fontSize: FontSizes.tiny, color: c.textMuted)),
                   ],
                 ),
               ],
@@ -226,7 +226,7 @@ class _Steps extends StatelessWidget {
               children: [
                 Icon(Icons.history, size: 15, color: c.textSecondary),
                 const SizedBox(width: 6),
-                Text('History', style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+                Text('History', style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
               ],
             ),
           ),
@@ -261,7 +261,7 @@ class _Panel extends StatelessWidget {
           if (title != null) ...[
             Text(
               title!.toUpperCase(),
-              style: TextStyle(fontSize: 11.5, letterSpacing: 0.8, fontWeight: FontWeight.w600, color: c.textMuted),
+              style: TextStyle(fontSize: FontSizes.small, letterSpacing: 0.8, fontWeight: FontWeight.w600, color: c.textMuted),
             ),
             const SizedBox(height: 12),
           ],
@@ -295,6 +295,7 @@ class _BenchmarkSettings extends ConsumerWidget {
     // A run always uses the model's automatic preset, at the chosen context length.
     final presets = ref.read(profilesProvider.notifier).auto(entry.file).lengths;
     final length = contextChoice(presets, setup.contextLength);
+    ref.watch(settingUpProvider);
     final problem = notifier.problem(contextLength: length);
     final busy = state.running;
     final library = ref.watch(libraryProvider);
@@ -317,7 +318,7 @@ class _BenchmarkSettings extends ConsumerWidget {
         children: [
           SizedBox(
             width: _labelWidth,
-            child: Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+            child: Text(label, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
           ),
           Expanded(child: Align(alignment: Alignment.centerLeft, child: box)),
         ],
@@ -399,13 +400,13 @@ class _BenchmarkSettings extends ConsumerWidget {
             'Two warm-up messages, then ${[for (final t in tests) t.description].join('; ')}. '
             '${tests.length > 1 ? 'Each test starts from right after the warm-ups.' : ''}'.trim(),
             key: const Key('benchmark-test-line'),
-            style: TextStyle(fontSize: 12.5, color: c.textMuted),
+            style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
           ),
         Container(margin: const EdgeInsets.symmetric(vertical: 16), height: 1, color: c.inputBorder),
         Row(
           children: [
             Expanded(
-              child: Text(status, key: const Key('benchmark-status'), style: TextStyle(fontSize: 13, color: statusColor)),
+              child: Text(status, key: const Key('benchmark-status'), style: TextStyle(fontSize: FontSizes.ui, color: statusColor)),
             ),
             const SizedBox(width: 16),
             if (busy)
@@ -423,7 +424,7 @@ class _BenchmarkSettings extends ConsumerWidget {
         if (state.error != null)
           Padding(
             padding: const EdgeInsets.only(top: 10),
-            child: SelectableText(state.error!, style: TextStyle(fontSize: 13, color: c.danger)),
+            child: SelectableText(state.error!, style: TextStyle(fontSize: FontSizes.ui, color: c.danger)),
           ),
       ],
     );
@@ -465,7 +466,7 @@ class _LivePanel extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (hint != null) ...[
-          Text(hint, style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+          Text(hint, style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
           const SizedBox(height: 12),
         ],
 
@@ -475,11 +476,11 @@ class _LivePanel extends StatelessWidget {
             children: [
               Container(width: 8, height: 8, decoration: const BoxDecoration(color: Colors.greenAccent, shape: BoxShape.circle)),
               const SizedBox(width: 8),
-              Text(_liveTitle(state), key: const Key('live-title'), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.text)),
+              Text(_liveTitle(state), key: const Key('live-title'), style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w600, color: c.text)),
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.only(left: 12, right: 12),
-                  child: Text(_liveLine(state) ?? '', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                  child: Text(_liveLine(state) ?? '', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                 ),
               ),
               AppButton(key: const Key('benchmark-live-stop'), label: 'Stop', dense: true, onTap: onStop),
@@ -487,7 +488,7 @@ class _LivePanel extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           if (series == null || series.isEmpty)
-            Text('Starting…', style: TextStyle(fontSize: 13, color: c.textMuted))
+            Text('Starting…', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted))
           else
             MetricCards(
               series: series,

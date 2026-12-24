@@ -29,9 +29,11 @@ class ThinkingNotifier extends Notifier<Map<ThinkingKey, ThinkingView>> {
   @override
   Map<ThinkingKey, ThinkingView> build() => const {};
 
-  /// The model starts thinking for [key]'s message: its clock starts and the block is closed.
-  void begin(ThinkingKey key) {
-    state = {...state, key: ThinkingView(since: ref.read(thinkingClockProvider)())};
+  /// The model starts thinking for [key]'s message: its clock starts and the block is closed; with [keepOpen] (a
+  /// later round of the same reply) an open block stays open.
+  void begin(ThinkingKey key, {bool keepOpen = false}) {
+    final open = keepOpen && (state[key]?.open ?? false);
+    state = {...state, key: ThinkingView(since: ref.read(thinkingClockProvider)(), open: open)};
   }
 
   /// How long the model has been thinking for [key]'s message; null if it is not (or was never) thinking.

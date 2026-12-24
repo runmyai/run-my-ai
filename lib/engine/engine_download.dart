@@ -57,7 +57,11 @@ String engineBuildLabel(String build) => switch (build) {
   required bool cuda12,
 }) {
   final big = gpus.where((g) => g.mib >= 2048).toList();
-  final counted = big.isEmpty ? gpus : big;
+  // Without a card of 2 GiB, a small built-in AMD chip (the memory set aside for it) counts only when nothing else is
+  // there: beside an NVIDIA card whose driver is missing (a container without NVIDIA's runtime, or the open driver),
+  // the NVIDIA card is the one to build for.
+  final besideBuiltIn = gpus.where((g) => !(g.brand == GpuBrand.amd && g.mib < 2048)).toList();
+  final counted = big.isNotEmpty ? big : (besideBuiltIn.isNotEmpty ? besideBuiltIn : gpus);
   final memory = <GpuBrand, int>{};
   for (final g in counted) {
     memory[g.brand] = (memory[g.brand] ?? 0) + g.mib;
@@ -249,6 +253,7 @@ class EngineDownload {
 
   final EngineRelease release;
   final String asset, build, engineFolder;
+
   final Future<int?> Function(String path) free;
   final void Function(DownloadProgress progress)? onProgress;
 
@@ -409,16 +414,23 @@ class EngineDownload {
   }
 
   /// Puts the complete engine in [top] (inside the folder `<engine>.new`) in place of the old engine, then deletes what is
-  /// left of the download. A failure leaves the old engine as it was.
-  void _swapIn(String top) {
+  /// left of the download. A failure leaves the old engine as it was. When [listSha256] is given (a file-list
+  /// install), the record also says which file list made this build (`filesSha256`) and each file's checksum
+  /// (`files`), so a later check can tell an unchanged build from a changed one without reading the folder.
+  void _swapIn(String top, {String? listSha256, Map<String, String>? fileShas}) {
     final sep = Platform.pathSeparator;
     final fresh = Directory('$engineFolder.new'), old = Directory('$engineFolder.old');
     if (!File('$top$sep$engineProgram').existsSync()) {
       fresh.deleteSync(recursive: true);
       throw const DownloadFailure('The download did not hold the engine. Nothing was changed.');
     }
-    File('$top$sep$installedFileName')
-        .writeAsStringSync(jsonEncode({'build': build, 'version': release.tag, 'asset': asset}));
+    File('$top$sep$installedFileName').writeAsStringSync(jsonEncode({
+      'build': build,
+      'version': release.tag,
+      'asset': asset,
+      'filesSha256': ?listSha256,
+      'files': ?fileShas,
+    }));
     final engine = Directory(engineFolder);
     try {
       if (engine.existsSync()) engine.renameSync(old.path);
@@ -444,6 +456,19 @@ class EngineDownload {
   /// the list's store (continued after a pause, each checked), and the new engine is put together beside the old one
   /// and swapped in. True when installed; false when [stop] was called.
   Future<bool> _runFiles(HttpClient client, Uri listUrl, String sha) async {
+    final prepared = await _prepareFiles(client, listUrl, sha);
+    if (prepared == null) return false;
+    await _assembleAndSwap(prepared.staged, have: prepared.have);
+    return true;
+  }
+
+  /// Fetches the release's file list (checked against its signed [sha]) and downloads the files the installed build does
+  /// not have into the staging folder beside it. Nothing is swapped. Null when [stop] was called.
+  Future<({StagedEngineFiles staged, Map<String, String> have})?> _prepareFiles(
+    HttpClient client,
+    Uri listUrl,
+    String sha,
+  ) async {
     final sep = Platform.pathSeparator;
     final listBytes = await fetchBytes(client, listUrl, 'The engine file list');
     if (sha256Hex(listBytes) != sha) {
@@ -451,7 +476,14 @@ class EngineDownload {
     }
     final list = parseEngineFiles(utf8.decode(listBytes), engineBuildName(asset));
     if (list == null) throw DownloadFailure('The release lists no files for $asset.');
-    final staging = '$_parent$sep.engine-files-${release.tag}';
+    // Staging is per build now; a download paused under the old shared name
+    // (`.engine-files-<tag>`, before the build suffix) continues there
+    // instead of starting over when the current folder does not exist yet.
+    final currentStaging = '$_parent$sep.engine-files-${release.tag}-$build';
+    final legacyStaging = '$_parent$sep.engine-files-${release.tag}';
+    final staging = !Directory(currentStaging).existsSync() && Directory(legacyStaging).existsSync()
+        ? legacyStaging
+        : currentStaging;
     Directory(staging).createSync(recursive: true);
     // what the engine here already has, by checksum
     final have = <String, String>{};
@@ -460,7 +492,7 @@ class EngineDownload {
         if (e is File) have.putIfAbsent(await sha256OfFile(e.path), () => e.path);
       }
     }
-    if (_stopped) return false;
+    if (_stopped) return null;
     final needed = <String, int>{};
     for (final f in list.files) {
       if (f.sha256 case final s? when !have.containsKey(s)) needed[s] = f.size!;
@@ -483,35 +515,61 @@ class EngineDownload {
         onProgress: onProgress,
         free: free,
       );
-      if (_stopped || !await download.run()) return false;
+      if (_stopped || !await download.run()) return null;
+    }
+    final staged = (listSha256: sha, stagingDir: staging, files: list.files);
+    return (staged: staged, have: have);
+  }
+
+  /// Puts the staged files together beside the installed build and swaps the result in.
+  Future<void> _assembleAndSwap(StagedEngineFiles staged, {Map<String, String>? have}) async {
+    final sep = Platform.pathSeparator;
+    final staging = staged.stagingDir;
+    final files = staged.files;
+    have ??= <String, String>{};
+    if (have.isEmpty && Directory(engineFolder).existsSync()) {
+      for (final e in Directory(engineFolder).listSync(recursive: true, followLinks: false)) {
+        if (e is File) have.putIfAbsent(await sha256OfFile(e.path), () => e.path);
+      }
+    }
+    // Every needed file must be staged or already installed before anything
+    // is assembled (a staged blob can be missing after an interrupted apply
+    // or a cleanup of the staging folder). Fail cleanly, changing nothing.
+    for (final f in files) {
+      if (f.link != null || f.sha256 == null) continue;
+      if (!File('$staging$sep${f.sha256}').existsSync() && !have.containsKey(f.sha256)) {
+        throw DownloadFailure(
+          'A staged file for ${f.path} is missing, so the new build was not put together. Nothing was changed.',
+        );
+      }
     }
     await beforeInstall?.call();
     final fresh = Directory('$engineFolder.new');
     if (fresh.existsSync()) fresh.deleteSync(recursive: true);
-    final top = '${fresh.path}${sep}tokenwing';
+    final top = [fresh.path, 'tokenwing'].join(sep);
     try {
-      for (final f in list.files) {
+      for (final f in files) {
         final path = '$top$sep${f.path.replaceAll('/', sep)}';
         File(path).parent.createSync(recursive: true);
         if (f.link case final target?) {
           if (!Platform.isWindows) Link(path).createSync(target);
           continue;
         }
-        final staged = File('$staging$sep${f.sha256}');
-        // a file used twice in the build is copied the first time it is placed
-        if (staged.existsSync() && list.files.where((g) => g.sha256 == f.sha256).length == 1) {
-          staged.renameSync(path);
-        } else {
-          File(staged.existsSync() ? staged.path : have[f.sha256]!).copySync(path);
-        }
+        final stagedFile = File('$staging$sep${f.sha256}');
+        // Copy, never move: an interrupted assembly must leave the staged
+        // blobs in place so a later retry can still complete.
+        File(stagedFile.existsSync() ? stagedFile.path : have[f.sha256]!).copySync(path);
         if (f.program && !Platform.isWindows) await Process.run('chmod', ['755', path]);
       }
     } on FileSystemException catch (e) {
       if (fresh.existsSync()) fresh.deleteSync(recursive: true);
       throw DownloadFailure('The new engine could not be put together (${e.message}). Nothing was changed.');
     }
-    _swapIn(top);
-    return true;
+    _swapIn(
+      top,
+      listSha256: staged.listSha256,
+      fileShas: {for (final f in files) f.path: ?f.sha256},
+    );
   }
 
   ModelDownload? _files;
@@ -526,6 +584,9 @@ String engineBuildName(String asset) =>
 
 /// One entry of a build in the file list: a file (size, checksum, whether it is a program) or a link.
 typedef EngineFileEntry = ({String path, int? size, String? sha256, bool program, String? link});
+
+/// A build's downloaded files: the file list's checksum, the folder holding them (by checksum), and the list's entries.
+typedef StagedEngineFiles = ({String listSha256, String stagingDir, List<EngineFileEntry> files});
 
 /// The files of [build] in an engine file list, and where they are stored (a Hugging Face server and repo); null when
 /// the list is not one this app reads or has no such build.

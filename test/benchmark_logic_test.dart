@@ -1008,6 +1008,8 @@ void main() {
       final raw = sqlite3.open('${dir.path}/chats.db');
       raw.execute('ALTER TABLE messages DROP COLUMN attachments');
       raw.execute('ALTER TABLE messages DROP COLUMN stats');
+      raw.execute('ALTER TABLE chats DROP COLUMN main_folder');
+      raw.execute('ALTER TABLE chats DROP COLUMN extra_folders');
       raw.execute('DROP TABLE files');
       raw.execute('CREATE TABLE benchmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)');
       raw.execute('''INSERT INTO benchmarks (data) VALUES ('{"at":1}')''');

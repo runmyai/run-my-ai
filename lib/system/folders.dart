@@ -3,10 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-
 import '../benchmark/hardware.dart';
-import '../state/providers.dart';
 import 'win32_drives.dart';
 
 /// The name of the app's main folder, on the drive it is put on.
@@ -127,19 +124,6 @@ class FolderSet {
   }
 }
 
-/// The app's folders, saved in its data folder; Settings changes them.
-class FoldersNotifier extends Notifier<FolderSet> {
-  @override
-  FolderSet build() => FolderSet.load(ref.read(storageProvider).dir);
-
-  void set(FolderSet folders) {
-    folders.save(ref.read(storageProvider).dir);
-    state = folders;
-  }
-}
-
-final foldersProvider = NotifierProvider<FoldersNotifier, FolderSet>(FoldersNotifier.new);
-
 // ---- Choosing the drive -----------------------------------------------------------------------------------------
 
 /// One mounted filesystem, as /proc/mounts lists it.
@@ -226,7 +210,7 @@ DriveKind driveKindLinux({required String mounts, required String path, required
 /// Left out: FAT, network, pseudo and read-only filesystems, removable and USB drives, and drives the user cannot
 /// write to. On the drive that holds [home] the folder is in [home] (a user cannot write that drive's top); on
 /// another drive it is at the drive's top. [mounts]: /proc/mounts; [free]: free bytes by mount point ([parseDf]);
-/// [sys]: /sys and udev's records; [writable]: whether the user can write a folder.
+/// [sys]: /sys and udev's records; [writable]: whether the mount point is a folder the user can write in.
 String chooseMainFolderLinux({
   required String mounts,
   required String home,
@@ -303,7 +287,8 @@ String defaultMainFolder() {
       home: home,
       free: parseDf(df.stdout as String),
       sys: const DiskFiles(),
-      writable: (folder) => Process.runSync('test', ['-w', folder]).exitCode == 0,
+      // a folder (in a container, files of the host's big disk are mounted one by one: /etc/hostname, /etc/hosts)
+      writable: (folder) => Process.runSync('test', ['-d', folder, '-a', '-w', folder]).exitCode == 0,
     );
   } on Exception {
     return _join(home, mainFolderName);

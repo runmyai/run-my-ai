@@ -1,0 +1,50 @@
+{
+  "sets": [
+    {
+      "needsApp": "0.4.0",
+      "notes": "",
+      "gitAtLeast": null,
+      "tools": {
+        "node": {
+          "version": "24.24.0",
+          "files": {
+            "linux-x64": ["https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz", "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"],
+            "linux-arm64": ["https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz", "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"],
+            "windows-x64": ["https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip", "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"]
+          }
+        },
+        "uv": {
+          "version": "0.13.15",
+          "files": {
+            "linux-x64": ["https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz", "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"],
+            "linux-arm64": ["https://github.com/astral-sh/uv/releases/download/0.13.15/uv-aarch64-unknown-linux-gnu.tar.gz", "9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767"],
+            "windows-x64": ["https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-pc-windows-msvc.zip", "acd56d3aa1f34368c52f7f5d3230abdf3e17f43247c396c0096821f5219b5c6c"]
+          }
+        },
+        "ripgrep": {
+          "version": "16.0.0",
+          "files": {
+            "linux-x64": ["https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz", "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0"],
+            "linux-arm64": ["https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz", "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110"],
+            "windows-x64": ["https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip", "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931"]
+          }
+        },
+        "python": {
+          "version": "3.14.11",
+          "build": "20261211",
+          "files": {
+            "linux-x64": ["https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz", "aaa35bdf0d0e1319bebdeb87b480c990ad47aecf3d76ac20bcfcb4f482907aaa"],
+            "linux-arm64": ["https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz", "e3f52f9be7062b915c5c45d3d7f91dd757f3e28c9ad4e76d19f8fc75b0c8797e"],
+            "windows-x64": ["https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "5247f95c0eb3fa100b7b74257a224e4a82678c3454f006128c52ddff3ac22b50"]
+          }
+        },
+        "git": {
+          "version": "2.56.1.2",
+          "files": {
+            "windows-x64": ["https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe", "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"]
+          }
+        }
+      }
+    }
+  ]
+}

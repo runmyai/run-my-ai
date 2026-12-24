@@ -18,11 +18,10 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/queue.dart';
 import 'package:runmyai/ui/close_guard.dart';
 
-/// Replies stay open until the test ends them.
-class _Backend implements Backend {
-  final asked = <List<String>>[];
-  final replies = <StreamController<ReplyEvent>>[];
+import 'fake_harness_client.dart';
 
+/// The engine side; replies go through the fake harness client instead.
+class _Backend implements Backend {
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -30,13 +29,10 @@ class _Backend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
-  }) {
-    asked.add([for (final m in messages) m.text]);
-    final reply = StreamController<ReplyEvent>();
-    replies.add(reply);
-    return reply.stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -78,22 +74,34 @@ void main() {
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
+  late FakeHarnessClient client;
   late ProviderContainer container;
   Future<void> settle([int millis = 20]) => Future<void>.delayed(Duration(milliseconds: millis));
 
   ChatsNotifier chats() => container.read(chatsProvider.notifier);
   ChatsState state() => container.read(chatsProvider);
-  StreamController<ReplyEvent> reply() => backend.replies.last;
+  StreamController<ReplyEvent> reply() => client.replies.last;
+
+  /// Waits until the reply being written has its stream (the turn starts asynchronously now).
+  Future<StreamController<ReplyEvent>> waitReply() async {
+    for (var i = 0; i < 500 && client.replies.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    return client.replies.last;
+  }
 
   setUp(() async {
     dir = Directory.systemTemp.createTempSync('runmyai-reply-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    client = FakeHarnessClient();
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         pickedModelProvider.overrideWithValue((model: model, file: file)),
         benchmarkProvider.overrideWith(_Benchmark.new),
       ],
@@ -111,9 +119,9 @@ void main() {
     test('the thought stays, marked stopped, saved like a message, and the next message is sent without it', () async {
       chats().send('hi', file);
       final id = state().openId!;
-      reply().add(const ReplyThinking('let me see'));
+      (await waitReply()).add(const ReplyThinking('let me see'));
       await settle();
-      chats().stop();
+      chats().pause();
       await settle();
       final last = state().open!.messages.last;
       expect((last.role, last.text, last.thinking, last.stopped), (Role.assistant, '', 'let me see', true));
@@ -122,12 +130,14 @@ void main() {
       expect((saved.text, saved.thinking, saved.stopped, saved.thinkingMillis), ('', 'let me see', true, last.thinkingMillis));
 
       chats().send('again', file);
-      expect(backend.asked.last, ['hi', 'again'], reason: 'an empty reply is not sent to the model');
+      await settle();
+      expect(client.promptTexts.last, 'again', reason: 'only the new message is sent; the stopped thought stays in the harness context with its reply');
       expect(state().open!.messages.map((m) => m.text), ['hi', '', 'again', '']);
     });
 
     test('a reply that fails while it thought keeps the thought too', () async {
       chats().send('hi', file);
+      await settle();
       reply()
         ..add(const ReplyThinking('hmm'))
         ..addError(const EngineFailure('The engine stopped unexpectedly.'));
@@ -137,30 +147,35 @@ void main() {
       expect((last.thinking, last.stopped), ('hmm', true));
     });
 
-    test('words are kept as they were, and a reply with neither thought nor words leaves nothing behind', () async {
+    test('words are kept, marked paused, and a reply paused before any word stays as an empty paused reply', () async {
       chats().send('hi', file);
       final id = state().openId!;
+      await settle();
       reply()
         ..add(const ReplyThinking('hmm'))
         ..add(const ReplyText('part'));
       await settle();
-      chats().stop();
+      chats().pause();
       await settle();
-      expect(state().open!.messages.last.stopped, isFalse);
+      // Paused (Resume continues it), as the chat file says when the chat is opened again.
+      expect(state().open!.messages.last.stopped, isTrue);
       expect((await store.messages(id)).map((m) => m.text), ['hi', 'part']);
 
       chats().send('and?', file);
       await settle();
-      chats().stop();
+      chats().pause();
       await settle();
-      expect(state().open!.messages.map((m) => m.text), ['hi', 'part', 'and?']);
-      expect((await store.messages(id)).map((m) => m.text), ['hi', 'part', 'and?']);
+      // Paused while the chat was read: the empty reply stays, paused, so Resume can start it.
+      expect(state().open!.messages.map((m) => m.text), ['hi', 'part', 'and?', '']);
+      expect(state().open!.messages.last.stopped, isTrue);
+      expect(state().openPaused, isTrue);
     });
   });
 
   test('the reply is saved as it grows (about once a second), and as it is at its end', () async {
     chats().send('hi', file);
     final id = state().openId!;
+    await settle();
     reply()
       ..add(const ReplyThinking('hmm'))
       ..add(const ReplyText('one'));
@@ -183,6 +198,7 @@ void main() {
   test('a chat deleted mid-reply leaves no thinking time or speed for the next reply', () async {
     chats().send('hi', file);
     final id = state().openId!;
+    await settle();
     reply()
       ..add(const ReplyThinking('hmm'))
       ..add(const ReplySpeed(live: 20, average: 12));
@@ -193,6 +209,7 @@ void main() {
     await settle(300);
 
     chats().send('next', file);
+    await settle();
     reply()
       ..add(const ReplyThinking('quick'))
       ..add(const ReplyText('done'));
@@ -208,29 +225,34 @@ void main() {
       final benchmark = container.read(benchmarkProvider.notifier) as _Benchmark;
       chats().send('hi', file);
       final id = state().openId!;
-      reply().addError(const EngineFailure('The engine stopped unexpectedly.'));
+      (await waitReply()).addError(const EngineFailure('The engine stopped unexpectedly.'));
       await settle();
       expect(state().failure, isNotNull);
       container.read(queueProvider.notifier).add(id, 'waiting');
-      expect(backend.asked, hasLength(1));
+      expect(client.replies, hasLength(1));
 
       benchmark.run(true);
       chats().retry();
       chats().send('another', file);
       chats().sendQueued(file);
-      expect(backend.asked, hasLength(1), reason: 'the engine was not asked');
+      expect(client.replies, hasLength(1), reason: 'the engine was not asked');
       expect(state().replyingId, isNull);
       expect(state().failure, isNotNull, reason: 'the failure waits');
       expect(container.read(queueProvider)[id]!.messages, hasLength(1));
 
       benchmark.run(false);
       chats().retry();
-      expect(backend.asked, hasLength(2));
+      await settle();
+      expect(client.replies, hasLength(2));
     });
   });
 
   group('closing the window', () {
-    test('asks while a reply or a benchmark is running, not otherwise', () {
+    test('asks while a reply or a benchmark is running or a model is hosted, not otherwise', () {
+      expect(
+        closeQuestion(replying: false, benchmarking: false, hosting: true),
+        'A model is being hosted. Closing stops it. Close anyway?',
+      );
       expect(closeQuestion(replying: true, benchmarking: false), 'A reply is still running. Close anyway?');
       expect(closeQuestion(replying: false, benchmarking: true), 'A benchmark is still running. Close anyway?');
       expect(closeQuestion(replying: false, benchmarking: false), isNull);

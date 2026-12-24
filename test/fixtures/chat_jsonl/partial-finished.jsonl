@@ -1,0 +1,9 @@
+{"type":"session","version":3,"id":"chat-partial-finished","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/chats/chat-partial-finished/files"}
+{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","customType":"runmyai-header","data":{"formatVersion":1,"pcId":"pc-1"}}
+{"type":"session_info","id":"n1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z","name":"Partial finished"}
+{"type":"message","id":"u1","parentId":"n1","timestamp":"2026-01-01T10:00:03.000Z","message":{"role":"user","content":"question one","timestamp":1767266403000}}
+{"type":"custom","id":"p1","parentId":"u1","timestamp":"2026-01-01T10:00:04.000Z","customType":"runmyai-partial","data":{"seq":1,"textDelta":"draft one","thinkingDelta":""}}
+{"type":"message","id":"a1","parentId":"p1","timestamp":"2026-01-01T10:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"final one"}],"stopReason":"stop","timestamp":1767266405000}}
+{"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T10:00:06.000Z","message":{"role":"user","content":"question two","timestamp":1767266406000}}
+{"type":"custom","id":"p2","parentId":"u2","timestamp":"2026-01-01T10:00:07.000Z","customType":"runmyai-partial","data":{"seq":1,"textDelta":"draft two","thinkingDelta":""}}
+{"type":"message","id":"a2","parentId":"p2","timestamp":"2026-01-01T10:00:08.000Z","message":{"role":"assistant","content":[{"type":"text","text":"cut off"}],"stopReason":"aborted","timestamp":1767266408000}}

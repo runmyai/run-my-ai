@@ -6,25 +6,31 @@ import '../backend/backend.dart';
 import '../data/models.dart';
 import 'benchmark.dart';
 import 'chats.dart';
+import 'engine_setup.dart';
 import 'library.dart';
 import 'providers.dart';
 import 'serve.dart';
 
 class TuningState {
-  const TuningState({this.waiting = const [], this.tuning, this.busy = const {}});
+  const TuningState({this.waiting = const [], this.tuning, this.preparing, this.busy = const {}});
 
-  /// Model files waiting to be tuned, in order: they wait while the engine writes a reply, runs a benchmark or hosts.
+  /// Model files waiting to be tuned, in order: they wait while the engine writes a reply, runs a benchmark or
+  /// hosts, and until the setup in the background is finished.
   final List<String> waiting;
 
   /// The model file being tuned now.
   final String? tuning;
 
+  /// The model file just downloaded whose first chats are being prepared (see [ChatsNotifier.prepareOpenings]).
+  final String? preparing;
+
   /// Model files just tuned while other programs kept the PC busy: their row says so for [busyNoteTime], then no more.
   final Set<String> busy;
 
-  TuningState copyWith({List<String>? waiting, String? Function()? tuning, Set<String>? busy}) => TuningState(
+  TuningState copyWith({List<String>? waiting, String? Function()? tuning, String? Function()? preparing, Set<String>? busy}) => TuningState(
     waiting: waiting ?? this.waiting,
     tuning: tuning != null ? tuning() : this.tuning,
+    preparing: preparing != null ? preparing() : this.preparing,
     busy: busy ?? this.busy,
   );
 }
@@ -42,6 +48,9 @@ class TuningRunsNotifier extends Notifier<TuningState> {
   var _running = false;
   final _busyNotes = <String, Timer>{};
 
+  /// Model files just downloaded whose first chats are to be prepared once no tune waits.
+  final _fresh = <String>[];
+
   TuneControl? get _backend {
     final backend = ref.read(backendProvider);
     return backend is TuneControl ? backend as TuneControl : null;
@@ -58,6 +67,7 @@ class TuningRunsNotifier extends Notifier<TuningState> {
     ref.listen(chatsProvider.select((s) => s.replyingId), (_, _) => _next());
     ref.listen(benchmarkProvider.select((s) => s.running), (_, _) => _next());
     ref.listen(serveProvider.select((s) => s.phase), (_, _) => _next());
+    ref.listen(settingUpProvider, (_, _) => _next());
     ref.onDispose(() {
       for (final t in _busyNotes.values) {
         t.cancel();
@@ -78,26 +88,57 @@ class TuningRunsNotifier extends Notifier<TuningState> {
     state = state.copyWith(busy: on ? {...state.busy, id} : ({...state.busy}..remove(id)));
   }
 
-  /// A download of [file] has been checked: it is tuned, unless a result for it is kept.
+  /// A download of [file] has been checked: it is tuned, unless a result for it is kept, and its first chats are
+  /// prepared.
   void afterDownload(ModelFile file) {
-    if (_backend?.savedTune(file) == null) tuneAgain(file);
+    if (_backend == null) return;
+    if (!_fresh.contains(file.id)) _fresh.add(file.id);
+    if (_backend?.savedTune(file) == null) {
+      tuneAgain(file);
+    } else {
+      unawaited(_next());
+    }
+  }
+
+  Future<void> _prepare() async {
+    final id = _fresh.removeAt(0);
+    final file = ref.read(catalogFilesProvider)[id]?.file;
+    _running = true;
+    try {
+      if (file == null) return;
+      state = state.copyWith(preparing: () => id);
+      await ref.read(chatsProvider.notifier).prepareOpenings(file);
+    } finally {
+      _running = false;
+      if (ref.mounted) {
+        state = state.copyWith(preparing: () => null);
+        unawaited(_next());
+      }
+    }
   }
 
   /// Tunes [file] (again), as soon as the engine is free.
   void tuneAgain(ModelFile file) {
     if (_backend == null || state.waiting.contains(file.id) || state.tuning == file.id) return;
     state = state.copyWith(waiting: [...state.waiting, file.id]);
+    if (state.preparing case final preparing?) {
+      // (the tune goes first; that model's first chats are prepared after it)
+      _fresh.add(preparing);
+      unawaited(ref.read(chatsProvider.notifier).endOpenings());
+    }
     unawaited(_next());
   }
 
   bool get _engineBusy =>
       ref.read(chatsProvider).replyingId != null ||
       ref.read(benchmarkProvider).running ||
-      ref.read(serveProvider).busy;
+      ref.read(serveProvider).busy ||
+      ref.read(settingUpProvider);
 
   Future<void> _next() async {
     final backend = _backend;
-    if (_running || backend == null || state.waiting.isEmpty || _engineBusy) return;
+    if (_running || backend == null || _engineBusy) return;
+    if (state.waiting.isEmpty) return _fresh.isEmpty ? null : _prepare();
     final id = state.waiting.first;
     final file = ref.read(catalogFilesProvider)[id]?.file;
     if (file == null) {
