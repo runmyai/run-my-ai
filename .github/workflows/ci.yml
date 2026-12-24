@@ -93,36 +93,19 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze
 
-      - name: Run Flutter tests (Linux full suite)
-        if: matrix.platform == 'linux'
+      - name: Run Flutter tests
         run: flutter test
 
-      - name: Run Flutter tests (Windows suite)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          # Upstream test files asserting POSIX '/' separators, .tar.gz archives, or Linux AppImage updater paths.
-          $posixOnly = @(
-            'about_test.dart',
-            'app_menu_test.dart',
-            'chat_db_test.dart',
-            'chat_files_test.dart',
-            'downloads_test.dart',
-            'engine_download_test.dart',
-            'folders_test.dart',
-            'updates_test.dart'
-          )
-          $tests = Get-ChildItem test -Filter '*_test.dart' |
-            Where-Object { $posixOnly -notcontains $_.Name } |
-            Sort-Object Name |
-            ForEach-Object { "test/$($_.Name)" }
-          flutter test @tests
+      - name: Test the terminal helper
+        # (the tests with rg need it on the PATH)
+        working-directory: native/term-helper
+        run: cargo test --locked -- --skip rg_
 
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
 
-      - name: Add the command line (Linux)
-        if: matrix.platform == 'linux'
+      - name: Add the command line
+        shell: bash
         run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"
 
       - name: Package Linux AppImage

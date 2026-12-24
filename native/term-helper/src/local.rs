@@ -27,10 +27,13 @@ mod windows_pipe {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use windows_sys::core::w;
     use windows_sys::Win32::Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
         GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX,
@@ -219,9 +222,27 @@ mod windows_pipe {
     }
 
     fn new_end(name: &[u16], first: bool) -> Result<OwnedHandle> {
-        // SAFETY: a NUL-ended name and plain values. No security attributes: only this user, admins and the system may
-        // write to it, and no program we start inherits it.
-        owned(unsafe {
+        let mut rights = std::ptr::null_mut();
+        // Full use for its owner and the system, nothing for anybody else (without this every user of the PC may read).
+        // SAFETY: a NUL-ended text; the answer is freed below.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:P(A;;GA;;;OW)(A;;GA;;;SY)"),
+                SDDL_REVISION_1,
+                &mut rights,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(Error::last_os_error());
+        }
+        let security = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: rights,
+            bInheritHandle: 0,
+        };
+        // SAFETY: a NUL-ended name and plain values; [security] outlives the call.
+        let end = owned(unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
@@ -230,9 +251,12 @@ mod windows_pipe {
                 1 << 16,
                 1 << 16,
                 0,
-                std::ptr::null(),
+                &security,
             )
-        })
+        });
+        // SAFETY: made by the call above, used by nothing any more.
+        unsafe { LocalFree(rights) };
+        end
     }
 
     impl LocalListener {

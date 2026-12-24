@@ -26,6 +26,7 @@ sevenz-rust2 = { version = "=0.30.0", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_System_IO",
     "Win32_System_JobObjects",
