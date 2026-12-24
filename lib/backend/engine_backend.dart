@@ -1000,6 +1000,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     // A model whose KV cache can live partly on the drive gets its folder (with the chats' saved states, under their
     // size limit) and the share kept on the card, unless the user's own flags name them.
     final kvStore = local.model.kvStore && !flags.arguments.contains(_kvStoreFlag) && await acceptsFlag(_kvStoreFlag);
+    final endsWithInput = Platform.isWindows && await acceptsFlag(EngineProcess.exitWithInputFlag);
     if (stops != _stops) throw const EngineStopped();
     final port = serve?.port ?? await EngineProcess.freePort();
     final hosting = serve == null
@@ -1040,6 +1041,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
           if (kvStore) ...[_kvStoreFlag, '$states${Platform.pathSeparator}kv', '--kv-card-share', '${run.kvCardShare}'],
           '--ctx-checkpoints',
           '0',
+          if (endsWithInput) EngineProcess.exitWithInputFlag,
           '--host',
           '127.0.0.1',
           '--port',

@@ -296,6 +296,16 @@ void main() {
       expect(engine.running, isFalse);
     }, timeout: const Timeout(Duration(seconds: 15)));
 
+    test('Windows: an engine that ends with its input is not killed; one that does not end is', () async {
+      const readAll = r'[Console]::In.ReadToEnd() > $null; exit 7';
+      final polite = await start('', ['powershell', '-NoProfile', '-Command', readAll, '#', EngineProcess.exitWithInputFlag]);
+      await polite.stop();
+      expect(await polite.exited, 7, reason: 'its own end');
+      final deaf = await start('', [..._sleeperWindows, '&', 'rem', EngineProcess.exitWithInputFlag]);
+      await deaf.stop().timeout(const Duration(seconds: 9));
+      expect(deaf.running, isFalse);
+    }, timeout: const Timeout(Duration(seconds: 25)), skip: !Platform.isWindows);
+
     // A stand-in that freezes the watcher beside it (so nothing stops it from there) and ignores the polite stop.
     test('one the watcher cannot stop is stopped by the app after the grace', () async {
       final engine = await start(
