@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/benchmark/hardware.dart';
 import 'package:runmyai/system/folders.dart';
 
+import 'system_paths.dart';
+
 /// Made-up /sys and udev files: a file's text, or a folder's names.
 class _Sys implements FileSource {
   _Sys(this.files, this.folders);
@@ -102,22 +104,22 @@ void main() {
       '/mnt/hdd': 800e9.toInt(),
     };
     final all = {'/run/media/u/My Data', '/mnt/secret', '/boot/efi', '/run/media/u/Stick', '/mnt/hdd', '/mnt/nfs'};
-    expect(_choose(free: free, writable: all), '/run/media/u/My Data/Run My AI');
+    expect(_choose(free: free, writable: all), samePath('/run/media/u/My Data/Run My AI'));
     // An SSD before a spinning disk with more room; the encrypted volume is on the SSD.
-    expect(_choose(free: {...free, '/run/media/u/My Data': 1}, writable: all), '/mnt/secret/Run My AI');
+    expect(_choose(free: {...free, '/run/media/u/My Data': 1}, writable: all), samePath('/mnt/secret/Run My AI'));
     // A drive the user cannot write to is left out.
-    expect(_choose(free: free, writable: {'/mnt/secret'}), '/mnt/secret/Run My AI');
+    expect(_choose(free: free, writable: {'/mnt/secret'}), samePath('/mnt/secret/Run My AI'));
     // On the system drive the folder is in the home folder.
-    expect(_choose(free: {...free, '/home': 300e9.toInt()}, writable: all), '/home/u/Run My AI');
+    expect(_choose(free: {...free, '/home': 300e9.toInt()}, writable: all), samePath('/home/u/Run My AI'));
     // Only spinning disks left besides the system SSD: the SSD.
-    expect(_choose(free: free, writable: {'/mnt/hdd'}), '/home/u/Run My AI');
+    expect(_choose(free: free, writable: {'/mnt/hdd'}), samePath('/home/u/Run My AI'));
   });
 
   test('an SSD drive beats a system drive on a spinning disk; the home folder when nothing else fits', () {
     const hddOnly = '/dev/sdb1 / ext4 rw 0 0\n/dev/nvme0n1p4 /data ntfs3 rw 0 0\n';
-    expect(_choose(mounts: hddOnly, free: {'/': 9, '/data': 5}, writable: {'/data'}), '/data/Run My AI');
-    expect(_choose(mounts: hddOnly, free: {'/': 9, '/data': 5}), '/home/u/Run My AI');
-    expect(_choose(mounts: '', free: const {}), '/home/u/Run My AI');
+    expect(_choose(mounts: hddOnly, free: {'/': 9, '/data': 5}, writable: {'/data'}), samePath('/data/Run My AI'));
+    expect(_choose(mounts: hddOnly, free: {'/': 9, '/data': 5}), samePath('/home/u/Run My AI'));
+    expect(_choose(mounts: '', free: const {}), samePath('/home/u/Run My AI'));
   });
 
   test('Windows: the fixed NTFS drive with the most free space, an SSD before a hard disk, never USB', () {
@@ -176,12 +178,12 @@ void main() {
       expect(FolderSet.savedIn(data), isFalse, reason: 'the first start');
       final first = FolderSet.load(data, chooseMain: () => '/drive/Run My AI');
       expect(FolderSet.savedIn(data), isTrue);
-      expect(first.main, '/drive/Run My AI');
-      expect(first.models, '/drive/Run My AI/models');
-      expect(first.chats, '/drive/Run My AI/chats');
-      expect(first.engine, '/drive/Run My AI/engine');
-      expect(first.cache, '${data.path}/states');
-      expect(first.readFrom, ['${data.path}/models']);
+      expect(first.main, samePath('/drive/Run My AI'));
+      expect(first.models, samePath('/drive/Run My AI/models'));
+      expect(first.chats, samePath('/drive/Run My AI/chats'));
+      expect(first.engine, samePath('/drive/Run My AI/engine'));
+      expect(first.cache, samePath('${data.path}/states'));
+      expect(first.readFrom, samePath(['${data.path}/models']));
       expect(Directory('/drive').existsSync(), isFalse);
       // Saved: another choice does not change it.
       final again = FolderSet.load(data, chooseMain: () => '/other/Run My AI');
@@ -190,7 +192,7 @@ void main() {
 
     test('a fresh install puts everything in the main folder', () {
       final set = FolderSet.load(data, chooseMain: () => '/drive/Run My AI');
-      expect(set.cache, '/drive/Run My AI/cache');
+      expect(set.cache, samePath('/drive/Run My AI/cache'));
       expect(set.readFrom, isEmpty);
     });
 

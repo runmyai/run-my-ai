@@ -1,0 +1,54 @@
+{
+ "format": 1,
+ "id": "1002",
+ "title": "With images",
+ "kind": "chat",
+ "created": "2026-01-01T11:00:00.000Z",
+ "updated": "2026-01-01T11:05:00.000Z",
+ "messages": [
+  {
+   "node": 0,
+   "role": "user",
+   "text": "look at these",
+   "attachments": [
+    {
+     "id": "att1",
+     "name": "photo.png",
+     "kind": "image",
+     "mimeType": "image/png",
+     "sizeBytes": 9,
+     "formatLabel": "PNG",
+     "estimatedTokens": 1024,
+     "qualityMode": "highText",
+     "imageParts": [
+      {
+       "mimeType": "image/png",
+       "width": 8,
+       "height": 9,
+       "estimatedTokens": 1024,
+       "storagePath": "1002/photo_0.png",
+       "detail": "high",
+       "maxTokens": 1024
+      }
+     ]
+    },
+    {
+     "id": "att2",
+     "name": "notes.txt",
+     "kind": "text",
+     "mimeType": "text/plain",
+     "sizeBytes": 10,
+     "formatLabel": "TXT",
+     "estimatedTokens": 2,
+     "extractedText": "hello file"
+    }
+   ]
+  },
+  {
+   "node": 1,
+   "parent": 0,
+   "role": "assistant",
+   "text": "nice images"
+  }
+ ]
+}

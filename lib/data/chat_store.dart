@@ -4,7 +4,9 @@ import 'dart:io';
 import 'dart:isolate';
 
 import '../search/chat_search.dart';
+import '../system/install_id.dart';
 import 'attachments.dart';
+import 'chat_conversion.dart';
 import 'chat_db.dart';
 import 'models.dart';
 import 'storage.dart';
@@ -13,7 +15,8 @@ import 'storage.dart';
 /// isolate) so the screen never waits for the disk: loading, saving and searching all happen there. Saves are sent and
 /// not waited for; the worker does them in the order they were sent.
 class ChatStore {
-  ChatStore._(this._requests, this._replies, this.chats, this.pins, this.branches, this.unreadable);
+  ChatStore._(this._requests, this._replies, this.chats, this.pins, this.branches, this.unreadable,
+      this.conversionFailures, this.legacyChats);
 
   final SendPort _requests;
   final ReceivePort _replies;
@@ -32,6 +35,14 @@ class ChatStore {
   /// The chat files ("Chat/Name.json") that could not be read when the store was opened; they are left untouched.
   final List<String> unreadable;
 
+  /// The old chats that could not be converted to chat.jsonl when the store was opened (kept, with their reasons,
+  /// in conversion-failures.json in the data folder, and retried at the next start).
+  final List<ChatConversionFailure> conversionFailures;
+
+  /// The ids of the chats still in their old file because their conversion failed: they are shown through the
+  /// legacy file, read-only (sending stays disabled for them until they convert).
+  final List<String> legacyChats;
+
   /// Starts the worker on the chats in [folder] (default: the chats folder of [dir], the app's data folder), with
   /// their index and the benchmark runs in [dir]. Chats older versions kept in [dir] are moved into files first.
   static Future<ChatStore> open(Directory dir, {Directory? folder}) async {
@@ -48,9 +59,17 @@ class ChatStore {
     });
     await Isolate.spawn(_worker, (replies.sendPort, dir.path, (folder ?? Storage(dir).chatsDir).path),
         debugName: 'chats database');
-    final [port, chats, pins, branches, unreadable] = await first.future;
-    store = ChatStore._(port! as SendPort, replies, chats! as List<ChatInfo>, pins! as List<String>,
-        branches! as Map<String, List<String>>, unreadable! as List<String>);
+    final [port, chats, pins, branches, unreadable, conversionFailures, legacyChats] = await first.future;
+    store = ChatStore._(
+      port! as SendPort,
+      replies,
+      chats! as List<ChatInfo>,
+      pins! as List<String>,
+      branches! as Map<String, List<String>>,
+      unreadable! as List<String>,
+      conversionFailures! as List<ChatConversionFailure>,
+      legacyChats! as List<String>,
+    );
     return store;
   }
 
@@ -68,6 +87,10 @@ class ChatStore {
 
   /// The messages shown, and the number the chat's next new message gets.
   Future<ChatPath> path(String chatId) => _ask(_Path(_id, chatId));
+
+  /// Re-reads the chat from its chat.jsonl into the index (see ChatDb.refreshFromFile); answers its shown path.
+  /// Null when the chat has no readable chat.jsonl (the index is left as it was).
+  Future<ChatPath?> refreshFromFile(String chatId) => _ask(_Refresh(_id, chatId));
 
   /// Shows the version of message [node] that is [step] places after it (before it, for a negative step), and every
   /// message after that version in the versions last shown there; the chat's path then. Null if it failed.
@@ -96,6 +119,14 @@ class ChatStore {
   /// The model file and context length the chat uses.
   void setChoices(String chatId, String? modelId, int? contextLength) =>
       _requests.send(_SetChoices(_id, chatId, modelId, contextLength));
+
+  /// The chat's folders: its main folder (Projects only) and its extras.
+  void setFolders(String chatId, String? mainFolder, List<String> extraFolders) =>
+      _requests.send(_SetFolders(_id, chatId, mainFolder, extraFolders));
+
+  /// The chat's `@` read allowances (canonical paths, deduped).
+  void setAllowedReads(String chatId, List<String> allowedReads) =>
+      _requests.send(_SetAllowedReads(_id, chatId, allowedReads));
 
   /// Removes message [node] of the chat and any message after it.
   void removeMessage(String chatId, int node) => _requests.send(_RemoveMessage(_id, chatId, node));
@@ -126,8 +157,59 @@ class ChatStore {
 
 // ---- The worker ----------------------------------------------------------------------------------------------------
 
+/// The failures list kept next to the prefs (conversion-failures.json in the data folder): what the last
+/// conversion left behind, merged with this start's, so a chat that keeps failing is reported at every start
+/// until it (or its old file) goes away.
+List<ChatConversionFailure> _conversionFailures(Directory data, ChatConversionReport report) {
+  final file = File('${data.path}${Platform.pathSeparator}conversion-failures.json');
+  final byPath = <String, String>{};
+  try {
+    final kept = jsonDecode(file.readAsStringSync());
+    if (kept is List) {
+      for (final f in kept) {
+        if (f is Map && f['path'] is String && f['reason'] is String && File(f['path'] as String).existsSync()) {
+          byPath[f['path'] as String] = f['reason'] as String;
+        }
+      }
+    }
+  } on FileSystemException {
+    // (None yet.)
+  } on FormatException {
+    // (Unreadable: this start's failures replace it.)
+  }
+  for (final f in report.failures) {
+    byPath[f.path] = f.reason;
+  }
+  final failures = [for (final MapEntry(key: path, value: reason) in byPath.entries) ChatConversionFailure(path, reason)]
+    ..sort((a, b) => a.path.compareTo(b.path));
+  try {
+    file.writeAsStringSync(jsonEncode([for (final f in failures) {'path': f.path, 'reason': f.reason}]));
+  } on FileSystemException catch (e) {
+    stderr.writeln('Run My AI: the conversion failures list could not be saved: $e');
+  }
+  return failures;
+}
+
+/// The chat id in the old chat file at [path], or null when it cannot be read that far.
+String? _oldChatId(String path) {
+  try {
+    final json = jsonDecode(File(path).readAsStringSync());
+    if (json is Map && json['id'] is String) return json['id'] as String;
+  } catch (_) {
+    // (Not a legacy chat that can be shown.)
+  }
+  return null;
+}
+
 Future<void> _worker((SendPort, String, String) start) async {
   final (replies, data, chats) = start;
+  // Old chats become chat.jsonl files before the index is built from them (a chat that fails stays in its old
+  // file, is reported, and is shown through it read-only).
+  final report = convertOldChats(Directory(chats), pcId: installIdIn(Directory(data)));
+  final failures = _conversionFailures(Directory(data), report);
+  for (final f in failures) {
+    stderr.writeln('Run My AI: the chat file ${f.path} could not be converted and is left as it is: ${f.reason}');
+  }
   final db = ChatDb.open(Directory(data), Directory(chats));
   // Attached images no chat (and no message waiting to be sent) refers to any more go: a chat file deleted while the
   // app was closed. Not while a chat file could not be read, whose images would look unused.
@@ -141,7 +223,14 @@ Future<void> _worker((SendPort, String, String) start) async {
     }
   }
   final requests = ReceivePort();
-  replies.send([requests.sendPort, db.chats(), db.pins(), db.branches(), [...db.unreadable]]);
+  final chatList = db.chats();
+  final present = {for (final c in chatList) c.id};
+  final legacy = <String>[];
+  for (final f in failures) {
+    final id = _oldChatId(f.path);
+    if (id != null && present.contains(id) && !legacy.contains(id)) legacy.add(id);
+  }
+  replies.send([requests.sendPort, chatList, db.pins(), db.branches(), [...db.unreadable], failures, legacy]);
   var latestSearch = -1;
   Future<void>? running;
   await for (final r in requests) {
@@ -149,12 +238,14 @@ Future<void> _worker((SendPort, String, String) start) async {
       switch (r as _Request) {
         case _Path(:final id, :final chatId):
           replies.send((id, db.path(chatId)));
+        case _Refresh(:final id, :final chatId):
+          replies.send((id, db.refreshFromFile(chatId)));
         case _Flip(:final id, :final chatId, :final node, :final step):
           replies.send((id, db.flip(chatId, node, step)));
         case _PathTo(:final id, :final chatId, :final node):
           replies.send((id, db.pathTo(chatId, node)));
         case _CreateChat(:final chat):
-          db.createChat(chat);
+          db.createChat(chat, harness: true);
         case _AddMessage(:final chatId, :final pos, :final message, :final parent):
           db.addMessage(chatId, pos, message, parent: parent);
         case _AddBenchmark(:final id, :final data):
@@ -165,6 +256,10 @@ Future<void> _worker((SendPort, String, String) start) async {
           replies.send((id, db.benchmarks()));
         case _SetChoices(:final chatId, :final modelId, :final contextLength):
           db.setChoices(chatId, modelId, contextLength);
+        case _SetFolders(:final chatId, :final mainFolder, :final extraFolders):
+          db.setFolders(chatId, mainFolder, extraFolders);
+        case _SetAllowedReads(:final chatId, :final allowedReads):
+          db.setAllowedReads(chatId, allowedReads);
         case _RemoveMessage(:final chatId, :final node):
           db.removeMessage(chatId, node);
         case _SetUpdated(:final chatId, :final updatedAt):
@@ -206,6 +301,7 @@ Future<void> _worker((SendPort, String, String) start) async {
     } catch (e, stack) {
       stderr.writeln('Run My AI: chats database: $e\n$stack');
       if (r case _Path(:final id)) replies.send((id, const ChatPath([], 0)));
+      if (r case _Refresh(:final id)) replies.send((id, null));
       if (r case _Flip(:final id)) replies.send((id, null));
       if (r case _PathTo(:final id)) replies.send((id, null));
       if (r case _Search(:final id)) replies.send((id, null));
@@ -221,6 +317,11 @@ sealed class _Request {
 
 class _Path extends _Request {
   const _Path(super.id, this.chatId);
+  final String chatId;
+}
+
+class _Refresh extends _Request {
+  const _Refresh(super.id, this.chatId);
   final String chatId;
 }
 
@@ -281,6 +382,19 @@ class _SetChoices extends _Request {
   final String chatId;
   final String? modelId;
   final int? contextLength;
+}
+
+class _SetFolders extends _Request {
+  const _SetFolders(super.id, this.chatId, this.mainFolder, this.extraFolders);
+  final String chatId;
+  final String? mainFolder;
+  final List<String> extraFolders;
+}
+
+class _SetAllowedReads extends _Request {
+  const _SetAllowedReads(super.id, this.chatId, this.allowedReads);
+  final String chatId;
+  final List<String> allowedReads;
 }
 
 class _RemoveMessage extends _Request {

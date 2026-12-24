@@ -7,7 +7,7 @@ import 'benchmark.dart';
 import 'providers.dart';
 
 /// How many lines there are under the message box, numbered from 1 (lib/ui/chat_lines.dart has their words).
-const lineCount = 20;
+const lineCount = 24;
 
 /// How long one line stays before the next one comes.
 const lineEvery = Duration(minutes: 10);
@@ -30,7 +30,7 @@ const asksAfterReplies = 20;
 
 /// The lines that tell how to do something, and the feature each tells about: a line goes for good once the user has
 /// used its feature.
-const tipFeatures = {6: 'branch', 15: 'search', 17: 'shortcuts', 18: 'pin', 19: 'archive', 20: 'bookmark'};
+const tipFeatures = {6: 'branch', 15: 'search', 17: 'shortcuts', 18: 'pin', 19: 'archive', 20: 'bookmark', 21: 'slash', 22: 'at', 23: 'pause', 24: 'quote'};
 
 /// The benchmark line comes on its own, once per model, after this many replies with a model never benchmarked.
 const benchmarkAfterReplies = 3;

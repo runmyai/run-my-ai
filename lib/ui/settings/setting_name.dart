@@ -10,7 +10,7 @@ const descriptionTooltipWait = Duration(milliseconds: 1200);
 /// A setting's name in Settings. Its [description] is not written under it: it shows when the pointer rests on the
 /// name, so the page stays short.
 class SettingName extends StatelessWidget {
-  const SettingName(this.name, {super.key, this.description, this.size = 16});
+  const SettingName(this.name, {super.key, this.description, this.size = FontSizes.title});
 
   final String name;
   final String? description;
@@ -29,4 +29,4 @@ class SettingName extends StatelessWidget {
 }
 
 /// The look of a heading in Settings that is a drop-down ([Fold]).
-TextStyle settingsFoldTitle(AppColors c) => TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text);
+TextStyle settingsFoldTitle(AppColors c) => TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text);

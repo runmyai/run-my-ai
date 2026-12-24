@@ -7,10 +7,13 @@ const appMenuId = 'com.runmyai.runmyai';
 /// data folder (XDG_DATA_HOME, else ~/.local/share). The menu, the dock and the app switcher then show the app with
 /// its name and icon (GNOME finds a window's icon only through such an entry). The entry starts the AppImage the app
 /// came from, else this program; it is written again when that path or its text changes (an AppImage that was moved),
-/// and left alone otherwise. Returns whether anything was written. Never throws.
+/// and left alone otherwise. A copy started with its own data folder (RUNMYAI_DATA_DIR: test copies) writes nothing:
+/// the menu entry would start it without that folder, on the user's own data. Returns whether anything was written.
+/// Never throws.
 Future<bool> addToAppMenu({Map<String, String>? environment, String? executable}) async {
   try {
     final env = environment ?? Platform.environment;
+    if ((env['RUNMYAI_DATA_DIR'] ?? '').isNotEmpty) return false;
     final exe = executable ?? Platform.resolvedExecutable;
     final home = env['HOME'];
     final dataHome = (env['XDG_DATA_HOME'] ?? '').isNotEmpty ? env['XDG_DATA_HOME']! : '$home/.local/share';

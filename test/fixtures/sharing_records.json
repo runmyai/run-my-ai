@@ -1,0 +1,160 @@
+{
+  "about": "Every record that Run My AI, TokenWing and runmyai.org send, field by field. The receiver, the import on the PC and the senders' tests all read this file. A field that is not named here is refused. Every record also carries 'kind' and 'n', a random number made for that record alone (32 hex digits), so that one that is sent twice counts once.",
+  "version": 1,
+  "types": {
+    "id": "32 hex digits",
+    "text": "text of at most 'max' characters",
+    "int": "a whole number from 'min' to 'max'",
+    "num": "a number from 'min' to 'max'",
+    "bool": "true or false",
+    "json": "an object or list of at most 'max' bytes as JSON"
+  },
+  "kinds": {
+    "daily_check": {
+      "about": "One a day an install was used, from everyone, together with the update check. No ID. Days are told as counts back from today, so a wrong clock does no harm.",
+      "from": ["app", "tokenwing"],
+      "fields": {
+        "ago": { "type": "int", "min": 0, "max": 40, "about": "the used day: 0 = today, 3 = three days ago (told late, no internet)" },
+        "age": { "type": "int", "min": 0, "max": 20000, "about": "days between the first used day and this one" },
+        "gap": { "type": "int", "min": 1, "max": 20000, "optional": true, "about": "days since the last used day before this one; none on the first" },
+        "used7": { "type": "int", "min": 1, "max": 7 },
+        "used30": { "type": "int", "min": 1, "max": 30 },
+        "version": { "type": "text", "max": 40, "pattern": "^[0-9]" },
+        "version_before": { "type": "text", "max": 40, "optional": true, "about": "the version of the last used day when it was another one" },
+        "engine_version": { "type": "text", "max": 80, "optional": true },
+        "system": { "type": "text", "max": 40, "pattern": "^(linux|windows|macos)-(x64|arm64|other)$" },
+        "opened": { "type": "text", "max": 10, "pattern": "^(window|terminal|server)$" },
+        "place": { "type": "text", "max": 10, "pattern": "^(own|container|rented)$" },
+        "build": { "type": "text", "max": 20, "pattern": "^(cuda|cuda13|cuda12|rocm|vulkan|metal|cpu|other)$", "optional": true },
+        "from_before_04": { "type": "bool", "about": "the install was there before 0.4: updated, not new" },
+        "performance": { "type": "bool" },
+        "usage": { "type": "bool" },
+        "crashes": { "type": "bool" }
+      }
+    },
+    "machine": {
+      "about": "The PC, when it is new or has changed. Only with performance data or crash reports on.",
+      "from": ["app", "tokenwing"],
+      "fields": {
+        "id": { "type": "id" },
+        "version": { "type": "text", "max": 40 },
+        "engine_version": { "type": "text", "max": 80, "optional": true },
+        "os": { "type": "text", "max": 120 },
+        "cpu": { "type": "text", "max": 120 },
+        "threads": { "type": "int", "min": 0, "max": 4096, "optional": true },
+        "ram_gib": { "type": "num", "min": 0, "max": 100000 },
+        "gpus": { "type": "json", "max": 4000, "about": "a list of {name, vram_gib}" },
+        "place": { "type": "text", "max": 10, "pattern": "^(own|container|rented)$" },
+        "build": { "type": "text", "max": 20, "optional": true }
+      }
+    },
+    "performance": {
+      "about": "How fast one model ran: one record per model and day from normal use, one per benchmark. Only with performance data on.",
+      "from": ["app", "tokenwing"],
+      "fields": {
+        "id": { "type": "id" },
+        "ago": { "type": "int", "min": 0, "max": 40 },
+        "source": { "type": "text", "max": 10, "pattern": "^(use|benchmark)$" },
+        "version": { "type": "text", "max": 40 },
+        "engine_version": { "type": "text", "max": 80, "optional": true },
+        "model": { "type": "text", "max": 120, "about": "a model of ours by name, else 'other'" },
+        "quantization": { "type": "text", "max": 40, "optional": true },
+        "context": { "type": "int", "min": 0, "max": 100000000, "optional": true },
+        "kv_cache": { "type": "text", "max": 20, "optional": true },
+        "replies": { "type": "int", "min": 0, "max": 1000000 },
+        "prompt_tokens": { "type": "int", "min": 0, "max": 1000000000000 },
+        "reply_tokens": { "type": "int", "min": 0, "max": 1000000000000 },
+        "tokens_per_second": { "type": "num", "min": 0, "max": 1000000, "optional": true, "about": "all reply tokens over all reply time" },
+        "slowest_tokens_per_second": { "type": "num", "min": 0, "max": 1000000, "optional": true, "about": "the slowest reply of at least 32 tokens" },
+        "prompt_tokens_per_second": { "type": "num", "min": 0, "max": 100000000, "optional": true },
+        "first_token_ms": { "type": "num", "min": 0, "max": 1000000000, "optional": true, "about": "the median of the replies" },
+        "load_ms": { "type": "num", "min": 0, "max": 1000000000, "optional": true },
+        "details": { "type": "json", "max": 900000, "optional": true, "about": "the engine's own figures: memory used and left, layers and experts in VRAM and RAM, hits, misses, SSD wait, guesses, uses per layer and per expert, settings; for a benchmark also every test" }
+      }
+    },
+    "usage": {
+      "about": "What is downloaded, loaded and hosted. Only with usage data on.",
+      "from": ["app", "tokenwing"],
+      "fields": {
+        "id": { "type": "id" },
+        "ago": { "type": "int", "min": 0, "max": 40 },
+        "version": { "type": "text", "max": 40 },
+        "event": { "type": "text", "max": 20, "pattern": "^(model_downloaded|model_loaded|engine_downloaded|skill_downloaded|hosted)$" },
+        "name": { "type": "text", "max": 160, "about": "the model, the engine build or the Store skill; the model for 'hosted'" },
+        "times": { "type": "int", "min": 1, "max": 100000 }
+      }
+    },
+    "crash": {
+      "about": "Something that broke. Only with crash reports on. Chat text and folder names are taken out before it is sent.",
+      "from": ["app", "tokenwing"],
+      "fields": {
+        "id": { "type": "id" },
+        "ago": { "type": "int", "min": 0, "max": 40 },
+        "version": { "type": "text", "max": 40 },
+        "engine_version": { "type": "text", "max": 80, "optional": true },
+        "system": { "type": "text", "max": 40 },
+        "part": { "type": "text", "max": 10, "pattern": "^(app|engine|harness|load|download)$" },
+        "error": { "type": "text", "max": 2000 },
+        "log": { "type": "text", "max": 60000, "optional": true },
+        "model": { "type": "text", "max": 120, "optional": true },
+        "times": { "type": "int", "min": 1, "max": 100000 }
+      }
+    },
+    "feedback": {
+      "about": "What a user writes in the feedback form. The email only when the user typed one.",
+      "from": ["app"],
+      "fields": {
+        "sort": { "type": "text", "max": 10, "pattern": "^(idea|bug|love)$" },
+        "message": { "type": "text", "max": 5000 },
+        "email": { "type": "text", "max": 254, "optional": true },
+        "log": { "type": "text", "max": 200000, "optional": true },
+        "version": { "type": "text", "max": 40, "optional": true },
+        "os": { "type": "text", "max": 100, "optional": true }
+      }
+    },
+    "page_view": {
+      "about": "A page of runmyai.org was opened. The receiver adds the country, the device, browser and system, and a visitor code that changes every day and cannot be turned back into an address.",
+      "from": ["website"],
+      "fields": {
+        "path": { "type": "text", "max": 100, "pattern": "^/[A-Za-z0-9/_.-]*$" },
+        "source": { "type": "text", "max": 100, "optional": true, "about": "the site the visitor came from, its name only" },
+        "tag": { "type": "text", "max": 60, "pattern": "^[A-Za-z0-9_.-]*$", "optional": true, "about": "?from=... of a link we posted" },
+        "language": { "type": "text", "max": 20, "optional": true },
+        "screen": { "type": "text", "max": 10, "pattern": "^(small|medium|large)$", "optional": true },
+        "first": { "type": "bool", "about": "the first page of this visit" },
+        "missing": { "type": "bool", "about": "the page does not exist (a broken link)" },
+        "load_ms": { "type": "int", "min": 0, "max": 600000, "optional": true }
+      }
+    },
+    "page_leave": {
+      "about": "The page was left or put in the background: the time it was in view so far. The largest one of a view counts.",
+      "from": ["website"],
+      "fields": {
+        "view": { "type": "id", "about": "the page view's n" },
+        "seconds": { "type": "int", "min": 0, "max": 86400 },
+        "scrolled": { "type": "int", "min": 0, "max": 100, "about": "how far down, in percent" }
+      }
+    },
+    "click": {
+      "about": "A click on a download or on a link that leads away.",
+      "from": ["website"],
+      "fields": {
+        "view": { "type": "id" },
+        "path": { "type": "text", "max": 100, "pattern": "^/[A-Za-z0-9/_.-]*$" },
+        "target": { "type": "text", "max": 20, "pattern": "^(download|github|discord|sponsor|youtube|x|linkedin|huggingface|other)$" },
+        "file": { "type": "text", "max": 120, "optional": true },
+        "version": { "type": "text", "max": 40, "optional": true }
+      }
+    },
+    "old_check": {
+      "about": "The daily check of an app or engine before 0.4, passed on by the website's update check.",
+      "from": ["old"],
+      "fields": {
+        "product": { "type": "text", "max": 10, "pattern": "^(app|engine)$" },
+        "version": { "type": "text", "max": 40, "pattern": "^[0-9]" },
+        "system": { "type": "text", "max": 40, "pattern": "^(linux|windows|macos)-(x64|arm64|other)$" },
+        "id": { "type": "id", "optional": true, "about": "0.3.2 only" }
+      }
+    }
+  }
+}

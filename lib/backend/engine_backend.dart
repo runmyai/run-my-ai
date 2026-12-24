@@ -1,16 +1,17 @@
 import 'dart:async';
+import '../dev/event_note.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
+import 'package:meta/meta.dart';
 
 import '../benchmark/amd_gpu.dart';
-import '../benchmark/share.dart' show installIdIn;
 import '../benchmark/hardware.dart';
 import '../benchmark/nvml.dart';
 import '../data/attachments.dart';
+import '../data/model_records.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../engine/commands.dart';
@@ -18,6 +19,7 @@ import '../engine/chat_states.dart';
 import '../engine/chat_stream.dart';
 import '../engine/context_fit.dart';
 import '../engine/engine_download.dart';
+import '../system/app_version.dart';
 import '../engine/engine_flags.dart';
 import '../engine/engine_process.dart';
 import '../engine/gguf.dart';
@@ -26,6 +28,11 @@ import '../engine/tuning.dart';
 import '../system/busy.dart';
 import '../system/downloads.dart';
 import '../system/folders.dart';
+import '../system/signature.dart';
+import '../system/store_api.dart';
+import '../system/updater.dart' show modelNeedsUpdate;
+import '../system/watch.dart';
+import '../system/win32_processes.dart';
 import 'backend.dart';
 
 /// The models on this computer and how each one starts.
@@ -36,6 +43,21 @@ class _LocalModel {
     this.cardDataFlags = const [],
     this.thinkingSwitch = false,
   });
+
+  /// A model as the Store lists it (the engine's data flags and the thinking switch ride its entry).
+  static _LocalModel? fromModel(CatalogModel? model) {
+    final record = model?.record;
+    if (model == null || record == null) return null;
+    final json = jsonDecode(record.e);
+    if (json is! Map<String, Object?>) return null;
+    List<String> strings(String k) => [if (json[k] is List) ...(json[k] as List).whereType<String>()];
+    return _LocalModel(
+      model: model,
+      dataFlags: strings('dataFlags'),
+      cardDataFlags: strings('cardDataFlags'),
+      thinkingSwitch: json['thinkingSwitch'] == true,
+    );
+  }
 
   final CatalogModel model;
 
@@ -52,15 +74,15 @@ class _LocalModel {
 
 /// The real engine: TokenWing's llama-server, started directly by the app. One model is loaded at a time: the first
 /// message loads it, a message for another model swaps it.
-class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsight, ServeControl, TuneControl, VisionControl {
+class EngineBackend implements Backend, EngineControl, EngineInsight, ServeControl, TuneControl, VisionControl {
   EngineBackend(this._storage);
 
   final Storage _storage;
 
-  final _visionCaps = ValueNotifier<VisionCapabilities>(const VisionCapabilities());
+  final _visionCaps = Watch<VisionCapabilities>(const VisionCapabilities());
 
   @override
-  ValueListenable<VisionCapabilities> get visionCapabilities => _visionCaps;
+  Watchable<VisionCapabilities> get visionCapabilities => _visionCaps;
 
   @override
   Future<ImageSupport> imageSupport(ModelFile file) async {
@@ -73,6 +95,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// The engine option that loads the vision file only for a message that has an image. Without it the vision file is
   /// never passed: loaded at start it would hold memory the model streams with, for every chat.
   static const _onDemand = '--mmproj-on-demand';
+
+  /// The engine option that gives a model's KV store its folder on the drive.
+  static const _kvStoreFlag = '--kv-store-dir';
 
   /// [local]'s vision file: next to the model file, else in a folder models are read from; null when it has none.
   String? _visionPath(_LocalModel local) {
@@ -98,9 +123,6 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   /// The model file the engine loads.
   String _modelPath(_LocalModel m) => '${_modelFolder(m)}${Platform.pathSeparator}${m.path}';
-
-  /// How many "start of message" snapshots each chat keeps.
-  static const _snapshots = 4;
 
   /// The chats whose saved states go last.
   List<String> _pinnedChats = const [];
@@ -138,101 +160,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
 
   bool? _cuda12;
 
-  // Each model's files on Hugging Face (the weights first: the file the engine loads), downloaded into one folder.
-  static const _lingFile = ModelFile(
-    id: 'ling-3.0-flash/MXFP4_MOE',
-    quantization: 'MXFP4',
-    sizeBytes: 70147512048,
-    repo: 'runmyai/Ling-3.0-Flash-TokenWing',
-    parts: ['Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf'],
-  );
-  static const _flintFile = ModelFile(
-    id: 'flint-40b/UD-Q4_K_XL',
-    quantization: 'UD-Q4_K_XL',
-    sizeBytes: 25055397324,
-    repo: 'runmyai/Flint-40B-TokenWing',
-    parts: ['flint-UD-Q4_K_XL.tokenwing.gguf'],
-  );
-  // Qwen's vision projector: images are sent to Qwen only, and only when this file is next to its model
-  static const _qwenVisionFile = 'Qwen3.8-Flash-Next-mmproj-BF16.gguf';
-
-  // the model, its n-gram table (...-00002-of-00002.gguf) and its data files
-  static const _qwenFile = ModelFile(
-    id: 'qwen3.8-flash-next/WV-v5-3.5bpw',
-    quantization: 'WV-v5 3.5bpw',
-    sizeBytes: 55203205120 + 28800138432 + 482000000 + 907542944,
-    repo: 'runmyai/Qwen3.8-Flash-Next-TokenWing',
-    parts: [
-      'Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf',
-      'Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00002-of-00002.gguf',
-      'Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction',
-      'Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json',
-      'Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf.usage-seed.json',
-    ],
-    extraParts: [_qwenVisionFile],
-  );
-
-  static const _models = [
-    _LocalModel(
-      model: CatalogModel(
-        id: 'ling-3.0-flash',
-        name: 'Ling 3.0 Flash',
-        lab: 'inclusionAI',
-        parameters: '124B',
-        activeParameters: '5.1B',
-        madeBy: 'Ant Group',
-        country: 'China',
-        released: 'July 2026',
-        type: 'General-purpose',
-        input: 'Text',
-        output: 'Text',
-        maxContext: '262k tokens',
-        thinking: ModelThinking.optional,
-        files: [_lingFile],
-      ),
-      thinkingSwitch: true,
-    ),
-    _LocalModel(
-      model: CatalogModel(
-        id: 'flint-40b',
-        name: 'Flint 40B',
-        lab: 'Recursive',
-        parameters: '40B',
-        activeParameters: '2.5B',
-        madeBy: 'Recursive',
-        country: 'United States',
-        released: 'October 2026',
-        type: 'Agentic and coding',
-        input: 'Text',
-        output: 'Text',
-        maxContext: '262k tokens',
-        thinking: ModelThinking.always,
-        files: [_flintFile],
-      ),
-    ),
-    _LocalModel(
-      model: CatalogModel(
-        id: 'qwen3.8-flash-next',
-        name: 'Qwen3.8 Flash Next',
-        lab: 'Qwen',
-        parameters: '180B',
-        activeParameters: '6B',
-        madeBy: 'Alibaba (Qwen team)',
-        country: 'China',
-        released: 'August 2026',
-        type: 'General-purpose',
-        input: 'Text, image, video',
-        output: 'Text',
-        maxContext: '262k tokens',
-        thinking: ModelThinking.optional,
-        files: [_qwenFile],
-        visionFile: _qwenVisionFile,
-      ),
-      dataFlags: ['--moe-stream-correction {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction'],
-      cardDataFlags: ['--moe-stream-vram-experts-file {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json'],
-      thinkingSwitch: true,
-    ),
-  ];
+  /// The models this app knows: the Store's list when it was reached, else the downloaded models' kept details. Set by
+  /// [loadCatalog]; one list for the app (a backend made later uses the last one read).
+  static List<_LocalModel> _models = [];
 
   /// The largest graphics card's memory, read once through NVML / AMD's driver files: the cards before the autotuner's
   /// first run.
@@ -290,10 +220,10 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     return kept is Map<String, dynamic> ? kept : null;
   }
 
-  final _tuning = ValueNotifier<String?>(null);
+  final _tuning = Watch<String?>(null);
 
   @override
-  ValueListenable<String?> get tuning => _tuning;
+  Watchable<String?> get tuning => _tuning;
 
   /// The latest tune: the next one, and every engine start, waits for it.
   Future<Map<String, dynamic>?>? _tuneRun;
@@ -402,7 +332,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     };
   }
 
-  static _LocalModel _local(ModelFile file) => _models.firstWhere((m) => m.model.files.contains(file));
+  _LocalModel _local(ModelFile file) => _models.firstWhere((m) => m.model.files.contains(file));
 
   EngineProcess? _engine;
 
@@ -425,18 +355,34 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// Each message's length in tokens, as far as it has been counted, by model.
   final _tokens = <String, Expando<int>>{};
 
-  /// Conversations that start as a copy of another's saved state, copied before their first request: the new id,
-  /// and the one it comes from.
-  final _forks = <String, String>{};
-
-  /// Conversations whose state has been copied from another's (or tried), so it is not done twice.
-  final _forked = <String>{};
-
-  /// The reads ahead made for an edit that may still be cancelled, by conversation id: the request, and its end.
-  final _readAheads = <String, (_Turn, Future<void>)>{};
-
   @override
-  Future<List<CatalogModel>> loadCatalog() async => [for (final m in _models) m.model];
+  Future<List<CatalogModel>> loadCatalog() async {
+    final folders = _folders;
+    final kept = {folders.models, ...folders.modelFolders};
+    List<CatalogModel> models;
+    try {
+      final sealed = await fetchStoreModels(storeUrl());
+      models = [
+        for (final m in sealed)
+          if (signedByUs(utf8.encode(m.e), m.s))
+            if (jsonDecode(m.e) case final Map<String, Object?> json) ?CatalogModel.fromJson(json, record: m),
+      ];
+      if (sealed.isNotEmpty && models.isEmpty) throw const StoreUnreachable("The Store's models don't carry our seal.");
+      // the downloaded ones keep their details next to their files (models downloaded by an older app get them here)
+      for (final m in models) {
+        final folder = folders.folderWith(m.files.first.parts);
+        if (folder != null) writeModelRecord(folder, m);
+      }
+    } on StoreUnreachable {
+      // offline: only what is on this PC
+      models = [
+        for (final m in readModelRecords(kept))
+          if (folders.folderWith(m.files.first.parts) != null) m,
+      ];
+    }
+    _models = [for (final m in models) ?_LocalModel.fromModel(m)];
+    return [for (final m in _models) m.model];
+  }
 
   /// Whether the model is on this computer (in the models folder or a folder models are read from): the Store
   /// downloads Hugging Face models itself (lib/system/downloads.dart).
@@ -462,29 +408,34 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final read = modelContextLength(_modelPath(local));
     // (Not kept until the file is there: a model downloaded later is read then.)
     if (read != null) _maxContexts[file.id] = read;
-    return read ?? autoContextLengths.last;
+    // (Unreadable header: 262k, the longest the present models run with, not the top of the offered list.)
+    return read ?? 262144;
   }
 
   /// The longest context each model file says it can run with, once read.
   final _maxContexts = <String, int>{};
 
-  final _engineState = ValueNotifier(const EngineState(EnginePhase.stopped));
-  final _logChanged = _Changed();
+  final _engineState = Watch(const EngineState(EnginePhase.stopped));
+  final _logChanged = Signal();
 
   /// The engine whose output is shown: the last one started, also after it has ended.
   EngineProcess? _lastEngine;
 
   @override
-  ValueListenable<EngineState> get engineState => _engineState;
+  Watchable<EngineState> get engineState => _engineState;
+
+  /// The running engine's address, for binding the harness to it; null while no engine is running.
+  String? get engineBaseUrl => _engine?.uri('').toString();
 
   @override
   List<String> get logLines => _lastEngine?.log ?? const [];
 
   @override
-  Listenable get logChanged => _logChanged;
+  Changes get logChanged => _logChanged;
 
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {
+    eventNote('engine: start asked for ${file.id}${restart ? ' (restart)' : ''}');
     if (restart) await stopEngine();
     try {
       await _engineFor(_local(file), run);
@@ -500,6 +451,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required int port,
     required String alias,
     required String apiKey,
+    bool saveStates = true,
     void Function(EngineFailure ended)? onEnded,
   }) async {
     // (Waits for every engine still ending, which may hold the port; a Stop meanwhile calls this start off.)
@@ -516,7 +468,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final id = file.id;
     _engineState.value = EngineState(EnginePhase.loading, modelId: id, run: run);
     try {
-      final engine = await _start(_local(file), run, serve: (port: port, alias: alias, apiKey: apiKey));
+      final engine = await _start(
+        _local(file),
+        run,
+        serve: (port: port, alias: alias, apiKey: apiKey, saveStates: saveStates),
+      );
       if (stops != _stops) {
         await engine.stop();
         throw const EngineStopped();
@@ -612,13 +568,16 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     }
   }
 
+  /// Told of an engine that ended without being asked to, while it was [loading] a model or after.
+  void Function(EngineFailure failure, {required bool loading, required String fileId})? onFailure;
+
   @override
-  Future<Map<String, Object?>?> liveStats() async {
+  Future<Map<String, Object?>?> liveStats({bool experts = false}) async {
     final engine = _engine;
     if (engine == null || !engine.running) return null;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 1);
     try {
-      final response = await (await client.getUrl(engine.uri('/moe-stream/stats'))).close().timeout(const Duration(seconds: 2));
+      final response = await (await client.getUrl(engine.uri('/moe-stream/stats${experts ? '?experts=1' : ''}'))).close().timeout(const Duration(seconds: 2));
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode != 200) return null;
       final json = jsonDecode(body);
@@ -663,120 +622,6 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     } finally {
       client.close(force: true);
     }
-  }
-
-  @override
-  void forkBeforeFirstUse(String from, String to) {
-    // A read ahead has copied it already: the conversation is in use now, so it is not cancelled any more.
-    if (_readAheads.remove(to) != null || _forked.contains(to)) return;
-    _forks[to] = from;
-    _inheritLeftOut(from, to);
-  }
-
-  /// The new conversation leaves out the same oldest messages as the one it comes from (so what it sends is the
-  /// same text, which the copied state matches).
-  void _inheritLeftOut(String from, String to) {
-    for (final key in [for (final k in _leftOut.keys) if (k.startsWith('$from@')) k]) {
-      _leftOut['$to${key.substring(from.length)}'] = _leftOut[key]!;
-    }
-  }
-
-  Future<void> _forkIfNeeded(EngineProcess engine, String to) async {
-    final from = _forks.remove(to);
-    if (from == null) return;
-    _forked.add(to);
-    await _fork(engine, from, to);
-  }
-
-  /// Has the engine copy conversation [from]'s saved state and snapshots to [to]; false (logged) if it could not.
-  static Future<bool> _fork(EngineProcess engine, String from, String to) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-    try {
-      final request = await client.postUrl(engine.uri('/cache-disk/fork'));
-      request.headers.contentType = ContentType.json;
-      request.write(jsonEncode({'from': from, 'to': to}));
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode == 200) return true;
-      stderr.writeln('Run My AI: the engine could not copy a chat state (${response.statusCode}): $body');
-    } on IOException catch (e) {
-      stderr.writeln('Run My AI: the engine could not copy a chat state: $e');
-    } finally {
-      client.close(force: true);
-    }
-    return false;
-  }
-
-  @override
-  Future<bool> readAhead({
-    required String from,
-    required String to,
-    required ModelFile model,
-    required EngineRun run,
-    required List<ChatMessage> messages,
-    bool thinking = false,
-  }) async {
-    final local = _local(model);
-    final engine = _engine;
-    // Never starts or swaps the engine: only one already running this model, this way.
-    if (engine == null || !isRunning(engine, local.model.files.first.id, run) || _readAheads.containsKey(to)) {
-      return false;
-    }
-    final turn = _Turn(to);
-    _forks.remove(to);
-    _forked.add(to);
-    _inheritLeftOut(from, to);
-    _readAheads[to] = (turn, _readAhead(engine, turn, local, from, messages, thinking));
-    return true;
-  }
-
-  Future<void> _readAhead(
-    EngineProcess engine,
-    _Turn turn,
-    _LocalModel local,
-    String from,
-    List<ChatMessage> messages,
-    bool thinking,
-  ) async {
-    final to = turn.chatId;
-    try {
-      await _fork(engine, from, to);
-      if (turn.cancelled) return;
-      final fitted = await _fit(engine, to, local, messages);
-      if (turn.cancelled) return;
-      final client = HttpClient();
-      turn.begin(engine, client);
-      try {
-        final request = await client.postUrl(engine.uri('/v1/chat/completions'));
-        request.headers
-          ..contentType = ContentType.json
-          ..set('X-Conversation-Id', to);
-        request.write(await _body(fitted, {
-          'n_predict': 0,
-          'cache_prompt': true,
-          'cache_disk_save': false,
-          if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
-        }));
-        await (await request.close()).drain<void>();
-      } finally {
-        if (!turn.cancelled) client.close(force: true);
-      }
-    } on Exception catch (e) {
-      // Nothing is lost: the reply reads the chat itself.
-      if (!turn.cancelled) stderr.writeln('Run My AI: could not read the chat ahead: $e');
-    }
-  }
-
-  @override
-  Future<void> cancelReadAhead(String conversationId) async {
-    _forks.remove(conversationId);
-    final going = _readAheads.remove(conversationId);
-    if (going == null) return;
-    // Its state is erased once its last request is out of the way, or the copy could come back.
-    await going.$1.cancel();
-    await going.$2;
-    _forked.remove(conversationId);
-    await eraseChatState(conversationId);
   }
 
   /// Has the running engine delete the state (it keeps a list of its files); false if it could not.
@@ -855,12 +700,13 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) {
     late final StreamController<ReplyEvent> out;
     final turn = _Turn(chatId);
     out = StreamController<ReplyEvent>(
-      onListen: () => unawaited(_write(out, turn, _local(model), messages, thinking, run, maxTokens)),
+      onListen: () => unawaited(_write(out, turn, _local(model), messages, thinking, effort, run, maxTokens)),
       onCancel: turn.cancel,
     );
     return out.stream;
@@ -872,21 +718,20 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _LocalModel local,
     List<ChatMessage> messages,
     bool thinking,
+    String? effort,
     EngineRun run,
     int? maxTokens,
   ) async {
     EngineProcess? engine;
     try {
-      final loaded = isRunning(_engine, local.model.files.first.id, run);
+      final loaded = isRunning(_engine, local.model.files.first.id, run, kvStore: local.model.kvStore);
       if (!loaded) out.add(ReplyLoading(local.model.name));
       engine = await _engineFor(local, run);
       if (!loaded && !turn.cancelled) out.add(const ReplyLoaded());
       if (turn.cancelled) return;
-      await _forkIfNeeded(engine, turn.chatId);
-      if (turn.cancelled) return;
       final fitted = await _fit(engine, turn.chatId, local, messages);
       if (turn.cancelled) return;
-      await _stream(out, turn, engine, local, fitted, thinking, maxTokens, run);
+      await _stream(out, turn, engine, local, fitted, thinking, effort, maxTokens, run);
     } on EngineFailure catch (failure) {
       if (!turn.cancelled) out.addError(failure);
     } on Exception {
@@ -895,6 +740,9 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       await out.close();
     }
   }
+
+  /// Why the engine that ran last ended, for the reply it was writing.
+  Future<EngineFailure> whyEnded() => _broken(_lastEngine);
 
   /// The failure to report when the connection to [engine] broke.
   static Future<EngineFailure> _broken(EngineProcess? engine) async {
@@ -917,6 +765,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     _LocalModel local,
     List<ChatMessage> messages,
     bool thinking,
+    String? effort,
     int? maxTokens,
     EngineRun run,
   ) async {
@@ -941,7 +790,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         // (A benchmark's conversation is not kept: it would only use up the saved states' room.)
         if (!run.keepState) 'cache_disk_save': false,
         'max_tokens': ?maxTokens,
-        if (local.thinkingSwitch) 'chat_template_kwargs': {'enable_thinking': thinking},
+        if (local.thinkingSwitch) 'chat_template_kwargs': thinkingArgs(thinking, effort),
       }));
       final response = await request.close();
       final lines = response.transform(const Utf8Decoder(allowMalformed: true)).transform(const LineSplitter());
@@ -1007,18 +856,19 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   /// How [run] starts an engine: an engine already running is the one asked for only if it was started with the
   /// same flags, memory cap and graphics card headroom.
   @visibleForTesting
-  static String startedWith(EngineRun run) =>
-      '${run.memoryCapGiB}\n${run.vramHeadroom.key}\n${run.flags}\n${run.addedFlags}';
+  static String startedWith(EngineRun run, {bool kvStore = false}) =>
+      '${run.memoryCapGiB}\n${run.vramHeadroom.key}\n${run.flags}\n${run.addedFlags}'
+      '${kvStore ? '\n${run.kvCardShare}' : ''}';
 
   /// Whether [engine] is the one asked for: running the model [modelId] at the length [run] says, started with its
   /// flags and memory cap. One started another way (a benchmark's test flags left running) is started again.
   @visibleForTesting
-  static bool isRunning(EngineProcess? engine, String modelId, EngineRun run) =>
+  static bool isRunning(EngineProcess? engine, String modelId, EngineRun run, {bool kvStore = false}) =>
       engine != null &&
       engine.running &&
       engine.modelId == modelId &&
       engine.contextLength == run.contextLength &&
-      engine.startedWith == startedWith(run);
+      engine.startedWith == startedWith(run, kvStore: kvStore);
 
   /// What of [messages] the model is sent: all of them, or without the oldest when they do not fit its context.
   Future<List<ChatMessage>> _fit(
@@ -1086,7 +936,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
       if (stops != _stops) throw const EngineStopped();
       final id = local.model.files.first.id;
       final current = _engine;
-      if (isRunning(current, id, run)) return current!;
+      if (isRunning(current, id, run, kvStore: local.model.kvStore)) return current!;
       _engine = null;
       await current?.stop();
       if (stops != _stops) throw const EngineStopped();
@@ -1122,7 +972,7 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
   Future<EngineProcess> _start(
     _LocalModel local,
     EngineRun run, {
-    ({int port, String alias, String apiKey})? serve,
+    ({int port, String alias, String apiKey, bool saveStates})? serve,
   }) async {
     final prefs = _storage.readPrefs();
     final folder = _engineFolder;
@@ -1131,6 +981,11 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     final program = '$folder/llama-server${Platform.isWindows ? '.exe' : ''}';
     if (!File(program).existsSync()) throw EngineFailure('The engine is not in this folder: $folder');
     if (!File(_modelPath(local)).existsSync()) throw EngineFailure('The model file is not on this computer: ${_modelPath(local)}');
+    // A model that needs a newer app or engine than this one (a downloaded model the Store later raised, or files
+    // moved in by hand) does not start: the engine could not read it.
+    if (modelNeedsUpdate(local.model, app: appVersion, engine: installedEngine(folder)?.version)) {
+      throw EngineFailure('${local.model.name} needs a newer Run My AI. Update it from the download arrow at the top.');
+    }
     final stops = _stops;
     final tuned = await _tuned(local);
     if (stops != _stops) throw const EngineStopped();
@@ -1142,9 +997,20 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
     );
     final visionFile = _visionPath(local);
     final vision = visionFile != null && await acceptsFlag(_onDemand) ? visionFile : null;
+    // A model whose KV cache can live partly on the drive gets its folder (with the chats' saved states, under their
+    // size limit) and the share kept on the card, unless the user's own flags name them.
+    final kvStore = local.model.kvStore && !flags.arguments.contains(_kvStoreFlag) && await acceptsFlag(_kvStoreFlag);
+    final endsWithInput = Platform.isWindows && await acceptsFlag(EngineProcess.exitWithInputFlag);
     if (stops != _stops) throw const EngineStopped();
     final port = serve?.port ?? await EngineProcess.freePort();
-    final hosting = serve == null ? null : serveSetup(alias: serve.alias, apiKey: serve.apiKey, environment: flags.environment);
+    final hosting = serve == null
+        ? null
+        : serveSetup(
+            alias: serve.alias,
+            apiKey: serve.apiKey,
+            environment: flags.environment,
+            saveStates: serve.saveStates,
+          );
     final EngineProcess engine;
     try {
       engine = await EngineProcess.start(
@@ -1162,12 +1028,20 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
             ),
             vision,
           ),
-          '--cache-disk',
-          states,
-          '--cache-disk-gb',
-          '${prefs.stateLimitGiB}',
-          '--cache-disk-checkpoints',
-          '$_snapshots',
+          // Conversations saved on disk, except other people's when hosting on the network.
+          if (serve?.saveStates ?? true) ...[
+            '--cache-disk',
+            states,
+            '--cache-disk-gb',
+            '${prefs.stateLimitGiB}',
+          ],
+          // No snapshots of a chat's memory at earlier places: a chat goes forward without them, and going back
+          // (Try again, an edited message, another version) reads the chat again. Kept only once it is worth its RAM
+          // and disk.
+          if (kvStore) ...[_kvStoreFlag, '$states${Platform.pathSeparator}kv', '--kv-card-share', '${run.kvCardShare}'],
+          '--ctx-checkpoints',
+          '0',
+          if (endsWithInput) EngineProcess.exitWithInputFlag,
           '--host',
           '127.0.0.1',
           '--port',
@@ -1178,49 +1052,81 @@ class EngineBackend implements Backend, EngineControl, BranchControl, EngineInsi
         contextLength: run.contextLength,
         port: port,
         // (Never the engine a chat would reuse: it answers only to its key.)
-        startedWith: serve == null ? startedWith(run) : 'serve\n${startedWith(run)}',
+        startedWith: '${serve == null ? '' : 'serve\n'}${startedWith(run, kvStore: local.model.kvStore)}',
         environment: {
           ...(hosting?.environment ?? flags.environment),
-          ...launcherEnvironment(installIdIn(_storage.dir), prefs.shareBenchmarks),
+          ...launcherEnvironment,
         },
         workingDirectory: folder,
-        onOutput: _logChanged.changed,
+        onOutput: _logChanged.notify,
       );
       _lastEngine = engine;
       if (vision != null) _withVision[engine] = true;
-      _logChanged.changed();
+      _logChanged.notify();
+      if (kvStore) unawaited(engine.exited.then((_) => removeKvLeftovers()));
     } on ProcessException catch (e) {
       throw EngineFailure('The engine could not start: ${e.message}');
     }
     _loadingEngine = engine;
+    var ready = false;
+    unawaited(engine.exited.then((code) {
+      if (engine.stopAsked) return;
+      final log = engine.lastLines(400);
+      onFailure?.call(EngineFailure(engineStopReason(code, log), log: log), loading: !ready, fileId: local.model.files.first.id);
+    }));
     try {
       await engine.waitUntilReady();
+      ready = true;
     } finally {
       if (identical(_loadingEngine, engine)) _loadingEngine = null;
     }
     return engine;
   }
 
-  /// What tells the engine which program started it: the app, this install's random name (for the engine's own daily
-  /// record) and, when the user does not share, that it must send nothing.
-  static Map<String, String> launcherEnvironment(String installId, bool share) => {
-    'TOKENWING_LAUNCHER': 'run-my-ai',
-    'TOKENWING_INSTALL_ID': installId,
-    if (!share) 'TOKENWING_NO_STATS': '1',
-  };
+  /// Removes what engines that crashed left of their context caches on the drive (`kv/<process id>-<number>`): an engine
+  /// that ends properly removes its own. Nothing while an engine runs.
+  Future<void> removeKvLeftovers() async {
+    if ((_engine?.running ?? false) || _loadingEngine != null) return;
+    try {
+      final folder = Directory('$_activeStateFolder${Platform.pathSeparator}kv');
+      if (!await folder.exists()) return;
+      final running = win32Processes();
+      await for (final e in folder.list(followLinks: false)) {
+        final pid = RegExp(r'[\\/](\d+)-\d+$').firstMatch(e.path)?[1];
+        // (Another copy of the app may run its own engine on this folder.)
+        if (e is! Directory || pid == null) continue;
+        if (running.containsKey(int.parse(pid)) || Directory('/proc/$pid').existsSync()) continue;
+        await e.delete(recursive: true);
+      }
+    } on FileSystemException {
+      // Still in use, or already gone: looked at again next time.
+    }
+  }
+
+  /// Tells the engine who starts it and that it sends nothing itself: the app tells what the user shares.
+  static const launcherEnvironment = {'TOKENWING_LAUNCHER': 'run-my-ai', 'TOKENWING_NO_STATS': '1'};
 
   /// What hosting adds to the engine's start: the model name other programs use, the counters the hosting screen reads
-  /// (GET /metrics), and the key in the engine's environment (LLAMA_API_KEY), not on its command line, so other
-  /// programs on this computer cannot read it from the process list.
+  /// (GET /metrics), one request at a time (-np 1: the front door's queue decides whose turn it is), and the key in
+  /// the engine's environment (LLAMA_API_KEY), not on its command line, so other programs on this computer cannot
+  /// read it from the process list. [saveStates] false (other devices connect): no chat state is kept in RAM either
+  /// (--cache-ram 0), so exactly one chat's state is in memory; the engine would otherwise keep the chats of the
+  /// A reply's thinking for the chat template: on or off, and at [effort] (one of the model's levels) when on.
+  static Map<String, Object> thinkingArgs(bool thinking, String? effort) => {
+    'enable_thinking': thinking,
+    if (thinking && effort != null) 'reasoning_effort': effort,
+  };
+
+  /// users before, up to 8 GiB, out of the RAM the model runs in.
   static ({List<String> arguments, Map<String, String> environment}) serveSetup({
     required String alias,
     required String apiKey,
     Map<String, String> environment = const {},
-  }) => (arguments: ['--alias', alias, '--metrics'], environment: {...environment, 'LLAMA_API_KEY': apiKey});
-}
-
-class _Changed extends ChangeNotifier {
-  void changed() => notifyListeners();
+    bool saveStates = true,
+  }) => (
+    arguments: ['--alias', alias, '--metrics', '-np', '1', if (!saveStates) ...['--cache-ram', '0']],
+    environment: {...environment, 'LLAMA_API_KEY': apiKey},
+  );
 }
 
 /// One reply being written, and how to stop it.

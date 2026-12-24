@@ -5,9 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../benchmark/hardware.dart';
-import '../system/firebase.dart';
 import 'about.dart';
 import 'providers.dart';
+import 'sharing.dart' show sharingProvider;
 
 enum FeedbackKind {
   idea('idea', 'Idea'),
@@ -16,17 +16,17 @@ enum FeedbackKind {
 
   const FeedbackKind(this.id, this.label);
 
-  /// The name the database knows it by.
+  /// The name our server knows it by.
   final String id;
   final String label;
 }
 
-/// The longest values the database accepts, in characters.
+/// The longest values our server takes, in characters.
 const feedbackMessageMax = 5000;
 const feedbackEmailMax = 254;
 const feedbackLogMax = 200000;
 
-/// [text] cut to at most [max] characters (whole Unicode characters, as the database counts them).
+/// [text] cut to at most [max] characters (whole Unicode characters, as our server counts them).
 String cutText(String text, int max) {
   final runes = text.runes;
   return runes.length <= max ? text : String.fromCharCodes(runes.take(max));
@@ -75,7 +75,7 @@ String cleanEngineLog(List<String> lines, {int max = feedbackLogMax, String? hom
   return kept.sublist(first).join('\n');
 }
 
-/// The document a feedback sends: exactly the fields the database's rules allow, each within its limit.
+/// What a feedback sends: exactly the fields our server takes, each within its limit.
 Map<String, Object?> feedbackDocument({
   required FeedbackKind kind,
   required String message,
@@ -86,11 +86,11 @@ Map<String, Object?> feedbackDocument({
 }) {
   final mail = email?.trim() ?? '';
   return {
-    'kind': kind.id,
+    'sort': kind.id,
     'message': cutText(message.trim(), feedbackMessageMax),
     if (mail.isNotEmpty) 'email': cutText(mail, feedbackEmailMax),
     if (log != null && log.isNotEmpty) 'log': cutText(log, feedbackLogMax),
-    if (appVersion != null) 'appVersion': cutText(appVersion, 40),
+    if (appVersion != null) 'version': cutText(appVersion, 40),
     if (os != null && os.isNotEmpty) 'os': cutText(os, 100),
   };
 }
@@ -144,12 +144,11 @@ class FeedbackNotifier extends Notifier<FeedbackState> {
       os = Platform.operatingSystem;
     }
     try {
-      await ref.read(firestoreProvider).create(
-        'feedback',
-        feedbackDocument(kind: state.kind, message: message, email: email, log: log, appVersion: appVersion, os: os),
-      );
+      await ref
+          .read(sharingProvider)
+          .sendNow('feedback', feedbackDocument(kind: state.kind, message: message, email: email, log: log, appVersion: appVersion, os: os));
       if (ref.mounted) state = state.copyWith(phase: FeedbackPhase.sent);
-    } on FirestoreFailure catch (e) {
+    } on Exception catch (e) {
       debugPrint('Feedback not sent: $e');
       if (ref.mounted) state = state.copyWith(phase: FeedbackPhase.failed);
     }

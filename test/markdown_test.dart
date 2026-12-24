@@ -330,8 +330,10 @@ void main() {
       expect(_styleOf(tester, 'both')!.fontWeight, FontWeight.w700);
       expect(_styleOf(tester, 'both')!.fontStyle, FontStyle.italic);
       expect(_styleOf(tester, 'gone')!.decoration, TextDecoration.lineThrough);
-      expect(_styleOf(tester, 'code')!.fontFamily, 'monospace');
+      expect(_styleOf(tester, 'code')!.fontFamily, codeFont);
       expect(_styleOf(tester, 'link')!.decoration, TextDecoration.underline);
+      expect(_styleOf(tester, 'link')!.color, AppColors.light.link, reason: 'links are blue');
+      expect(_styleOf(tester, 'bold')!.color, isNot(AppColors.light.link));
       expect(_styleOf(tester, 'Title')!.fontSize, greaterThan(_styleOf(tester, 'Steps')!.fontSize!));
       expect(_styleOf(tester, 'Steps')!.fontSize, greaterThan(15));
       // The list's numbers and bullets, the nested list deeper in.
@@ -358,7 +360,7 @@ void main() {
           ),
         );
         final code = _spans(tester)
-            .where((s) => s.style?.fontFamily == 'monospace' && s.text!.contains('def'))
+            .where((s) => s.style?.fontFamily == codeFont && s.text!.contains('def'))
             .toList();
         expect(code, isNotEmpty);
         final keyword = _spans(tester).firstWhere((s) => s.text == 'def');
@@ -424,7 +426,7 @@ void main() {
       expect(_styleOf(tester, 'Sub heading')!.fontSize, greaterThan(15));
       expect(_styleOf(tester, 'underlined')!.decoration, TextDecoration.underline);
       expect(_styleOf(tester, 'struck')!.decoration, TextDecoration.lineThrough);
-      expect(_styleOf(tester, 'Ctrl')!.fontFamily, 'monospace');
+      expect(_styleOf(tester, 'Ctrl')!.fontFamily, codeFont);
       expect(find.textContaining('<span>plain</span>'), findsOneWidget);
       expect(find.text('code'), findsOneWidget, reason: 'the indented code is in a code box');
       // The raised mark sits higher than the text beside it.

@@ -17,13 +17,16 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/reply_stats.dart';
 import 'package:runmyai/data/storage.dart';
+import 'package:runmyai/sharing/sharing.dart' show ShareChoice;
 import 'package:runmyai/state/chat_lines.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/first_run.dart';
 import 'package:runmyai/state/prefs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/section.dart';
 import 'package:runmyai/state/today.dart';
+import 'package:runmyai/state/user_message.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
@@ -35,6 +38,8 @@ import 'package:runmyai/ui/shell.dart';
 import 'package:runmyai/ui/thinking_toggle.dart';
 import 'package:runmyai/ui/sidebar.dart';
 import 'package:runmyai/ui/welcome.dart';
+
+import 'fake_harness_client.dart';
 
 /// Today's date with no clock ticking behind it.
 class _Today extends TodayNotifier {
@@ -51,8 +56,10 @@ class _Backend extends DummyBackend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
-  }) => held?.stream ?? Stream.value(const ReplyText('ok'));
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 }
 
 /// While set, a reply is written until the test closes it.
@@ -107,6 +114,12 @@ void main() {
         storageProvider.overrideWithValue(storage),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(_Backend()),
+        harnessChatClientProvider.overrideWithValue(
+          FakeHarnessClient()
+            ..autoComplete = true
+            ..heldOf = (() => held),
+        ),
+        foldersProvider.overrideWith(() => _Folders(dir.path)),
         todayProvider.overrideWith(_Today.new),
         starCardForcedProvider.overrideWithValue(starForced),
         linkOpenerProvider.overrideWithValue((url) async {
@@ -135,7 +148,7 @@ void main() {
   }
 
   const welcome = Key('welcome');
-  const sent = {'welcomeShown': true, 'storeHintClosed': true, 'firstMessageSent': true};
+  const sent = {'welcomeShown': true, 'sharingAsked': true, 'storeHintClosed': true, 'firstMessageSent': true};
 
   for (final brightness in Brightness.values) {
     testWidgets('the welcome screen shows its text and is gone for good after Get started (${brightness.name})', (
@@ -145,16 +158,22 @@ void main() {
       expect(find.byKey(welcome), findsOneWidget);
       expect(find.text('Welcome to Run My AI'), findsOneWidget);
       expect(find.textContaining('Simple, private, fast and models beyond your memory.'), findsOneWidget);
-      expect(find.text(shareBenchmarksLabel), findsOneWidget);
-      expect(find.textContaining('never your chats. You can turn this off anytime in Settings.'), findsOneWidget);
-      expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue, reason: 'ticked by default');
+      expect(find.byType(Checkbox), findsNothing);
 
       await tester.tap(find.byKey(const Key('welcome-start')));
       await tester.pump();
       expect(find.byKey(welcome), findsNothing);
-      expect(container.read(prefsProvider).shareBenchmarks, isTrue);
+      expect(find.text(shareTitle), findsOneWidget);
+      expect(find.text(shareWhy), findsOneWidget);
+      expect(tester.widgetList<Checkbox>(find.byType(Checkbox)).map((b) => b.value), [false, false, false], reason: 'empty at first');
+      expect(Storage(dir).readFirstRun()['welcomeShown'], isNot(true), reason: 'closed here, it comes again');
+
+      await tester.tap(find.byKey(const Key('share-continue')));
+      await tester.pump();
+      expect(find.text(shareTitle), findsNothing);
+      expect(container.read(prefsProvider).sharing, isEmpty);
       expect(Storage(dir).readFirstRun()['welcomeShown'], isTrue);
-      expect(Storage(dir).readPrefs().shareBenchmarks, isTrue);
+      expect(Storage(dir).readFirstRun()['sharingAsked'], isTrue);
 
       // The next start: no welcome screen.
       await open(tester, seen: Storage(dir).readFirstRun());
@@ -162,48 +181,60 @@ void main() {
     });
   }
 
-  testWidgets('the sharing choice is a small, quiet line under Get started', (tester) async {
-    await open(tester);
-    final context = tester.element(find.byKey(welcome));
-    final label = tester.widget<Text>(find.text(shareBenchmarksLabel));
-    expect((label.style!.fontSize, label.style!.color), (12, context.colors.textMuted));
-    expect(find.text(shareBenchmarksNote), findsOneWidget, reason: 'its note still readable under it');
-    expect(tester.getSize(find.byType(Checkbox)).width, lessThanOrEqualTo(16), reason: 'a small box');
-    expect(
-      tester.getTopLeft(find.byKey(const Key('welcome-share'))).dy,
-      greaterThan(tester.getBottomLeft(find.byKey(const Key('welcome-start'))).dy),
-      reason: 'low on the screen, under the main button',
-    );
-  });
-
-  testWidgets('unticking the box on the welcome screen is saved, and Settings shows and changes the same choice', (
-    tester,
-  ) async {
+  testWidgets('Select all shares all three and goes on at once', (tester) async {
     final container = await open(tester);
-    await tester.tap(find.byKey(const Key('welcome-share')));
-    await tester.pump();
-    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
-    expect(container.read(prefsProvider).shareBenchmarks, isFalse);
-    expect(Storage(dir).readPrefs().shareBenchmarks, isFalse);
-
     await tester.tap(find.byKey(const Key('welcome-start')));
     await tester.pump();
+    await tester.tap(find.byKey(const Key('share-all')));
+    await tester.pump();
+    expect(find.text(shareTitle), findsNothing);
+    expect(container.read(prefsProvider).sharing, ShareChoice.values.toSet());
+    expect(Storage(dir).readPrefs().sharing, ShareChoice.values.toSet());
+    expect(Storage(dir).readFirstRun()['sharingAsked'], isTrue);
+  });
+
+  testWidgets('single boxes and Continue; Settings shows and changes the same choices', (tester) async {
+    final container = await open(tester);
+    await tester.tap(find.byKey(const Key('welcome-start')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('share-performance')));
+    await tester.tap(find.byKey(const Key('share-crashes')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('share-continue')));
+    await tester.pump();
+    expect(Storage(dir).readPrefs().sharing, {ShareChoice.performance, ShareChoice.crashes});
+
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: MaterialApp(
-          theme: buildTheme(Brightness.light),
-          home: const Scaffold(body: PrivacySection()),
-        ),
+        child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: PrivacySection())),
       ),
     );
-    expect(find.text(shareBenchmarksLabel), findsOneWidget);
-    expect(find.byTooltip(shareBenchmarksNote), findsOneWidget, reason: 'its line is a tooltip in Settings');
-    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
-    await tester.tap(find.byKey(const Key('share-check')));
+    expect(tester.widgetList<Checkbox>(find.byType(Checkbox)).map((b) => b.value), [true, false, true]);
+    await tester.tap(find.byKey(const Key('share-crashes')));
     await tester.pump();
-    expect(container.read(prefsProvider).shareBenchmarks, isTrue);
-    expect(Storage(dir).readPrefs().shareBenchmarks, isTrue);
+    expect(Storage(dir).readPrefs().sharing, {ShareChoice.performance});
+    await tester.tap(find.byKey(const Key('whats-shared')));
+    await tester.pumpAndSettle();
+    expect(find.text(dailyCheckLine), findsOneWidget);
+  });
+
+  testWidgets('an app set up before 0.4 goes through the first screens once more and keeps the rest', (tester) async {
+    const old = {'welcomeShown': true, 'storeHintClosed': true, 'firstMessageSent': true};
+    File('${dir.path}/settings.json').writeAsStringSync('{"shareBenchmarks": true}');
+    final container = await open(tester, seen: old);
+    expect(find.byKey(welcome), findsOneWidget);
+    expect(container.read(prefsProvider).sharing, isEmpty, reason: 'asked again: more is shared than before');
+    expect(Storage(dir).setUpBefore04, isTrue);
+    await tester.tap(find.byKey(const Key('welcome-start')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('share-continue')));
+    await tester.pump();
+    final kept = Storage(dir).readFirstRun();
+    expect((kept['welcomeShown'], kept['storeHintClosed'], kept['firstMessageSent'], kept['sharingAsked']), (true, true, true, true));
+    expect(Storage(dir).setUpBefore04, isFalse);
+    await open(tester, seen: kept);
+    expect(find.byKey(welcome), findsNothing);
   });
 
   testWidgets('with no model the chat says to download one and Send is off', (tester) async {
@@ -228,6 +259,8 @@ void main() {
     expect(find.text('Download models here'), findsNothing, reason: 'the welcome screen comes first');
     await tester.tap(find.byKey(const Key('welcome-start')));
     await tester.pump();
+    await tester.tap(find.byKey(const Key('share-continue')));
+    await tester.pump();
     expect(find.text('Download models here'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('store-hint-close')));
@@ -235,12 +268,12 @@ void main() {
     expect(find.text('Download models here'), findsNothing);
     expect(Storage(dir).readFirstRun()['storeHintClosed'], isTrue);
 
-    await open(tester, seen: {'welcomeShown': true, 'storeHintClosed': true});
+    await open(tester, seen: {'welcomeShown': true, 'sharingAsked': true, 'storeHintClosed': true});
     expect(find.text('Download models here'), findsNothing);
   });
 
   testWidgets('opening the Store also ends the bubble for good', (tester) async {
-    await open(tester, seen: {'welcomeShown': true});
+    await open(tester, seen: {'welcomeShown': true, 'sharingAsked': true});
     expect(find.text('Download models here'), findsOneWidget);
     await tester.tap(find.byKey(const Key('store')));
     await tester.pump();
@@ -398,12 +431,14 @@ void main() {
   });
 
   group('the star card', () {
-    const seen = {'welcomeShown': true, 'storeHintClosed': true, 'firstMessageSent': true};
+    const seen = {'welcomeShown': true, 'sharingAsked': true, 'storeHintClosed': true, 'firstMessageSent': true};
     final card = find.byKey(const Key('star-card'));
 
     Future<void> send(WidgetTester tester, String text) async {
       await tester.enterText(find.byType(TextField), text);
       await tester.tap(find.byKey(const Key('send')));
+      // (A turn starts after the previous one's end has been synced with the chat store: real async work.)
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
     }
@@ -417,7 +452,7 @@ void main() {
       final container = await open(tester, seen: seen);
       held = StreamController<ReplyEvent>();
       await send(tester, 'one');
-      expect(find.byKey(const Key('stop')), findsOneWidget, reason: 'the box shows the reply is being written');
+      expect(find.byKey(const Key('pause')), findsOneWidget, reason: 'the box shows the reply is being written');
       final builds = <String, int>{};
       debugOnRebuildDirtyWidget = (element, _) {
         final name = element.widget.runtimeType.toString();
@@ -446,6 +481,43 @@ void main() {
       expect(container.read(prefsProvider).showSpeed, isFalse);
       container.read(prefsProvider.notifier).setShowSpeed(true);
       expect(Storage(dir).readPrefs().showSpeed, isTrue);
+      await end(tester);
+    });
+
+    testWidgets('our message to everyone: in the corner of every page, before the star card, never over the message box', (tester) async {
+      final message = find.byKey(const Key('user-message'));
+      final container = await open(tester, seen: seen, starForced: true);
+      expect(card, findsOneWidget);
+      void show(String text) => container.read(userMessageProvider.notifier).state = UserMessage(
+        sent: DateTime.now(),
+        title: 'Hello',
+        text: text,
+        button: 'Open',
+        link: 'https://runmyai.org/faq',
+      );
+      show('A long message. ' * 60);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(message, findsOneWidget);
+      expect(card, findsNothing);
+      expect(tester.getBottomLeft(message).dy, lessThan(tester.getTopLeft(find.byType(TextField)).dy));
+      for (final section in [Section.store, Section.settings, Section.community, Section.engine]) {
+        container.read(sectionProvider.notifier).select(section);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(message, findsOneWidget, reason: '$section');
+        expect(tester.takeException(), isNull, reason: '$section');
+      }
+      await tester.tap(find.byKey(const Key('user-message-button')));
+      await tester.pump();
+      expect(opened, ['https://runmyai.org/faq']);
+      expect(message, findsNothing);
+      show('Another');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('user-message-close')));
+      await tester.pump();
+      expect(message, findsNothing);
+      expect(DateTime.tryParse('${Storage(dir).readUserMessage()['closed']}'), isNotNull);
       await end(tester);
     });
 
@@ -535,7 +607,7 @@ void main() {
   testWidgets(
     'before the first message the box and the page say Send a message to load the model; afterwards the usual',
     (tester) async {
-      final container = await open(tester, seen: {'welcomeShown': true, 'storeHintClosed': true});
+      final container = await open(tester, seen: {'welcomeShown': true, 'sharingAsked': true, 'storeHintClosed': true});
       // (The box's placeholder is a text too.)
       expect(find.text('Send a message to load Dummy model'), findsNWidgets(2), reason: 'the page and the box');
       expect(
@@ -564,6 +636,22 @@ void main() {
       container.dispose();
     },
   );
+
+  testWidgets('while the setup goes on in the background Send is off, with the reason above the box', (tester) async {
+    final container = await open(tester, seen: const {'welcomeShown': true, 'sharingAsked': true});
+    final setup = container.read(engineSetupProvider.notifier)..toBackground();
+    await tester.pump();
+    final hint = find.byKey(const Key('box-hint'));
+    bool canSend() => tester.widget<AppIconButton>(find.byKey(const Key('send'))).onTap != null;
+    expect(tester.widget<Text>(hint).data, 'You can send once the setup is finished');
+    expect(canSend(), isFalse);
+    setup.close();
+    await tester.pump();
+    expect(hint, findsNothing);
+    expect(canSend(), isTrue);
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+  });
 
   /// The first start with the real engine's backend and no engine anywhere: the gate over a page with the Store's
   /// bubble only (the engine step looks for its release and never finds it in a test, which is all it needs here).
@@ -610,6 +698,8 @@ void main() {
 
     await tester.tap(find.byKey(const Key('welcome-start')));
     await tester.pump();
+    await tester.tap(find.byKey(const Key('share-continue')));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(welcome), findsNothing);
     expect(find.byKey(setup), findsOneWidget);
@@ -646,7 +736,7 @@ void main() {
   });
 
   testWidgets('a start after the welcome screen with no engine yet opens the engine step again', (tester) async {
-    await engineStart(tester, seen: {'welcomeShown': true});
+    await engineStart(tester, seen: {'welcomeShown': true, 'sharingAsked': true});
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byKey(welcome), findsNothing);
     expect(find.byKey(setup), findsOneWidget);
@@ -657,7 +747,7 @@ void main() {
     File('${dir.path}/main/engine/${Platform.isWindows ? 'llama-server.exe' : 'llama-server'}')
       ..createSync(recursive: true)
       ..writeAsStringSync('');
-    final container = await engineStart(tester, seen: {'welcomeShown': true});
+    final container = await engineStart(tester, seen: {'welcomeShown': true, 'sharingAsked': true});
     expect(container.read(firstRunProvider).setupOpen, isFalse);
     expect(find.byKey(setup), findsNothing);
     expect(find.byKey(hint), findsOneWidget);

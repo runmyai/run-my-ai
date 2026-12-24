@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
 import 'package:runmyai/backend/engine_backend.dart';
+import 'package:runmyai/data/attachments.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
@@ -19,18 +20,19 @@ import 'package:runmyai/engine/engine_process.dart';
 import 'package:runmyai/engine/live_speed.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/profiles.dart';
+import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/state/providers.dart';
+
+import 'fake_harness_client.dart';
+import 'store_models.dart';
 
 /// A stand-in engine that runs until it is stopped. Windows has no /bin/sh, so there it is PowerShell sleeping.
 const _sleeper = ['/bin/sh', '-c', 'exec sleep 300'];
 const _sleeperWindows = ['powershell', '-NoProfile', '-Command', 'Start-Sleep -Seconds 300'];
 List<String> get _longRunning => Platform.isWindows ? _sleeperWindows : _sleeper;
 
-/// First a reply that fails partway, then one that works.
-class _FlakyBackend implements Backend {
-  var calls = 0;
-  List<ChatMessage>? lastAsked;
-
+/// Catalog/profile answers for the failed-reply test (its replies go through _FlakyClient).
+class _Backend implements Backend {
   @override
   Stream<ReplyEvent> reply({
     required String chatId,
@@ -38,18 +40,10 @@ class _FlakyBackend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
-  }) async* {
-    lastAsked = messages;
-    if (calls++ == 0) {
-      yield const ReplyThinking('hmm');
-      yield const ReplyText('part of it');
-      throw const EngineFailure('The engine stopped unexpectedly.', log: ['last line']);
-    }
-    yield const ReplyText('all of it');
-    yield const ReplySpeed(live: 40, average: 30);
-    yield const ReplySpeed(average: 31.5);
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Map<int, String> autoCommands(ModelFile file) => const {defaultContextLength: '-c $defaultContextLength'};
@@ -63,7 +57,46 @@ class _FlakyBackend implements Backend {
   Future<void> deleteDownload(ModelFile file) async {}
 }
 
+/// First a reply that fails partway, then one that works.
+class _FlakyClient extends FakeHarnessClient {
+  var calls = 0;
+
+  @override
+  Stream<ReplyEvent> retry(String entryId) {
+    retryEntryIds.add(entryId);
+    entryCount += 1;
+    final reply = StreamController<ReplyEvent>();
+    replies.add(reply);
+    reply
+      ..add(const ReplyText('all of it'))
+      ..add(const ReplySpeed(live: 40, average: 30))
+      ..add(const ReplySpeed(average: 31.5));
+    unawaited(reply.close());
+    return reply.stream;
+  }
+
+  @override
+  Stream<ReplyEvent> sendPrompt({required String message, List<HarnessPromptPart>? content, List<ChatAttachment> attachments = const [], String? atEntryId}) {
+    promptTexts.add(message);
+    entryCount += 2;
+    final reply = StreamController<ReplyEvent>();
+    replies.add(reply);
+    if (calls++ == 0) {
+      reply
+        ..add(const ReplyThinking('hmm'))
+        ..add(const ReplyText('part of it'));
+      scheduleMicrotask(
+          () => reply.addError(const EngineFailure('The engine stopped unexpectedly.', log: ['last line'])));
+    } else {
+      reply.add(const ReplyText('all of it'));
+      unawaited(reply.close());
+    }
+    return reply.stream;
+  }
+}
+
 void main() {
+  setUp(useTestStoreModels);
   group('flags', () {
     test('leading NAME=value words are the environment, the rest are arguments; quotes keep spaces', () {
       final flags = EngineFlags.parse('A=1 B="two words"  -c 65536 --name "x y" --empty \'\'');
@@ -76,7 +109,7 @@ void main() {
     });
 
     test('the commands the models start with leave out what the app supplies', () {
-      expect(autoContextLengths, [4096, 8192, 16384, 32768, 65536, 100000, 131072, 200000, 262144]);
+      expect(autoContextLengths, [32768, 65536, 100000, 131072, 200000, 262144, 350000, 524288, 750000, 1048576]);
       for (final length in autoContextLengths) {
         final flags = EngineFlags.parse(autoCommand(length, vramFree: '512MiB', elastic: true));
         expect(flags.environment, isEmpty);
@@ -263,6 +296,16 @@ void main() {
       expect(engine.running, isFalse);
     }, timeout: const Timeout(Duration(seconds: 15)));
 
+    test('Windows: an engine that ends with its input is not killed; one that does not end is', () async {
+      const readAll = r'[Console]::In.ReadToEnd() > $null; exit 7';
+      final polite = await start('', ['powershell', '-NoProfile', '-Command', readAll, '#', EngineProcess.exitWithInputFlag]);
+      await polite.stop();
+      expect(await polite.exited, 7, reason: 'its own end');
+      final deaf = await start('', [..._sleeperWindows, '&', 'rem', EngineProcess.exitWithInputFlag]);
+      await deaf.stop().timeout(const Duration(seconds: 9));
+      expect(deaf.running, isFalse);
+    }, timeout: const Timeout(Duration(seconds: 25)), skip: !Platform.isWindows);
+
     // A stand-in that freezes the watcher beside it (so nothing stops it from there) and ignores the polite stop.
     test('one the watcher cannot stop is stopped by the app after the grace', () async {
       final engine = await start(
@@ -304,7 +347,8 @@ void main() {
         oom.waitUntilReady(),
         throwsA(isA<EngineFailure>().having((e) => e.message, 'message', 'The engine ran out of memory and stopped.')),
       );
-      expect(oom.log.last, '[the engine ended with exit code 1]', reason: 'the exit code goes into the log a bug report carries');
+      // (its last words may come out of the pipe after its end)
+      expect(oom.log, contains('[the engine ended with exit code 1]'), reason: 'the exit code goes into the log a bug report carries');
     });
 
     test('the reason: out of memory, a crash, or the plain words; the last error line, never an ordinary one', () {
@@ -353,6 +397,10 @@ void main() {
       final engine = await start(run);
       addTearDown(engine.stop);
       expect(EngineBackend.isRunning(engine, 'm', run), isTrue);
+      // Another KV cache share restarts only a model that keeps its cache partly on the drive.
+      const shared = EngineRun(flags: '-c 4096 --a', contextLength: 4096, memoryCapGiB: 20, kvCardShare: 50);
+      expect(EngineBackend.isRunning(engine, 'm', shared), isTrue);
+      expect(EngineBackend.isRunning(engine, 'm', shared, kvStore: true), isFalse);
       expect(EngineBackend.isRunning(null, 'm', run), isFalse);
       expect(EngineBackend.isRunning(engine, 'other', run), isFalse);
       // A benchmark's test flags left running are not a chat's profile.
@@ -464,12 +512,14 @@ void main() {
   test('a failed reply keeps what it wrote, and Try again replaces it', () async {
     final dir = Directory.systemTemp.createTempSync('runmyai-engine-');
     final store = await ChatStore.open(dir);
-    final backend = _FlakyBackend();
+    final client = _FlakyClient();
     final container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
-        backendProvider.overrideWithValue(backend),
+        backendProvider.overrideWithValue(_Backend()),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
       ],
     );
     addTearDown(() async {
@@ -496,7 +546,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     state = container.read(chatsProvider);
     expect(state.failure, isNull);
-    expect(backend.lastAsked!.map((m) => m.text), ['hi'], reason: 'the part written before is not sent');
+    expect(client.retryEntryIds, ['e1'], reason: 'the part written before is not asked again: the harness retries its entry');
     expect(state.open!.messages.map((m) => m.text), ['hi', 'all of it']);
     expect((await store.messages(id)).map((m) => m.text), ['hi', 'all of it']);
     expect((state.speed?.tokensPerSecond, state.speed?.done, state.speed?.chatId), (31.5, true, id), reason: 'the average');

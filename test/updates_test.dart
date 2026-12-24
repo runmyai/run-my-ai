@@ -9,7 +9,6 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -19,6 +18,9 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_download.dart';
+import 'package:runmyai/engine/runtime_install.dart';
+import 'package:runmyai/engine/tools_list.dart';
+import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/state/about.dart';
 import 'package:runmyai/state/benchmark.dart';
 import 'package:runmyai/state/chats.dart';
@@ -33,8 +35,12 @@ import 'package:runmyai/system/signature.dart';
 import 'package:runmyai/system/updater.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/update_page.dart';
+import 'package:runmyai/system/watch.dart';
+
+import 'fake_harness_client.dart';
 
 import 'signing.dart';
+import 'tools_server.dart';
 
 class _Folders extends FoldersNotifier {
   _Folders(this.main);
@@ -87,10 +93,10 @@ const _model = CatalogModel(
 /// A backend whose replies never end, with an engine that only notes when it is stopped.
 class _Backend implements Backend, EngineControl {
   final calls = <String>[];
-  final _engine = ValueNotifier(const EngineState(EnginePhase.stopped));
+  final _engine = Watch(const EngineState(EnginePhase.stopped));
 
   @override
-  ValueListenable<EngineState> get engineState => _engine;
+  Watchable<EngineState> get engineState => _engine;
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async {}
   @override
@@ -102,11 +108,10 @@ class _Backend implements Backend, EngineControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -121,7 +126,7 @@ class _Backend implements Backend, EngineControl {
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ValueNotifier(0);
+  Changes get logChanged => Signal();
   @override
   Future<void> eraseChatState(String chatId) async {}
   @override
@@ -213,8 +218,21 @@ class _Server {
 }
 
 List<int> _engineTar(String text) {
-  final archive = Archive()..add(ArchiveFile.string('tokenwing/llama-server', text)..mode = 0x1ed);
+  final archive = Archive()..add(ArchiveFile.string('tokenwing/$engineProgram', text)..mode = 0x1ed);
   return GZipEncoder().encodeBytes(TarEncoder().encodeBytes(archive));
+}
+
+/// The assistant's process, which only notes that it was stopped and started.
+class _Manager extends HarnessManager {
+  _Manager(String folder) : super(bundleCli: 'x.js', nodePath: 'node', agentDir: '$folder/a', homeDir: '$folder/h');
+
+  final calls = <String>[];
+
+  @override
+  Future<void> stop() async => calls.add('stop');
+
+  @override
+  Future<void> start() async => calls.add('start');
 }
 
 void main() {
@@ -225,6 +243,44 @@ void main() {
   });
 
   group('versions', () {
+    test('a model needing a newer app or engine waits for an update; unknown engine versions never block', () {
+      CatalogModel model({String minApp = '', String minEngine = ''}) => CatalogModel(
+        id: 'm',
+        name: 'M',
+        lab: '',
+        parameters: '',
+        activeParameters: '',
+        madeBy: '',
+        country: '',
+        released: '',
+        type: '',
+        input: '',
+        output: '',
+        maxContext: '',
+        files: const [],
+        minApp: minApp,
+        minEngine: minEngine,
+      );
+      expect(modelNeedsUpdate(model(), app: '0.3.2', engine: 'v0.3.2'), isFalse);
+      expect(modelNeedsUpdate(model(minApp: '0.4.0'), app: '0.3.2', engine: 'v0.4.0'), isTrue);
+      expect(modelNeedsUpdate(model(minApp: '0.4.0'), app: '0.4.0', engine: null), isFalse);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: 'v0.3.2'), isTrue);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: 'v0.4.1'), isFalse);
+      expect(modelNeedsUpdate(model(minEngine: '0.4.0'), app: '0.4.0', engine: null), isFalse);
+      expect(
+        CatalogModel.fromJson({
+          'id': 'q',
+          'name': 'Q',
+          'minApp': '0.4.0',
+          'minEngine': '0.4.0',
+          'files': [
+            {'id': 'q/f', 'quantization': 'Q', 'sizeBytes': 1, 'repo': 'r', 'parts': ['a.gguf']},
+          ],
+        })?.minEngine,
+        '0.4.0',
+      );
+    });
+
     test('semantic versions are compared by number, a pre-release before its release', () {
       expect(compareVersions('v0.1.0', '0.1.0'), 0);
       expect(compareVersions('v0.1.10', 'v0.1.9'), greaterThan(0));
@@ -331,6 +387,7 @@ void main() {
     late _Backend backend;
     late _Server hub;
     late String appImage;
+    final appFile = appAsset(thisOs, thisArch)!;
     var relaunched = 0;
     final oldWeights = utf8.encode('weights v1'),
         newWeights = utf8.encode('weights v2, larger'),
@@ -342,6 +399,7 @@ void main() {
           storageProvider.overrideWithValue(Storage(Directory('${dir.path}/data'))),
           chatStoreProvider.overrideWithValue(store),
           backendProvider.overrideWithValue(backend),
+          harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
           chimeProvider.overrideWith(_Chime.new),
           foldersProvider.overrideWith(() => _Folders(main)),
           gitHubApiProvider.overrideWithValue(hub.uri),
@@ -367,16 +425,16 @@ void main() {
       await hub.start();
 
       // the app: this version and two newer ones (and a draft, never offered)
-      appImage = '${dir.path}/apps/RunMyAI-linux-x64.AppImage';
+      appImage = '${dir.path}/apps/$appFile';
       File(appImage)
         ..createSync(recursive: true)
         ..writeAsStringSync('old app');
-      hub.files['RunMyAI-linux-x64.AppImage'] = utf8.encode('new app');
+      hub.files[appFile] = utf8.encode('new app');
       hub.files['SHA256SUMS'] = utf8.encode(
-        '${_sha(hub.files['RunMyAI-linux-x64.AppImage']!)}  RunMyAI-linux-x64.AppImage\n',
+        '${_sha(hub.files[appFile]!)}  $appFile\n',
       );
       hub.files['SHA256SUMS.sig'] = utf8.encode(testSign(hub.files['SHA256SUMS']!));
-      const appFiles = ['RunMyAI-linux-x64.AppImage', 'SHA256SUMS', 'SHA256SUMS.sig'];
+      final appFiles = [appFile, 'SHA256SUMS', 'SHA256SUMS.sig'];
       hub.appReleases.addAll([
         hub.release('v$appVersion', 'this one', appFiles),
         hub.release('v9.1.0', '**first** new', appFiles),
@@ -398,7 +456,7 @@ void main() {
         hub.release('v0.1.0', 'first engine', [asset]),
         engineRelease,
       ]);
-      File('$main/engine/llama-server')
+      File('$main/engine/$engineProgram')
         ..createSync(recursive: true)
         ..writeAsStringSync('old engine');
       File('$main/engine/build.json').writeAsStringSync(jsonEncode({'build': 'cuda13', 'version': 'v0.1.0'}));
@@ -485,7 +543,7 @@ void main() {
         final s = c.read(updatesProvider);
         expect(s.models, isEmpty);
         expect(s.engine, isNull);
-        expect(s.app!.manual, contains('not started from its AppImage'));
+        expect(s.app!.manual, contains('not started from its ${Platform.isWindows ? 'download' : 'AppImage'}'));
         expect(s.updatable, isFalse);
 
         Storage(Directory('${dir.path}/data')).writePrefs(const PrefsData());
@@ -526,21 +584,11 @@ void main() {
       expect(c.read(updatesProvider).models, isEmpty);
     });
 
-    test('the website counts the app: its check carries the install id, version and system; the engine check none', () async {
+    test('the look for updates tells nothing about this PC: only which list it wants', () async {
       final c = make(site: hub.uri.resolve('/site/api/releases'));
-      final updates = c.read(updatesProvider.notifier);
-      await updates.check();
-      await updates.check();
-      final id = File('${dir.path}/data/install-id').readAsStringSync();
-      expect(id, matches(RegExp(r'^[0-9a-f]{32}$')));
-      final counted = {'repo': 'run-my-ai', 'v': appVersion, 'os': '$thisOs-$thisArch', 'id': id};
-      // (every check sends it: the website keeps one record a day per install; the notifier also checks by itself at start)
-      final app = hub.siteQueries.where((q) => q['repo'] == 'run-my-ai').toList();
-      final engine = hub.siteQueries.where((q) => q['repo'] == 'tokenwing').toList();
-      expect(app.length, greaterThanOrEqualTo(2));
-      expect(app, everyElement(counted));
-      expect(engine.length, app.length);
-      expect(engine, everyElement({'repo': 'tokenwing'}));
+      await c.read(updatesProvider.notifier).check();
+      expect(hub.siteQueries.map((q) => q['repo']).toSet(), {'run-my-ai', 'tokenwing'});
+      expect(hub.siteQueries, everyElement(hasLength(1)));
       expect(c.read(updatesProvider).app, isNotNull, reason: 'the list still comes from the website');
     });
 
@@ -588,13 +636,13 @@ void main() {
       final s = c.read(updatesProvider);
       expect(s.message, isNull, reason: '${s.message}');
       expect(backend.calls, ['stop']);
-      expect(File('$main/engine/llama-server').readAsStringSync(), 'new engine');
+      expect(File('$main/engine/$engineProgram').readAsStringSync(), 'new engine');
       expect(installedEngine('$main/engine')!.version, 'v0.2.0');
       expect(File('$main/models/m.gguf').readAsBytesSync(), newWeights);
       expect(File('$main/models/m.vram.json').readAsBytesSync(), vram);
       expect(Directory('$main/models/$updateFolderName').existsSync(), isFalse);
       expect(File(appImage).readAsStringSync(), 'new app');
-      expect(File(appImage).statSync().mode & 0x49, 0x49, reason: 'runnable');
+      if (!Platform.isWindows) expect(File(appImage).statSync().mode & 0x49, 0x49, reason: 'runnable');
       expect(Directory('${dir.path}/apps').listSync().length, 1, reason: 'no download left beside it');
       expect(relaunched, 1);
       expect(s.any, isFalse);
@@ -633,6 +681,60 @@ void main() {
       expect(find.byKey(const Key('update-now')), findsOneWidget);
     });
 
+    testWidgets('a tool whose version we changed: named with both versions, and Update replaces it alone', (tester) async {
+      await tester.runAsync(() async {
+        final list = ToolsServer();
+        await list.start();
+        addTearDown(() => list.http.close(force: true));
+        final paths = RuntimePaths(runtimeFolderOf(Directory('${dir.path}/data')), 'linux');
+        File('${paths.pythonDir}/cpython-3.14.1/bin/python3.14').createSync(recursive: true);
+        list.put([list.set(firstTools)]);
+        final set = await fetchTools(HttpClient(), list: list.listUrl);
+        recordTool(paths, 'python', version: '3.14.1', sha256: set.tools['python']!.sha256);
+        final others = [...set.tools.keys]..remove('python');
+        expect(await ToolsDownload(paths, set, others, free: (_) async => 1 << 40).run(), isTrue);
+        await putToolsInPlace(paths);
+
+        final manager = _Manager('${dir.path}/harness');
+        hub.appReleases.clear();
+        hub.engineReleases.clear();
+        final c = make(
+          extra: [
+            harnessManagerProvider.overrideWithValue(manager),
+            toolsListProvider.overrideWithValue(list.listUrl),
+          ],
+        );
+        await c.read(updatesProvider.notifier).check();
+        expect(c.read(updatesProvider).runtime, isNull, reason: 'everything as the list says');
+
+        list.put([
+          list.set({...firstTools, 'node': '24.2.0'}, git: '999.0'),
+        ]);
+        await c.read(updatesProvider.notifier).check();
+        expect(c.read(updatesProvider).runtime?.tools, ['node']);
+        expect(manager.calls, isEmpty, reason: 'nothing happens before the click');
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: c,
+            child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: UpdatePage())),
+          ),
+        );
+        expect(find.text('Node: 24.1.0 → 24.2.0'), findsOneWidget);
+        expect(find.textContaining('→ 999.0 or newer'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+
+        // (Without the Git: the test does not touch this PC's own.)
+        list.put([list.set({...firstTools, 'node': '24.2.0'})]);
+        await c.read(updatesProvider.notifier).check();
+        await c.read(updatesProvider.notifier).update();
+        expect(c.read(updatesProvider).message, 'Updated.');
+        expect(File(paths.node).readAsStringSync(), 'node 24.2.0');
+        expect(File(paths.uv).readAsStringSync(), 'uv 0.1.0');
+        expect(manager.calls, ['stop', 'start'], reason: 'the assistant goes on with the new one');
+        expect(c.read(updatesProvider).runtime, isNull);
+      });
+    }, skip: Platform.isWindows);
+
     test('a bad checksum changes nothing: not the model, not the app', () async {
       // the list file promises other bytes than Hugging Face holds
       final list = jsonDecode(hub.modelList!) as Map;
@@ -651,7 +753,7 @@ void main() {
 
       // and an AppImage that does not match SHA256SUMS
       hub.modelList = null;
-      hub.files['SHA256SUMS'] = utf8.encode('${_sha(utf8.encode('other'))}  RunMyAI-linux-x64.AppImage\n');
+      hub.files['SHA256SUMS'] = utf8.encode('${_sha(utf8.encode('other'))}  $appFile\n');
       hub.files['SHA256SUMS.sig'] = utf8.encode(testSign(hub.files['SHA256SUMS']!));
       final again = make();
       await again.read(updatesProvider.notifier).check();

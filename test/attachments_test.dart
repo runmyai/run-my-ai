@@ -9,6 +9,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/attachments/attachment_budget.dart';
 import 'package:runmyai/attachments/clipboard_and_drop.dart';
 import 'package:runmyai/attachments/file_extractor.dart';
 import 'package:runmyai/attachments/image_processor.dart';
@@ -26,6 +27,8 @@ import 'package:runmyai/engine/context_fit.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
+import 'store_models.dart';
+import 'system_paths.dart';
 
 Uint8List _makeSyntheticTextImage(int w, int h) {
   // White background with crisp black horizontal/vertical glyph strokes -> textbook text screenshot.
@@ -81,6 +84,7 @@ Uint8List _zipOf(Map<String, String> entries) {
 }
 
 void main() {
+  setUp(useTestStoreModels);
   group('SupportedFormats', () {
     test('classifies images, PDF, office docs, code, and blocks binaries', () {
       expect(SupportedFormats.classify('shot.png'), SupportedFileCategory.image);
@@ -194,7 +198,7 @@ void main() {
             '<w:document><w:body><w:p><w:r><w:t>Hello &amp; Welcome</w:t></w:r></w:p>'
             '<w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:body></w:document>',
       });
-      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\nSecond line');
+      expect(FileAttachmentExtractor.extractDocxText(docx), 'Hello & Welcome\n\nSecond line');
 
       final xlsx = _zipOf({
         'xl/sharedStrings.xml': '<sst><si><t>Model</t></si><si><t>Score</t></si><si><t>Qwen</t></si></sst>',
@@ -233,6 +237,61 @@ void main() {
       final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(scannedPdf)));
       expect(res.likelyScanned, isTrue);
     });
+
+    test('extractWholeText returns a .docx whole text from a file', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final docx = _zipOf({
+        'word/document.xml':
+            '<w:document><w:body><w:p><w:r><w:t>Alpha docx text</w:t></w:r></w:p></w:body></w:document>',
+      });
+      final file = File('${dir.path}/doc.docx')..writeAsBytesSync(docx);
+      expect(await FileAttachmentExtractor.extractWholeText(file), contains('Alpha docx text'));
+    });
+
+    test('extractWholeText does not head/tail-cut a long PDF', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-pdf-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final lines = [for (var i = 1; i <= 4000; i++) '(line $i padding padding padding) Tj'];
+      final pdfStr =
+          '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n'
+          '2 0 obj << /Length ${lines.join('\n').length} >>\nstream\nBT /F1 12 Tf\n${lines.join('\n')}\nET\nendstream\nendobj\n';
+      final file = File('${dir.path}/big.pdf')..writeAsStringSync(pdfStr);
+      final text = await FileAttachmentExtractor.extractWholeText(file);
+      expect(text.length, greaterThan(120000));
+      expect(text, contains('line 4000 padding'));
+      expect(text, isNot(contains('[Truncated:')));
+    });
+
+    test('extractWholeText rejects files over the size limit and non-docx .doc', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-whole-big-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final big = File('${dir.path}/big.pdf');
+      await big.writeAsString(List.filled(51 * 1024 * 1024, 'x').join());
+      await expectLater(FileAttachmentExtractor.extractWholeText(big), throwsFormatException);
+      final doc = File('${dir.path}/old.doc')..writeAsStringSync('not a real doc');
+      await expectLater(FileAttachmentExtractor.extractWholeText(doc), throwsFormatException);
+    });
+
+    test('extract cache key is a content hash; pruning caps oldest-first', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
+      expect(cacheDir.path, samePath('${dir.path}/extract-cache'));
+      final k1 = FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3]));
+      expect(k1, FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3])));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 4]))));
+      expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3, 4]))));
+
+      await cacheDir.create(recursive: true);
+      for (var i = 0; i < 3; i++) {
+        final f = File('${cacheDir.path}/f$i.txt')..writeAsStringSync('x' * 100);
+        await f.setLastModified(DateTime(2026, 1, 1).add(Duration(days: i)));
+      }
+      await FileAttachmentExtractor.pruneExtractCache(cacheDir, maxBytes: 150);
+      expect(File('${cacheDir.path}/f0.txt').existsSync(), isFalse);
+      expect(File('${cacheDir.path}/f2.txt').existsSync(), isTrue);
+    });
   });
 
   group('OpenAI payload, mmproj discovery, persistence, and DIB wrapping', () {
@@ -266,6 +325,38 @@ void main() {
       expect(imgUrl['url'], 'data:image/png;base64,AAAA');
       expect(imgUrl['detail'], 'high');
       expect(parts[1], {'type': 'text', 'text': 'Read the total'});
+    });
+
+    test('the model is told where each attached file is, and none of it shows in the message', () {
+      final chats = Directory('/chats/attachments');
+      AttachmentImagePart part(String? stored) =>
+          AttachmentImagePart(mimeType: 'image/png', width: 8, height: 8, estimatedTokens: 1, storagePath: stored);
+      ChatAttachment file(String name, AttachmentKind kind, {String? path, String? text, List<String?> images = const []}) =>
+          ChatAttachment(
+            id: name, name: name, kind: kind, mimeType: '', sizeBytes: 1, sourcePath: path, extractedText: text,
+            pdfAsImages: kind == AttachmentKind.pdf, imageParts: [for (final i in images) part(i)],
+          );
+      final cases = {
+        file('a.txt', AttachmentKind.text, path: '/home/a.txt', text: 'hello'):
+            '<file name="a.txt" path="/home/a.txt">\nhello\n</file>',
+        file('b.png', AttachmentKind.image, path: '/home/b.png', images: ['c/b.png']):
+            '[Attached image "b.png"; its file: /home/b.png]',
+        file('pasted.png', AttachmentKind.image, images: ['c/p_0.png']):
+            '[Attached image "pasted.png"; its file: ${chats.path}${Platform.pathSeparator}c${Platform.pathSeparator}p_0.png]',
+        file('tall.png', AttachmentKind.image, images: ['c/t_0.png', 'c/t_1.png']):
+            '[Attached tall image "tall.png" split into 2 overlapping slices top-to-bottom]',
+        file('d.pdf', AttachmentKind.pdf, path: '/home/d.pdf', images: ['c/d_0.png']):
+            '[Attached PDF "d.pdf" rendered as 1 page image(s); its file: /home/d.pdf]',
+      };
+      cases.forEach((a, line) {
+        final content = buildOpenAiMessageContent('hi', [a], dataDir: chats) as List;
+        expect((content.first as Map)['text'], line);
+        expect(a.contributed(line), isTrue);
+        expect(a.contributed('hi'), isFalse);
+      });
+      // Sent before the model was told the place.
+      expect(cases.keys.first.contributed('<file name="a.txt">\nhello\n</file>'), isTrue);
+      expect(cases.keys.last.contributed('[Attached PDF "d.pdf" rendered as 1 page image(s)]'), isTrue);
     });
 
     test('the vision file goes in with --mmproj-on-demand, only when there is one; the batch size is left alone', () {
@@ -302,7 +393,7 @@ void main() {
       Future<Directory> engine(String name, {required bool onDemand}) async {
         final folder = Directory('${dir.path}/$name')..createSync();
         final program = File('${folder.path}/llama-server')
-          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand' : ''}"; exit 0; fi\n'
+          ..writeAsStringSync('#!/bin/sh\nif [ "\$1" = "--help" ]; then echo "--mmproj FILE${onDemand ? ' --mmproj-on-demand --kv-store-dir DIR' : ''}"; exit 0; fi\n'
               'echo "\$@" > "${dir.path}/args"\nexec sleep 300\n');
         await Process.run('chmod', ['+x', program.path]);
         return folder;
@@ -324,11 +415,11 @@ void main() {
       expect(await backend.imageSupport(file('ling-3.0-flash')), ImageSupport.none);
 
       // What each engine is started with: Ling never gets a vision file, Qwen gets its own, loaded on demand.
-      Future<String> startedWith(String id) async {
+      Future<String> startedWith(String id, {int kvCardShare = PrefsData.defaultKvCardShare}) async {
         final args = File('${dir.path}/args');
         if (args.existsSync()) args.deleteSync();
         File('${models.path}/${file(id).parts.first}').writeAsStringSync('');
-        unawaited(backend.startEngine(file(id), const EngineRun(flags: '-c 4096', contextLength: 4096)));
+        unawaited(backend.startEngine(file(id), EngineRun(flags: '-c 4096', contextLength: 4096, kvCardShare: kvCardShare)));
         while (!args.existsSync() || args.readAsStringSync().isEmpty) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
@@ -338,6 +429,11 @@ void main() {
 
       expect(await startedWith('ling-3.0-flash'), isNot(contains('mmproj')));
       expect(await startedWith(qwen.id), contains('--mmproj ${models.path}/${qwen.visionFile} --mmproj-on-demand'));
+      // A model whose KV cache can live partly on the drive gets its folder (with the saved chat states) and 20 % on the
+      // card; other models get neither.
+      expect(await startedWith(qwen.id), contains('--kv-store-dir ${dir.path}/cache/kv --kv-card-share 20'));
+      expect(await startedWith('ling-3.0-flash'), isNot(contains('--kv-store-dir')));
+      expect(await startedWith(qwen.id, kvCardShare: 65), contains('--kv-card-share 65'));
     }, timeout: const Timeout(Duration(minutes: 1)));
 
     test('images a model does not see are neither sent nor counted; a PDF sent as pages falls back to its text', () {
@@ -723,6 +819,20 @@ void main() {
           throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('did not finish within'))));
     });
 
+    testWidgets('an SVG is drawn by the app where no program can, an icon large enough to see', (tester) async {
+      await tester.runAsync(() async {
+        Future<ChatAttachment> read(String svg) => SmartImageProcessor.processImageBytes(
+          id: 's', name: 'shapes.svg', mimeType: 'image/svg+xml', bytes: Uint8List.fromList(utf8.encode(svg)));
+        final a = await read('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="24" height="12" fill="#ff0000"/></svg>');
+        expect((a.originalWidth, a.originalHeight), (1024, 512));
+        final image = await decodeImageFromList(a.imageParts.single.data!);
+        final pixels = (await image.toByteData())!;
+        expect(pixels.getUint32(pixels.lengthInBytes ~/ 8 * 4), 0xff0000ff, reason: 'red, not empty');
+        image.dispose();
+        await expectLater(read('<svg'), throwsFormatException);
+      });
+    });
+
     testWidgets('PDF pages are drawn by the PDFium that comes with the app', (tester) async {
       final tmp = Directory.systemTemp.createTempSync('runmyai-pdf-');
       addTearDown(() => tmp.deleteSync(recursive: true));
@@ -789,7 +899,7 @@ void main() {
       String name() => tester.widget<Text>(find.byKey(const Key('preview-name'))).data!;
       expect(name(), 'main.py');
       expect(find.text('2 of 2'), findsOneWidget);
-      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, 'monospace');
+      expect(tester.widget<SelectableText>(find.byKey(const Key('preview-text'))).style!.fontFamily, codeFont);
 
       await tester.tap(find.byKey(const Key('preview-next')));
       await tester.pump();
@@ -935,8 +1045,327 @@ void main() {
             '</sheetData></worksheet>',
       });
       final text = FileAttachmentExtractor.extractXlsxText(xlsx);
-      expect(text, contains('| Name |  | Score |'));
-      expect(text, contains('| 7 |  | 9 |'));
+      // (Column B is empty in every row, so it is left out.)
+      expect(text, contains('| Name | Score |'));
+      expect(text, contains('| 7 | 9 |'));
+    });
+  });
+
+  group('password-protected PDFs', () {
+    test('a restricted-only PDF opens with the empty password and never asks', () async {
+      var asks = 0;
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/restricted.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong, fileName) async {
+          asks++;
+          return 'should-not-be-used';
+        },
+      );
+      expect(asks, 0);
+      expect(att.extractedText, contains('quick brown fox'));
+    });
+
+    test('a locked PDF asks once and reads with the right password', () async {
+      final wrongFlags = <bool>[];
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong, fileName) async {
+          wrongFlags.add(wrong);
+          return 'secret123';
+        },
+      );
+      expect(wrongFlags, [false]);
+      expect(att.extractedText, contains('quick brown fox'));
+      // The password appears nowhere in what the attachment carries onward.
+      expect(att.toJson().toString(), isNot(contains('secret123')));
+      expect(att.extractedText, isNot(contains('secret123')));
+    });
+
+    test('a wrong password asks again flagged as wrong', () async {
+      final wrongFlags = <bool>[];
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong, fileName) async {
+          wrongFlags.add(wrong);
+          return wrongFlags.length == 1 ? 'nope' : 'secret123';
+        },
+      );
+      expect(wrongFlags, [false, true]);
+      expect(att.extractedText, contains('quick brown fox'));
+    });
+
+    test('Cancel attaches nothing', () async {
+      await expectLater(
+        FileAttachmentExtractor.fromFile(
+          File('test/fixtures/locked.pdf'),
+          modelSupportsVision: false,
+          passwordAsker: (wrong, fileName) async => null,
+        ),
+        throwsA(isA<PdfPasswordCancelled>()),
+      );
+    });
+
+    test('a locked scanned PDF with the right password gives the scanned result, not a password error', () async {
+      final att = await FileAttachmentExtractor.fromFile(
+        File('test/fixtures/locked_scanned.pdf'),
+        modelSupportsVision: false,
+        passwordAsker: (wrong, fileName) async => 'secret123',
+      );
+      expect(att.pdfScannedHint, isTrue);
+      expect(att.extractedText, contains('appears to be scanned'));
+    });
+
+    test('a locked PDF with no way to ask keeps the password-protected message', () async {
+      await expectLater(
+        FileAttachmentExtractor.fromFile(File('test/fixtures/locked.pdf'), modelSupportsVision: false),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('password-protected')),
+        ),
+      );
+    });
+  });
+
+  group('Context-aware attachment budgets', () {
+    test('text char and PDF page caps scale cleanly across 8k, 16k, 32k, 128k, and 256k contexts', () {
+      final b8k = AttachmentBudget.compute(contextLength: 8192);
+      final b16k = AttachmentBudget.compute(contextLength: 16384);
+      final b32k = AttachmentBudget.compute(contextLength: 32768);
+      final b128k = AttachmentBudget.compute(contextLength: 131072);
+      final b256k = AttachmentBudget.compute(contextLength: 262144);
+
+      // 8k & 16k must stay well below the context window (never overflowing with a static 120k-char cap).
+      expect(b8k.maxTextChars, lessThan(30000));
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * b8k.maxTextChars), lessThanOrEqualTo(b8k.turnTokenRoom));
+      expect(b16k.maxTextChars, greaterThan(b8k.maxTextChars));
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * b16k.maxTextChars), lessThanOrEqualTo(b16k.turnTokenRoom));
+      expect(b32k.maxTextChars, greaterThan(b16k.maxTextChars));
+      // 128k unlocks far more than the old static 120k-char / 8-page ceilings; 256k respects the 600k ceiling.
+      expect(b128k.maxTextChars, greaterThan(300000));
+      expect(b128k.maxPdfImagePages, greaterThan(8));
+      expect(b256k.maxTextChars, AttachmentBudget.maxTextCharsCeiling);
+      // PDF vision pages * per-page tokens must never exceed the turn's vision room.
+      for (final b in [b8k, b16k, b32k, b128k, b256k]) {
+        expect(b.maxPdfImagePages * b.pdfPageMaxTokens, lessThanOrEqualTo(b.maxTotalImageTokens));
+        expect(b.turnVisionTokenCap, lessThan(b.turnTokenRoom));
+      }
+    });
+
+    test('token estimates count CJK characters at about one token each', () {
+      // English/code: 3.6 characters per token.
+      expect(FileAttachmentExtractor.estimateTextTokens('a' * 3600), 1000);
+      // Han ideographs: about one token per character (the old /4 rule
+      // would call this 1,000 tokens and badly overflow small contexts).
+      expect(FileAttachmentExtractor.estimateTextTokens('\u6f22' * 4000), 4000);
+      // Mixed: 1,800 latin chars (500 tokens) + 1,800 CJK chars (1,800).
+      expect(FileAttachmentExtractor.estimateTextTokens('${'a' * 1800}${'\u6f22' * 1800}'), 2300);
+      expect(FileAttachmentExtractor.estimateTextTokens(''), 0);
+    });
+
+    test('a CJK draft text eats the 8k room at one token per character', () {
+      final b = AttachmentBudget.compute(contextLength: 8192, draftText: '\u6f22' * 4000);
+      // Turn room at 8k is 8192 - 1024 reply - 256 reserve = 6912; the draft
+      // already holds 4,000 tokens of it, not the ~1,112 the old rule saw.
+      expect(b.remainingTokens, 2912);
+      expect(b.maxTextTokens, 2912);
+    });
+
+    test('token-budget truncation keeps a CJK file inside an 8k room', () {
+      final line = '\u6f22' * 50;
+      final cjk = List.filled(200, line).join('\n'); // 10,000 wide chars
+      final att = FileAttachmentExtractor.textAttachment(
+        'att-cjk',
+        'big.txt',
+        SupportedFileCategory.plainText,
+        utf8.encode(cjk),
+        120000,
+        null,
+        maxTextTokens: 1000,
+      );
+      expect(att.truncated, isTrue);
+      expect(att.estimatedTokens, lessThanOrEqualTo(1000));
+      expect(att.extractedText, contains(line));
+      expect(att.extractedText, contains('[Truncated: omitted'));
+    });
+
+    test('vision budgets are the same on every PC (no graphics-card tiers)', () {
+      // At 32k: turn room 32768 - 4096 reply - 1024 reserve = 27648; vision
+      // room is 3/4 of that, a single image may use the whole model cap, and
+      // PDF pages share the vision room up to 16 pages.
+      final b32k = AttachmentBudget.compute(contextLength: 32768);
+      expect(b32k.maxImageTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b32k.maxTiles, SmartImageProcessor.maxTiles);
+      expect(b32k.pdfPageMaxTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b32k.maxPdfImagePages, 5);
+      // At 128k the room fits all 16 PDF pages at the per-page cap.
+      final b128k = AttachmentBudget.compute(contextLength: 131072);
+      expect(b128k.maxPdfImagePages, 16);
+      expect(b128k.maxPdfImagePages * b128k.pdfPageMaxTokens, lessThanOrEqualTo(b128k.maxTotalImageTokens));
+      // At 8k there is room for one full-size page image.
+      final b8k = AttachmentBudget.compute(contextLength: 8192);
+      expect(b8k.maxImageTokens, SmartImageProcessor.defaultModelMaxTokens);
+      expect(b8k.maxPdfImagePages, 1);
+    });
+
+    test('Maximum quality uses the model ceiling beyond High Text, still room-bounded', () {
+      expect(ImageQualityMode.maximum.label, 'Maximum');
+      expect(ImageQualityMode.highText.next, ImageQualityMode.maximum);
+      expect(ImageQualityMode.maximum.next, ImageQualityMode.compact);
+      final plan = SmartImageProcessor.computeSmartImagePlan(
+        width: 2000,
+        height: 2000,
+        mode: ImageQualityMode.maximum,
+        detectedTextHeavy: false,
+        modelMaxTokens: 8192,
+      );
+      expect(plan.effectiveHighText, isTrue);
+      expect(plan.totalEstimatedTokens, greaterThan(SmartImageProcessor.highTextMaxTokens));
+      expect(plan.totalEstimatedTokens, lessThanOrEqualTo(8192));
+      expect(plan.slices.single.detail, 'high');
+      // The room (total budget) still caps Maximum.
+      final capped = SmartImageProcessor.computeSmartImagePlan(
+        width: 2000,
+        height: 2000,
+        mode: ImageQualityMode.maximum,
+        detectedTextHeavy: false,
+        modelMaxTokens: 8192,
+        maxTotalTokens: 2000,
+      );
+      expect(capped.totalEstimatedTokens, lessThanOrEqualTo(2000));
+    });
+
+    test('multi-attachment batches and existing drafts share the turn token budget', () {
+      final batch5 = AttachmentBudget.compute(contextLength: 16384, incomingCount: 5);
+      expect(batch5.maxTotalImageTokens * 5, lessThanOrEqualTo(batch5.turnVisionTokenCap));
+
+      final crowded = AttachmentBudget.compute(
+        contextLength: 8192,
+        existingDraftTokens: 5000,
+        existingDraftImageTokens: 2000,
+      );
+      expect(crowded.remainingTokens, lessThan(2200));
+      expect(crowded.maxTextChars, lessThan(8000));
+    });
+
+    test('tiled ultra-tall image plan obeys maxTiles and maxTotalTokens ceiling', () {
+      final plan = SmartImageProcessor.computeSmartImagePlan(
+        width: 1200,
+        height: 9000,
+        mode: ImageQualityMode.auto,
+        detectedTextHeavy: true,
+        maxTiles: 3,
+        maxTotalTokens: 2048,
+      );
+      expect(plan.slices.length, inInclusiveRange(2, 3));
+      expect(plan.totalEstimatedTokens, lessThanOrEqualTo(2048));
+      for (final s in plan.slices) {
+        expect(s.maxTokens, isNotNull);
+        expect(s.estimatedTokens, lessThanOrEqualTo(s.maxTokens!));
+      }
+    });
+
+    test('head+tail truncation preserves both start and end of long text on newline boundaries', () {
+      final lines = [
+        'HEADER_START_MARKER',
+        for (var i = 0; i < 400; i++) 'log line $i: payload payload payload payload payload payload',
+        'FATAL_CRASH_TAIL_MARKER',
+      ];
+      final doc = lines.join('\n');
+      final (cut, truncated) = FileAttachmentExtractor.truncateHeadTail(doc, 2000);
+      expect(truncated, isTrue);
+      expect(cut, contains('HEADER_START_MARKER'));
+      expect(cut, contains('FATAL_CRASH_TAIL_MARKER'));
+      expect(cut, contains('[Truncated: omitted'));
+      expect(cut.length, lessThan(2300));
+    });
+
+    test('long multi-stream digital PDF preserves both opening and closing pages when truncated', () {
+      final buf = StringBuffer('%PDF-1.4\n');
+      for (var p = 0; p < 30; p++) {
+        final marker = p == 0
+            ? 'CHAPTER_ONE_OPENING_MARKER'
+            : p == 29
+            ? 'CHAPTER_THIRTY_CLOSING_MARKER'
+            : 'middle_page_${p}_content_${'x' * 180}';
+        final stream = 'BT ($marker) Tj ET';
+        buf.write('${p * 2 + 1} 0 obj << /Type /Page >> endobj\n');
+        buf.write('${p * 2 + 2} 0 obj << /Length ${stream.length} >>\nstream\n$stream\nendstream\nendobj\n');
+      }
+      final res = FileAttachmentExtractor.extractPdfText(Uint8List.fromList(latin1.encode(buf.toString())), maxChars: 1200);
+      expect(res.pageCount, 30);
+      expect(res.truncated, isTrue);
+      expect(res.likelyScanned, isFalse);
+      expect(res.text, contains('CHAPTER_ONE_OPENING_MARKER'));
+      expect(res.text, contains('CHAPTER_THIRTY_CLOSING_MARKER'));
+    });
+
+    test('large plain-text file streams head+tail off disk cleanly with multi-byte UTF-8', () async {
+      final tmp = Directory.systemTemp.createTempSync('runmyai-stream-txt-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final logFile = File('${tmp.path}/server.log');
+      final sink = logFile.openWrite();
+      sink.writeln('BOOT_HEAD_MARKER café 日本語');
+      for (var i = 0; i < 6000; i++) {
+        sink.writeln('entry $i — 0123456789 abcdefghijklmnopqrstuvwxyz éöü');
+      }
+      sink.writeln('EXCEPTION_TAIL_MARKER stacktrace end');
+      await sink.close();
+
+      // fileLength (~360 KB) > maxTextChars (2000) * 4 -> exercises the RandomAccessFile streaming path.
+      final att = await FileAttachmentExtractor.fromFile(
+        logFile,
+        modelSupportsVision: false,
+        maxTextChars: 2000,
+      );
+      expect(att.truncated, isTrue);
+      expect(att.extractedText, contains('BOOT_HEAD_MARKER'));
+      expect(att.extractedText, contains('EXCEPTION_TAIL_MARKER'));
+      expect(att.extractedText, contains('[Truncated: omitted'));
+      expect(att.sizeBytes, logFile.lengthSync());
+    });
+
+    test('encrypted PDF without readable text is flagged and rejected with a password-protected message', () async {
+      const encPdf = '%PDF-1.4\n1 0 obj << /Type /Page >> endobj\ntrailer << /Encrypt 2 0 R >>\n%%EOF\n';
+      final bytes = Uint8List.fromList(latin1.encode(encPdf));
+      final ext = FileAttachmentExtractor.extractPdfText(bytes);
+      expect(ext.isEncrypted, isTrue);
+
+      await expectLater(
+        () => FileAttachmentExtractor.fromBytes(
+          name: 'secret.pdf',
+          bytes: bytes,
+          modelSupportsVision: false,
+        ),
+        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('password-protected'))),
+      );
+    });
+
+    test('changeImageQuality re-encodes from rawSourceBytes so Compact -> High Text recovers full resolution', () async {
+      final rgba = _makeSyntheticTextImage(1280, 1280);
+      final done = Completer<ui.Image>();
+      ui.decodeImageFromPixels(rgba, 1280, 1280, ui.PixelFormat.rgba8888, done.complete);
+      final img = await done.future;
+      final png = (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+      img.dispose();
+
+      final compact = await SmartImageProcessor.processImageBytes(
+        id: 'clip_1',
+        name: 'pasted.png',
+        bytes: png,
+        mode: ImageQualityMode.compact,
+      );
+      expect(compact.estimatedTokens, lessThanOrEqualTo(SmartImageProcessor.compactMaxTokens));
+
+      final restored = await FileAttachmentExtractor.changeImageQuality(
+        compact,
+        mode: ImageQualityMode.highText,
+        rawSourceBytes: png,
+      );
+      expect(restored.qualityMode, ImageQualityMode.highText);
+      expect(restored.estimatedTokens, greaterThan(compact.estimatedTokens));
+      expect(restored.imageParts.first.width, greaterThan(compact.imageParts.first.width));
     });
   });
 }

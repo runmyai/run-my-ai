@@ -3,7 +3,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +20,8 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/context_settings.dart';
 import 'package:runmyai/ui/pages/settings_page.dart';
+import 'package:runmyai/system/watch.dart';
+import 'store_models.dart';
 
 const _file = ModelFile(id: 'm/f', quantization: 'q', sizeBytes: 1);
 
@@ -36,6 +37,7 @@ class _Backend implements Backend {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) => const Stream.empty();
   @override
@@ -52,9 +54,9 @@ class _GpuBackend extends _Backend implements TuneControl {
   List<({String key, String name, String desc, int mib})> cards = const [(key: 'CUDA0', name: 'CUDA0', desc: '', mib: 12288)];
   @override
   bool sharesRam = false;
-  final tuned = ValueNotifier<String?>(null);
+  final tuned = Watch<String?>(null);
   @override
-  ValueListenable<String?> get tuning => tuned;
+  Watchable<String?> get tuning => tuned;
   @override
   Map<String, dynamic>? savedTune(ModelFile file) => null;
   @override
@@ -62,6 +64,7 @@ class _GpuBackend extends _Backend implements TuneControl {
 }
 
 void main() {
+  setUp(useTestStoreModels);
   group('the command', () {
     test('the default reaches every Auto command with a card; the rest of the command stays', () {
       for (final length in autoContextLengths) {
@@ -244,6 +247,8 @@ void main() {
           (key: 'CUDA0', name: 'CUDA0', desc: '', mib: 8192),
         ];
       final container = await show(tester, backend);
+      await tester.scrollUntilVisible(find.text('VRAM headroom'), 200, scrollable: find.byType(Scrollable).first);
+      await tester.pump();
       expect(find.text('VRAM headroom'), findsOneWidget, reason: 'one heading above the rows');
       expect(
         find.byTooltip(
@@ -321,56 +326,58 @@ void main() {
     test('elastic RAM beside a separate card and on the CPU alone: a built-in GPU used as the card runs with fixed memory, no VRAM row', () async {
       final separate = await withCards([card('CUDA0', 12 * 1024, 10)]);
       final file = (await separate.loadCatalog()).first.files.first;
+      expect(separate.maxContext(file), 262144, reason: 'no model file to read: the present models\' longest, not the list\'s top');
+      expect(separate.autoCommands(file).keys, standardContextLengths);
       expect(separate.sharesRam, isFalse);
-      expect(separate.autoCommands(file)[4096], contains('--moe-stream-elastic 1'));
+      expect(separate.autoCommands(file)[32768], contains('--moe-stream-elastic 1'));
       final built = await withCards([], built: [32 * 1024]);
       expect(built.sharesRam, isTrue);
-      expect(built.autoCommands(file)[4096], isNot(contains('--moe-stream-elastic')));
+      expect(built.autoCommands(file)[32768], isNot(contains('--moe-stream-elastic')));
       expect((await withCards([])).sharesRam, isFalse, reason: 'no card at all');
-      expect((await withCards([])).autoCommands(file)[4096], contains('--moe-stream-elastic 1'), reason: 'the CPU alone: elastic RAM too');
+      expect((await withCards([])).autoCommands(file)[32768], contains('--moe-stream-elastic 1'), reason: 'the CPU alone: elastic RAM too');
     });
 
     test('one card with a name: its own list form; nothing else about the cards from the app', () async {
       final backend = await withCards([card('CUDA0', 12 * 1024, 10)]);
       final file = (await backend.loadCatalog()).first.files.first;
       Storage(dir).writePrefs(const PrefsData(vramHeadroom: {'CUDA0': 1.5}));
-      expect(backend.autoCommands(file)[4096], autoCommand(4096, vramFree: 'CUDA0=1536MiB', elastic: true));
+      expect(backend.autoCommands(file)[32768], autoCommand(32768, vramFree: 'CUDA0=1536MiB', elastic: true));
       Storage(dir).writePrefs(const PrefsData());
-      expect(backend.autoCommands(file)[4096], contains('--moe-stream-vram-free CUDA0=512MiB '));
+      expect(backend.autoCommands(file)[32768], contains('--moe-stream-vram-free CUDA0=512MiB '));
     });
 
     test("several cards: each keeps its own value free; which card does what is the autotuner's and the engine's", () async {
       final backend = await withCards([card('CUDA0', 12 * 1024, 10), card('CUDA1', 12 * 1024, 20)]);
       final file = (await backend.loadCatalog()).first.files.first;
       Storage(dir).writePrefs(const PrefsData(vramHeadroom: {'CUDA0': 1, 'CUDA1': 0.75}));
-      final c = backend.autoCommands(file)[4096]!;
-      expect(c, autoCommand(4096, vramFree: 'CUDA0=1024MiB,CUDA1=768MiB', elastic: true));
+      final c = backend.autoCommands(file)[32768]!;
+      expect(c, autoCommand(32768, vramFree: 'CUDA0=1024MiB,CUDA1=768MiB', elastic: true));
       for (final flag in [' -ts ', '--device', '--moe-stream-vram-device', 'gpu-layers']) {
         expect(c, isNot(contains(flag)));
       }
       // a card without a value takes the default
       Storage(dir).writePrefs(const PrefsData(vramHeadroom: {'CUDA1': 4}));
-      expect(backend.autoCommands(file)[4096], contains('--moe-stream-vram-free CUDA0=512MiB,CUDA1=4096MiB '));
+      expect(backend.autoCommands(file)[32768], contains('--moe-stream-vram-free CUDA0=512MiB,CUDA1=4096MiB '));
       // the older single value reaches every card without one of its own
       Storage(dir).writePrefs(const PrefsData(vramHeadroomGiB: 2));
-      expect(backend.autoCommands(file)[4096], contains('--moe-stream-vram-free CUDA0=2048MiB,CUDA1=2048MiB '));
+      expect(backend.autoCommands(file)[32768], contains('--moe-stream-vram-free CUDA0=2048MiB,CUDA1=2048MiB '));
     });
 
     test("no card: the CPU. A small separate card is the engine's to use", () async {
       final none = await withCards([]);
       final file = (await none.loadCatalog()).first.files.first;
-      expect(none.autoCommands(file)[4096], autoCommand(4096, elastic: true));
-      expect((await withCards([card('CUDA0', 2 * 1024, 5)])).autoCommands(file)[4096],
-          autoCommand(4096, vramFree: 'CUDA0=512MiB', elastic: true));
+      expect(none.autoCommands(file)[32768], autoCommand(32768, elastic: true));
+      expect((await withCards([card('CUDA0', 2 * 1024, 5)])).autoCommands(file)[32768],
+          autoCommand(32768, vramFree: 'CUDA0=512MiB', elastic: true));
     });
 
     test('a model whose data files have their own names: named in its command, the VRAM list only with a card', () async {
       final backend = await withCards([card('CUDA0', 12 * 1024, 10)]);
       final qwen = (await backend.loadCatalog()).last.files.first;
-      final c = backend.autoCommands(qwen)[4096]!;
+      final c = backend.autoCommands(qwen)[32768]!;
       expect(c, contains('--moe-stream-correction {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction'));
       expect(c, contains('--moe-stream-vram-experts-file {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json'));
-      final onCpu = (await withCards([])).autoCommands(qwen)[4096]!;
+      final onCpu = (await withCards([])).autoCommands(qwen)[32768]!;
       expect(onCpu, contains('--moe-stream-correction {models}/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction'));
       expect(onCpu, isNot(contains('vram-experts')));
     });

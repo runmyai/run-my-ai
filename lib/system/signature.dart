@@ -1,9 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
+import 'package:meta/meta.dart';
 import 'package:ed25519_edwards/ed25519_edwards.dart' as ed;
 
 import 'downloads.dart';
@@ -19,6 +20,9 @@ const _testBuildKey = String.fromEnvironment('RUNMYAI_TEST_UPDATE_KEY');
 /// The key signatures are checked against: [updateKey], or a test build's own (tests sign their own releases too).
 @visibleForTesting
 String checkKey = _testBuildKey.isEmpty ? updateKey : _testBuildKey;
+
+/// The key in use now ([checkKey]), for work handed to another isolate (which starts with its own copy of it).
+String currentCheckKey() => checkKey;
 
 /// Whether [signature] (base64, as in SHA256SUMS.sig) is [key]'s (default [checkKey]) Ed25519 signature of [data].
 bool signedByUs(List<int> data, String signature, {String? key}) {

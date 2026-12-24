@@ -17,6 +17,7 @@ import 'package:runmyai/benchmark/hardware.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/engine/engine_download.dart';
 import 'package:runmyai/engine/tuning.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/downloads.dart';
 import 'package:runmyai/system/folders.dart';
@@ -63,7 +64,7 @@ List<int> _engineTar({bool withProgram = true}) {
   final archive = Archive()
     ..add(ArchiveFile.bytes('tokenwing/libggml.so.1', [for (var i = 0; i < 1 << 20; i++) random.nextInt(256)]))
     ..add(ArchiveFile.symlink('tokenwing/libggml.so', 'libggml.so.1'));
-  if (withProgram) archive.add(ArchiveFile.string('tokenwing/llama-server', '#!/bin/sh\necho engine\n')..mode = 0x1ed);
+  if (withProgram) archive.add(ArchiveFile.string('tokenwing/$engineProgram', '#!/bin/sh\necho engine\n')..mode = 0x1ed);
   return GZipEncoder().encodeBytes(TarEncoder().encodeBytes(archive));
 }
 
@@ -118,7 +119,7 @@ class _GitHub {
       } else if (path.startsWith('/dl/') && files.containsKey(path.substring(4))) {
         final bytes = files[path.substring(4)]!;
         final range = request.headers.value(HttpHeaders.rangeHeader);
-        final archive = path.endsWith('.tar.gz');
+        final archive = path.endsWith('.tar.gz') || path.endsWith('.zip');
         if (archive) ranges.add(range);
         var from = 0;
         if (range != null) {
@@ -159,7 +160,7 @@ class _GitHub {
       } else {
         final bytes = value as List<int>, sha = '${sha256.convert(bytes)}';
         store[sha] = bytes;
-        entries.add({'path': key, 'size': bytes.length, 'sha256': sha, if (key == 'llama-server') 'program': true});
+        entries.add({'path': key, 'size': bytes.length, 'sha256': sha, if (key == engineProgram) 'program': true});
       }
     }
     put(
@@ -246,6 +247,12 @@ void main() {
       expect(pickEngineBuild(os: 'linux', arch: 'x64', gpus: [_nv(8192), _other(0)], cuda12: false).mixed, isFalse);
       // a built-in GPU alone still counts
       expect(_pick([_amd(512)]), 'rocm');
+      // the NVIDIA card without its driver (a container without NVIDIA's runtime, the open driver): Vulkan is what can
+      // use it, not the built-in chip's ROCm
+      expect(_pick([_other(0), _amd(512)]), 'vulkan');
+      expect(pickEngineBuild(os: 'linux', arch: 'x64', gpus: [_other(0), _amd(512)], cuda12: false).mixed, isFalse);
+      // a separate AMD card of 2 GiB or more still wins over an NVIDIA card without its driver
+      expect(_pick([_other(0), _amd(8176)]), 'rocm');
     });
   });
 
@@ -336,10 +343,10 @@ void main() {
       Directory(engine).createSync();
       File('$engine/old-file').writeAsStringSync('old engine');
       expect(await download(await github.latest()).run(), isTrue);
-      final program = File('$engine/llama-server');
+      final program = File('$engine/$engineProgram');
       expect(program.existsSync(), isTrue);
       expect(program.statSync().modeString(), startsWith('rwx'));
-      expect(Link('$engine/libggml.so').targetSync(), 'libggml.so.1');
+      if (!Platform.isWindows) expect(Link('$engine/libggml.so').targetSync(), 'libggml.so.1');
       expect(File('$engine/old-file').existsSync(), isFalse);
       expect(installedEngine(engine), (build: 'cpu', version: 'v0.1.0'));
       expect(main.listSync().map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), ['engine']);
@@ -349,32 +356,58 @@ void main() {
       final shared = List<int>.generate(300000, (i) => i % 251), program = utf8.encode('#!/bin/sh\necho new engine\n');
       github.put(asset, _engineTar());
       github.putFileList('linux-x64-cpu', {
-        'llama-server': program,
+        engineProgram: program,
         'libggml.so.1': shared,
         'libggml.so': 'link:libggml.so.1',
       });
       Directory(engine).createSync();
       File('$engine/libggml.so.1').writeAsBytesSync(shared);
-      File('$engine/llama-server').writeAsStringSync('old engine');
+      File('$engine/$engineProgram').writeAsStringSync('old engine');
       expect(await download(await github.latest()).run(), isTrue);
       expect(github.storeAsked, {'${sha256.convert(program)}'}, reason: 'the file this engine already had is not downloaded');
       expect(github.ranges, isEmpty, reason: 'the whole package is not downloaded');
-      expect(File('$engine/llama-server').readAsBytesSync(), program);
-      expect(File('$engine/llama-server').statSync().modeString(), startsWith('rwx'));
+      expect(File('$engine/$engineProgram').readAsBytesSync(), program);
+      expect(File('$engine/$engineProgram').statSync().modeString(), startsWith('rwx'));
       expect(File('$engine/libggml.so.1').readAsBytesSync(), shared);
-      expect(Link('$engine/libggml.so').targetSync(), 'libggml.so.1');
+      if (!Platform.isWindows) expect(Link('$engine/libggml.so').targetSync(), 'libggml.so.1');
       expect(installedEngine(engine), (build: 'cpu', version: 'v0.1.0'));
       expect(main.listSync().map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), ['engine']);
     });
 
+    test('an update uses the last install\'s recorded checksums; a recorded file at another size is downloaded again', () async {
+      final shared = List<int>.generate(300000, (i) => i % 251), other = List<int>.generate(200000, (i) => (i * 3) % 251);
+      final program = utf8.encode('#!/bin/sh\necho new engine\n');
+      github.put(asset, _engineTar());
+      github.putFileList('linux-x64-cpu', {engineProgram: program, 'libggml.so.1': shared, 'libother.so': other});
+      Directory(engine).createSync();
+      File('$engine/libggml.so.1').writeAsBytesSync(shared);
+      File('$engine/libother.so').writeAsBytesSync(other.sublist(0, 1000)); // damaged: its size is not the list's
+      File('$engine/$engineProgram').writeAsStringSync('old engine');
+      File('$engine/$installedFileName').writeAsStringSync(jsonEncode({
+        'build': 'cpu',
+        'version': 'v0.0.9',
+        'files': {
+          'libggml.so.1': '${sha256.convert(shared)}',
+          'libother.so': '${sha256.convert(other)}',
+          engineProgram: '${sha256.convert(utf8.encode('old engine'))}',
+        },
+      }));
+      expect(await download(await github.latest()).run(), isTrue);
+      expect(github.storeAsked, {'${sha256.convert(program)}', '${sha256.convert(other)}'},
+          reason: 'the recorded file at its size is reused; the damaged one comes again');
+      expect(File('$engine/libggml.so.1').readAsBytesSync(), shared);
+      expect(File('$engine/libother.so').readAsBytesSync(), other);
+      expect(File('$engine/$engineProgram').readAsBytesSync(), program);
+    });
+
     test('a file list whose checksum is not the signed one installs nothing', () async {
       github.put(asset, _engineTar());
-      github.putFileList('linux-x64-cpu', {'llama-server': utf8.encode('x')});
+      github.putFileList('linux-x64-cpu', {engineProgram: utf8.encode('x')});
       github.files['engine-files.json'] = utf8.encode('{"format":1}');
       Directory(engine).createSync();
-      File('$engine/llama-server').writeAsStringSync('old engine');
+      File('$engine/$engineProgram').writeAsStringSync('old engine');
       await expectLater(download(await github.latest()).run(), throwsA(isA<DownloadFailure>()));
-      expect(File('$engine/llama-server').readAsStringSync(), 'old engine');
+      expect(File('$engine/$engineProgram').readAsStringSync(), 'old engine');
     });
 
     test('an unsigned release, or one whose signature does not match, installs nothing', () async {
@@ -404,7 +437,7 @@ void main() {
       github.hold = null;
       expect(await download(await github.latest()).run(), isTrue);
       expect(github.ranges, [null, 'bytes=$kept-']);
-      expect(File('$engine/llama-server').existsSync(), isTrue);
+      expect(File('$engine/$engineProgram').existsSync(), isTrue);
     });
 
     test('a checksum that does not match: the file is deleted and nothing is installed', () async {
@@ -429,7 +462,7 @@ void main() {
     test('a failed unpack leaves the old engine as it was', () async {
       github.put(asset, _engineTar());
       Directory(engine).createSync();
-      File('$engine/llama-server').writeAsStringSync('old');
+      File('$engine/$engineProgram').writeAsStringSync('old');
       final d = download(
         await github.latest(),
         unpack: (archive, folder) async {
@@ -438,7 +471,7 @@ void main() {
         },
       );
       await expectLater(d.run(), throwsA(isA<DownloadFailure>()));
-      expect(File('$engine/llama-server').readAsStringSync(), 'old');
+      expect(File('$engine/$engineProgram').readAsStringSync(), 'old');
       expect(Directory('$engine.new').existsSync(), isFalse);
       // the checked archive stays, so trying again does not download it again
       expect(d.part.existsSync(), isTrue);
@@ -512,7 +545,7 @@ void main() {
         }
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('engine-setup')), findsNothing);
-        expect(File('${dir.path}/engine/llama-server').existsSync(), isTrue);
+        expect(File('${dir.path}/engine/$engineProgram').existsSync(), isTrue);
         expect(installedEngine('${dir.path}/engine')?.version, 'v0.1.0');
       });
     },
@@ -544,6 +577,78 @@ void main() {
       }
       expect(find.text("The engine download isn't available yet."), findsOneWidget);
       expect(find.byKey(const Key('engine-retry')), findsOneWidget);
+    });
+  });
+
+  testWidgets('the engine step left for the background: its download goes on without the window, and stops with Pause', (
+    tester,
+  ) async {
+    final github = _GitHub()..hold = Completer<void>();
+    final dir = Directory.systemTemp.createTempSync('enginedl-bg');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    await tester.runAsync(() async {
+      await github.start();
+      for (final b in engineBuilds(thisOs, thisArch)) {
+        github.put(engineAsset(thisOs, thisArch, b), _engineTar());
+      }
+      addTearDown(() => github.server.close(force: true));
+      final container = ProviderContainer(
+        overrides: [
+          storageProvider.overrideWithValue(Storage(dir)),
+          foldersProvider.overrideWith(() => _Folders(dir.path)),
+          backendProvider.overrideWithValue(DummyBackend()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildTheme(Brightness.light),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (_) => EngineSetup(releases: github.api, firstStart: true),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      Future<void> until(bool Function() done) async {
+        for (var i = 0; i < 400 && !done(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+          await tester.pump();
+        }
+        expect(done(), isTrue);
+      }
+
+      bool shows(String key) => find.byKey(Key(key)).evaluate().isNotEmpty;
+      EngineSetupState state() => container.read(engineSetupProvider);
+      await tester.tap(find.text('open'));
+      await until(() => shows('engine-download'));
+      expect(shows('setup-background'), isFalse, reason: 'nothing is on its way yet');
+      await tester.tap(find.byKey(const Key('engine-download')));
+      await until(() => shows('setup-background') && (state().progress?.done ?? 0) > 0);
+      // Paused: nothing is on its way.
+      await tester.tap(find.byKey(const Key('engine-pause')));
+      await until(() => shows('engine-resume'));
+      expect(shows('setup-background'), isFalse);
+      await tester.tap(find.byKey(const Key('engine-resume')));
+      await until(() => shows('setup-background') && (state().progress?.done ?? 0) > 0);
+      await tester.tap(find.byKey(const Key('setup-background')));
+      await until(() => !shows('engine-setup'));
+      expect(state().phase, EngineSetupPhase.downloading);
+      expect(state().percent(null), inInclusiveRange(1, 99));
+      expect(File('${dir.path}/engine/$engineProgram').existsSync(), isFalse);
+      github.hold!.complete();
+      await until(() => state().phase == EngineSetupPhase.installed);
+      expect(File('${dir.path}/engine/$engineProgram').existsSync(), isTrue);
     });
   });
 }
