@@ -32,6 +32,7 @@ import '../system/signature.dart';
 import '../system/store_api.dart';
 import '../system/updater.dart' show modelNeedsUpdate;
 import '../system/watch.dart';
+import '../system/win32_processes.dart';
 import 'backend.dart';
 
 /// The models on this computer and how each one starts.
@@ -1087,10 +1088,12 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     try {
       final folder = Directory('$_activeStateFolder${Platform.pathSeparator}kv');
       if (!await folder.exists()) return;
+      final running = win32Processes();
       await for (final e in folder.list(followLinks: false)) {
         final pid = RegExp(r'[\\/](\d+)-\d+$').firstMatch(e.path)?[1];
         // (Another copy of the app may run its own engine on this folder.)
-        if (e is! Directory || pid == null || Directory('/proc/$pid').existsSync()) continue;
+        if (e is! Directory || pid == null) continue;
+        if (running.containsKey(int.parse(pid)) || Directory('/proc/$pid').existsSync()) continue;
         await e.delete(recursive: true);
       }
     } on FileSystemException {

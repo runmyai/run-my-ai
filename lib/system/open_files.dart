@@ -4,6 +4,8 @@ import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
+import 'win32_processes.dart';
+
 /// A file another program has open, and that program's name.
 typedef OpenFile = ({String name, String program});
 
@@ -11,7 +13,7 @@ typedef OpenFile = ({String name, String program});
 /// is none, or when the system can't say. A program that read a file and let go of it is not seen.
 Future<OpenFile?> openFileUnder(String folder, {bool Function(int pid)? ours}) {
   if (Platform.isLinux) return Isolate.run(() => _openOnLinux(folder, ours ?? _startedByUs));
-  if (Platform.isWindows) return Isolate.run(() => _openOnWindows(folder, pid));
+  if (Platform.isWindows) return Isolate.run(() => _openOnWindows(folder, ours));
   return Future.value();
 }
 
@@ -68,7 +70,7 @@ OpenFile? _openOnLinux(String folder, bool Function(int pid) ours) {
 }
 
 /// Asks Windows' Restart Manager, which knows the programs that have a file open.
-OpenFile? _openOnWindows(String folder, int ourPid) {
+OpenFile? _openOnWindows(String folder, bool Function(int pid)? asked) {
   final List<String> files;
   try {
     files = [
@@ -78,16 +80,18 @@ OpenFile? _openOnWindows(String folder, int ourPid) {
   } on FileSystemException {
     return null;
   }
+  final processes = asked == null ? win32Processes() : const <int, int>{};
+  final ours = asked ?? (int other) => startedBy(other, pid, processes);
   try {
     final manager = _RestartManager();
     // Many files at once, then halves of the hit, down to the one file.
     for (var from = 0; from < files.length; from += 500) {
       var part = files.sublist(from, from + 500 < files.length ? from + 500 : files.length);
-      var program = manager.programUsing(part, ourPid);
+      var program = manager.programUsing(part, ours);
       if (program == null) continue;
       while (part.length > 1) {
         final half = part.sublist(0, part.length ~/ 2);
-        final inHalf = manager.programUsing(half, ourPid);
+        final inHalf = manager.programUsing(half, ours);
         part = inHalf == null ? part.sublist(part.length ~/ 2) : half;
         program = inHalf ?? program;
       }
@@ -116,8 +120,8 @@ class _RestartManager {
   // the service name and four numbers.
   static const _entrySize = 668, _nameAt = 12, _entries = 16;
 
-  /// The name of a program that has one of [files] open, not counting [ourPid].
-  String? programUsing(List<String> files, int ourPid) => using((arena) {
+  /// The name of a program that has one of [files] open, not counting [ours].
+  String? programUsing(List<String> files, bool Function(int pid) ours) => using((arena) {
         final session = arena<Uint32>();
         if (_start(session, 0, arena<Uint16>(33).cast()) != 0) return null;
         try {
@@ -132,7 +136,7 @@ class _RestartManager {
           if (answer != 0 && answer != 234) return null; // (234: more programs than asked for)
           for (var i = 0; i < count.value && i < _entries; i++) {
             final entry = found + i * _entrySize;
-            if (entry.cast<Uint32>().value == ourPid) continue;
+            if (ours(entry.cast<Uint32>().value)) continue;
             return (entry + _nameAt).cast<Utf16>().toDartString();
           }
           return null;
