@@ -141,7 +141,7 @@ jobs:
 
       - name: Run Windows core tests
         if: matrix.platform == 'windows'
-        run: flutter test test/first_run_test.dart test/github_api_test.dart test/hardware_test.dart test/hashing_test.dart test/kv_type_test.dart test/markdown_test.dart test/model_choice_test.dart test/serve_test.dart test/sound_test.dart test/tuning_test.dart
+        run: flutter test test/cli_test.dart test/first_run_test.dart test/github_api_test.dart test/hardware_test.dart test/hashing_test.dart test/kv_type_test.dart test/markdown_test.dart test/model_choice_test.dart test/serve_test.dart test/sound_test.dart test/terminal_command_test.dart test/tuning_test.dart
 
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
@@ -169,13 +169,12 @@ jobs:
         shell: bash
         run: ./tool/packaging/add_harness.sh --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
 
-      - name: Smoke check of the packed harness (Linux)
+      - name: Smoke check of the packed harness
         # every package it loads at run time is packed, and one message with a tool call works against a stand-in engine
-        if: matrix.platform == 'linux'
-        run: node tool/packaging/smoke_harness.mjs "build/linux/${{ matrix.arch }}/release/bundle"
+        run: node tool/packaging/smoke_harness.mjs "build/${{ matrix.platform }}/${{ matrix.arch }}/${{ matrix.platform == 'windows' && 'runner/Release' || 'release/bundle' }}"
 
-      - name: Add the command line (Linux)
-        if: matrix.platform == 'linux'
+      - name: Add the command line
+        shell: bash
         run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"
 
       - name: Package Linux AppImage

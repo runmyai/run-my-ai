@@ -179,9 +179,12 @@ try {
   if (!replies.includes('smoke done')) fail("the engine's reply did not come back");
   console.log(`one message: ${completions} engine calls, tool ${toolOutput.includes('smoke-ok') ? 'ran' : 'did not run'}, reply ${replies.includes('smoke done') ? 'back' : 'missing'}`);
 } finally {
-  harnessProcess.kill();
+  const ended = new Promise((r) => harnessProcess.once('exit', r));
+  if (harnessProcess.exitCode === null && harnessProcess.kill()) await ended;
   engine.close();
-  rmSync(home, { recursive: true, force: true });
+  engine.closeAllConnections();
+  // (Windows lets go of the folder a moment after the last program in it has ended)
+  rmSync(home, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
 }
 if (failed) {
   const lines = stderr.split('\n').filter((l) => /error|cannot find|failed/i.test(l)).slice(0, 15);
