@@ -431,13 +431,12 @@ class CliService {
     }
   }
 
+  /// Ctrl+C while [_download] follows a download: it ends that command itself, with what it says then.
   void _pause(List<String> args, Reply reply) {
-    final file = _files.where((f) => f.id == args.firstOrNull).firstOrNull;
-    if (file != null) {
-      _queue.remove(file);
-      _downloads[file.id]?.stop();
-    }
-    reply.end();
+    final file = _find(args.firstOrNull, reply);
+    if (file == null) return;
+    _queue.remove(file);
+    _downloads[file.id]?.stop();
   }
 
   /// Measures the PC for [file] after its download, as the app does; while a model is hosted it is left for later

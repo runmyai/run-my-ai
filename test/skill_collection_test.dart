@@ -22,6 +22,23 @@ import 'package:runmyai/ui/settings/skills_section.dart';
 import 'system_paths.dart';
 
 void main() {
+  test('an update cut short by the end of the app: the skill as it was goes back; a finished one leaves nothing', () async {
+    final data = Directory.systemTemp.createTempSync('runmyai-skills-cut-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final aside = oursSkillsUpdatingDir(data);
+    File('${aside.path}/lost-skill-1700000000000/SKILL.md')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('mine');
+    File('${aside.path}/done-1700000000001/SKILL.md').createSync(recursive: true);
+    File('${oursSkillsDir(data).path}/done/SKILL.md')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('new');
+    await cleanupSkillTempFolders(data);
+    expect(File('${oursSkillsDir(data).path}/lost-skill/SKILL.md').readAsStringSync(), 'mine');
+    expect(File('${oursSkillsDir(data).path}/done/SKILL.md').readAsStringSync(), 'new');
+    expect(aside.listSync(), isEmpty);
+  });
+
   group('collection installs', () {
     late Directory root;
     late Directory ours;

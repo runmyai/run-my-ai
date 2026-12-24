@@ -673,7 +673,6 @@ class ChatDb {
 
   /// Removes message [node] of the chat and any message after it, with their words in the index.
   void removeMessage(String chatId, int node) {
-    final images = <String>{};
     _inTransaction(() {
       final num = _num[chatId];
       if (num == null) return;
@@ -688,15 +687,12 @@ class ChatDb {
         gone.addAll(followers[gone[i]] ?? const []);
       }
       for (final id in gone) {
-        final attached = _db.select('SELECT attachments FROM messages WHERE id = ?', [id]).firstOrNull?['attachments'];
-        if (attached is String) images.addAll(_pathsIn(attached));
         _db.execute('DELETE FROM messages_fts WHERE rowid = ?', [id]);
         _db.execute('DELETE FROM display_entries WHERE after_id = ?', [id]);
         _db.execute('DELETE FROM messages WHERE id = ?', [id]);
       }
     });
-    // Their images, unless another message (another version of it) still shows them.
-    dropImageFiles(images);
+    // (Their image files stay until the next start's clean-up: the message may be sent again, or is back in the box.)
   }
 
   /// A new message: the chat's time changes and it leaves any place it was dragged to (the top of Today).

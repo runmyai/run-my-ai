@@ -76,6 +76,11 @@ jobs:
             platform: windows
             arch: x64
             artifact: RunMyAI-windows-x64.exe
+          - id: windows-arm64
+            os: windows-11-arm
+            platform: windows
+            arch: arm64
+            artifact: RunMyAI-windows-arm64.exe
 
     steps:
       - name: Checkout repository
@@ -112,7 +117,7 @@ jobs:
           # (the toolchain itself comes from native/term-helper/rust-toolchain.toml at the build)
           command -v rustup >/dev/null && exit 0
           if [ "${{ matrix.platform }}" = windows ]; then
-            curl -sSfL -o rustup-init.exe https://win.rustup.rs/x86_64
+            curl -sSfL -o rustup-init.exe "https://win.rustup.rs/${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}"
             ./rustup-init.exe -y --profile minimal --default-toolchain none
             rm rustup-init.exe
           else

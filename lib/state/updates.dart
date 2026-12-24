@@ -19,6 +19,7 @@ import 'about.dart';
 import 'benchmark.dart';
 import 'chats.dart';
 import 'installed.dart';
+import 'jobs.dart';
 import 'library.dart';
 import 'prefs.dart';
 import 'providers.dart';
@@ -186,6 +187,42 @@ final relaunchProvider = Provider<Future<void> Function()>((ref) => relaunchApp)
 final fileHashesProvider = Provider<FileHashes>(
   (ref) => FileHashes(File('${ref.read(storageProvider).dir.path}${Platform.pathSeparator}file_hashes.json')),
 );
+
+/// Whether the engine has a model in memory (or is loading one).
+final modelLoadedProvider = Provider<bool>((ref) {
+  final Object backend = ref.watch(backendProvider);
+  if (backend is! EngineControl) return false;
+  final state = backend.engineState;
+  void changed() => ref.invalidateSelf();
+  state.addListener(changed);
+  ref.onDispose(() => state.removeListener(changed));
+  return state.value.phase != EnginePhase.stopped;
+});
+
+/// Why nothing can be updated now; null when it can. The update restarts the app, so nothing may be running in it.
+final updateBusyProvider = Provider<String?>((ref) {
+  if (ref.watch(chatsProvider.select((s) => s.replyingId != null))) {
+    return 'A reply is being written - update when it finishes.';
+  }
+  if (ref.watch(benchmarkProvider.select((s) => s.running))) {
+    return 'A benchmark is running - update when it finishes.';
+  }
+  if (ref.watch(serveProvider.select((s) => s.busy))) return 'A model is hosted - update when hosting ends.';
+  if (ref.watch(tuningRunsProvider.select((s) => s.tuning != null || s.preparing != null))) {
+    return 'The PC is being measured for a model - update when that finishes.';
+  }
+  if (ref.watch(skillInstallingProvider.select((s) => s.isNotEmpty))) {
+    return 'A skill is being installed - update when it finishes.';
+  }
+  if (ref.watch(chatsProvider.select((s) => s.idleCompacting != null))) {
+    return 'A chat is being shortened - update when it finishes.';
+  }
+  if (ref.watch(jobsProvider.select((s) => s.jobs.values.any((j) => j.running && j.backgrounded)))) {
+    return 'A background task is running. Stop it first.';
+  }
+  if (ref.watch(modelLoadedProvider)) return 'The model is loaded. Unload it in a chat first.';
+  return null;
+});
 
 /// Looks once, when the app starts, for newer versions of the app, the downloaded engine and the downloaded models
 /// (quietly: nothing is said when that fails), and updates them all to the newest on the user's click.
@@ -358,18 +395,7 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
   }
 
   /// Why the engine cannot be stopped for an update now; null when it can.
-  String? get busyReason {
-    if (ref.read(chatsProvider).replyingId != null) return 'A reply is being written - update when it finishes.';
-    if (ref.read(benchmarkProvider).running) return 'A benchmark is running - update when it finishes.';
-    if (ref.read(serveProvider).busy) return 'A model is hosted - update when hosting ends.';
-    final runs = ref.read(tuningRunsProvider);
-    if (runs.tuning != null || runs.preparing != null) {
-      return 'The PC is being measured for a model - update when that finishes.';
-    }
-    if (ref.read(skillInstallingProvider).isNotEmpty) return 'A skill is being installed - update when it finishes.';
-    if (ref.read(chatsProvider).idleCompacting != null) return 'A chat is being shortened - update when it finishes.';
-    return null;
-  }
+  String? get busyReason => ref.read(updateBusyProvider);
 
   void _show(DownloadProgress p) {
     if (ref.mounted) state = state.copyWith(progress: () => p);

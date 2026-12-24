@@ -779,10 +779,10 @@ void main() {
       db.addMessage('c1', 2, ChatMessage(Role.user, 'one again', attachments: [image('a'), image('b')]), parent: ChatDb.noParent);
 
       db.removeMessage('c1', 2);
-      expect(file('c1/b_0.png').existsSync(), isFalse);
-      expect(file('c1/a_0.png').existsSync(), isTrue, reason: 'the first version still shows it');
+      expect(file('c1/b_0.png').existsSync(), isTrue, reason: 'the message may be sent again, with its picture');
 
       db.dropImageFiles();
+      expect(file('c1/b_0.png').existsSync(), isFalse, reason: 'no message shows it any more');
       expect(Directory('${images.path}/gone').existsSync(), isFalse);
       expect(file('c1/a_0.png').existsSync(), isTrue);
 
