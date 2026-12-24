@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 
 TOOLS = ("node", "uv", "ripgrep", "python", "git")
-PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64")
+PLATFORMS = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 
 
 def sha256(path):
