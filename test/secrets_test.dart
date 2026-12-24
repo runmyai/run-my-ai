@@ -497,6 +497,44 @@ void main() {
     });
   });
 
+  test('the master password is not asked for a variable the PC sets itself, nor again right after a Cancel', () async {
+    final refusing = _RefusingKeyring();
+    await store(withKeyring: refusing, newMaster: () => 'correct horse battery')
+        .saveNamedEntry(name: 'MY_KEY', kind: 'password', value: 'v');
+    final client = FakeHarnessClient();
+    final container = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        harnessChatClientProvider.overrideWithValue(client),
+        chatsProvider.overrideWith(_Chats.new),
+        keyringStoreProvider.overrideWithValue(refusing),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(client.dispose);
+    container.read(secretsProvider);
+    var asked = 0;
+    container.read(secretsProvider.notifier).masterPrompt = (setting, wrong) async {
+      asked++;
+      return null;
+    };
+    Future<String?> fill(String name) async {
+      final n = client.secretFillResponses.length;
+      client.emitEvent({'type': 'secret_fill_request', 'id': 'f$n', 'name': name});
+      for (var i = 0; i < 500 && client.secretFillResponses.length == n; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      return client.secretFillResponses.last.value;
+    }
+
+    expect(await fill('PATH'), isNull);
+    expect(asked, 0);
+    expect(await fill('MY_KEY'), isNull);
+    expect(asked, 1);
+    expect(await fill('OTHER'), isNull);
+    expect(asked, 1, reason: 'closed a moment ago');
+  });
+
   test('a keyring error never mints over an existing store', () async {
     final first = store(newMaster: () => 'unused-master');
     await first.saveEntry(name: 'n', kind: 'password', program: 'git', target: 'github.com', value: 'v1');

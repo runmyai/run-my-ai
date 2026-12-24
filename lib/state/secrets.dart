@@ -1043,10 +1043,20 @@ class SecretsNotifier extends Notifier<SecretsState> {
     _needsYou(ask);
   }
 
+  /// When the user last closed the master-password dialog a `$NAME` had opened.
+  DateTime? _fillDeclined;
+
   /// A `$NAME` fill or job-tool secret write asks for a saved value by
   /// name; the answer stays in memory only (null: no such name).
   Future<void> _answerSecretFill(String id, String name) async {
-    await _unlockInteractive();
+    final store = _secretStore, declined = _fillDeclined;
+    // The master password is not asked for a variable the PC sets itself ($HOME), nor again soon after a Cancel.
+    if (Platform.environment.containsKey(name) ||
+        (declined != null && DateTime.now().difference(declined) < const Duration(minutes: 10))) {
+      await store.unlock();
+    } else {
+      _fillDeclined = !await _unlockInteractive() && store.hasWrappedKey ? DateTime.now() : null;
+    }
     final value = _secretStore.findByName(name)?.value;
     _client?.respondSecretFill(id, value);
   }
