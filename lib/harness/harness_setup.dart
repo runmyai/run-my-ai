@@ -87,6 +87,8 @@ HarnessManager startHarnessSetup(
     agentDir: _join(harnessFolder, 'agent'),
     homeDir: _join(harnessFolder, 'home'),
     pathEntries: paths.pathEntries,
+    gitCmd: Platform.isWindows ? paths.gitCmd : null,
+    gitBash: Platform.isWindows ? paths.gitBash : null,
     uvEnvironment: paths.uvEnvironment,
     skillsPython: SkillsEnv(paths).python,
     skillsNode: SkillsNodeEnv(paths).dir,
@@ -123,9 +125,9 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
             : unawaited(_getTools(storage, manager, paths));
       }
     }
-    ..installGit = (() => _installGit(manager.setup))
-    ..checkGit = (() => _checkGit(manager.setup));
-  final gitChecked = _checkGit(progress);
+    ..installGit = (() => Platform.isWindows ? _getTools(storage, manager, paths) : _installGit(manager.setup))
+    ..checkGit = (() => _checkGit(manager.setup, paths));
+  final gitChecked = _checkGit(progress, paths);
   try {
     // Leftovers from an app crash: detached command groups a previous harness
     // recorded before it (and the app) died are ended before starting fresh.
@@ -165,10 +167,17 @@ Future<void> _setup(Storage storage, HarnessManager manager, RuntimePaths paths)
 }
 
 /// The user's click: downloads the tools that are missing and puts them in place, then sets Python up and starts the
-/// harness. With only Python missing the harness runs already, and only Python is fetched.
+/// harness. With only Python or Git missing the harness runs already, and only that is fetched. A Windows PC without Git
+/// gets the app's own with them.
 Future<void> _getTools(Storage storage, HarnessManager manager, RuntimePaths paths) async {
   final progress = manager.setup, all = !paths.toolsReady;
+  final python = !progress.value.python.done && !File(paths.pythonArchive).existsSync();
+  final git =
+      Platform.isWindows &&
+      progress.value.canInstallGit &&
+      (progress.value.git == GitPhase.missing || progress.value.git == GitPhase.failed);
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+  const nothing = DownloadProgress(done: 0, total: 0);
   var paused = false, fetched = false;
   ToolsDownload? download;
   // Meanwhile the harness counts as starting: a message sent waits for it.
@@ -178,19 +187,21 @@ Future<void> _getTools(Storage storage, HarnessManager manager, RuntimePaths pat
       (s) => s.copyWith(
         tools: all ? SetupPart(PartPhase.working, progress: s.tools.progress) : null,
         python: s.python.done ? null : SetupPart(PartPhase.waiting, progress: s.python.progress),
+        git: git ? GitPhase.installing : null,
+        gitProgress: git ? s.gitProgress ?? nothing : null,
       ),
     )
     ..pause = () {
       if (fetched || !progress.value.downloading) return;
       paused = true;
       download?.stop();
-      const nothing = DownloadProgress(done: 0, total: 0);
       progress.update(
         (s) => s.copyWith(
           tools: all ? SetupPart(PartPhase.missing, progress: s.tools.progress ?? nothing) : null,
           python: s.python.done
               ? null
               : SetupPart(PartPhase.missing, progress: s.python.progress ?? (all ? null : nothing)),
+          git: git ? GitPhase.missing : null,
         ),
       );
     };
@@ -200,32 +211,50 @@ Future<void> _getTools(Storage storage, HarnessManager manager, RuntimePaths pat
     final files = download = ToolsDownload(
       paths,
       set,
-      all ? changedTools(paths, set) : const ['python'],
+      [
+        if (all) ...changedTools(paths, set) else if (python) 'python',
+        if (git && set.tools.containsKey('git')) 'git',
+      ],
       onProgress: (p) {
         if (paused) return;
         progress.update((s) {
-          final python = p.apart;
-          final rest = p.total - (python?.total ?? 0), speed = p.bytesPerSecond;
+          final python = p.apart['python'], own = p.apart.values, speed = p.bytesPerSecond;
+          final rest = p.total - own.fold<int>(0, (sum, o) => sum + o.total);
           return s.copyWith(
             tools: !all || rest == 0
                 ? null
                 : SetupPart(
                     PartPhase.working,
                     progress: DownloadProgress(
-                      done: p.done - (python?.done ?? 0),
+                      done: p.done - own.fold<int>(0, (sum, o) => sum + o.done),
                       total: rest,
-                      bytesPerSecond: speed == null ? null : speed - (python?.bytesPerSecond ?? 0),
+                      bytesPerSecond: speed == null ? null : speed - own.fold<double>(0, (sum, o) => sum + (o.bytesPerSecond ?? 0)),
                     ),
                   ),
             python: python == null || s.python.done ? null : SetupPart(PartPhase.waiting, progress: python),
+            gitProgress: p.apart['git'],
           );
         });
       },
     );
     if (!await files.run() || paused) return;
     fetched = true;
-    await putToolsInPlace(paths);
+    String? noGit;
+    try {
+      await putToolsInPlace(paths);
+    } on Exception catch (e) {
+      // (Git comes last: the rest is in place and works without it)
+      if (!git || !paths.toolsReady || (python && !File(paths.pythonArchive).existsSync())) rethrow;
+      noGit = e is DownloadFailure ? e.message : 'Git could not be installed: $e';
+    }
     if (!paths.toolsReady) throw const DownloadFailure('The tools were not installed.');
+    if (git) {
+      progress.update(
+        (s) => paths.hasTool('git')
+            ? s.copyWith(git: GitPhase.present)
+            : s.copyWith(git: GitPhase.failed, gitMessage: noGit ?? 'There is no Git for this PC in the list.'),
+      );
+    }
     progress.update(
       (s) => s.copyWith(
         tools: SetupPart(PartPhase.done, progress: s.tools.progress),
@@ -238,9 +267,10 @@ Future<void> _getTools(Storage storage, HarnessManager manager, RuntimePaths pat
     // (never silent: Errors are not Exceptions in Dart)
     if (paused) return;
     final why = e is DownloadFailure ? e.message : 'The tools could not be installed: $e';
+    if (git) progress.update((s) => s.copyWith(git: GitPhase.failed, gitMessage: why));
     if (all) {
       _toolsFailed(manager, why, () => _getTools(storage, manager, paths));
-    } else {
+    } else if (python) {
       progress.update(
         (s) => s.copyWith(
           python: SetupPart(PartPhase.failed, progress: s.python.progress, message: why),
@@ -286,13 +316,13 @@ Future<void> _setUpPython(Storage storage, RuntimePaths paths, SetupProgress pro
   );
 }
 
-/// Looks whether the PC's Git is there, and whether the app can install it here.
-Future<void> _checkGit(SetupProgress progress) async {
-  if (await gitPresent()) {
+/// Looks whether the PC's Git (or the app's own) is there, and whether the app can install it here.
+Future<void> _checkGit(SetupProgress progress, RuntimePaths paths) async {
+  if (paths.hasTool('git') || await gitPresent()) {
     progress.update((s) => s.copyWith(git: GitPhase.present));
     return;
   }
-  final canInstall = Platform.isLinux && await gitPackageManager() != null;
+  final canInstall = Platform.isWindows ? thisArch == 'x64' : Platform.isLinux && await gitPackageManager() != null;
   if (progress.value.git == GitPhase.installing) return;
   progress.update((s) => s.copyWith(git: GitPhase.missing, canInstallGit: canInstall));
 }

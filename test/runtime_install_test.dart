@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:runmyai/engine/engine_download.dart' show thisArch;
 import 'package:runmyai/engine/runtime_install.dart';
 import 'package:runmyai/engine/tools_list.dart';
 
@@ -19,6 +20,9 @@ void putPython(RuntimePaths paths, {String version = '3.14.11', List<int> bytes 
     jsonEncode({'version': version, 'name': 'p.tar.gz', 'sha256': '${sha256.convert(bytes)}', 'size': bytes.length, 'build': '1'}),
   );
 }
+
+/// This PC's CPU as uv names it.
+final cpu = thisArch == 'arm64' ? 'aarch64' : 'x86_64';
 
 void main() {
   group('git detection and install command', () {
@@ -74,13 +78,13 @@ void main() {
       // every non-Linux triple); "" fails to parse and uv skips the entry.
       final windows = await indexFor('windows');
       final wKey = windows.keys.single;
-      expect(wKey, endsWith('-x86_64-windows-none'));
+      expect(wKey, endsWith('-$cpu-windows-none'));
       expect(windows[wKey], containsPair('os', 'windows'));
       expect(windows[wKey], containsPair('libc', 'none'));
 
       final macos = await indexFor('macos');
       final mKey = macos.keys.single;
-      expect(mKey, endsWith('-x86_64-macos-none'));
+      expect(mKey, endsWith('-$cpu-macos-none'));
       expect(macos[mKey], containsPair('os', 'macos'));
       expect(macos[mKey], containsPair('libc', 'none'));
     });
@@ -88,7 +92,7 @@ void main() {
     test('linux entries keep libc gnu', () async {
       final linux = await indexFor('linux');
       final key = linux.keys.single;
-      expect(key, endsWith('-x86_64-linux-gnu'));
+      expect(key, endsWith('-$cpu-linux-gnu'));
       expect(linux[key], containsPair('libc', 'gnu'));
     });
   });
@@ -122,7 +126,7 @@ void main() {
       expect(seenEnv?['UV_PYTHON_INSTALL_DIR'], paths.pythonDir);
       final indexPath = seenArgs!.last;
       final index = jsonDecode(File(indexPath).readAsStringSync()) as Map;
-      expect(index.keys.single, 'cpython-3.14.11-x86_64-linux-gnu');
+      expect(index.keys.single, 'cpython-3.14.11-$cpu-linux-gnu');
       final entry = index.values.single as Map;
       expect(entry['url'], startsWith('file://'));
       expect(entry['url'], contains('cpython-3.14.tar.gz'));
@@ -148,7 +152,7 @@ void main() {
           return ProcessResult(1, fails ? 1 : 0, '', '');
         },
       );
-      List<String> there() => [for (final e in Directory(paths.pythonDir).listSync()) e.path.split('/').last]..sort();
+      List<String> there() => [for (final e in Directory(paths.pythonDir).listSync()) e.path.split(RegExp(r'[/\\]')).last]..sort();
       putPython(paths);
       expect(await install(), isTrue);
       File(paths.skillsPython).createSync(recursive: true);

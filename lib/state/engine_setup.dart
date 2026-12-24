@@ -123,6 +123,7 @@ class EngineSetupState {
         }
       }
     }
+    if (rest?.gitProgress case final p?) add(p, '', there: rest!.git == GitPhase.present, going: rest.downloading);
     return DownloadProgress(done: done, total: total, bytesPerSecond: speed);
   }
 
@@ -131,7 +132,7 @@ class EngineSetupState {
     final engine = !needsEngine || phase == EngineSetupPhase.installed || phase == EngineSetupPhase.checking;
     final tools =
         !needsTools || rest == null || rest.tools.done && (rest.python.done || rest.python.phase == PartPhase.working);
-    if (engine && tools) return null;
+    if (engine && tools && (rest?.gitFetched ?? true)) return null;
     final all = total(rest);
     return all.total == 0 ? 0 : (all.done * 100 / all.total).floor().clamp(0, 99);
   }

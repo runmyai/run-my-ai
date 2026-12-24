@@ -12,7 +12,7 @@ final _archives = <String, List<int>>{};
 
 /// A tool's official archive: one top folder with its program (and Node's headers).
 List<int> _archive(String tool, String version) {
-  final program = {'node': 'bin/node', 'uv': 'uv', 'ripgrep': 'rg', 'python': 'bin/python3.14'}[tool]!;
+  final program = {'node': 'bin/node', 'uv': 'uv', 'ripgrep': 'rg', 'python': 'bin/python3.14', 'git': 'bin/bash.exe'}[tool]!;
   final a = Archive()..add(ArchiveFile.string('$tool-$version/$program', '$tool $version')..mode = 0x1ed);
   if (tool == 'node') a.add(ArchiveFile.string('$tool-$version/include/node.h', 'x'));
   return GZipEncoder().encodeBytes(TarEncoder().encodeBytes(a));
@@ -58,7 +58,8 @@ class ToolsServer {
           return {
             'version': version,
             'files': {
-              'linux-$thisArch': {'name': '$tool-$version.tar.gz', 'sha256': sha, 'size': bytes.length},
+              for (final os in ['linux', 'windows'])
+                '$os-$thisArch': {'name': '$tool-$version.tar.gz', 'sha256': sha, 'size': bytes.length},
             },
           };
         }(),

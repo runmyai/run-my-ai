@@ -890,7 +890,7 @@ class SecretsNotifier extends Notifier<SecretsState> {
     await _pushSkillKeys();
   }
 
-  String get _userName => Platform.environment['USER'] ?? Platform.environment['LOGNAME'] ?? '';
+  String get _userName => Platform.environment[Platform.isWindows ? 'USERNAME' : 'USER'] ?? Platform.environment['LOGNAME'] ?? '';
 
   String? _chatForJob(String jobId) {
     // Only a proven session→chat mapping attributes an ask: the job row's

@@ -73,6 +73,7 @@ class EngineProcess {
     required this.startedWith,
     this.onOutput,
     this._win32Job,
+    this._endsWithInput = false,
   }) {
     void read(Stream<List<int>> output) => output
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -116,6 +117,7 @@ class EngineProcess {
         startedWith: startedWith,
         onOutput: onOutput,
         win32Job: job,
+        endsWithInput: command.contains(exitWithInputFlag),
       );
     }
     final process = await Process.start(
@@ -133,6 +135,10 @@ class EngineProcess {
       onOutput: onOutput,
     );
   }
+
+  /// The engine option that makes it end properly when the app closes its input. Used on Windows; elsewhere the watcher
+  /// asks it with a signal.
+  static const exitWithInputFlag = '--exit-with-stdin';
 
   static const _graceSeconds = 5;
   static const _keptLines = 400;
@@ -159,6 +165,7 @@ exit "\$code"
 
   final Process _process;
   final Win32Job? _win32Job;
+  final bool _endsWithInput;
 
   /// Called after each new line of output.
   final void Function()? onOutput;
@@ -236,10 +243,16 @@ exit "\$code"
   Future<void> stop() async {
     stopAsked = true;
     if (Platform.isWindows) {
-      _process.kill();
+      if (_endsWithInput) {
+        // Windows has no polite kill: the engine ends itself, after it has saved the chat it is saving.
+        unawaited(_process.stdin.close().catchError((Object _) {}));
+      } else {
+        _process.kill();
+      }
       try {
         await exited.timeout(const Duration(seconds: _graceSeconds));
       } on TimeoutException {
+        _process.kill();
         _win32Job?.close();
         // as on Linux: stop waiting for an engine that does not end even then, so no later start waits forever
         await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);

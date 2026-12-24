@@ -20,17 +20,26 @@ import 'package:runmyai/state/chat_settings.dart';
 import 'package:runmyai/state/secrets.dart';
 import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/system/keyring.dart';
+import 'system_paths.dart';
 
 final _node = Platform.environment['RUNMYAI_TEST_NODE'];
 final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
-final _helperBin = File('${Directory.current.path}/native/term-helper/target/debug/term-helper');
-final _skip = _node == null || _cli == null || !_helperBin.existsSync()
+final _skip = _node == null || _cli == null || !termHelperBin.existsSync()
     ? 'set RUNMYAI_TEST_NODE/RUNMYAI_TEST_HARNESS_CLI and build native/term-helper'
     : null;
 
 const _secret = 's3cret-val-9f2';
 
-const _standin = '''
+final _standin = Platform.isWindows ? _standinWindows : _standinPosix;
+
+const _standinWindows = '''
+import getpass, sys
+line = getpass.getpass("Password:")
+print("pw:" + line)
+sys.stdout.flush()
+''';
+
+const _standinPosix = '''
 import sys, termios
 sys.stdout.write("Password:")
 sys.stdout.flush()
@@ -48,6 +57,9 @@ sys.stdout.flush()
 ''';
 
 class _Chats extends ChatsNotifier {
+  @override
+  bool isActiveChat(String id) => false;
+
   @override
   ChatsState build() => ChatsState(
     openId: 'cA',
@@ -93,31 +105,22 @@ void main() {
 
   setUpAll(() async {
     if (_skip != null) return;
-    tmp = Directory('${Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-pw-$pid')
+    tmp = Directory('${!Platform.isWindows && Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-pw-$pid')
       ..createSync(recursive: true);
     Directory('${tmp.path}/home').createSync(recursive: true);
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     port = probe.port;
     await probe.close();
-    engine = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
+    engine = await Process.start(pythonProgram, [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
         workingDirectory: tmp.path);
-    helper = await Process.start(_helperBin.path, [
-      '--agent-dir',
-      '${tmp.path}/agent',
-    ], environment: {...Platform.environment, 'HOME': '${tmp.path}/home'});
-    final deadline = DateTime.now().add(const Duration(seconds: 10));
-    while (!File('${tmp.path}/agent/term-helper.sock').existsSync()) {
-      if (DateTime.now().isAfter(deadline)) fail('helper socket never appeared');
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 600));
+    helper = await startTermHelper('${tmp.path}/agent', environment: {...Platform.environment, 'HOME': '${tmp.path}/home'});
   });
 
   tearDownAll(() async {
     if (_skip != null) return;
     helper.kill();
     engine.kill();
-    tmp.deleteSync(recursive: true);
+    await deleteTestFolder(tmp);
   });
 
   Future<(HarnessManager, HarnessChatClient, ProviderContainer)> startStack() async {
@@ -137,7 +140,7 @@ void main() {
     final client = HarnessChatClient(manager);
     final container = ProviderContainer(
       overrides: [
-        storageProvider.overrideWithValue(Storage(Directory('${tmp.path}/data'))),
+        storageProvider.overrideWithValue(Storage(tmp.createTempSync('data-'))),
         harnessManagerProvider.overrideWithValue(manager),
         harnessChatClientProvider.overrideWithValue(client),
         chatsProvider.overrideWith(_Chats.new),
@@ -192,21 +195,24 @@ void main() {
 
   Future<void> runStandin(String chatId) async {
     final c = stackClient!;
-    const cmd = 'runbash: python3 pwstandin.py';
-    final turn = c.sendPrompt(message: cmd, content: const [HarnessTextPart(cmd)]).toList();
+    final cmd = 'runbash: $pythonProgram pwstandin.py';
+    final turn = c.sendPrompt(message: cmd, content: [HarnessTextPart(cmd)]).toList();
     await until('a password ask for $chatId', () => stackContainer!.read(secretsProvider).askForChat(chatId) != null);
     final ask = stackContainer!.read(secretsProvider).askForChat(chatId)!;
     await stackContainer!.read(secretsProvider.notifier).continueTyped(ask.jobId, _secret, save: true);
     await turn;
   }
 
-  /// The job's spool for [chatId] (jobs keep their output there; the
-  /// masked spool is what the model/notice reads).
-  String spoolOf(String chatId) {
-    final dir = Directory('${tmp.path}/chats/Chat/$chatId/jobs');
-    if (!dir.existsSync()) return '';
-    final outs = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.out')).toList();
-    return outs.isEmpty ? '' : outs.first.readAsStringSync();
+  /// What [chatId]'s command printed: its output file while it is there (a finished command's is cleaned up), and the
+  /// chat, whose tool result is what the model reads.
+  String outputOf(String chatId) {
+    final chat = Directory('${tmp.path}/chats/Chat/$chatId'), jobs = Directory('${chat.path}/jobs');
+    return [
+      if (jobs.existsSync())
+        for (final f in jobs.listSync().whereType<File>())
+          if (f.path.endsWith('.out')) f,
+      File('${chat.path}/chat.jsonl'),
+    ].map((f) => f.existsSync() ? f.readAsStringSync() : '').join('\n');
   }
 
   /// A quiet follow-up prompt: the background-finished notice (with the
@@ -223,14 +229,18 @@ void main() {
     await runStandin('cA');
 
     // ignore: avoid_print
-    await until('the stand-in printed the masked output to the spool', () => spoolOf('cA').contains('pw:[hidden]'));
-    expect(spoolOf('cA'), isNot(contains(_secret)), reason: 'the value itself never reaches the spool');
-    await followUp();
+    await until("the stand-in's output is there, masked", () => outputOf('cA').contains('pw:[hidden]'));
+    expect(outputOf('cA'), isNot(contains(_secret)), reason: 'the value itself is never written down');
+    // (the news that it has finished can come a moment after its last words)
+    for (var i = 0; i < 20 && !engineRequests().contains('pw:[hidden]'); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await followUp();
+    }
     await until('the model saw the masked output', () => engineRequests().contains('pw:[hidden]'));
     expect(engineRequests(), isNot(contains(_secret)), reason: 'the value itself never reaches the model');
     final entries = container.read(secretsProvider).entries;
     expect(entries, hasLength(1), reason: 'the tick stored it');
-    expect(entries.single.uses.single.program, 'python3');
+    expect(entries.single.uses.single.program, pythonProgram);
     // The fill is a display-only entry in the chat file: reopening the
     // chat from the file shows the line, and it never reaches the model.
     final chatFile = ChatFile.parse(File('${tmp.path}/chats/Chat/cA/chat.jsonl').readAsStringSync());
@@ -253,11 +263,11 @@ void main() {
 
     // Next run: the saved password fills at once, no ask stands.
     await openChat('cF');
-    final turnC = c.sendPrompt(message: 'runbash: python3 pwstandin.py', content: const [HarnessTextPart('runbash: python3 pwstandin.py')]).toList();
+    final turnC = c.sendPrompt(message: 'runbash: $pythonProgram pwstandin.py', content: [HarnessTextPart('runbash: $pythonProgram pwstandin.py')]).toList();
     await turnC;
     expect(container.read(secretsProvider).askForChat('cF'), isNull);
-    await until('cF spool masked', () => spoolOf('cF').contains('pw:[hidden]'));
-    expect(spoolOf('cF'), isNot(contains(_secret)));
+    await until('cF output masked', () => outputOf('cF').contains('pw:[hidden]'));
+    expect(outputOf('cF'), isNot(contains(_secret)));
     await followUp();
     expect(engineRequests(), isNot(contains(_secret)));
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));

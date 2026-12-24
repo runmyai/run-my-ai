@@ -6,19 +6,32 @@
 // Skipped unless the helper binary has been built:
 //   cargo build   (in native/term-helper at the repo root)
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HelperClient } from "../../src/core/jobs/helper-client.ts";
 import { JobRegistry, setJobRegistryForTest } from "../../src/core/jobs/registry.ts";
+import { helperAddress } from "../fake-helper.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const HELPER_BIN = join(here, "..", "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+const HELPER_BIN = join(
+	here,
+	"..",
+	"..",
+	"..",
+	"..",
+	"..",
+	"native",
+	"term-helper",
+	"target",
+	"debug",
+	process.platform === "win32" ? "term-helper.exe" : "term-helper",
+);
 
 // Condition waits with a generous bound: under heavy machine load the
 // bare vi.waitFor default (1 s) is not enough for events that are merely
@@ -46,12 +59,14 @@ describe("background jobs end-to-end", () => {
 	async function startRealHelper(): Promise<string> {
 		// Short socket dir: Unix socket paths are length-capped.
 		sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-suite-"));
-		const sock = join(sockDir!, "s.sock");
+		const sock = helperAddress(sockDir!, "s.sock");
+		const listening = () =>
+			process.platform === "win32" ? readdirSync("\\\\.\\pipe\\").includes(basename(sock)) : existsSync(sock);
 		helper = spawn(HELPER_BIN, ["--agent-dir", join(sockDir!, "agent"), "--socket", sock], {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
 		const deadline = Date.now() + 120_000;
-		while (!existsSync(sock)) {
+		while (!listening()) {
 			if (Date.now() > deadline) throw new Error("helper socket never appeared");
 			await new Promise((r) => setTimeout(r, 25));
 		}

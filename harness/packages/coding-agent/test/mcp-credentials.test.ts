@@ -9,7 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { StdioTransport, StreamableHttpTransport } from "@earendil-works/pi-mcp";
 import type { McpOAuthState } from "@earendil-works/pi-mcp/oauth";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -48,7 +48,7 @@ describe("connector credentials", () => {
 	}
 
 	it("derives the secrets folder two levels above the agent dir", () => {
-		expect(secretsDirOf("/data/harness/agent")).toBe(join("/data", "secrets"));
+		expect(secretsDirOf("/data/harness/agent")).toBe(resolve("/data", "secrets"));
 	});
 
 	it("round-trips connector keys with owner-only file modes", () => {
@@ -56,8 +56,8 @@ describe("connector credentials", () => {
 		writeConnectorCredentials(agentDir, { servers: { demo: { keys: { tok: "s3cr3t" } } } });
 		expect(readConnectorCredentials(agentDir)).toEqual({ servers: { demo: { keys: { tok: "s3cr3t" } } } });
 		const file = join(secretsDir, "credentials.json");
-		expect(statSync(file).mode & 0o777).toBe(0o600);
-		expect(statSync(secretsDir).mode & 0o777).toBe(0o700);
+		if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+		if (process.platform !== "win32") expect(statSync(secretsDir).mode & 0o777).toBe(0o700);
 	});
 
 	it("treats a missing or malformed store as empty", () => {
@@ -171,7 +171,7 @@ describe("connector credentials", () => {
 		await store.forServer("demo", "https://example.com/mcp").save(state);
 		const file = join(secretsDir, "mcp-auth.json");
 		expect(existsSync(file)).toBe(true);
-		expect(statSync(file).mode & 0o777).toBe(0o600);
+		if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
 		expect(JSON.parse(readFileSync(file, "utf8")).demo).toBeUndefined(); // keyed by namespace|url below
 		expect(existsSync(join(agentDir, "mcp-auth.json"))).toBe(false);
 		const loaded = await store.forServer("demo", "https://example.com/mcp").load();

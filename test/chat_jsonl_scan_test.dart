@@ -11,6 +11,8 @@ import 'package:runmyai/data/chat_db.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 
+import 'system_paths.dart';
+
 /// A chats folder holding the given chat.jsonl fixtures at index paths ("Chat/id/chat.jsonl" etc.).
 Directory _chatsWithJsonl(Map<String, String> files) {
   final dir = Directory.systemTemp.createTempSync('runmyai-jsonl-scan-');
@@ -177,14 +179,14 @@ void main() {
       expect(store.legacyChats, [
         '3002',
       ], reason: 'shown through its legacy file, read-only');
-      expect(store.conversionFailures.map((f) => f.path), [
+      expect(store.conversionFailures.map((f) => f.path), samePath([
         File('${chats.path}/Missing Image.json').path,
-      ]);
+      ]));
       final persisted = File('${dir.path}/conversion-failures.json');
       expect(persisted.existsSync(), isTrue);
       expect(
         (jsonDecode(persisted.readAsStringSync()) as List).single['path'],
-        File('${chats.path}/Missing Image.json').path,
+        samePath('${chats.path}/Missing Image.json'),
       );
       expect((await store.messages('3002')).map((m) => m.text), ['see', 'sad']);
       expect((await store.messages('1001')).map((m) => m.text), [

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -496,11 +497,21 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
         _partTitle('Git', c, top: 14),
         ...switch (s.git) {
           GitPhase.checking => [Text('Checking...', key: const Key('setup-git'), style: small)],
-          GitPhase.present => [Text('Found on this PC', key: const Key('setup-git'), style: small)],
+          GitPhase.present => [
+            Text(
+              s.gitProgress == null ? 'Found on this PC' : 'Installed',
+              key: const Key('setup-git'),
+              style: small,
+            ),
+          ],
+          GitPhase.installing when !s.gitFetched => _download('setup-git', s.gitProgress, c, small, paused: false),
+          GitPhase.missing when s.gitProgress != null => _download('setup-git', s.gitProgress, c, small, paused: true),
           GitPhase.installing => [
             _bar(null, c),
             Text(
-              'Installing... If your system asks for your password, enter it in its window.',
+              s.gitProgress != null
+                  ? 'Setting up...'
+                  : 'Installing... If your system asks for your password, enter it in its window.',
               key: const Key('setup-git'),
               style: small,
             ),
@@ -515,14 +526,16 @@ class _EngineSetupState extends ConsumerState<EngineSetup> {
               key: const Key('setup-git'),
               style: s.git == GitPhase.failed ? danger : small,
             ),
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: AppButton(
-                key: const Key('setup-git-check'),
-                label: 'Check again',
-                onTap: () => setup.checkGit?.call(),
+            // (on Windows the app brings its own with the download: nothing to do or to check)
+            if (!Platform.isWindows || !s.canInstallGit)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: AppButton(
+                  key: const Key('setup-git-check'),
+                  label: 'Check again',
+                  onTap: () => setup.checkGit?.call(),
+                ),
               ),
-            ),
           ],
         },
       ],

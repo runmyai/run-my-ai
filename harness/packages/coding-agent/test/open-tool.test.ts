@@ -47,8 +47,14 @@ describe("open tool", () => {
 		expect(classifyOpenTarget("notes.txt", root)).toMatchObject({ kind: "open", spawn: notes, program: false });
 		expect(classifyOpenTarget(script, root)).toMatchObject({ kind: "open", spawn: root, program: true });
 		expect(classifyOpenTarget(shebang, root)).toMatchObject({ kind: "open", spawn: root, program: true });
-		expect(classifyOpenTarget(execBit, root)).toMatchObject({ kind: "open", spawn: root, program: true });
-		expect(classifyOpenTarget(desktop, root)).toMatchObject({ kind: "open", spawn: root, program: true });
+		// (Windows has no such bit)
+		if (process.platform !== "win32")
+			expect(classifyOpenTarget(execBit, root)).toMatchObject({ kind: "open", spawn: root, program: true });
+		expect(classifyOpenTarget(desktop, root, { platform: "linux" })).toMatchObject({
+			kind: "open",
+			spawn: root,
+			program: true,
+		});
 		expect(classifyOpenTarget(installer, root, { platform: "win32" })).toMatchObject({
 			kind: "open",
 			spawn: root,
@@ -186,7 +192,7 @@ describe("open tool", () => {
 			spawned: [root],
 		});
 		const desktop = file("app.desktop", "[Desktop Entry]\n");
-		expect(await run(desktop)).toEqual({
+		expect(await run(desktop, "linux")).toEqual({
 			text: `${desktop} is a program, so its folder was opened instead.`,
 			spawned: [root],
 		});

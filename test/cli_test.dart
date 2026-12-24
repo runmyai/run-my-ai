@@ -1,4 +1,4 @@
-@TestOn('linux')
+@TestOn('linux || windows')
 library;
 
 import 'dart:async';
@@ -19,7 +19,8 @@ void main() {
   test('the command-line program never needs the window kit: nothing it imports reaches Flutter', () {
     final seen = <String>{};
     final bad = <String>[];
-    void walk(String path, List<String> chain) {
+    void walk(String file, List<String> chain) {
+      final path = file.replaceAll(r'\', '/');
       if (!seen.add(path)) return;
       for (final m in RegExp(
         r"^(?:import|export) '([^']+)'",
@@ -47,15 +48,18 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     expect(DataLock.holder(dir), isNull);
     // Another process holds it (the same kind of lock Dart takes), as the command line's background part would.
-    final other = await Process.start('python3', [
-      '-c',
-      'import fcntl,sys,time\n'
-          'f=open(sys.argv[1],"a"); fcntl.lockf(f, fcntl.LOCK_EX)\n'
-          'open(sys.argv[2],"w").write(\'{"holder":"cli","pid":1}\')\n'
-          'print("held", flush=True); time.sleep(60)',
-      '${dir.path}/running.lock',
-      '${dir.path}/running.json',
-    ]);
+    final holder = File('${dir.path}/holder.dart')
+      ..writeAsStringSync("""
+import 'dart:io';
+void main(List<String> files) {
+  final file = File(files[0]).openSync(mode: FileMode.append)..lockSync(FileLock.exclusive);
+  File(files[1]).writeAsStringSync('{"holder":"cli","pid":1}');
+  print('held');
+  sleep(const Duration(minutes: 1));
+  file.closeSync();
+}
+""");
+    final other = await Process.start(_dart, [holder.path, '${dir.path}/running.lock', '${dir.path}/running.json']);
     await other.stdout.transform(utf8.decoder).firstWhere((l) => l.contains('held'));
     expect(DataLock.holder(dir), Holder.cli);
     expect(DataLock.take(dir, Holder.app), isNull);
@@ -65,7 +69,7 @@ void main() {
     final mine = DataLock.take(dir, Holder.app);
     expect(mine, isNotNull);
     mine!.release();
-  }, skip: !Platform.isLinux);
+  });
 
   test('the socket file is in the data folder, or, for a path too long for a socket, in the runtime folder', () {
     expect(
@@ -77,7 +81,14 @@ void main() {
     expect(path, startsWith('/run/user/1000/runmyai-'));
     expect(path, endsWith('.sock'));
     expect(socketPath(long, const {}), startsWith('/tmp/runmyai-'));
-  });
+  }, skip: Platform.isWindows);
+
+  test('on Windows it is a pipe named after the data folder, however its path is written', () {
+    final path = socketPath(Directory(r'C:\Data'), const {});
+    expect(path, matches(RegExp(r'^\\\\\.\\pipe\\runmyai-cli-[0-9a-f]{16}$')));
+    expect(socketPath(Directory('c:/data'), const {}), path);
+    expect(socketPath(Directory(r'C:\other'), const {}), isNot(path));
+  }, skip: !Platform.isWindows);
 
   test('the words a command is given: who can connect, connection, port and context as options; unknown ones said', () {
     final full = parseCliArgs(['host', 'qwen', '--internet', '--connection', 'manual', '--port', '8443']);
@@ -138,12 +149,14 @@ void main() {
           'cache': '${dir.path}/main/cache',
         }),
       );
-      socket = '${dir.path}/cli.sock';
+      socket = socketPath(dir, const {});
       service = CliService(Storage(dir), idleAfter: const Duration(milliseconds: 300));
       running = service.run(socket);
-      while (!File(socket).existsSync()) {
+      Channel? up;
+      while ((up = await Channel.connect(socket)) == null) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
+      await up!.close();
     });
 
     tearDown(() async {
@@ -253,10 +266,9 @@ void main() {
     test('a command that goes away in the middle of its answer (a closed terminal, a reader that stopped) never ends '
         'the background part', () async {
       for (var i = 0; i < 5; i++) {
-        final raw = await Socket.connect(InternetAddress(socket, type: InternetAddressType.unix), 0);
-        raw.writeln(jsonEncode({'t': 'do', 'cmd': 'models'}));
-        await raw.flush();
-        raw.destroy();
+        final gone = (await Channel.connect(socket))!;
+        gone.send({'t': 'do', 'cmd': 'models'});
+        await gone.close();
       }
       await Future<void>.delayed(const Duration(milliseconds: 200));
       expect((await ask('models')).lines, hasLength(3));
@@ -265,7 +277,14 @@ void main() {
     test('ends by itself when nobody is connected and it has nothing to do', () async {
       await ask('status');
       await running.timeout(const Duration(seconds: 5));
-      expect(File(socket).existsSync(), isFalse, reason: 'its socket file is removed');
+      expect(await Channel.connect(socket), isNull, reason: 'nobody answers there any more');
+      expect(File('${dir.path}/cli.sock').existsSync(), isFalse, reason: 'its socket file is removed');
     });
-  }, skip: !Platform.isLinux);
+  });
 }
+
+/// The Dart program of the Flutter that runs the tests.
+final _dart = () {
+  final root = Platform.environment['FLUTTER_ROOT'];
+  return root == null ? 'dart' : '$root/bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}';
+}();

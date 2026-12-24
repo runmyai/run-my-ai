@@ -106,18 +106,17 @@ class CliService {
     session.gate.setKeys(ServeSetup.load(storage).setup.keys);
     unawaited(session.closeLeftovers());
     unawaited(_tell());
-    server.listen((socket) => _serve(Channel(socket)));
-    for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint, ProcessSignal.sighup]) {
+    server.connections.listen(_serve);
+    for (final signal in [
+      if (!Platform.isWindows) ProcessSignal.sigterm, // (Windows has none)
+      ProcessSignal.sigint,
+      ProcessSignal.sighup,
+    ]) {
       signal.watch().listen((_) => stop());
     }
     _armIdle();
     await _done.future;
     await server.close();
-    try {
-      File(socket).deleteSync();
-    } on FileSystemException {
-      // gone already
-    }
   }
 
   /// What this program tells us, as the window app does ([Sharing]; one of the two runs at a time).

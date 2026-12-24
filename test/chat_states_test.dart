@@ -32,7 +32,7 @@ void main() {
     File('${dir.path}/chat-0000000000000000.state.kvs/piece-1').createSync(recursive: true);
     Directory('${dir.path}/kv').createSync();
     deleteChatStates(dir.path, id);
-    final left = dir.listSync().map((e) => e.path.split('/').last).toSet();
+    final left = dir.listSync().map((e) => e.path.split(RegExp(r'[/\\]')).last).toSet();
     expect(left, {'chat-0000000000000000.state.kvs', 'kv'});
   });
 

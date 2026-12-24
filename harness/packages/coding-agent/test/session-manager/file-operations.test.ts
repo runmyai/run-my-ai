@@ -569,7 +569,8 @@ describe("SessionManager session file creation", () => {
 		expect(reopened.getBranch().map((entry) => entry.id)).toEqual([firstId, secondId]);
 	});
 
-	it("does not keep an entry in memory when creating the file fails", () => {
+	// (Windows: a folder cannot be made read-only this way)
+	it.skipIf(process.platform === "win32")("does not keep an entry in memory when creating the file fails", () => {
 		const sessionDir = join(tempDir, "sessions");
 		mkdirSync(sessionDir);
 		const session = SessionManager.create(tempDir, sessionDir);

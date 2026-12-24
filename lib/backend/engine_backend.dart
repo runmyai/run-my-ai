@@ -32,6 +32,7 @@ import '../system/signature.dart';
 import '../system/store_api.dart';
 import '../system/updater.dart' show modelNeedsUpdate;
 import '../system/watch.dart';
+import '../system/win32_processes.dart';
 import 'backend.dart';
 
 /// The models on this computer and how each one starts.
@@ -999,6 +1000,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     // A model whose KV cache can live partly on the drive gets its folder (with the chats' saved states, under their
     // size limit) and the share kept on the card, unless the user's own flags name them.
     final kvStore = local.model.kvStore && !flags.arguments.contains(_kvStoreFlag) && await acceptsFlag(_kvStoreFlag);
+    final endsWithInput = Platform.isWindows && await acceptsFlag(EngineProcess.exitWithInputFlag);
     if (stops != _stops) throw const EngineStopped();
     final port = serve?.port ?? await EngineProcess.freePort();
     final hosting = serve == null
@@ -1039,6 +1041,7 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
           if (kvStore) ...[_kvStoreFlag, '$states${Platform.pathSeparator}kv', '--kv-card-share', '${run.kvCardShare}'],
           '--ctx-checkpoints',
           '0',
+          if (endsWithInput) EngineProcess.exitWithInputFlag,
           '--host',
           '127.0.0.1',
           '--port',
@@ -1087,10 +1090,12 @@ class EngineBackend implements Backend, EngineControl, EngineInsight, ServeContr
     try {
       final folder = Directory('$_activeStateFolder${Platform.pathSeparator}kv');
       if (!await folder.exists()) return;
+      final running = win32Processes();
       await for (final e in folder.list(followLinks: false)) {
         final pid = RegExp(r'[\\/](\d+)-\d+$').firstMatch(e.path)?[1];
         // (Another copy of the app may run its own engine on this folder.)
-        if (e is! Directory || pid == null || Directory('/proc/$pid').existsSync()) continue;
+        if (e is! Directory || pid == null) continue;
+        if (running.containsKey(int.parse(pid)) || Directory('/proc/$pid').existsSync()) continue;
         await e.delete(recursive: true);
       }
     } on FileSystemException {

@@ -24,6 +24,7 @@ import 'package:runmyai/system/keep_awake.dart';
 import 'package:runmyai/system/watch.dart';
 
 import 'fake_harness_client.dart';
+import 'system_paths.dart';
 
 /// The app's folders inside the test's temp data folder.
 class _Folders extends FoldersNotifier {
@@ -200,9 +201,9 @@ void main() {
     expect(await chats().send('hello', file), isTrue);
     await settle(100);
     final id = state().openId!;
-    expect(client.newSessionPaths, ['${dir.path}/chats/Chat/$id/chat.jsonl']);
+    expect(client.newSessionPaths, samePath(['${dir.path}/chats/Chat/$id/chat.jsonl']));
     // Its working folder is its own files/, created before the session (the harness refuses a missing one on reopen).
-    expect(client.newSessionCwds, ['${dir.path}/chats/Chat/$id/files']);
+    expect(client.newSessionCwds, samePath(['${dir.path}/chats/Chat/$id/files']));
     expect(Directory('${dir.path}/chats/Chat/$id/files').existsSync(), isTrue);
     expect(client.setEngineCalls.single.conversationId, id);
     // The engine's model is selected for the session (Pi refuses to send without a selected model).
@@ -433,7 +434,7 @@ void main() {
     expect(client.promptTexts, ['for a', 'for b']);
     expect(
       client.newSessionPaths,
-      contains('${dir.path}/chats/Chat/$b/chat.jsonl'),
+      contains(samePath('${dir.path}/chats/Chat/$b/chat.jsonl')),
     );
     expect(container.read(queueProvider)[b], isNull);
   });
@@ -461,7 +462,8 @@ void main() {
         if (client.otherMetas[i] != null) (client.metas[i], client.otherMetas[i]!),
     ];
     expect(forA, isNotEmpty);
-    expect(forA.every((e) => e.$2.sessionPath == aPath && e.$2.chatId == a), isTrue);
+    expect([for (final e in forA) e.$2.sessionPath], everyElement(samePath(aPath)));
+    expect(forA.every((e) => e.$2.chatId == a), isTrue);
     expect(forA.any((e) => e.$1['title'] == 'Renamed A'), isTrue);
     expect(forA.last.$1['pin'], 0);
     expect(client.otherMetas.where((o) => o?.chatId == b), isEmpty, reason: 'the open chat is written the usual way');

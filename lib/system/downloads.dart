@@ -44,7 +44,7 @@ class DownloadProgress {
     required this.total,
     this.bytesPerSecond,
     this.checking = false,
-    this.apart,
+    this.apart = const {},
   });
 
   final int done;
@@ -52,8 +52,8 @@ class DownloadProgress {
   final double? bytesPerSecond;
   final bool checking;
 
-  /// The share of the file asked to be counted on its own (it is in [done] and [total] too), while it is downloaded.
-  final DownloadProgress? apart;
+  /// The shares of the files asked to be counted on their own, by name (they are in [done] and [total] too).
+  final Map<String, DownloadProgress> apart;
 }
 
 /// The answer to [request]. A server that takes the request and then says nothing for [limit] is given up on (a
@@ -325,11 +325,11 @@ class ModelDownload {
     this.filesAtOnce = 8,
     this.partBytes = 32 << 20,
     this.rampEvery = const Duration(seconds: 3),
-    this.apart,
+    this.apart = const [],
   }) : server = server ?? huggingFace;
 
-  /// The name of a file whose bytes are also told on their own ([DownloadProgress.apart]).
-  final String? apart;
+  /// The names of files whose bytes are also told on their own ([DownloadProgress.apart]).
+  final List<String> apart;
 
   /// The most connections a large file comes over at once.
   final int connections;
@@ -377,8 +377,8 @@ class ModelDownload {
   var _checking = 0;
   // the records of the files not finished yet, so their written bytes count from the first progress on
   final _kept = <String, PartRecord>{};
-  final _speed = <(int, int)>[], _apartSpeed = <(int, int)>[];
-  RemoteFile? _apart;
+  final _speed = <(int, int)>[];
+  final _apart = <(RemoteFile, List<(int, int)>)>[];
 
   /// Stops the download; [run] then returns false. What is written stays, to be continued.
   void stop() {
@@ -406,7 +406,12 @@ class ModelDownload {
       }
       if (_stopped) return false;
       _total = files.fold(0, (sum, f) => sum + f.size);
-      _apart = files.where((f) => f.name == apart).firstOrNull;
+      _apart
+        ..clear()
+        ..addAll([
+          for (final f in files)
+            if (apart.contains(f.name)) (f, []),
+        ]);
       var needed = spareBytes;
       for (final f in files) {
         final record = PartRecord.read(File(_join(folder, '${f.name}.part.json')));
@@ -473,16 +478,16 @@ class ModelDownload {
   }
 
   void _tell() {
-    final own = _apart;
     onProgress?.call(
       DownloadProgress(
         done: _done,
         total: _total,
         bytesPerSecond: _rate(_speed, _done),
         checking: _checking > 0,
-        apart: own == null
-            ? null
-            : DownloadProgress(done: _doneOf(own), total: own.size, bytesPerSecond: _rate(_apartSpeed, _doneOf(own))),
+        apart: {
+          for (final (f, speed) in _apart)
+            f.name: DownloadProgress(done: _doneOf(f), total: f.size, bytesPerSecond: _rate(speed, _doneOf(f))),
+        },
       ),
     );
   }

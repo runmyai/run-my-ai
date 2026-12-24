@@ -193,6 +193,15 @@ void main() {
     late _FakeKeyring fakeKeyring;
 
     Future<void> settle([int ms = 40]) => Future<void>.delayed(Duration(milliseconds: ms));
+
+    /// Waits until [done]: a save is encrypted and written first, which
+    /// takes as long as the PC needs.
+    Future<void> until(bool Function() done) async {
+      for (var i = 0; i < 500 && !done(); i++) {
+        await settle(20);
+      }
+    }
+
     SecretsNotifier secrets() => container.read(secretsProvider.notifier);
     SecretsState secretsState() => container.read(secretsProvider);
 
@@ -239,12 +248,11 @@ void main() {
 
     test('a saved match fills at once, no box, naming the saved password to the harness', () async {
       await seedEntry();
+      final seeded = DateTime.now();
       jobStarted('j1', 'git fetch');
       passwordWait('j1', "Password for 'https://github.com':");
-      for (var i = 0; i < 100 && client.passwordInputs.isEmpty; i++) {
-        await settle(20);
-      }
-      await settle(80);
+      // (the use is recorded last)
+      await until(() => secretsState().entries.any((e) => e.lastUsedAt!.isAfter(seeded)));
 
       expect(client.passwordInputs, [(jobId: 'j1', value: 'saved-value')]);
       expect(client.passwordInputNames, ['Password for github.com']);
@@ -255,11 +263,11 @@ void main() {
       await seedEntry();
       jobStarted('j1', 'git fetch');
       passwordWait('j1', "Password for 'https://github.com':");
-      await settle(80);
+      await until(() => client.passwordInputs.isNotEmpty);
       expect(client.passwordInputs, [(jobId: 'j1', value: 'saved-value')]);
 
       passwordWait('j1', "Password for 'https://github.com': Permission denied, please try again.");
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       var ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
       expect(ask!.wrongMessage, contains('Permission denied'));
@@ -274,7 +282,7 @@ void main() {
         reason: 'a ticked value is not saved until the program accepts it',
       );
       client.emitEvent({'type': 'job_finished', 'jobId': 'j1', 'exitCode': 0});
-      await settle(80);
+      await until(() => secretsState().entries.single.value == 'typed-replacement');
       final replaced = secretsState().entries.single;
       expect(replaced.value, 'typed-replacement');
       expect(replaced.uses.single.autoUse, isTrue);
@@ -283,7 +291,7 @@ void main() {
     test('no match opens the empty box; Cancel sends password_cancel and closes it', () async {
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       final ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
 
@@ -309,14 +317,14 @@ void main() {
       final secondId = await seedSecondEntry();
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => client.secretPicks.isNotEmpty);
 
       expect(client.secretPicks, hasLength(1), reason: 'the pick was asked instead of the box');
       expect(client.secretPicks.single['jobId'], 'j1');
       expect(secretsState().askForChat('cA'), isNull, reason: 'no box while the model picks');
 
       client.emitEvent({'type': 'secret_pick_done', 'jobId': 'j1', 'entryId': secondId, 'wrongAnswer': false});
-      await settle(80);
+      await until(() => secretsState().entries.any((e) => e.id == secondId && e.uses.any((u) => u.program == 'mystery-tool')));
       expect(client.passwordInputs, [(jobId: 'j1', value: 'admin-value')]);
       final entry = secretsState().entries.firstWhere((e) => e.id == secondId);
       expect(entry.uses.map((u) => (u.program, u.target)), contains(('mystery-tool', '')));
@@ -326,11 +334,11 @@ void main() {
       await seedEntry();
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => client.secretPicks.isNotEmpty);
       expect(client.secretPicks, hasLength(1));
 
       client.emitEvent({'type': 'secret_pick_done', 'jobId': 'j1', 'entryId': null, 'wrongAnswer': true});
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       final ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
       expect(ask, isNotNull);
@@ -339,18 +347,18 @@ void main() {
     test('a secret fill request answers from the store by name; unknown names answer null', () async {
       await seedEntry();
       client.emitEvent({'type': 'secret_fill_request', 'id': 'f1', 'name': 'Password for github.com'});
-      await settle(80);
+      await until(() => client.secretFillResponses.isNotEmpty);
       expect(client.secretFillResponses, [(id: 'f1', value: 'saved-value')]);
 
       client.emitEvent({'type': 'secret_fill_request', 'id': 'f2', 'name': 'NOPE'});
-      await settle(80);
+      await until(() => client.secretFillResponses.length == 2);
       expect(client.secretFillResponses.last, (id: 'f2', value: null));
     });
 
     test('a save-secret offer saves through the pop-up answer only', () async {
       secrets().saveSecretPrompt = (description) async => (name: description, value: 'offered-value');
       client.emitEvent({'type': 'secret_save_request', 'id': 's1', 'sessionId': 'sess-1', 'description': 'GitHub token'});
-      await settle(80);
+      await until(() => client.secretSaveResponses.isNotEmpty && secretsState().entries.isNotEmpty);
       expect(client.secretSaveResponses, [(id: 's1', saved: true, name: 'GitHub token')]);
       final saved = secretsState().entries.single;
       expect(saved.name, 'GitHub token');
@@ -359,7 +367,7 @@ void main() {
 
       secrets().saveSecretPrompt = (_) async => null;
       client.emitEvent({'type': 'secret_save_request', 'id': 's2', 'sessionId': 'sess-1', 'description': 'Other'});
-      await settle(80);
+      await until(() => client.secretSaveResponses.length == 2);
       expect(client.secretSaveResponses.last, (id: 's2', saved: false, name: null));
       expect(secretsState().entries, hasLength(1), reason: 'Not now saved nothing');
     });
@@ -367,7 +375,7 @@ void main() {
     test('a code prompt hides the tick (typed fill without save)', () async {
       jobStarted('j1', 'auth-cli login');
       passwordWait('j1', 'Enter your code:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       final ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
       expect(ask!.showTick, isFalse);
@@ -380,12 +388,12 @@ void main() {
     test('a ticked typo is discarded when the same prompt comes again', () async {
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j1', 'typo-value', save: true);
       expect(secretsState().entries, isEmpty, reason: 'not saved before acceptance');
 
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       expect(secretsState().askForChat('cA'), isNotNull, reason: 'the retry is asked again');
       client.emitEvent({'type': 'job_password_accepted', 'jobId': 'j1'});
       await settle(80);
@@ -395,7 +403,7 @@ void main() {
     test('the echo-restore signal alone never saves a ticked value; a same prompt after it discards it', () async {
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j1', 'maybe-wrong', save: true);
       // Echo came back (the program read the line) but has not verified
       // it yet: saving here could overwrite a correct saved password
@@ -405,7 +413,7 @@ void main() {
       expect(secretsState().entries, isEmpty, reason: 'echo restore is not acceptance');
 
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       final ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
       expect(ask, isNotNull);
@@ -416,10 +424,10 @@ void main() {
     test('a second prompt for a different target is new, even with the same last line', () async {
       jobStarted('j1', 'ssh git@github.com');
       passwordWait('j1', "Enter passphrase for key '/home/harin/.ssh/id_a':\nPassword:");
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j1', 'first-value', save: false);
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       final ask = secretsState().askForChat('cA');
       expect(ask, isNotNull);
       expect(ask!.wrongMessage, isNull, reason: 'a different target is a new prompt, not a rejection');
@@ -428,11 +436,11 @@ void main() {
     test('a different second prompt is new: the first ticked fill is saved', () async {
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j1', 'first-value', save: true);
 
       passwordWait('j1', "Enter passphrase for key '/home/harin/.ssh/id_ed25519':");
-      await settle(80);
+      await until(() => secretsState().entries.isNotEmpty && secretsState().askForChat('cA') != null);
       expect(secretsState().entries.single.value, 'first-value', reason: 'the earlier fill stood accepted');
       expect(secretsState().askForChat('cA'), isNotNull, reason: 'the new prompt is asked');
     });
@@ -441,7 +449,7 @@ void main() {
       // (stops first: once a password is saved, the later prompts are filled from it and ask nothing)
       jobStarted('j2', 'mystery-tool run');
       passwordWait('j2', 'Password for other-host:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       expect(secretsState().askForChat('cA')?.jobId, 'j2');
       client.emitEvent({'type': 'job_stopped', 'jobId': 'j2'});
       await settle(80);
@@ -449,7 +457,7 @@ void main() {
 
       jobStarted('j3', 'mystery-tool run');
       passwordWait('j3', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j3', 'dropped-value', save: true);
       client.emitEvent({'type': 'job_stopped', 'jobId': 'j3'});
       await settle(80);
@@ -459,7 +467,7 @@ void main() {
 
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
       await secrets().continueTyped('j1', 'kept-value', save: true);
       client.emitEvent({'type': 'job_finished', 'jobId': 'j1', 'exitCode': 0});
       // (it is encrypted and written first: that takes as long as the PC needs)
@@ -475,7 +483,7 @@ void main() {
       fakeKeyring.lookupError = 'The name org.freedesktop.secrets was not provided';
       jobStarted('j1', 'mystery-tool run');
       passwordWait('j1', 'Password:');
-      await settle(80);
+      await until(() => secretsState().askForChat('cA') != null);
 
       expect(secretsState().loadFailed, isTrue, reason: 'the user is told the saved passwords could not be read');
       expect(secretsState().askForChat('cA'), isNotNull, reason: 'typed fills still work');

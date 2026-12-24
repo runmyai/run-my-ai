@@ -10,7 +10,7 @@ import { JobRegistry, type SessionHandle, setJobRegistryForTest } from "../src/c
 import { DEFAULT_TOOL_NAMES } from "../src/core/settings-manager.ts";
 import { createCodingTools } from "../src/core/tools/index.ts";
 import { createJobToolDefinition } from "../src/core/tools/job.ts";
-import { FakeHelper } from "./fake-helper.ts";
+import { FakeHelper, helperAddress } from "./fake-helper.ts";
 
 describe("job tool", () => {
 	let tmp: string;
@@ -20,7 +20,7 @@ describe("job tool", () => {
 
 	beforeEach(async () => {
 		tmp = mkdtempSync(join(tmpdir(), "runmyai-job-tool-"));
-		socketPath = join(tmp, "h.sock");
+		socketPath = helperAddress(tmp, "h.sock");
 		fake = new FakeHelper();
 		await fake.listen(socketPath);
 		registry = new JobRegistry({

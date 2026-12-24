@@ -13,6 +13,7 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
+import 'package:runmyai/harness/term_helper.dart' show termHelperAddress;
 import 'package:runmyai/serve_net/hosting.dart';
 import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/providers.dart';
@@ -22,12 +23,12 @@ import 'package:runmyai/state/tuning_runs.dart';
 import 'package:runmyai/system/folders.dart';
 
 import 'serve_net/fake_net.dart';
+import 'system_paths.dart';
 
 final _node = Platform.environment['RUNMYAI_TEST_NODE'];
 final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
-final _helperBin = File('${Directory.current.path}/native/term-helper/target/debug/term-helper');
 final _skip =
-    _node == null || _cli == null || Platform.environment['RUNMYAI_STORE_URL'] == null || !_helperBin.existsSync()
+    _node == null || _cli == null || Platform.environment['RUNMYAI_STORE_URL'] == null || !termHelperBin.existsSync()
     ? 'set RUNMYAI_TEST_NODE, RUNMYAI_TEST_HARNESS_CLI and RUNMYAI_STORE_URL and build native/term-helper'
     : null;
 
@@ -41,7 +42,7 @@ Future<void> _wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
 
 class _Stack {
   // (A short path: Unix sockets are capped at about 108 bytes.)
-  final dir = Directory('/tmp').createTempSync('app-stack-');
+  final dir = (Platform.isWindows ? Directory.systemTemp : Directory('/tmp')).createTempSync('app-stack-');
   late final data = Directory('${dir.path}/data')..createSync();
   late final engine = Directory('${dir.path}/engine')..createSync();
   late ChatStore store;
@@ -53,8 +54,7 @@ class _Stack {
 
   Future<void> make() async {
     HttpOverrides.global = null;
-    File('test/fixtures/app_stack/llama-server.py').copySync('${engine.path}/llama-server');
-    Process.runSync('chmod', ['+x', '${engine.path}/llama-server']);
+    installEngineScript('test/fixtures/app_stack/llama-server.py', engine);
     File('${engine.path}/build.json').writeAsStringSync(jsonEncode({'build': 'linux-x64-cpu', 'version': '99.0.0'}));
     final main = '${dir.path}/main';
     for (final f in ['models', 'chats', 'cache']) {
@@ -75,19 +75,14 @@ class _Stack {
     final folders = FolderSet.load(data);
     final agent = '${data.path}/harness/agent';
     Directory(agent).createSync(recursive: true);
-    final socket = '$agent/term-helper.sock';
-    if (FileSystemEntity.typeSync(socket) != FileSystemEntityType.notFound) File(socket).deleteSync();
-    helper = await Process.start(_helperBin.path, ['--agent-dir', agent]);
-    while (FileSystemEntity.typeSync(socket) == FileSystemEntityType.notFound) {
-      await _wait(25);
-    }
+    helper = await startTermHelper(agent);
     manager = HarnessManager(
       bundleCli: _cli!,
       nodePath: _node!,
       agentDir: agent,
       homeDir: '${dir.path}/home',
       starter: (exe, args, {environment, workingDirectory}) => Process.start(exe, args,
-          environment: {...?environment, 'RUNMYAI_TERM_HELPER': socket}, workingDirectory: workingDirectory),
+          environment: {...?environment, 'RUNMYAI_TERM_HELPER': termHelperAddress(agent)}, workingDirectory: workingDirectory),
     );
     await manager.start();
     store = await ChatStore.open(data, folder: Directory(folders.chats));
@@ -159,7 +154,7 @@ void main() {
   tearDown(() async {
     if (_skip != null) return;
     await app.shut();
-    app.dir.deleteSync(recursive: true);
+    await deleteTestFolder(app.dir);
   });
 
   const reply = 'word word word ';
@@ -241,6 +236,6 @@ void main() {
     Directory('${kv.path}/$pid-0').createSync();
     File('${kv.path}/mine.txt').createSync();
     await app.backend.removeKvLeftovers();
-    expect({for (final e in kv.listSync()) e.path.split('/').last}, {'$pid-0', 'mine.txt'});
+    expect({for (final e in kv.listSync()) e.path.split(RegExp(r'[/\\]')).last}, {'$pid-0', 'mine.txt'});
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 1)));
 }

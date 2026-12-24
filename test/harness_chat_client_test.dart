@@ -10,6 +10,8 @@ import 'package:runmyai/engine/engine_process.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
 
+import 'system_paths.dart';
+
 /// The fake harness (test/fixtures/fake_harness.sh): answers the boot ping and the commands the tests send,
 /// and plays scripted turns. Each request line is appended to $FAKE_LOG.
 final _fakeScript = File('test/fixtures/fake_harness.sh').absolute.path;
@@ -24,8 +26,7 @@ _fake() async {
     nodePath: 'node',
     agentDir: '${tmp.path}/agent',
     homeDir: '${tmp.path}/home',
-    starter: (exe, args, {environment, workingDirectory}) => Process.start(
-      '/bin/sh',
+    starter: (exe, args, {environment, workingDirectory}) => startSh(
       [_fakeScript],
       environment: {...?environment, 'FAKE_LOG': log.path},
       workingDirectory: workingDirectory,

@@ -13,8 +13,8 @@ import 'package:runmyai/data/models.dart';
 import 'package:runmyai/engine/engine_process.dart';
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
+import 'system_paths.dart';
 
-final _helperBin = File('${Directory.current.path}/native/term-helper/target/debug/term-helper');
 final _node = Platform.environment['RUNMYAI_TEST_NODE'];
 final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
 final _skip = _node == null || _cli == null ? 'set RUNMYAI_TEST_NODE and RUNMYAI_TEST_HARNESS_CLI' : null;
@@ -45,7 +45,7 @@ void main() {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     port = probe.port;
     await probe.close();
-    engine = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
+    engine = await Process.start(pythonProgram, [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
         workingDirectory: tmp.path);
     await Future<void>.delayed(const Duration(milliseconds: 600));
   });
@@ -53,7 +53,7 @@ void main() {
   tearDownAll(() async {
     if (_skip != null) return;
     engine.kill();
-    tmp.deleteSync(recursive: true);
+    await deleteTestFolder(tmp);
   });
 
   Future<(HarnessManager, HarnessChatClient)> start() async {
@@ -189,7 +189,7 @@ void main() {
     final own = probe.port;
     await probe.close();
     Future<Process> boot() async {
-      final p = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$own'], workingDirectory: tmp.path);
+      final p = await Process.start(pythonProgram, [File('test/fixtures/fake_engine.py').absolute.path, '$own'], workingDirectory: tmp.path);
       await Future<void>.delayed(const Duration(milliseconds: 600));
       return p;
     }
@@ -431,18 +431,13 @@ void main() {
     // `bash` runs through the terminal helper (kind "user"), so this one starts the real
     // helper binary beside its own manager, under a short root (socket paths are capped).
     final root = Directory(
-      '${Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-bang-$pid',
+      '${!Platform.isWindows && Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-bang-$pid',
     )..createSync(recursive: true);
-    final helper = await Process.start(_helperBin.path, ['--agent-dir', '${root.path}/agent']);
-    addTearDown(() {
+    final helper = await startTermHelper('${root.path}/agent');
+    addTearDown(() async {
       helper.kill();
-      root.deleteSync(recursive: true);
+      await deleteTestFolder(root);
     });
-    final helperDeadline = DateTime.now().add(const Duration(seconds: 10));
-    while (!File('${root.path}/agent/term-helper.sock').existsSync()) {
-      if (DateTime.now().isAfter(helperDeadline)) fail('helper socket never appeared');
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
     final manager = HarnessManager(
       bundleCli: _cli!,
       nodePath: _node!,
@@ -480,6 +475,6 @@ void main() {
     expect(shown.bashRuns.map((r) => r.command), ['echo bang-out', 'sleep 30']);
     expect(shown.bashRuns.last.cancelled, isTrue);
     expect(shown.path.messages.first.text, 'hi');
-  }, skip: _skip ?? (_helperBin.existsSync() ? null : 'build native/term-helper'), timeout: const Timeout(Duration(minutes: 2)));
+  }, skip: _skip ?? (termHelperBin.existsSync() ? null : 'build native/term-helper'), timeout: const Timeout(Duration(minutes: 2)));
 }
 

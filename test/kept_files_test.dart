@@ -6,7 +6,10 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/data/kept_files.dart';
 import 'package:runmyai/system/open_files.dart';
+import 'package:runmyai/system/win32_processes.dart';
 import 'package:runmyai/ui/chat_list.dart' show keepFilesProblemText;
+
+import 'system_paths.dart';
 
 void main() {
   late Directory chats;
@@ -35,7 +38,7 @@ void main() {
     for (final name in ['Invoice', 'Invoice (2)', 'Invoice (3)']) {
       fill();
       final kept = keepFiles(files, chatsFolder: chats.path, title: 'Invoice');
-      expect(kept.path, '${chats.path}/Kept files/$name');
+      expect(kept.path, samePath('${chats.path}/Kept files/$name'));
       expect(File('${kept.path}/web/a.txt').readAsStringSync(), 'a');
       expect(Directory('${kept.path}/web/empty').existsSync(), isTrue);
       expect(files.existsSync(), isFalse);
@@ -56,7 +59,7 @@ void main() {
     Directory('${folder.path}/jobs').createSync();
     fill();
     removeChatFolder(folder);
-    expect(folder.listSync().map((e) => e.path), [files.path]);
+    expect(folder.listSync().map((e) => e.path), samePath([files.path]));
     files.deleteSync(recursive: true);
     files.createSync();
     removeChatFolder(folder);
@@ -78,6 +81,22 @@ void main() {
     expect(await openFileUnder(files.path, ours: _nobody), (name: 'a.txt', program: 'sleep'));
     expect(await openFileUnder('${files.path}/web/empty', ours: _nobody), isNull);
   }, skip: Platform.isLinux ? false : 'reads /proc');
+
+  test('Windows: a file another program has open is named, with the program; ours are left out', () async {
+    fill();
+    expect(await openFileUnder(files.path), isNull);
+    // (the shell starts another one: a program of ours need not be started by the app itself)
+    final hold = "\$f = [IO.File]::Open('${files.path}/web/a.txt', 'Open', 'Read', 'ReadWrite'); 'ready'; Start-Sleep 30";
+    final reader = await Process.start('cmd', ['/c', 'powershell', '-NoProfile', '-Command', hold]);
+    addTearDown(() => Process.run('taskkill', ['/F', '/T', '/PID', '${reader.pid}']));
+    await reader.stdout.first;
+    expect(await openFileUnder(files.path), isNull);
+    final open = await openFileUnder(files.path, ours: _nobody);
+    expect(open?.name, 'a.txt');
+    expect(open?.program, contains('PowerShell'));
+    expect(win32Processes()[pid], isNotNull);
+    expect(win32Processes(), isNot(contains(999999999)));
+  }, skip: Platform.isWindows ? false : 'asks Windows');
 
   test('the box says what is open and where, else why it did not work', () {
     expect(keepFilesProblemText('Invoice', (open: (name: 'invoice.pdf', program: 'okular'), reason: '')),

@@ -9,7 +9,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	checkSkillNeeds,
@@ -302,8 +302,13 @@ describe("skills catalog", { timeout: 60000 }, () => {
 		const agentDir = join(root, "harness", "agent");
 		mkdirSync(agentDir, { recursive: true });
 		expect(skillsPythonPathFor(agentDir)).toBeUndefined();
-		const envPython = join(root, "runtime", "skills-env", "bin", "python");
-		mkdirSync(join(root, "runtime", "skills-env", "bin"), { recursive: true });
+		const envPython = join(
+			root,
+			"runtime",
+			"skills-env",
+			...(process.platform === "win32" ? ["Scripts", "python.exe"] : ["bin", "python"]),
+		);
+		mkdirSync(dirname(envPython), { recursive: true });
 		writeFileSync(envPython, "");
 		expect(skillsPythonPathFor(agentDir)).toBe(envPython);
 		const previous = process.env.RUNMYAI_SKILLS_PYTHON;
@@ -423,7 +428,7 @@ describe("skills catalog", { timeout: 60000 }, () => {
 	it("hides a skill only when compatibility names other OS tokens", () => {
 		writeSkill(ours, "mac-only", "body", "compatibility: macOS only\n");
 		writeSkill(ours, "unknown-compat", "body", "compatibility: claude-code\n");
-		writeSkill(ours, "all-os", "body", "compatibility: macOS, Linux\n");
+		writeSkill(ours, "all-os", "body", "compatibility: Windows, Linux\n");
 		const catalog = getSkillCatalog({ projectDir: null, oursDir: ours });
 		expect(catalog.some((e) => e.name === "mac-only")).toBe(false);
 		expect(catalog.some((e) => e.name === "unknown-compat")).toBe(true);

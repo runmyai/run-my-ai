@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/system/open_target.dart';
 import 'package:runmyai/ui/markdown/md_view.dart';
 
+import 'system_paths.dart';
+
 void main() {
   late Directory root;
 
@@ -40,13 +42,13 @@ void main() {
     String pathOf(String t) => classifyOpenTarget(t, cwd: root.path).path;
 
     expect(kindOf(notes), OpenTargetKind.file);
-    expect(pathOf(notes), notes);
+    expect(pathOf(notes), samePath(notes));
     expect(kindOf(dir.path), OpenTargetKind.folder);
     expect(kindOf('notes.txt'), OpenTargetKind.file);
-    expect(pathOf('notes.txt'), notes);
+    expect(pathOf('notes.txt'), samePath(notes));
     expect(kindOf(script), OpenTargetKind.programFile);
     expect(kindOf(shebang), OpenTargetKind.programFile);
-    expect(kindOf(desktop), OpenTargetKind.programFile);
+    expect(classifyOpenTarget(desktop, cwd: root.path, platform: 'linux').kind, OpenTargetKind.programFile);
     expect(classifyOpenTarget(installer, cwd: root.path, platform: 'windows').kind, OpenTargetKind.programFile);
     if (Platform.isLinux || Platform.isMacOS) {
       expect(kindOf(execBit), OpenTargetKind.programFile, reason: 'any executable bit could run');
@@ -193,7 +195,7 @@ void main() {
     expect(classifyOpenTarget('file://example.com/x.txt?y=1').kind, OpenTargetKind.missing);
     final withQuery = classifyOpenTarget('${Uri.file(notes)}?download=1', cwd: root.path);
     expect(withQuery.kind, OpenTargetKind.file);
-    expect(withQuery.path, notes);
+    expect(withQuery.path, samePath(notes));
   });
 
   test('Wine-handled types on Linux count as programs (their folder opens)', () {

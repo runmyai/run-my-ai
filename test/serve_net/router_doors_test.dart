@@ -388,7 +388,7 @@ fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000
     expect(r.gateway!.address, 'fe80::1%lo');
     expect(routeV6(table, InternetAddress('2001:db8:1::5'))!.gateway, isNull);
     expect(routeV6('', InternetAddress('2606:4700:4700::1111')), isNull);
-  });
+  }, skip: !Platform.isLinux);
 
   test('/proc/net/if_inet6: global addresses, stable first', () {
     const table = '''

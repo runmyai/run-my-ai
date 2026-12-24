@@ -1,4 +1,4 @@
-@TestOn('linux')
+@TestOn('linux || windows')
 library;
 
 import 'dart:io';
@@ -6,7 +6,25 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:runmyai/cli/terminal_command.dart';
 
+/// A user's PATH that is not this PC's.
+class _FakePath implements UserPath {
+  _FakePath(this.value);
+
+  String? value;
+  var writes = 0;
+
+  @override
+  String? read() => value;
+
+  @override
+  void write(String path) {
+    value = path;
+    writes++;
+  }
+}
+
 void main() {
+  if (Platform.isWindows) return _onWindows();
   late Directory tmp;
   late String app, home, target, bin, link;
 
@@ -101,4 +119,48 @@ void main() {
     expect(read('$home/.profile'), contains(shellMark));
     expect(read('$home/.bashrc'), isNull);
   });
+}
+
+void _onWindows() {
+  late Directory tmp;
+
+  setUp(() => tmp = Directory.systemTemp.createTempSync('termcmd'));
+  tearDown(() => tmp.deleteSync(recursive: true));
+
+  /// An unpacked app with its command line, as the app's launcher leaves it.
+  String app(String version) {
+    final dir = '${tmp.path}\\RunMyAI\\app\\$version';
+    File('$dir\\cli\\bin\\runmyai.exe').createSync(recursive: true);
+    return dir;
+  }
+
+  test("the command's folder goes on the user's PATH once, after what is there and as it is written there", () {
+    final path = _FakePath(r'%USERPROFILE%\bin;C:\Tools;');
+    final now = app('1');
+    linkTerminalCommand(appDir: now, env: const {}, userPath: path);
+    linkTerminalCommand(appDir: now, env: const {}, userPath: path);
+    expect(path.value, '%USERPROFILE%\\bin;C:\\Tools;$now\\cli\\bin');
+    expect(path.writes, 1);
+  });
+
+  test("a new version's folder takes the place of the old one's; a PATH that is empty gets just it", () {
+    final path = _FakePath('');
+    linkTerminalCommand(appDir: app('1'), env: const {}, userPath: path);
+    expect(path.value, '${app('1')}\\cli\\bin');
+    path.value = '${path.value};C:\\Tools';
+    linkTerminalCommand(appDir: app('2'), env: const {}, userPath: path);
+    expect(path.value, 'C:\\Tools;${app('2')}\\cli\\bin');
+  });
+
+  test('left alone: without a command line in the app, for a copy with its own data folder, and when it cannot be read',
+      () {
+    final path = _FakePath('C:\\Tools');
+    linkTerminalCommand(appDir: tmp.path, env: const {}, userPath: path);
+    linkTerminalCommand(appDir: app('1'), env: const {'RUNMYAI_DATA_DIR': 'x'}, userPath: path);
+    path.value = null;
+    linkTerminalCommand(appDir: app('1'), env: const {}, userPath: path);
+    expect(path.writes, 0);
+  });
+
+  test("this PC's own PATH can be read", () => expect(const UserPath().read(), isNotNull));
 }

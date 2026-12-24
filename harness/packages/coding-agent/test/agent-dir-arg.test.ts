@@ -84,9 +84,9 @@ describe("applyAgentDirArg", () => {
 	});
 
 	it("sets the variable to the last --agent-dir", () => {
-		applyAgentDirArg(["--agent-dir", "/a", "--agent-dir", "/b"]);
+		applyAgentDirArg(["--agent-dir", "/first", "--agent-dir", "/second"]);
 
-		expect(process.env[ENV_AGENT_DIR]).toBe(resolve("/b"));
+		expect(process.env[ENV_AGENT_DIR]).toBe(resolve("/second"));
 	});
 
 	it("sets an absolute path, so a resume command does not depend on the directory it runs in", () => {

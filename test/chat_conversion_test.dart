@@ -12,6 +12,8 @@ import 'package:runmyai/data/chat_file.dart';
 import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 
+import 'system_paths.dart';
+
 /// Copies the hand-made old chats (test/fixtures/old_chats/) into a fresh chats folder and returns it.
 Directory _chatsCopy() {
   final dir = Directory.systemTemp.createTempSync('runmyai-convert-');
@@ -140,7 +142,7 @@ void main() {
             .split('\n')
             .first,
       ) as Map);
-      expect(header['cwd'], '${chats.path}/Chat/1001/files');
+      expect(header['cwd'], samePath('${chats.path}/Chat/1001/files'));
     });
 
     test('images inline their bytes; a text attachment stays text; the stored images stay', () {
@@ -210,7 +212,7 @@ void main() {
             .split('\n')
             .first,
       ) as Map);
-      expect(header['cwd'], '${chats.path}/Projects/Default/2001/files', reason: 'each Default chat works in its own folder');
+      expect(header['cwd'], samePath('${chats.path}/Projects/Default/2001/files'), reason: 'each Default chat works in its own folder');
     });
 
     test('updated is the old updated time, unless the synthesized message times pass it', () {
@@ -250,7 +252,7 @@ void main() {
       expect(report.convertedIds, isNot(contains('files')));
       expect(
         report.failures.map((f) => f.path),
-        contains('${chats.path}/Code/Files Chat.json'),
+        contains(samePath('${chats.path}/Code/Files Chat.json')),
       );
       expect(File('${chats.path}/Code/Files Chat.json').existsSync(), isTrue);
       expect(
@@ -366,7 +368,7 @@ void main() {
       final report = convertOldChats(chats, pcId: 'pc-test');
       expect(
         report.failures.map((f) => f.path),
-        contains('${chats.path}/Chat/Missing Image.json'),
+        contains(samePath('${chats.path}/Chat/Missing Image.json')),
       );
       expect(
         File('${target.path}/extra.txt').readAsStringSync(),
@@ -433,8 +435,8 @@ void main() {
         expect(
           report.failures.map((f) => f.path),
           containsAll([
-            '${chats.path}/Chat/Broken.json',
-            '${chats.path}/Chat/Missing Image.json',
+            samePath('${chats.path}/Chat/Broken.json'),
+            samePath('${chats.path}/Chat/Missing Image.json'),
           ]),
         );
         expect(report.failures.every((f) => f.reason.isNotEmpty), isTrue);

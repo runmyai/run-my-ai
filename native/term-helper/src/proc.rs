@@ -158,7 +158,7 @@ impl Platform {
         }
         #[cfg(windows)]
         {
-            self.windows_members(job)
+            job.job_object.as_ref().map(JobObject::pids).unwrap_or_default()
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -234,7 +234,9 @@ impl Platform {
         }
         #[cfg(windows)]
         {
-            self.windows_terminate(job);
+            if let Some(object) = &job.job_object {
+                object.terminate();
+            }
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -276,7 +278,8 @@ impl Platform {
         }
     }
 
-    /// After-exit cleanup: remove the job cgroup when empty (best effort).
+    /// After-exit cleanup: remove the job cgroup when empty (best effort). (A Windows Job Object stays open: closing
+    /// it would end what the job left running, e.g. a server started with `&`.)
     pub fn cleanup(&self, job: &crate::jobs::Job) {
         #[cfg(target_os = "linux")]
         {
@@ -288,14 +291,6 @@ impl Platform {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            if let Some(handle) = job.job_object {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(handle as windows_sys::Win32::Foundation::HANDLE);
                 }
             }
         }
@@ -332,7 +327,7 @@ impl Platform {
         }
         #[cfg(windows)]
         {
-            self.windows_cpu_us(job)
+            job.job_object.as_ref()?.use_so_far().map(|(cpu_us, _)| cpu_us)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -360,7 +355,7 @@ impl Platform {
         }
         #[cfg(windows)]
         {
-            self.windows_disk_bytes(job)
+            job.job_object.as_ref()?.use_so_far().map(|(_, bytes)| bytes)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -384,82 +379,6 @@ impl Platform {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = pid;
-        }
-    }
-
-    #[cfg(windows)]
-    fn windows_members(&self, job: &crate::jobs::Job) -> Vec<u32> {
-        let Some(handle) = job.job_object else { return vec![] };
-        windows_job_pids(handle as windows_sys::Win32::Foundation::HANDLE)
-    }
-
-    #[cfg(windows)]
-    fn windows_terminate(&self, job: &crate::jobs::Job) {
-        if let Some(handle) = job.job_object {
-            unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(
-                    handle as windows_sys::Win32::Foundation::HANDLE,
-                    1,
-                );
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn windows_disk_bytes(&self, job: &crate::jobs::Job) -> Option<u64> {
-        use windows_sys::Win32::System::Threading::{
-            GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_INFORMATION,
-        };
-        let mut total = None;
-        for pid in self.windows_members(job) {
-            unsafe {
-                let h = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
-                if h.is_null() {
-                    continue;
-                }
-                let mut io: IO_COUNTERS = std::mem::zeroed();
-                if GetProcessIoCounters(h, &mut io) != 0 {
-                    total = Some(total.unwrap_or(0) + io.ReadTransferCount + io.WriteTransferCount);
-                }
-                windows_sys::Win32::Foundation::CloseHandle(h);
-            }
-        }
-        total
-    }
-
-    #[cfg(windows)]
-    fn windows_cpu_us(&self, job: &crate::jobs::Job) -> Option<u64> {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::GetProcessTimes;
-        let mut total: u64 = 0;
-        let mut any = false;
-        for pid in self.windows_members(job) {
-            unsafe {
-                let h = windows_sys::Win32::System::Threading::OpenProcess(
-                    windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION,
-                    0,
-                    pid,
-                );
-                if h.is_null() {
-                    continue;
-                }
-                let mut c = FILETIME::default();
-                let mut e = FILETIME::default();
-                let mut k = FILETIME::default();
-                let mut u = FILETIME::default();
-                if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-                    let ticks = ((u64::from(k.dwHighDateTime) << 32) | u64::from(k.dwLowDateTime))
-                        + ((u64::from(u.dwHighDateTime) << 32) | u64::from(u.dwLowDateTime));
-                    total += ticks / 10; // 100ns ticks -> microseconds
-                    any = true;
-                }
-                windows_sys::Win32::Foundation::CloseHandle(h);
-            }
-        }
-        if any {
-            Some(total)
-        } else {
-            None
         }
     }
 }
@@ -676,57 +595,107 @@ fn census_targets(job: &crate::jobs::Job) -> Vec<(u32, u64)> {
     census_snapshot(job.session_id, &recorded)
 }
 
-/// Create a per-job Job Object with KILL_ON_JOB_CLOSE and assign the child.
-/// Returns the raw handle as usize (stored on the Job, closed at cleanup).
+/// A job's Job Object: every program the job starts is in it, and all of them end when it is closed (KILL_ON_JOB_CLOSE;
+/// Windows closes it when the helper ends, however that happens).
 #[cfg(windows)]
-pub fn create_job_for_child(child_handle: *mut std::ffi::c_void) -> Option<usize> {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectBasicLimitInformation,
-    };
-    unsafe {
-        let job: HANDLE = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-        if job.is_null() {
-            return None;
-        }
-        let mut limits = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
-        limits.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectBasicLimitInformation,
-            &limits as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 || AssignProcessToJobObject(job, child_handle as HANDLE) == 0 {
-            // (child_handle is already a HANDLE: *mut c_void)
-            windows_sys::Win32::Foundation::CloseHandle(job);
-            return None;
-        }
-        Some(job as usize)
-    }
-}
+pub struct JobObject(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
-fn windows_job_pids(job: windows_sys::Win32::Foundation::HANDLE) -> Vec<u32> {
-    use windows_sys::Win32::System::JobObjects::{
-        QueryInformationJobObject, JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    };
-    unsafe {
-        let mut needed: u32 = 0;
-        QueryInformationJobObject(job, JobObjectBasicProcessIdList, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return vec![];
+impl JobObject {
+    pub fn new() -> std::io::Result<JobObject> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: an unnamed object, and the structure its class asks for with its own size.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let object = JobObject(std::os::windows::io::OwnedHandle::from_raw_handle(handle));
+            let size = std::mem::size_of_val(&limits) as u32;
+            if SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, size) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(object)
         }
-        let mut buf = vec![0u8; needed as usize];
-        let list = buf.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST;
-        if QueryInformationJobObject(job, JobObjectBasicProcessIdList, list as *mut _, needed, &mut needed) == 0 {
-            return vec![];
+    }
+
+    pub fn raw(&self) -> std::os::windows::io::RawHandle {
+        std::os::windows::io::AsRawHandle::as_raw_handle(&self.0)
+    }
+
+    pub fn assign(&self, process: std::os::windows::io::RawHandle) -> std::io::Result<()> {
+        // SAFETY: two open handles.
+        if unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.raw(), process) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        let count = (*list).NumberOfAssignedProcesses as usize;
-        let offset = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() - 8; // trailing [1] array
-        let first = buf.as_ptr().add(offset) as *const u32;
-        (0..count).map(|i| *first.add(i)).filter(|p| *p != 0).collect()
+        Ok(())
+    }
+
+    pub fn terminate(&self) {
+        // SAFETY: an open Job Object.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.raw(), 1) };
+    }
+
+    pub fn pids(&self) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
+        // Two 32-bit counts (in the first element), then one pointer-sized pid each.
+        let mut list = vec![0usize; 256];
+        loop {
+            let size = std::mem::size_of_val(list.as_slice()) as u32;
+            // SAFETY: the buffer and its size.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.raw(),
+                    JobObjectBasicProcessIdList,
+                    list.as_mut_ptr() as *mut _,
+                    size,
+                    std::ptr::null_mut(),
+                )
+            };
+            const HEAD: usize = 8 / std::mem::size_of::<usize>();
+            // SAFETY: the counts Windows wrote at the start of the buffer.
+            let (all, listed) = unsafe { *(list.as_ptr() as *const (u32, u32)) };
+            if ok != 0 && all <= listed {
+                return list[HEAD..HEAD + listed as usize].iter().map(|pid| *pid as u32).collect();
+            }
+            if list.len() > 1 << 20 || (ok == 0 && all <= listed) {
+                return vec![];
+            }
+            list.resize(list.len() * 4, 0);
+        }
+    }
+
+    /// CPU microseconds, and bytes read and written, of all its programs so far (the ended ones too).
+    fn use_so_far(&self) -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAndIoAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+        };
+        let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+        let size = std::mem::size_of_val(&info) as u32;
+        // SAFETY: the structure its class asks for with its own size.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectBasicAndIoAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        // (times come in 100 ns steps)
+        (ok != 0).then(|| {
+            (
+                (info.BasicInfo.TotalUserTime + info.BasicInfo.TotalKernelTime) as u64 / 10,
+                info.IoInfo.ReadTransferCount + info.IoInfo.WriteTransferCount,
+            )
+        })
     }
 }
 
@@ -742,8 +711,8 @@ pub fn apply_priority_windows(child_handle: *mut std::ffi::c_void) {
 /// The helper must not outlive the app (design section 1.1). Linux: if the
 /// app is our direct parent, `PR_SET_PDEATHSIG` does it; through a
 /// systemd-run scope our parent is systemd-run (which outlives a killed
-/// app), so poll the app pid instead. Windows: the app's Job Object owns
-/// this, so nothing to do here.
+/// app), so poll the app pid instead. Windows: wait for the app's process to
+/// end (the app also holds the helper in a Job Object of its own).
 /// [on_gone] runs before the helper exits for the app's end (it stops every job's programs); the SIGTERM the
 /// death signal sends is handled by the caller's terminate hook, which runs it too.
 pub fn spawn_parent_watchdog(parent_pid: i64, on_gone: Arc<dyn Fn() + Send + Sync>) {
@@ -777,7 +746,28 @@ pub fn spawn_parent_watchdog(parent_pid: i64, on_gone: Arc<dyn Fn() + Send + Syn
             }
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+        if parent_pid <= 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            // SAFETY: a handle of our own, open for this thread's whole life.
+            unsafe {
+                let app = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid as u32);
+                if !app.is_null() {
+                    WaitForSingleObject(app, INFINITE);
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
+                    return; // it is there, but may not be watched
+                }
+            }
+            on_gone();
+            std::process::exit(0);
+        });
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (parent_pid, on_gone);
     }

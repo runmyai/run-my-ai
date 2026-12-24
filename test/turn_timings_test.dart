@@ -10,8 +10,10 @@ import 'package:runmyai/engine/engine_process.dart' show EngineFailure;
 import 'package:runmyai/harness/harness_chat_client.dart';
 import 'package:runmyai/harness/harness_process.dart';
 
+import 'system_paths.dart';
+
 Future<Process> _sh(String script, {Map<String, String>? environment}) =>
-    Process.start('/bin/sh', ['-c', script], environment: environment);
+    startSh(['-c', script], environment: environment);
 
 // Answers every command by id; the prompt gets a started disposition and then runs [__AFTER__] (its event lines).
 const _promptReplyScript = r'''

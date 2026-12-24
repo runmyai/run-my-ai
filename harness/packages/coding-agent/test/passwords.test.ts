@@ -20,7 +20,7 @@ import { createBashToolDefinition } from "../src/core/tools/bash.ts";
 import { createJobToolDefinition } from "../src/core/tools/job.ts";
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { setSavedSkillKeys } from "../src/extensions/tokenwing/skills.ts";
-import { FakeHelper } from "./fake-helper.ts";
+import { FakeHelper, helperAddress } from "./fake-helper.ts";
 import { createHarness, createTestUiContext } from "./suite/harness.ts";
 
 type RpcEvent = Record<string, unknown>;
@@ -69,10 +69,10 @@ describe("passwords and secrets over the fake helper", () => {
 		project = join(tmp, "project");
 		mkdirSync(project, { recursive: true });
 		fake = new FakeHelper();
-		await fake.listen(join(tmp, "h.sock"));
+		await fake.listen(helperAddress(tmp, "h.sock"));
 		events = [];
 		registry = new JobRegistry({
-			client: new HelperClient(join(tmp, "h.sock")),
+			client: new HelperClient(helperAddress(tmp, "h.sock")),
 			// The app layout: agent dir inside the data folder's harness folder.
 			agentDir: join(tmp, "data", "harness", "agent"),
 			bundleWindowMs: 5,
@@ -478,7 +478,7 @@ describe("passwords and secrets over the fake helper", () => {
 	it("real stack: the faux model answers the pick with 2, and what it read stays in later requests", async () => {
 		const harness = await createHarness({ extensionFactories: [tokenWingExtension] });
 		const reg2 = new JobRegistry({
-			client: new HelperClient(join(tmp, "h.sock")),
+			client: new HelperClient(helperAddress(tmp, "h.sock")),
 			agentDir: join(tmp, "data9", "harness", "agent"),
 			bundleWindowMs: 5,
 		});
@@ -570,9 +570,9 @@ describe("passwords and secrets over the fake helper", () => {
 
 	it("picks, fills and saves time out instead of hanging forever", async () => {
 		const fake2 = new FakeHelper();
-		await fake2.listen(join(tmp, "h6.sock"));
+		await fake2.listen(helperAddress(tmp, "h6.sock"));
 		const reg2 = new JobRegistry({
-			client: new HelperClient(join(tmp, "h6.sock")),
+			client: new HelperClient(helperAddress(tmp, "h6.sock")),
 			agentDir: join(tmp, "data6", "harness", "agent"),
 			bundleWindowMs: 5,
 			pickTimeoutMs: 30,
@@ -653,7 +653,7 @@ describe("passwords and secrets over the fake helper", () => {
 			],
 		});
 		const reg2 = new JobRegistry({
-			client: new HelperClient(join(tmp, "h.sock")),
+			client: new HelperClient(helperAddress(tmp, "h.sock")),
 			agentDir: join(tmp, "data10", "harness", "agent"),
 			bundleWindowMs: 5,
 		});
@@ -744,7 +744,18 @@ describe("passwords and secrets over the fake helper", () => {
 // ---------------------------------------------------------------------------
 
 const here = dirname(fileURLToPath(import.meta.url));
-const HELPER_BIN = join(here, "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+const HELPER_BIN = join(
+	here,
+	"..",
+	"..",
+	"..",
+	"..",
+	"native",
+	"term-helper",
+	"target",
+	"debug",
+	process.platform === "win32" ? "term-helper.exe" : "term-helper",
+);
 
 describe.skipIf(!existsSync(HELPER_BIN))("passwords end to end on the real helper", () => {
 	let tmp: string;
@@ -797,7 +808,7 @@ describe.skipIf(!existsSync(HELPER_BIN))("passwords end to end on the real helpe
 		project = join(tmp, "project");
 		mkdirSync(project, { recursive: true });
 		sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-safe-"));
-		sock = join(sockDir, "s.sock");
+		sock = helperAddress(sockDir, "s.sock");
 		outsideFile = join(tmp, "outside.txt");
 		writeFileSync(outsideFile, "outside-body\n");
 	});

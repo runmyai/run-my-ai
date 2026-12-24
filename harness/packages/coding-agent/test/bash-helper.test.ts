@@ -14,9 +14,9 @@ import { HelperClient } from "../src/core/jobs/helper-client.ts";
 import { JobRegistry, type SessionHandle, setJobRegistryForTest } from "../src/core/jobs/registry.ts";
 import { createBashToolDefinition } from "../src/core/tools/bash.ts";
 import { setExtractTextHandler } from "../src/core/tools/extract-text.ts";
-import { getShellEnv } from "../src/utils/shell.ts";
+import { getShellConfig, getShellEnv } from "../src/utils/shell.ts";
 import { getToolPath } from "../src/utils/tools-manager.ts";
-import { FakeHelper } from "./fake-helper.ts";
+import { FakeHelper, helperAddress } from "./fake-helper.ts";
 
 interface SentNotice {
 	content: string;
@@ -40,7 +40,7 @@ describe("bash tool on the helper", () => {
 
 	beforeEach(async () => {
 		tmp = mkdtempSync(join(tmpdir(), "runmyai-bash-helper-"));
-		socketPath = join(tmp, "h.sock");
+		socketPath = helperAddress(tmp, "h.sock");
 		fake = new FakeHelper();
 		await fake.listen(socketPath);
 		sent = [];
@@ -348,11 +348,12 @@ describe("bash tool on the helper", () => {
 		}
 		const bin = join(tmp, "rtbin");
 		mkdirSync(bin, { recursive: true });
-		writeFileSync(join(bin, "rg"), "");
+		const rg = process.platform === "win32" ? "rg.exe" : "rg";
+		writeFileSync(join(bin, rg), "");
 		const prev = process.env.RUNMYAI_RUNTIME_BIN;
 		process.env.RUNMYAI_RUNTIME_BIN = bin;
 		try {
-			expect(getToolPath("rg")).toBe(join(bin, "rg"));
+			expect(getToolPath("rg")).toBe(join(bin, rg));
 		} finally {
 			if (prev === undefined) delete process.env.RUNMYAI_RUNTIME_BIN;
 			else process.env.RUNMYAI_RUNTIME_BIN = prev;
@@ -361,13 +362,24 @@ describe("bash tool on the helper", () => {
 
 	it("end-to-end on the real helper binary: outlives the wait, finishes, notice arrives", async () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const bin = join(here, "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+		const bin = join(
+			here,
+			"..",
+			"..",
+			"..",
+			"..",
+			"native",
+			"term-helper",
+			"target",
+			"debug",
+			process.platform === "win32" ? "term-helper.exe" : "term-helper",
+		);
 		if (!existsSync(bin)) return; // built separately (cargo build in native/term-helper)
 		// Unix socket paths are capped (~108 bytes): keep this one short
 		// even when the suite's temp root is a long path.
 		const sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-e2e-"));
 		e2eSockDir = sockDir;
-		const sock = join(sockDir, "s.sock");
+		const sock = helperAddress(sockDir, "s.sock");
 		realHelper = spawn(bin, ["--agent-dir", join(sockDir, "agent"), "--socket", sock], {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
@@ -417,7 +429,18 @@ describe("bash tool on the helper", () => {
 
 	it("end-to-end on the real helper: an rg search finds words inside PDF and Word files", async () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const bin = join(here, "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+		const bin = join(
+			here,
+			"..",
+			"..",
+			"..",
+			"..",
+			"native",
+			"term-helper",
+			"target",
+			"debug",
+			process.platform === "win32" ? "term-helper.exe" : "term-helper",
+		);
 		if (!existsSync(bin)) return; // built separately (cargo build in native/term-helper)
 		const project = join(tmp, "project");
 		mkdirSync(project, { recursive: true });
@@ -426,7 +449,7 @@ describe("bash tool on the helper", () => {
 		writeFileSync(join(project, "inner.docx"), "fake-docx");
 		const sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-rgpdf-"));
 		e2eSockDir = sockDir;
-		const sock = join(sockDir, "s.sock");
+		const sock = helperAddress(sockDir, "s.sock");
 		realHelper = spawn(bin, ["--agent-dir", join(sockDir, "agent"), "--socket", sock], {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
@@ -480,11 +503,22 @@ describe("bash tool on the helper", () => {
 
 	it("a user '!' command at a password prompt notifies the app, keeps waiting, and finishes after the answer", async () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const bin = join(here, "..", "..", "..", "..", "native", "term-helper", "target", "debug", "term-helper");
+		const bin = join(
+			here,
+			"..",
+			"..",
+			"..",
+			"..",
+			"native",
+			"term-helper",
+			"target",
+			"debug",
+			process.platform === "win32" ? "term-helper.exe" : "term-helper",
+		);
 		if (!existsSync(bin)) return; // built separately (cargo build in native/term-helper)
 		const sockDir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "th-userpw-"));
 		e2eSockDir = sockDir;
-		const sock = join(sockDir, "s.sock");
+		const sock = helperAddress(sockDir, "s.sock");
 		realHelper = spawn(bin, ["--agent-dir", join(sockDir, "agent"), "--socket", sock], {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
@@ -511,13 +545,14 @@ describe("bash tool on the helper", () => {
 		await realRegistry.start();
 
 		// The user's own command (kind "user", as `!` runs it): hides typed
-		// input, then reads a line.
+		// input, then reads a line. (On Windows only the question tells.)
+		const script = "stty -echo; printf 'Password: '; read x; echo got";
 		const record = await realRegistry.spawnJob({
 			sessionId: "user",
 			kind: "user",
-			command: "stty -echo; read x; echo got",
-			argv: ["/bin/bash", "-c", "stty -echo; read x; echo got"],
-			env: {},
+			command: script,
+			argv: [getShellConfig().shell, "-c", script],
+			env: process.platform === "win32" ? (process.env as Record<string, string>) : {},
 			cwd: tmp,
 		});
 		let settled = false;

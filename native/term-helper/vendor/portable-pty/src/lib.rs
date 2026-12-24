@@ -101,6 +101,11 @@ pub trait MasterPty: Downcast + Send {
     /// It is invalid to take the writer more than once.
     fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error>;
 
+    // RUNMYAI: vendored patch 5 — ends the terminal: the reader gets what is left, then the end of the stream. On
+    // Unix that comes by itself with the last program; a Windows console stays open until it is closed.
+    #[cfg(windows)]
+    fn close(&self) {}
+
     /// If applicable to the type of the tty, return the local process id
     /// of the process group or session leader
     #[cfg(unix)]

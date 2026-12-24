@@ -23,8 +23,8 @@ void deleteAll(FileSystemEntity e) {
   }
 }
 
-/// The tools the app installs for itself: Node, uv and ripgrep (each its own folder in [buildFolder], replaced on its
-/// own) and Python with everything uv writes (beside it in [folder], never replaced with them). Which versions: see
+/// The tools the app installs for itself: Node, uv, ripgrep and, on a Windows PC without it, Git (each its own folder in
+/// [buildFolder], replaced on its own) and Python with everything uv writes (beside it in [folder], never replaced with them). Which versions: see
 /// tools_list.dart.
 class RuntimePaths {
   const RuntimePaths(this.folder, this.os);
@@ -50,6 +50,10 @@ class RuntimePaths {
   String get uv => _join(runtimeUvRel(os));
   String get ripgrep => _join(runtimeRipgrepRel(os));
 
+  /// The app's own Git (Windows): its folder for PATH, and its shell, which the assistant's commands run in.
+  String get gitCmd => _join('git/cmd');
+  String get gitBash => _join('git/bin/bash.exe');
+
   /// Where uv installs Python (`UV_PYTHON_INSTALL_DIR`): outside the swapped
   /// build folder, so a refresh never unpacks Python again.
   String get pythonDir => _baseJoin('python');
@@ -72,6 +76,7 @@ class RuntimePaths {
     'uv' => uvReady,
     'ripgrep' => ripgrepReady,
     'python' => pythonReady,
+    'git' => File(gitBash).existsSync(),
     _ => false,
   };
 
@@ -222,8 +227,20 @@ Future<bool> _defaultProbe(String program) async {
   }
 }
 
-/// Whether the PC's own Git is usable.
-Future<bool> gitPresent({ProcessRunner run = _defaultRunner}) async => await gitVersion(run: run) != null;
+/// Whether the PC's own Git is usable. On Windows the assistant's commands run in the shell that comes with Git: one
+/// without it (MinGit, inside other programs) is not enough. The harness looks in the same places (`getShellConfig`).
+Future<bool> gitPresent({ProcessRunner run = _defaultRunner, bool? windows}) async {
+  if (await gitVersion(run: run) == null) return false;
+  if (!(windows ?? Platform.isWindows)) return true;
+  for (final name in ['ProgramFiles', 'ProgramFiles(x86)']) {
+    final folder = Platform.environment[name];
+    if (folder != null && File('$folder\\Git\\bin\\bash.exe').existsSync()) return true;
+  }
+  final shell = '${(await run('git', ['var', 'GIT_SHELL_PATH'])).stdout}'.trim().replaceAll('/', r'\');
+  const end = r'\usr\bin\sh.exe';
+  return shell.toLowerCase().endsWith(end) &&
+      File('${shell.substring(0, shell.length - end.length)}\\bin\\bash.exe').existsSync();
+}
 
 /// The version of the PC's own Git; null when there is none.
 Future<String?> gitVersion({ProcessRunner run = _defaultRunner}) async {
@@ -419,7 +436,7 @@ Future<RuntimeStatus> finishTools(
     uvReady: paths.uvReady,
     pythonReady: pythonReady,
     pythonMissing: !pythonReady,
-    gitPresent: await gitPresent(run: runProcess),
+    gitPresent: paths.hasTool('git') || await gitPresent(run: runProcess),
   );
 }
 

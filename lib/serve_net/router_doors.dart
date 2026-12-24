@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../system/win32_routes.dart';
+
 /// How long a door is asked for, in seconds; [RouterDoors.renew] asks again well before it ends. Short, so a door the
 /// app could not close (it crashed) closes by itself within minutes.
 const leaseSeconds = 600;
@@ -114,7 +116,8 @@ DoorProblem? outsideProblem(InternetAddress? address) {
 /// names VPN apps give their WireGuard devices). Not PPP: a PC dialling its own internet (PPPoE) uses ppp devices and has
 /// a public address itself.
 bool isVpnDevice(String name) =>
-    RegExp(r'^(tun|tap|wg|utun|ipsec|vti|proton|nordlynx|mullvad|tailscale|zt)').hasMatch(name);
+    RegExp(r'^(tun|tap|wg|utun|ipsec|vti|proton|nordlynx|mullvad|tailscale|zt|zerotier|openvpn)', caseSensitive: false)
+        .hasMatch(name);
 
 /// The way out Linux really takes to [target], asked with `ip -j route get` (iproute2): unlike /proc/net/route it
 /// follows policy routing, which WireGuard tools, Mullvad and Tailscale exit nodes use. Null when `ip` is missing.
@@ -138,12 +141,15 @@ Future<({Route route, InternetAddress? source})?> _routeGet(String target) async
 /// A network as an address and how many of its leading bits name the network.
 typedef Network = ({List<int> net, int bits});
 
+/// Between two columns of an IPv4 table (Windows' network names can have spaces).
+final _tab = RegExp(r' *\t *');
+
 /// The IPv4 networks this PC is on itself (reached without a router), from /proc/net/route: the routes without a
 /// gateway, the default route left out. Routes on VPN devices and routes wider than /8 are left out too: a VPN that
 /// sends the whole internet through itself (WireGuard's 0.0.0.0/1 and 128.0.0.0/1) is not a network around this PC.
 List<Network> directNetworksV4(String procNetRoute) => [
   for (final line in procNetRoute.split('\n').skip(1))
-    if (line.trim().split(RegExp(r'\s+')) case final f when f.length >= 8 && !isVpnDevice(f[0]))
+    if (line.trim().split(_tab) case final f when f.length >= 8 && !isVpnDevice(f[0]))
       if ((_word(f[1]), _word(f[7]), int.tryParse(f[3], radix: 16)) case (final dest?, final mask?, final flags?))
         if (mask.fold(0, (n, byte) => n + _ones(byte)) case final bits when bits >= 8)
           // Up, without a gateway, and not a reject route.
@@ -153,10 +159,9 @@ List<Network> directNetworksV4(String procNetRoute) => [
 /// Whether [address] is in [network].
 bool inNetwork(InternetAddress address, Network network) => _inPrefix(address.rawAddress, network.net, network.bits);
 
-/// The IPv4 networks this PC is on itself: from the routing table on Linux; elsewhere the /24 around each of its
-/// IPv4 addresses.
-/// shortcut: Windows and macOS assume a /24 (Dart does not give the prefix length); read it from the system's own
-/// adapter list (Windows GetAdaptersAddresses, macOS getifaddrs) in the Windows / macOS round.
+/// The IPv4 networks this PC is on itself: from the routing table on Linux and Windows; elsewhere the /24 around each of
+/// its IPv4 addresses.
+/// shortcut: macOS assumes a /24 (Dart does not give the prefix length); read it with getifaddrs in the macOS round.
 Future<List<Network>> ownNetworksV4() async {
   if (Platform.isLinux) {
     try {
@@ -164,6 +169,9 @@ Future<List<Network>> ownNetworksV4() async {
     } on FileSystemException {
       // read below the way other systems do
     }
+  }
+  if (Platform.isWindows) {
+    if (await windowsRoutes() case final table?) return directNetworksV4(table);
   }
   return [
     for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4))
@@ -177,7 +185,7 @@ Route? routeV4(String procNetRoute, InternetAddress target) {
   Route? best;
   var bestBits = -1, bestMetric = 0;
   for (final line in procNetRoute.split('\n').skip(1)) {
-    final f = line.trim().split(RegExp(r'\s+'));
+    final f = line.trim().split(_tab);
     if (f.length < 8) continue;
     final dest = _word(f[1]), gateway = _word(f[2]), flags = int.tryParse(f[3], radix: 16);
     final metric = int.tryParse(f[6]), mask = _word(f[7]);
@@ -238,8 +246,8 @@ List<InternetAddress> globalAddresses6(String procIfInet6, String device) {
   return [...stable, ...temporary];
 }
 
-/// Reads [HomeNetwork] from the system. Linux: the routing tables and addresses in /proc. Elsewhere only the global
-/// IPv6 addresses (without the stable / temporary tell) and [osDefaultGateway]; UPnP finds the router without them.
+/// Reads [HomeNetwork] from the system. Linux: the routing tables and addresses in /proc. Elsewhere the global IPv6
+/// addresses (without the stable / temporary tell) and, on Windows, the IPv4 route; UPnP finds the router without them.
 Future<HomeNetwork> readHomeNetwork() async {
   if (!Platform.isLinux) {
     final addresses6 = [
@@ -247,7 +255,14 @@ Future<HomeNetwork> readHomeNetwork() async {
         for (final a in i.addresses)
           if (isPublicAddress(a)) a,
     ];
-    return (gateway: await osDefaultGateway(), gateway6: null, address: null, addresses6: addresses6, vpn: false);
+    final route = routeV4(await windowsRoutes() ?? '', InternetAddress('1.1.1.1'));
+    return (
+      gateway: route?.gateway,
+      gateway6: null,
+      address: await _addressOn(route?.device),
+      addresses6: addresses6,
+      vpn: isVpnDevice(route?.device ?? ''),
+    );
   }
   String read(String path) {
     try {
@@ -262,12 +277,7 @@ Future<HomeNetwork> readHomeNetwork() async {
   final asked = await _routeGet('1.1.1.1'), asked6 = await _routeGet('2606:4700:4700::1111');
   final route = asked?.route ?? routeV4(read('/proc/net/route'), InternetAddress('1.1.1.1'));
   final route6 = asked6?.route ?? routeV6(read('/proc/net/ipv6_route'), InternetAddress('2606:4700:4700::1111'));
-  InternetAddress? address = asked?.source;
-  if (route != null && address == null) {
-    for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
-      if (i.name == route.device && i.addresses.isNotEmpty) address = i.addresses.first;
-    }
-  }
+  final address = asked?.source ?? await _addressOn(route?.device);
   return (
     gateway: route?.gateway,
     gateway6: route6?.gateway,
@@ -277,9 +287,13 @@ Future<HomeNetwork> readHomeNetwork() async {
   );
 }
 
-/// The router's IPv4 address on systems without /proc: the OS layer's place for it (Windows: GetBestRoute2 through
-/// FFI). Null for now: PCP and NAT-PMP are then skipped, UPnP still works.
-Future<InternetAddress?> osDefaultGateway() async => null;
+/// This PC's IPv4 address on [device].
+Future<InternetAddress?> _addressOn(String? device) async {
+  for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+    if (i.name == device && i.addresses.isNotEmpty) return i.addresses.first;
+  }
+  return null;
+}
 
 /// The services a UPnP device description lists, each with its control address resolved against the description's
 /// URLBase (UPnP 1.0) or else the address it was read from.

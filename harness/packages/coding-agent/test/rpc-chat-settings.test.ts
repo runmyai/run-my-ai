@@ -89,7 +89,8 @@ describe("chat settings and store RPC commands", () => {
 	afterEach(() => {
 		child?.kill("SIGKILL");
 		child = undefined;
-		if (tmp) rmSync(tmp, { recursive: true, force: true });
+		// (Windows lets go of its folder only once the program has ended)
+		if (tmp) rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 		tmp = undefined;
 	});
 

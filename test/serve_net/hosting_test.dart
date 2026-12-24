@@ -11,6 +11,7 @@ import 'package:runmyai/serve_net/gate.dart';
 import 'package:runmyai/serve_net/hosting.dart';
 import 'package:runmyai/serve_net/router_doors.dart';
 import 'package:runmyai/system/serve_ports.dart';
+import 'package:runmyai/system/win32_routes.dart';
 
 import 'fake_net.dart';
 
@@ -243,6 +244,28 @@ void main() {
       expect(on('203.0.113.5'), isFalse);
       expect(on('11.1.1.1'), isFalse, reason: 'wider than /8');
       expect(on('10.8.0.5'), isFalse, reason: "a VPN's own network is not around this PC either");
+    });
+
+    test('Windows: the routing table reads the same way, network names with spaces too', () async {
+      const table =
+          'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n'
+          'Ethernet 2\t00000000\t0101A8C0\t3\t0\t0\t35\t00000000\n'
+          'Ethernet 2\t0001A8C0\t0701A8C0\t1\t0\t0\t291\t00FFFFFF\n'
+          'ProtonVPN\t0000020A\t0200020A\t1\t0\t0\t5\t0000FFFF';
+      expect(routeV4(table, InternetAddress('1.1.1.1')), (device: 'Ethernet 2', gateway: InternetAddress('192.168.1.1')));
+      final nets = directNetworksV4(table);
+      expect(nets.single.bits, 24);
+      expect(inNetwork(InternetAddress('192.168.1.9'), nets.single), isTrue);
+
+      final real = await windowsRoutes();
+      expect(real == null, !Platform.isWindows);
+      if (real == null) return;
+      final own = await ownNetworksV4(), home = await readHomeNetwork();
+      if (home.gateway == null) return; // no network now
+      expect(home.address, isNotNull);
+      for (final a in [home.gateway!, home.address!]) {
+        expect(own.any((n) => inNetwork(a, n)), isTrue, reason: 'the router and this PC are on the same network');
+      }
     });
   });
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../data/models.dart';
+import '../harness/harness_setup.dart' show harnessBundleFolder, termHelperPath;
 import '../system/app_version.dart';
 import '../system/downloads.dart';
 import '../system/folders.dart' show freeBytes;
@@ -10,10 +11,11 @@ import '../system/updater.dart' show compareVersions;
 import 'engine_download.dart' show thisArch, thisOs, unpackArchive;
 import 'runtime_install.dart';
 
-/// The tools the app installs for itself, in the order they are shown.
-const toolNames = ['node', 'python', 'uv', 'ripgrep'];
+/// The tools the app installs for itself, in the order they are shown. Git last: the list has it only for Windows (Linux
+/// installs its own), and it is only for a PC that has none.
+const toolNames = ['node', 'python', 'uv', 'ripgrep', 'git'];
 
-String toolTitle(String tool) => const {'node': 'Node', 'python': 'Python'}[tool] ?? tool;
+String toolTitle(String tool) => const {'node': 'Node', 'python': 'Python', 'git': 'Git'}[tool] ?? tool;
 
 /// One tool of the list for this PC: its version and its official archive.
 class ToolFile {
@@ -50,7 +52,7 @@ class ToolFile {
 }
 
 /// The versions we set for this app (tool/tools/versions.json): exactly these are installed, newer or older ones are
-/// replaced. Git is the PC's own; [gitAtLeast] is the oldest one that works (null: any).
+/// replaced. Git is the PC's own where there is one; [gitAtLeast] is the oldest one that works (null: any).
 class ToolsSet {
   const ToolsSet({required this.server, required this.repo, required this.tools, this.notes = '', this.gitAtLeast});
 
@@ -85,11 +87,12 @@ ToolsSet? parseTools(String text, {String app = appVersion, String? os, String? 
                 version: version,
                 build: t['build'] as String?,
               );
-              if (file == null) return null;
-              found[name] = file;
-            } else {
-              return null;
+              if (file != null) {
+                found[name] = file;
+                continue;
+              }
             }
+            if (name != 'git') return null;
           }
           return ToolsSet(
             server: Uri.parse(m[1]!),
@@ -162,12 +165,12 @@ void _write(String path, Object json) {
     ..renameSync(file.path);
 }
 
-/// The tools of [set] this PC does not have in exactly that version.
+/// The tools of [set] this PC does not have in exactly that version. Git only where the app's own is in use.
 List<String> changedTools(RuntimePaths paths, ToolsSet set) {
   final have = installedTools(paths);
   return [
     for (final MapEntry(key: tool, value: file) in set.tools.entries)
-      if (have[tool]?.sha256 != file.sha256 || !paths.hasTool(tool)) tool,
+      if (paths.hasTool(tool) ? have[tool]?.sha256 != file.sha256 : tool != 'git') tool,
   ];
 }
 
@@ -183,7 +186,7 @@ class ToolsDownload {
   final List<String> tools;
   final Future<int?> Function(String path) free;
 
-  /// Python's archive is told apart ([DownloadProgress.apart]).
+  /// Python's and Git's archives are told apart ([DownloadProgress.apart], by the tool's name).
   final void Function(DownloadProgress progress)? onProgress;
 
   ModelDownload? _download;
@@ -216,9 +219,22 @@ class ToolsDownload {
       folder.path,
       server: set.server,
       known: [for (final f in files) RemoteFile(f.sha256, f.size, sha256: f.sha256)],
-      onProgress: onProgress,
+      onProgress: (p) => onProgress?.call(
+        DownloadProgress(
+          done: p.done,
+          total: p.total,
+          bytesPerSecond: p.bytesPerSecond,
+          checking: p.checking,
+          apart: {
+            for (final t in tools) t: ?p.apart[set.tools[t]!.sha256],
+          },
+        ),
+      ),
       free: free,
-      apart: tools.contains('python') ? set.tools['python']!.sha256 : null,
+      apart: [
+        for (final t in tools)
+          if (t == 'python' || t == 'git') set.tools[t]!.sha256,
+      ],
     );
     if (!await download.run()) return false;
     _write(paths.toolsPending, {for (final t in tools) t: set.tools[t]!.toJson()});
@@ -238,13 +254,27 @@ void dropWaitingTools(RuntimePaths paths) {
   }
 }
 
+/// Unpacks a tool's [archive] into [folder]. Git's official archive for Windows (.7z.exe) is a program that shows a window
+/// of its own while it unpacks, so the terminal helper takes the files out of it; then Git's last step runs, which deletes
+/// itself at its end.
+Future<void> _unpackTool(String archive, String folder) async {
+  if (!archive.endsWith('.7z.exe')) return unpackArchive(archive, folder);
+  final helper = termHelperPath(harnessBundleFolder(), '');
+  final done = await Process.run(helper, ['unpack-7z', archive, folder]);
+  if (done.exitCode != 0) throw FileSystemException('${done.stderr}'.trim(), archive);
+  final last = File('$folder\\post-install.bat');
+  if (!last.existsSync()) return;
+  await Process.run('cmd', ['/d', '/c', r'.\post-install.bat'], workingDirectory: folder);
+  if (last.existsSync()) throw FileSystemException('Its last step did not run', folder);
+}
+
 /// Installs the downloaded tools, each on its own: unpacked beside the old one, and the old one deleted once the new one
 /// is in its place. Python's archive is only put where [installPython] takes it from. Nothing may be running from them
 /// (Windows does not let go of a program in use: a [FileSystemException] then, and the download waits). Throws
 /// [DownloadFailure] when a download is not what the list said.
 Future<void> putToolsInPlace(
   RuntimePaths paths, {
-  Future<void> Function(String archive, String folder) unpack = unpackArchive,
+  Future<void> Function(String archive, String folder) unpack = _unpackTool,
 }) async {
   final Object? json;
   try {

@@ -37,6 +37,12 @@
             "linux-arm64": ["https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz", "e3f52f9be7062b915c5c45d3d7f91dd757f3e28c9ad4e76d19f8fc75b0c8797e"],
             "windows-x64": ["https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.14.11%2B20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz", "5247f95c0eb3fa100b7b74257a224e4a82678c3454f006128c52ddff3ac22b50"]
           }
+        },
+        "git": {
+          "version": "2.56.1.2",
+          "files": {
+            "windows-x64": ["https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe", "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"]
+          }
         }
       }
     }

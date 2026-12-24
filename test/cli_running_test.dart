@@ -1,4 +1,4 @@
-@TestOn('linux')
+@TestOn('linux || windows')
 library;
 
 import 'dart:io';

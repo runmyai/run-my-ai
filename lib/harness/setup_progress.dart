@@ -25,7 +25,8 @@ class SetupPart {
 enum GitPhase { checking, present, missing, installing, failed }
 
 /// What the harness needs besides the engine, as the setup step shows it: the assistant's tools (Node, ripgrep, uv),
-/// Python (it comes in the same download, counted on its own, and is then set up by uv) and Git (the PC's own). The setup in the background fills it; the step lists
+/// Python (it comes in the same download, counted on its own, and is then set up by uv) and Git (the PC's own, or on
+/// Windows one in the same download). The setup in the background fills it; the step lists
 /// it and closes only when all of it is there ([complete]).
 @immutable
 class SetupStatus {
@@ -35,6 +36,7 @@ class SetupStatus {
     this.git = GitPhase.checking,
     this.canInstallGit = false,
     this.gitMessage,
+    this.gitProgress,
     this.looked = false,
   });
 
@@ -42,11 +44,19 @@ class SetupStatus {
   final SetupPart python;
   final GitPhase git;
 
-  /// The app can install Git here (Linux with a package manager it knows).
+  /// The app can install Git here (Linux with a package manager it knows; Windows).
   final bool canInstallGit;
 
   /// Why the last Git install did not finish.
   final String? gitMessage;
+
+  /// How much of Git's download came (Windows; null where the system installs it). Kept while it is paused.
+  final DownloadProgress? gitProgress;
+
+  /// All of Git that has to be downloaded is there.
+  bool get gitFetched => gitProgress == null || git == GitPhase.present || _fetched(gitProgress);
+
+  static bool _fetched(DownloadProgress? p) => p != null && p.total > 0 && p.done >= p.total;
 
   /// The setup has looked at everything at least once (until then nothing can be judged missing).
   final bool looked;
@@ -54,10 +64,16 @@ class SetupStatus {
   bool get complete => tools.done && python.done && git == GitPhase.present;
 
   /// Archives of the tools or of Python are being downloaded, or were stopped by a pause.
-  bool get downloading => tools.phase == PartPhase.working || (tools.done && python.phase == PartPhase.waiting);
+  bool get downloading =>
+      (tools.phase == PartPhase.working && !_fetched(tools.progress)) ||
+      ((tools.done || tools.phase == PartPhase.working) &&
+          python.phase == PartPhase.waiting &&
+          !_fetched(python.progress)) ||
+      (git == GitPhase.installing && !gitFetched);
   bool get paused =>
       (tools.phase == PartPhase.missing && tools.progress != null) ||
-      (python.phase == PartPhase.missing && python.progress != null);
+      (python.phase == PartPhase.missing && python.progress != null) ||
+      (git == GitPhase.missing && gitProgress != null);
 
   /// Whether the setup still checks what is there (nothing to show yet).
   bool get checking => !looked;
@@ -68,6 +84,7 @@ class SetupStatus {
     GitPhase? git,
     bool? canInstallGit,
     String? gitMessage,
+    DownloadProgress? gitProgress,
     bool? looked,
   }) => SetupStatus(
     tools: tools ?? this.tools,
@@ -75,6 +92,7 @@ class SetupStatus {
     git: git ?? this.git,
     canInstallGit: canInstallGit ?? this.canInstallGit,
     gitMessage: gitMessage,
+    gitProgress: gitProgress ?? this.gitProgress,
     looked: looked ?? this.looked,
   );
 }
@@ -90,7 +108,8 @@ class SetupProgress extends ValueNotifier<SetupStatus> {
   /// Stops the tools' download; what came stays, and [start] goes on from there.
   VoidCallback? pause;
 
-  /// Installs Git through the system's package manager and its own password window, then looks again.
+  /// Installs Git through the system's package manager and its own password window (on Windows: gets the app's own),
+  /// then looks again.
   Future<void> Function()? installGit;
 
   /// Looks again whether Git is there (after the user installed it some other way).

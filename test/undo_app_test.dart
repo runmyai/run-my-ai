@@ -19,6 +19,7 @@ import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/watch.dart';
 
 import 'fake_harness_client.dart';
+import 'system_paths.dart';
 
 class _Backend implements Backend, EngineControl {
 
@@ -250,7 +251,7 @@ void main() {
     expect(client.undoFiles.single.toolCallId, 'call_1');
     expect(
       client.undoFiles.single.path,
-      '${dir.path}/chats/Chat/$id/files/notes/a.txt',
+      samePath('${dir.path}/chats/Chat/$id/files/notes/a.txt'),
     );
   });
 

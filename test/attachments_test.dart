@@ -28,6 +28,7 @@ import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
 import 'store_models.dart';
+import 'system_paths.dart';
 
 Uint8List _makeSyntheticTextImage(int w, int h) {
   // White background with crisp black horizontal/vertical glyph strokes -> textbook text screenshot.
@@ -276,7 +277,7 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
       addTearDown(() => dir.deleteSync(recursive: true));
       final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
-      expect(cacheDir.path, '${dir.path}/extract-cache');
+      expect(cacheDir.path, samePath('${dir.path}/extract-cache'));
       final k1 = FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3]));
       expect(k1, FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3])));
       expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 4]))));
@@ -816,6 +817,20 @@ void main() {
       expect(toolText(ok), 'it’s "fine"; rm -rf /', reason: 'values pass as they are, never through a shell line');
       expect(() => runTool('sleep', ['30'], limit: const Duration(milliseconds: 300)),
           throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('did not finish within'))));
+    });
+
+    testWidgets('an SVG is drawn by the app where no program can, an icon large enough to see', (tester) async {
+      await tester.runAsync(() async {
+        Future<ChatAttachment> read(String svg) => SmartImageProcessor.processImageBytes(
+          id: 's', name: 'shapes.svg', mimeType: 'image/svg+xml', bytes: Uint8List.fromList(utf8.encode(svg)));
+        final a = await read('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="24" height="12" fill="#ff0000"/></svg>');
+        expect((a.originalWidth, a.originalHeight), (1024, 512));
+        final image = await decodeImageFromList(a.imageParts.single.data!);
+        final pixels = (await image.toByteData())!;
+        expect(pixels.getUint32(pixels.lengthInBytes ~/ 8 * 4), 0xff0000ff, reason: 'red, not empty');
+        image.dispose();
+        await expectLater(read('<svg'), throwsFormatException);
+      });
     });
 
     testWidgets('PDF pages are drawn by the PDFium that comes with the app', (tester) async {

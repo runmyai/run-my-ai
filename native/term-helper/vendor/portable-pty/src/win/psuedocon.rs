@@ -24,9 +24,7 @@ use winapi::um::winnt::HANDLE;
 
 pub type HPCON = HANDLE;
 
-pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
-pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
 #[allow(dead_code)]
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
@@ -80,9 +78,9 @@ impl PsuedoCon {
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
-                PSUEDOCONSOLE_INHERIT_CURSOR
-                    | PSEUDOCONSOLE_RESIZE_QUIRK
-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+                // RUNMYAI: vendored patch 3 — no INHERIT_CURSOR (it makes the console wait for a terminal's answer
+                // about the cursor, and a hidden terminal has none) and no WIN32_INPUT_MODE (plain text is typed).
+                PSEUDOCONSOLE_RESIZE_QUIRK,
                 &mut con,
             )
         };
@@ -120,8 +118,13 @@ impl PsuedoCon {
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
-        let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
+        let mut attrs = ProcThreadAttributeList::with_capacity(2)?;
         attrs.set_pty(self.con)?;
+        // RUNMYAI: vendored patch 4 — born inside the caller's Job Object, so nothing it starts can escape it.
+        let mut jobs = [cmd.job_object.unwrap_or(0) as HANDLE];
+        if cmd.job_object.is_some() {
+            attrs.set_job(&mut jobs)?;
+        }
         si.lpAttributeList = attrs.as_mut_ptr();
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };

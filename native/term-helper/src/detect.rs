@@ -56,14 +56,14 @@ fn pending_fragment(tail: &[u8]) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 fn syscall_is_read(pid: u32) -> Option<bool> {
-    // /proc/<pid>/syscall first field is the syscall number (0 = read), or
+    // /proc/<pid>/syscall first field is the syscall number (read is 0 on x86-64, 63 on ARM64), or
     // "-1" when the kernel cannot report it (running/unreadable).
     let text = std::fs::read_to_string(format!("/proc/{pid}/syscall")).ok()?;
     let first = text.split_whitespace().next()?;
+    let read = if cfg!(target_arch = "x86_64") { "0" } else { "63" };
     match first {
-        "0" => Some(true),
         "-1" => None,
-        _ => Some(false),
+        _ => Some(first == read),
     }
 }
 
@@ -172,7 +172,20 @@ fn listening_ports_of(_members: &[u32]) -> Vec<u16> {
 #[allow(dead_code)]
 fn has_password_keyword(fragment: &[u8]) -> bool {
     let text = String::from_utf8_lossy(fragment).to_lowercase();
-    text.contains("password") || text.contains("passphrase") || text.contains("pin")
+    text.contains("password") || text.contains("passphrase") || text.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin")
+}
+
+/// How long a job must be silent behind [fragment] to count as waiting for an answer, where the system cannot tell
+/// whether it reads: soon behind what looks like a question.
+#[cfg(any(not(target_os = "linux"), test))]
+fn quiet_before_waiting(fragment: &[u8]) -> Duration {
+    let text = String::from_utf8_lossy(fragment);
+    let asks = text.ends_with(' ') && text.trim_end().ends_with(['?', ':', ']', ')', '>']);
+    Duration::from_secs(match (asks, has_password_keyword(fragment)) {
+        (true, true) => 1,
+        (true, false) => 3,
+        _ => 10,
+    })
 }
 
 fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, config: DetectorConfig) {
@@ -280,6 +293,18 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
             let tail = job.shared.tail.lock().unwrap().clone();
             let fragment = pending_fragment(&tail);
             let waiting_fired = *job.shared.waiting_fired.lock().unwrap();
+            // The console does not tell whether typing is shown: a password prompt is over once something new came.
+            #[cfg(windows)]
+            if !waiting_fired && !std::mem::replace(&mut *job.shared.echo_on.lock().unwrap(), true) {
+                emit(
+                    &events,
+                    Value::Obj(vec![
+                        ("type".into(), Value::Str("echo_on".into())),
+                        ("jobId".into(), Value::Str(job.job_id.clone())),
+                        ("tailText".into(), Value::Str(String::from_utf8_lossy(&fragment).into_owned())),
+                    ]),
+                );
+            }
             if !waiting_fired && !fragment.is_empty() {
                 #[cfg(target_os = "linux")]
                 let threshold = {
@@ -297,7 +322,7 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
                     }
                 };
                 #[cfg(not(target_os = "linux"))]
-                let threshold = Duration::from_secs(10);
+                let threshold = quiet_before_waiting(&fragment);
                 if quiet_for >= threshold {
                     *job.shared.waiting_fired.lock().unwrap() = true;
                     let tail_text = String::from_utf8_lossy(&fragment).into_owned();
@@ -407,11 +432,22 @@ mod tests {
     }
 
     #[test]
+    fn questions_are_noticed_sooner_than_unfinished_lines() {
+        let seconds = |text: &str| quiet_before_waiting(text.as_bytes()).as_secs();
+        assert_eq!(seconds("Password: "), 1);
+        assert_eq!(seconds("Go on? [y/N] "), 3);
+        assert_eq!(seconds("Name? "), 3);
+        assert_eq!(seconds("Downloading 40 %"), 10);
+        assert_eq!(seconds("Loading..."), 10);
+    }
+
+    #[test]
     fn password_keywords_match_design_rule() {
         assert!(has_password_keyword(b"Password: "));
         assert!(has_password_keyword(b"Enter PASSPHRASE for key"));
         assert!(has_password_keyword(b"bad PIN, try again"));
         assert!(!has_password_keyword(b"Name? "));
+        assert!(!has_password_keyword(b"Stopping the server"));
         assert!(!has_password_keyword(b"Continue? [y/n]"));
     }
 }

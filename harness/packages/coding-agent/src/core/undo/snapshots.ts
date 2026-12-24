@@ -1,6 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 /** Files over this size are never copied into a snapshot (undo is for edits). */
@@ -279,15 +288,23 @@ export class ShadowSnapshots {
 		return r.stdout ?? "";
 	}
 
+	/** Creates the bare repo on first use; true when it is new. */
+	private create(): boolean {
+		if (existsSync(join(this.repoDir, "HEAD"))) return false;
+		mkdirSync(join(this.repoDir, "info"), { recursive: true });
+		// A copy holds the file's own bytes: neither the PC's Git settings (Git for Windows turns line ends into CRLF)
+		// nor the folder's .gitattributes may change them.
+		writeFileSync(join(this.repoDir, "info", "attributes"), "* -text -ident\n");
+		const r = spawnSync("git", ["init", "-q", "--bare", this.repoDir], { encoding: "utf8" });
+		if (r.status !== 0) throw new Error(`git init failed: ${(r.stderr ?? "").trim()}`);
+		// (Windows' paths of more than 260 characters)
+		appendFileSync(join(this.repoDir, "config"), "[core]\n\tlongpaths = true\n");
+		return true;
+	}
+
 	/** Creates the bare repo and its exclude file on first use. */
 	init(): void {
-		mkdirSync(this.repoDir, { recursive: true });
-		const fresh = !existsSync(join(this.repoDir, "HEAD"));
-		if (fresh) {
-			const r = spawnSync("git", ["init", "-q", "--bare", this.repoDir], { encoding: "utf8" });
-			if (r.status !== 0) throw new Error(`git init failed: ${(r.stderr ?? "").trim()}`);
-		}
-		mkdirSync(join(this.repoDir, "info"), { recursive: true });
+		const fresh = this.create();
 		if (fresh || !existsSync(join(this.repoDir, "info", "exclude"))) this.regenerateExclude();
 	}
 
@@ -438,9 +455,10 @@ export class ShadowSnapshots {
 	/** Stores [bytes] as a version of [relPath] beside the copies and answers its blob id; undefined when git cannot. */
 	store(relPath: string, bytes: Buffer): string | undefined {
 		// (no `init`: a chat that only reads needs no walk over the folder, and the first copy still makes it)
-		if (!existsSync(join(this.repoDir, "HEAD"))) {
-			mkdirSync(this.repoDir, { recursive: true });
-			if (spawnSync("git", ["init", "-q", "--bare", this.repoDir]).status !== 0) return undefined;
+		try {
+			this.create();
+		} catch {
+			return undefined;
 		}
 		const r = spawnSync(
 			"git",
@@ -484,12 +502,23 @@ export class ShadowSnapshots {
 		return out.trim() ? out : undefined;
 	}
 
-	/** Runs one git command prefix over [paths] in argv-sized batches (a folder can hold thousands of excluded paths). */
+	/**
+	 * Runs one git command prefix over [paths] in argv-sized batches (a folder can hold thousands of excluded paths). A
+	 * whole command line has at most 32,767 characters on Windows.
+	 */
 	private gitMany(prefix: string[], paths: readonly string[]): void {
-		const BATCH = 200;
-		for (let i = 0; i < paths.length; i += BATCH) {
-			this.git([...prefix, ...paths.slice(i, i + BATCH)]);
+		let batch: string[] = [];
+		let length = 0;
+		for (const path of paths) {
+			if (batch.length === 200 || (batch.length > 0 && length + path.length > 24_000)) {
+				this.git([...prefix, ...batch]);
+				batch = [];
+				length = 0;
+			}
+			batch.push(path);
+			length += path.length + 3;
 		}
+		if (batch.length > 0) this.git([...prefix, ...batch]);
 	}
 
 	/** Whether [relPath] matches one user skip pattern (gitignore-style, segment-wise). */

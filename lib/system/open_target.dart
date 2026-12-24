@@ -182,9 +182,10 @@ String _resolve(String path, String? cwd) {
   return _normalize(absolute);
 }
 
-/// Folds `.` and `..` segments of an absolute path (either separator kept as written).
+/// Folds `.` and `..` segments of an absolute path; on Windows with its own separator (`\\server\folder` keeps both
+/// of its first ones).
 String _normalize(String path) {
-  final sep = path.contains('\\') && !path.contains('/') ? '\\' : '/';
+  final sep = Platform.isWindows || path.contains('\\') && !path.contains('/') ? '\\' : '/';
   var rest = path.replaceAll('\\', '/');
   var drive = '';
   if (rest.length > 2 && rest[1] == ':') {
@@ -203,6 +204,7 @@ String _normalize(String path) {
   }
   final joined = parts.join(sep);
   if (drive.isNotEmpty) return '$drive$sep$joined';
+  if (path.startsWith(r'\\')) return '\\\\$joined';
   return rooted ? '$sep$joined' : joined;
 }
 

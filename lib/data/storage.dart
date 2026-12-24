@@ -224,6 +224,9 @@ class Storage {
     return legacy.existsSync() ? legacy : byId;
   }
 
+  /// The app's data folder on Windows, as the window app's system library names it (by the program's company and name).
+  static Directory windowsDataDir(Map<String, String> env) => Directory('${env['APPDATA'] ?? ''}\\com.runmyai\\runmyai');
+
   String _path(String name) => '${dir.path}${Platform.pathSeparator}$name';
 
   /// The folder the chats are saved in, one file each: "chats" in the data folder.

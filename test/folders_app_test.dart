@@ -36,6 +36,7 @@ import 'package:runmyai/ui/welcome.dart';
 import 'package:runmyai/window/min_width.dart';
 
 import 'fake_harness_client.dart';
+import 'system_paths.dart';
 
 /// The engine side for the state tests: ready on start, no direct reply path.
 class _Backend implements Backend, EngineControl, VisionControl {
@@ -162,7 +163,8 @@ void main() {
     }
 
     setUp(() async {
-      dir = Directory.systemTemp.createTempSync('runmyai-folders-');
+      // (by its long name: Windows can give the short one, C:\Users\SOMEBO~1)
+      dir = Directory(Directory.systemTemp.createTempSync('runmyai-folders-').resolveSymbolicLinksSync());
       store = await ChatStore.open(dir);
       client = FakeHarnessClient();
       backend = _Backend();
@@ -188,7 +190,7 @@ void main() {
     test('first pick sets main: state, snapshot sync, sidebar group, AGENTS.md, reopened cwd', () async {
       final id = await codeChat();
       // A code chat without a main folder works in its own folder in Default (never shared with another chat).
-      expect(client.newSessionCwds, ['${dir.path}/chats/Projects/Default/$id/files']);
+      expect(client.newSessionCwds, samePath(['${dir.path}/chats/Projects/Default/$id/files']));
 
       final proj = picked('myproj');
       await chats().setMainFolder(id, proj.path);
@@ -202,7 +204,7 @@ void main() {
       expect(client.metas.last['extraFolders'], isEmpty);
       // The harness was reopened on the chat with the main folder as cwd.
       expect(client.openedCwds, [proj.path]);
-      expect(client.openedPaths, ['${dir.path}/chats/Projects/Default/$id/chat.jsonl']);
+      expect(client.openedPaths, samePath(['${dir.path}/chats/Projects/Default/$id/chat.jsonl']));
       // An empty AGENTS.md was created in the picked folder (silently).
       final agents = File('${proj.path}/AGENTS.md');
       expect(agents.existsSync(), isTrue);
@@ -275,7 +277,7 @@ void main() {
     test('a Default chat works in its own folder, with its own empty AGENTS.md', () async {
       final id = await codeChat();
       final own = '${dir.path}/chats/Projects/Default/$id/files';
-      expect(client.newSessionCwds, [own]);
+      expect(client.newSessionCwds, samePath([own]));
       expect(File('$own/AGENTS.md').existsSync(), isTrue);
       expect(File('$own/AGENTS.md').lengthSync(), 0);
     });
@@ -285,7 +287,7 @@ void main() {
       await settle();
       final early = chats().upcomingChatId;
       final jobs = container.read(jobsProvider.notifier);
-      expect(jobs.terminalPathsFor(early)!.cwd, '${dir.path}/chats/Projects/Default/$early/files');
+      expect(jobs.terminalPathsFor(early)!.cwd, samePath('${dir.path}/chats/Projects/Default/$early/files'));
       final proj = picked('early');
       chats().addNewChatFolders([proj.path]);
       expect(jobs.terminalPathsFor(early)!.cwd, proj.path);
@@ -414,7 +416,7 @@ void main() {
       expect(info.mainFolder, isNull);
       expect(info.extraFolders, isEmpty);
       // Its session cwd stays its own files/.
-      expect(client.newSessionCwds, ['${dir.path}/chats/Chat/$id/files']);
+      expect(client.newSessionCwds, samePath(['${dir.path}/chats/Chat/$id/files']));
       expect(client.metas.every((m) => !m.containsKey('mainFolder')), isTrue);
     });
 
@@ -454,7 +456,7 @@ void main() {
       expect(await chats().send('hello', file), isTrue);
       await settle(100);
       // A new chat has no file until the harness writes it, so its first session is a new one, in the main folder.
-      expect(client.newSessionCwds, [proj.path]);
+      expect(client.newSessionCwds, samePath([proj.path]));
       expect(client.openedCwds, isEmpty);
       await finishTurn();
     });
@@ -547,14 +549,14 @@ void main() {
       expect(await chats().send('read @notes.txt and @$absFile again @notes.txt see @../outside.txt', file), isTrue);
       await settle(150);
       final expected = ['${proj.path}/notes.txt', absFile, '${dir.path}/picked/outside.txt'];
-      expect(state().byId(id)!.allowedReads, expected);
-      expect(client.metas.last['allowedReads'], expected);
+      expect(state().byId(id)!.allowedReads, samePath(expected));
+      expect(client.metas.last['allowedReads'], samePath(expected));
       await finishTurn();
 
       await store.flush();
       await store.close();
       store = await ChatStore.open(dir);
-      expect(store.chats.firstWhere((c) => c.id == id).allowedReads, expected);
+      expect(store.chats.firstWhere((c) => c.id == id).allowedReads, samePath(expected));
     });
 
   });
@@ -715,7 +717,7 @@ void main() {
       await finishTurn(tester);
       shows('Default folder');
       await click();
-      expect(opened.last, '${dir.path}/main/chats/Projects/Default/${state().openId}/files');
+      expect(opened.last, samePath('${dir.path}/main/chats/Projects/Default/${state().openId}/files'));
       expect(Directory(opened.last).existsSync(), isTrue);
 
       // A long name is cut: the window can be as narrow as without it.

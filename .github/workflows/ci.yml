@@ -66,6 +66,11 @@ jobs:
             platform: linux
             arch: x64
             artifact: RunMyAI-linux-x64.AppImage
+          - id: linux-arm64
+            os: ubuntu-22.04-arm
+            platform: linux
+            arch: arm64
+            artifact: RunMyAI-linux-arm64.AppImage
           - id: windows-x64
             os: windows-2022
             platform: windows
@@ -93,36 +98,46 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze
 
-      - name: Run Flutter tests (Linux full suite)
-        if: matrix.platform == 'linux'
+      - name: Run Flutter tests
         run: flutter test
 
-      - name: Run Flutter tests (Windows suite)
-        if: matrix.platform == 'windows'
-        shell: pwsh
+      - name: Setup Node (harness build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust (terminal helper)
+        shell: bash
         run: |
-          # Upstream test files asserting POSIX '/' separators, .tar.gz archives, or Linux AppImage updater paths.
-          $posixOnly = @(
-            'about_test.dart',
-            'app_menu_test.dart',
-            'chat_db_test.dart',
-            'chat_files_test.dart',
-            'downloads_test.dart',
-            'engine_download_test.dart',
-            'folders_test.dart',
-            'updates_test.dart'
-          )
-          $tests = Get-ChildItem test -Filter '*_test.dart' |
-            Where-Object { $posixOnly -notcontains $_.Name } |
-            Sort-Object Name |
-            ForEach-Object { "test/$($_.Name)" }
-          flutter test @tests
+          # (the toolchain itself comes from native/term-helper/rust-toolchain.toml at the build)
+          command -v rustup >/dev/null && exit 0
+          if [ "${{ matrix.platform }}" = windows ]; then
+            curl -sSfL -o rustup-init.exe https://win.rustup.rs/x86_64
+            ./rustup-init.exe -y --profile minimal --default-toolchain none
+            rm rustup-init.exe
+          else
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test the terminal helper
+        # (the tests with rg need it on the PATH)
+        working-directory: native/term-helper
+        run: cargo test --locked -- --skip rg_
 
       - name: Build release bundle
         run: flutter build ${{ matrix.platform }} --release
 
-      - name: Add the command line (Linux)
-        if: matrix.platform == 'linux'
+      - name: Add the harness and the terminal helper
+        shell: bash
+        run: ./tool/packaging/add_harness.sh --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
+
+      - name: Smoke check of the packed harness
+        # every package it loads at run time is packed, and one message with a tool call works against a stand-in engine
+        run: node tool/packaging/smoke_harness.mjs "build/${{ matrix.platform }}/${{ matrix.arch }}/${{ matrix.platform == 'windows' && 'runner/Release' || 'release/bundle' }}"
+
+      - name: Add the command line
+        shell: bash
         run: ./tool/packaging/build_cli.sh --arch "${{ matrix.arch }}"
 
       - name: Package Linux AppImage
@@ -132,6 +147,21 @@ jobs:
       - name: Package Windows SFX executable
         if: matrix.platform == 'windows'
         run: python tool/packaging/build_windows_sfx.py --arch "${{ matrix.arch }}" --out "dist/${{ matrix.artifact }}"
+
+      - name: Start the Windows executable
+        # it unpacks the app into the user's folder, starts it and ends; the app must still be open a while later
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $start = Start-Process "dist/${{ matrix.artifact }}" -PassThru
+          if (-not $start.WaitForExit(120000)) { throw 'the executable did not end' }
+          if ($start.ExitCode -ne 0) { throw "the executable ended with $($start.ExitCode)" }
+          Start-Sleep 15
+          $app = Get-Process runmyai -ErrorAction SilentlyContinue | Where-Object Path -like "$env:LOCALAPPDATA\RunMyAI\app\*"
+          if (-not $app) { throw 'the app is not running' }
+          "running: $($app.Path)"
+          $app | Stop-Process -Force
+          & "$(Split-Path $app[0].Path)\cli\bin\runmyai.exe" version
 
       - name: Upload CI build artifact
         uses: actions/upload-artifact@v4

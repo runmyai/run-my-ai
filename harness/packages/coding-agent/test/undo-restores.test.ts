@@ -128,7 +128,8 @@ describe("snapshot restore operations", { timeout: 60000 }, () => {
 		expect(restoreSnapshotPath(shadows, first.commit, "link")).toBe("restored");
 		expect(readFileSync(join(work, "link"), "utf8")).toBe("t\n");
 		expect(restoreSnapshotPath(shadows, first.commit, "run.sh")).toBe("restored");
-		expect(statSync(join(work, "run.sh")).mode & 0o777).toBe(0o755);
+		// (Windows has no such bit)
+		if (process.platform !== "win32") expect(statSync(join(work, "run.sh")).mode & 0o777).toBe(0o755);
 	});
 
 	it.skipIf(!undoGitAvailable())("restoreSnapshotPath refuses a relPath that escapes the work tree", () => {
@@ -210,6 +211,18 @@ describe("snapshot restore operations", { timeout: 60000 }, () => {
 
 		expect(restoreSnapshotPath(shadows, first.commit, "crlf.txt")).toBe("restored");
 		expect(readFileSync(join(work, "crlf.txt"))).toEqual(Buffer.from("one\r\ntwo\r\n"));
+	});
+	it.skipIf(!undoGitAvailable())("line ends come back as they were, whatever the folder's .gitattributes says", () => {
+		const { work, shadows } = gitRepo(root);
+		shadows.init();
+		writeFileSync(join(work, ".gitattributes"), "* text=auto eol=crlf\n");
+		writeFileSync(join(work, "crlf.txt"), Buffer.from("one\r\ntwo\nthree\r\n"));
+		const first = shadows.snapshot("before");
+		writeFileSync(join(work, "crlf.txt"), Buffer.from("changed\n"));
+		shadows.snapshot("after");
+
+		expect(restoreSnapshotPath(shadows, first.commit, "crlf.txt")).toBe("restored");
+		expect(readFileSync(join(work, "crlf.txt"))).toEqual(Buffer.from("one\r\ntwo\nthree\r\n"));
 	});
 
 	it("tracks exactly one folder for a Chat-kind chat", () => {

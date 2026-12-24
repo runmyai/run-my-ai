@@ -19,6 +19,8 @@ import 'package:runmyai/harness/skill_collection.dart';
 import 'package:runmyai/harness/skills_env.dart';
 import 'package:runmyai/ui/settings/skills_section.dart';
 
+import 'system_paths.dart';
+
 void main() {
   group('collection installs', () {
     late Directory root;
@@ -168,7 +170,7 @@ brew install ffmpeg
       expect(calls.where((c) => c.exe == paths.npm).last.args, containsAll(['lodash@^4.17.21', 'axios']));
       final link = Link('${folder.path}/node_modules');
       expect(link.existsSync(), isTrue);
-      expect(link.targetSync(), node.nodeModules);
+      expect(link.targetSync(), samePath(node.nodeModules));
       expect(Directory(node.nodeModules).existsSync(), isTrue);
       expect(File('${node.nodeModules}/.bin').existsSync(), isFalse);
     });

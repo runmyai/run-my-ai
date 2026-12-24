@@ -2,7 +2,7 @@
 // helper protocol in-memory, tests drive output/exit events by hand.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export interface FakeJob {
 	jobId: string;
@@ -10,6 +10,11 @@ export interface FakeJob {
 	exited?: { code?: number; signal?: string };
 	listeningPorts?: number[];
 	waiting?: boolean;
+}
+
+/** The address of a helper of the test folder [dir]: a socket in it, on Windows a pipe named after it. */
+export function helperAddress(dir: string, name: string): string {
+	return process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, name);
 }
 
 export class FakeHelper {

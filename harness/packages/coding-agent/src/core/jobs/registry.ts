@@ -728,12 +728,12 @@ export class JobRegistry {
 		const spoolPath = opts.spoolPath ?? this.spoolPathFor(opts.sessionId, jobId);
 		mkdirSync(dirname(spoolPath), { recursive: true });
 		// A model command gets its own tmp folder (TMPDIR, and rg's PDF / Word search through the helper).
-		// Keep it short on POSIX so Unix sockets (108-byte limit, e.g. Chrome) never overflow.
+		// Keep it short: Unix sockets (108-byte limit, e.g. Chrome) and Windows paths (260 characters) must not overflow.
 		let tmpDir: string | undefined;
 		if (opts.kind === "command") {
 			const sessionFile = this.handle(opts.sessionId)?.getSessionFile();
 			const nested = join(sessionFile ? dirname(sessionFile) : this.agentDir, "jobs", "tmp", jobId);
-			tmpDir = process.platform !== "win32" && nested.length > 60 ? join(tmpdir(), `rmai-${jobId}`) : nested;
+			tmpDir = nested.length > 60 ? join(tmpdir(), `rmai-${jobId}`) : nested;
 		}
 		// Model commands search with ripgrep (prepended), run skill Python scripts against our shared skills venv
 		// when present, and fall back to shipped node/uv at the end of PATH if the PC lacks them. User/terminal jobs

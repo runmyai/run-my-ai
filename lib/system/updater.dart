@@ -192,7 +192,7 @@ class FileHashes {
   String? known(String path) {
     final stat = File(path).statSync();
     if (stat.type != FileSystemEntityType.file) return null;
-    if (_read()[path] case {'size': final int size, 'modified': final int modified, 'sha256': final String sha}
+    if (_read()[pathKey(path)] case {'size': final int size, 'modified': final int modified, 'sha256': final String sha}
         when size == stat.size && modified == stat.modified.millisecondsSinceEpoch) {
       return sha;
     }
@@ -202,7 +202,7 @@ class FileHashes {
   void remember(String path, String sha256) {
     final stat = File(path).statSync();
     final all = _read()
-      ..[path] = {'size': stat.size, 'modified': stat.modified.millisecondsSinceEpoch, 'sha256': sha256};
+      ..[pathKey(path)] = {'size': stat.size, 'modified': stat.modified.millisecondsSinceEpoch, 'sha256': sha256};
     try {
       store.parent.createSync(recursive: true);
       final tmp = File('${store.path}.tmp')..writeAsStringSync(jsonEncode(all), flush: true);
@@ -215,6 +215,9 @@ class FileHashes {
 
 Future<String> sha256Of(String path) =>
     Isolate.run(() async => (await sha256.bind(File(path).openRead()).first).toString());
+
+/// The one name a path is kept under: Windows takes both kinds of slash, and paths put together there mix them.
+String pathKey(String path) => Platform.isWindows ? path.replaceAll('/', r'\') : path;
 
 String _join(String folder, String name) => '$folder${Platform.pathSeparator}$name';
 

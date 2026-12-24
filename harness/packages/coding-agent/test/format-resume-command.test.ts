@@ -113,20 +113,24 @@ describe("formatResumeCommand", () => {
 		);
 	});
 
-	it("includes a non-default agent dir, which the environment would not carry to a resumed process", () => {
-		setStdoutIsTTY(true);
-		process.env[ENV_AGENT_DIR] = "/tmp/custom-pi-agent";
-		const sessionFile = createTempFile();
-		const sessionManager = createSessionManager({
-			sessionFile,
-			sessionId: "test-session",
-			customSessionDir: "/tmp/custom-pi-agent/sessions",
-		});
+	// (Windows: its paths need quotes)
+	it.skipIf(process.platform === "win32")(
+		"includes a non-default agent dir, which the environment would not carry to a resumed process",
+		() => {
+			setStdoutIsTTY(true);
+			process.env[ENV_AGENT_DIR] = "/tmp/custom-pi-agent";
+			const sessionFile = createTempFile();
+			const sessionManager = createSessionManager({
+				sessionFile,
+				sessionId: "test-session",
+				customSessionDir: "/tmp/custom-pi-agent/sessions",
+			});
 
-		expect(formatResumeCommand(sessionManager)).toBe(
-			`${APP_NAME} --agent-dir /tmp/custom-pi-agent --session-dir /tmp/custom-pi-agent/sessions --session test-session`,
-		);
-	});
+			expect(formatResumeCommand(sessionManager)).toBe(
+				`${APP_NAME} --agent-dir /tmp/custom-pi-agent --session-dir /tmp/custom-pi-agent/sessions --session test-session`,
+			);
+		},
+	);
 
 	it("leaves out an agent dir that names the default one", () => {
 		setStdoutIsTTY(true);
@@ -137,7 +141,8 @@ describe("formatResumeCommand", () => {
 		expect(formatResumeCommand(sessionManager)).toBe(`${APP_NAME} --session test-session`);
 	});
 
-	it("resumes a session file outside the session directory by its path", () => {
+	// (Windows: its paths need quotes)
+	it.skipIf(process.platform === "win32")("resumes a session file outside the session directory by its path", () => {
 		setStdoutIsTTY(true);
 		const sessionFile = createTempFile();
 		const sessionManager = createSessionManager({ sessionFile, sessionDir: "/tmp/pi-sessions/--project--" });
