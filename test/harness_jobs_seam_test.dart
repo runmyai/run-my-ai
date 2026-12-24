@@ -18,11 +18,11 @@ import 'package:runmyai/state/chats.dart';
 import 'package:runmyai/state/jobs.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/system/folders.dart';
+import 'system_paths.dart';
 
 final _node = Platform.environment['RUNMYAI_TEST_NODE'];
 final _cli = Platform.environment['RUNMYAI_TEST_HARNESS_CLI'];
-final _helperBin = File('${Directory.current.path}/native/term-helper/target/debug/term-helper');
-final _skip = _node == null || _cli == null || !_helperBin.existsSync()
+final _skip = _node == null || _cli == null || !termHelperBin.existsSync()
     ? 'set RUNMYAI_TEST_NODE/RUNMYAI_TEST_HARNESS_CLI and build native/term-helper'
     : null;
 
@@ -53,30 +53,21 @@ void main() {
   setUpAll(() async {
     if (_skip != null) return;
     // Short root: Unix socket paths are capped (~108 bytes).
-    tmp = Directory('${Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-seam-$pid')
+    tmp = Directory('${!Platform.isWindows && Directory.systemTemp.path.length > 60 ? '/tmp' : Directory.systemTemp.path}/th-seam-$pid')
       ..createSync(recursive: true);
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     port = probe.port;
     await probe.close();
-    engine = await Process.start('python3', [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
+    engine = await Process.start(pythonProgram, [File('test/fixtures/fake_engine.py').absolute.path, '$port'],
         workingDirectory: tmp.path);
-    helper = await Process.start(_helperBin.path, [
-      '--agent-dir',
-      '${tmp.path}/agent',
-    ]);
-    final deadline = DateTime.now().add(const Duration(seconds: 10));
-    while (!File('${tmp.path}/agent/term-helper.sock').existsSync()) {
-      if (DateTime.now().isAfter(deadline)) fail('helper socket never appeared');
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 600));
+    helper = await startTermHelper('${tmp.path}/agent');
   });
 
   tearDownAll(() async {
     if (_skip != null) return;
     helper.kill();
     engine.kill();
-    tmp.deleteSync(recursive: true);
+    await deleteTestFolder(tmp);
   });
 
   Future<(HarnessManager, HarnessChatClient, ProviderContainer)> startStack() async {

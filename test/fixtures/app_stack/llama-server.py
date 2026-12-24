@@ -3,7 +3,7 @@
 # requests.jsonl next to itself) and answers a few scripted words. "slow" in a message: 6 s of them; "runjob: <command>":
 # the command as a background task. Its context cache folder is made and removed the way the engine does.
 import json, http.server, socketserver, sys, time, os
-A=sys.argv[1:]; HERE=os.path.dirname(os.path.abspath(__file__))
+A=sys.argv[1:]; HERE=os.path.dirname(os.path.abspath(sys.argv[0]))
 if '--help' in A:
     print('--kv-store-dir DIR  --kv-card-share N  --mmproj-on-demand  --cache-disk DIR --cache-disk-gb N --moe-stream-vram-free X'); sys.exit(0)
 open(HERE+'/starts.jsonl','a').write(json.dumps({"args":A,"pid":os.getpid(),"key":os.environ.get('LLAMA_API_KEY')})+"\n")
