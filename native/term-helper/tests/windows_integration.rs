@@ -197,6 +197,19 @@ fn a_question_is_noticed_and_answered() {
 }
 
 #[test]
+fn a_password_prompt_is_noticed_and_over_once_answered() {
+    let mut h = Helper::start(&[]);
+    h.bash("p", "read -s -p 'Password: ' p; echo; sleep 1; echo \"${#p} signs\"");
+    let kind = |v: &Value| v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    h.until(|v, _| kind(v) == "echo_off");
+    h.write("p", "secret\n");
+    h.until(|v, _| kind(v) == "echo_on");
+    let (code, output) = h.exit();
+    assert_eq!(code, Some(0));
+    assert!(output.contains("6 signs") && !output.contains("secret"), "{output:?}");
+}
+
+#[test]
 fn stop_ends_everything_the_command_started() {
     let mut h = Helper::start(&[]);
     h.bash("s", "trap '' INT; sleep 31471 & sleep 31471 & echo up; while true; do sleep 31471; done");
