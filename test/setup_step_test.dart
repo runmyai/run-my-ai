@@ -125,6 +125,21 @@ void main() {
     expect(find.byKey(const Key('setup-background')), findsOneWidget);
     await tester.tap(find.byKey(const Key('engine-pause')));
     expect(pauses, 1);
+    // All of it is here, and the app's own Git (Windows) is being set up: nothing left to pause.
+    final before = manager.setup.value;
+    manager.setup.update(
+      (s) => s.copyWith(
+        tools: const SetupPart(PartPhase.working, progress: DownloadProgress(done: 100, total: 100)),
+        gitProgress: const DownloadProgress(done: 70, total: 70),
+      ),
+    );
+    await tester.pump();
+    expect(text('setup-git'), 'Setting up...');
+    expect(find.byKey(const Key('engine-pause')), findsNothing);
+    manager.setup.update((s) => s.copyWith(git: GitPhase.present));
+    await tester.pump();
+    expect(text('setup-git'), 'Installed');
+    manager.setup.value = before;
     manager.setup.update(
       (s) => s.copyWith(
         tools: const SetupPart(PartPhase.missing, progress: DownloadProgress(done: 30, total: 100)),

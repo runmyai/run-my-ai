@@ -202,6 +202,19 @@ fn main() {
         let file = std::env::args_os().nth(1).unwrap_or_default();
         std::process::exit(term_helper::extract::run_extract_text_cli(Path::new(&file)));
     }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "unpack-7z") {
+        let paths: Vec<PathBuf> = std::env::args_os().skip(2).map(PathBuf::from).collect();
+        let [archive, folder] = paths.as_slice() else {
+            eprintln!("term-helper: unpack-7z <archive> <folder>");
+            std::process::exit(2);
+        };
+        if let Err(e) = term_helper::unpack::unpack_7z(archive, folder) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

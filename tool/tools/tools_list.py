@@ -104,7 +104,7 @@ def check(tools_list, files_folder):
             shutil.copy(os.path.join(files_folder, f["sha256"]), archive)
             top = os.path.join(tmp, "in")
             if archive.endswith(".7z.exe"):
-                subprocess.run([archive, "-y", "-gm2", f"-o{top}"], check=True)
+                subprocess.run([archive, "-y", f"-o{top}"], check=True)   # (shows a window; the app takes the files out itself)
             else:
                 shutil.unpack_archive(archive, top)
             inside = os.listdir(top)

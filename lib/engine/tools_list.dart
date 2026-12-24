@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../data/models.dart';
+import '../harness/harness_setup.dart' show harnessBundleFolder, termHelperPath;
 import '../system/app_version.dart';
 import '../system/downloads.dart';
 import '../system/folders.dart' show freeBytes;
@@ -253,13 +254,27 @@ void dropWaitingTools(RuntimePaths paths) {
   }
 }
 
+/// Unpacks a tool's [archive] into [folder]. Git's official archive for Windows (.7z.exe) is a program that shows a window
+/// of its own while it unpacks, so the terminal helper takes the files out of it; then Git's last step runs, which deletes
+/// itself at its end.
+Future<void> _unpackTool(String archive, String folder) async {
+  if (!archive.endsWith('.7z.exe')) return unpackArchive(archive, folder);
+  final helper = termHelperPath(harnessBundleFolder(), '');
+  final done = await Process.run(helper, ['unpack-7z', archive, folder]);
+  if (done.exitCode != 0) throw FileSystemException('${done.stderr}'.trim(), archive);
+  final last = File('$folder\\post-install.bat');
+  if (!last.existsSync()) return;
+  await Process.run('cmd', ['/d', '/c', r'.\post-install.bat'], workingDirectory: folder);
+  if (last.existsSync()) throw FileSystemException('Its last step did not run', folder);
+}
+
 /// Installs the downloaded tools, each on its own: unpacked beside the old one, and the old one deleted once the new one
 /// is in its place. Python's archive is only put where [installPython] takes it from. Nothing may be running from them
 /// (Windows does not let go of a program in use: a [FileSystemException] then, and the download waits). Throws
 /// [DownloadFailure] when a download is not what the list said.
 Future<void> putToolsInPlace(
   RuntimePaths paths, {
-  Future<void> Function(String archive, String folder) unpack = unpackArchive,
+  Future<void> Function(String archive, String folder) unpack = _unpackTool,
 }) async {
   final Object? json;
   try {

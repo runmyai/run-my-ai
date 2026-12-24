@@ -54,8 +54,9 @@ class SetupStatus {
   final DownloadProgress? gitProgress;
 
   /// All of Git that has to be downloaded is there.
-  bool get gitFetched =>
-      gitProgress == null || git == GitPhase.present || gitProgress!.total > 0 && gitProgress!.done >= gitProgress!.total;
+  bool get gitFetched => gitProgress == null || git == GitPhase.present || _fetched(gitProgress);
+
+  static bool _fetched(DownloadProgress? p) => p != null && p.total > 0 && p.done >= p.total;
 
   /// The setup has looked at everything at least once (until then nothing can be judged missing).
   final bool looked;
@@ -64,8 +65,10 @@ class SetupStatus {
 
   /// Archives of the tools or of Python are being downloaded, or were stopped by a pause.
   bool get downloading =>
-      tools.phase == PartPhase.working ||
-      (tools.done && python.phase == PartPhase.waiting) ||
+      (tools.phase == PartPhase.working && !_fetched(tools.progress)) ||
+      ((tools.done || tools.phase == PartPhase.working) &&
+          python.phase == PartPhase.waiting &&
+          !_fetched(python.progress)) ||
       (git == GitPhase.installing && !gitFetched);
   bool get paused =>
       (tools.phase == PartPhase.missing && tools.progress != null) ||

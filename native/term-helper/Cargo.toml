@@ -22,6 +22,7 @@ sha2 = "=0.10.9"
 zbus = { version = "=6.6.0", default-features = false, features = ["core"] }
 
 [target.'cfg(windows)'.dependencies]
+sevenz-rust2 = { version = "=0.30.0", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

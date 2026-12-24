@@ -10,3 +10,5 @@ pub mod local;
 pub mod proc;
 pub mod protocol;
 pub mod spool;
+#[cfg(windows)]
+pub mod unpack;
