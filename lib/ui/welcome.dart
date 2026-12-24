@@ -1,8 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../harness/setup_progress.dart';
+import '../state/prefs.dart';
+import '../state/providers.dart';
+import '../state/engine_setup.dart';
 import '../state/first_run.dart';
 import '../state/section.dart';
+import '../state/sharing.dart';
 import '../theme.dart';
 import 'buttons.dart';
 import 'engine_setup.dart';
@@ -21,20 +28,94 @@ class FirstRunGate extends ConsumerStatefulWidget {
 }
 
 class _FirstRunGateState extends ConsumerState<FirstRunGate> {
+  /// The welcome is through: what to share comes next.
+  var _sharing = false;
+
   @override
   void initState() {
     super.initState();
     // The app was closed in the engine step last time: the step comes back, as the app has no engine yet.
     final f = ref.read(firstRunProvider);
     if (f.welcomeShown && f.setupOpen) WidgetsBinding.instance.addPostFrameCallback((_) => _afterWelcome());
+    // An app that was set up before (an update brought the assistant's tools, or something went missing): the setup
+    // step comes back for what is missing.
+    if (f.welcomeShown && !f.setupOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        final missing = await _setupMissing();
+        if (!mounted) return;
+        missing ? await _step() : ref.read(firstRunProvider.notifier).setupDone();
+      });
+    }
+    _rest = ref.read(harnessManagerProvider)?.setup;
+    _rest?.addListener(_watch);
+    ref.listenManual(engineSetupProvider, (before, now) {
+      if ((before?.background ?? false) && !now.background && now.settingUp) {
+        now.complete(_rest?.value) ? _finish() : unawaited(_step());
+      } else {
+        scheduleMicrotask(_watch);
+      }
+    });
   }
 
-  /// The engine step if the engine is missing, then the chat section of the main window.
-  Future<void> _afterWelcome() async {
-    if (engineMissing(ref)) await showEngineSetup(context, firstStart: true);
+  /// What the harness needs, while the setup goes on in the background.
+  SetupProgress? _rest;
+
+  /// The setup step is showing.
+  var _stepOpen = false;
+
+  @override
+  void dispose() {
+    _rest?.removeListener(_watch);
+    super.dispose();
+  }
+
+  /// Shows the setup step until everything is there, or until it is left for the background.
+  Future<void> _step() async {
+    if (_stepOpen) return;
+    _stepOpen = true;
+    await showEngineSetup(context, firstStart: true);
+    _stepOpen = false;
     if (!mounted) return;
-    ref.read(sectionProvider.notifier).select(Section.chat);
+    if (ref.read(engineSetupProvider).background) {
+      ref.read(firstRunProvider.notifier).mainShown();
+      _watch();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
+    }
+  }
+
+  /// In the background: the step comes back when something needs the user, and all is over once everything is there.
+  void _watch() {
+    if (!mounted || _stepOpen) return;
+    final s = ref.read(engineSetupProvider);
+    if (s.background && !s.underWay(_rest?.value)) ref.read(engineSetupProvider.notifier).foreground();
+  }
+
+  void _finish() {
+    ref.read(engineSetupProvider.notifier).close();
     ref.read(firstRunProvider.notifier).setupDone();
+  }
+
+  /// Whether the harness still needs something (the assistant's tools, Python, Git), once the setup has looked.
+  Future<bool> _setupMissing() async {
+    final setup = ref.read(harnessManagerProvider)?.setup;
+    if (setup == null) return false;
+    for (var i = 0; i < 50 && setup.value.checking; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    return !setup.value.complete;
+  }
+
+  /// The setup step if the engine or anything the harness needs is missing, then the chat section of the main window.
+  Future<void> _afterWelcome() async {
+    final missing = await _setupMissing();
+    if (!mounted) return;
+    if (missing || engineMissing(ref)) {
+      await _step();
+    } else {
+      ref.read(firstRunProvider.notifier).setupDone();
+    }
+    if (mounted) ref.read(sectionProvider.notifier).select(Section.chat);
   }
 
   @override
@@ -50,12 +131,14 @@ class _FirstRunGateState extends ConsumerState<FirstRunGate> {
             // Behind the engine step a plain page, so the main window first shows when it can be used.
             child: f.welcomeShown
                 ? Material(color: context.colors.page)
-                : _Welcome(
-                    onStart: () {
+                : _sharing
+                ? _Sharing(
+                    onContinue: () {
                       ref.read(firstRunProvider.notifier).welcomeDone();
                       _afterWelcome();
                     },
-                  ),
+                  )
+                : _Welcome(onStart: () => setState(() => _sharing = true)),
           ),
       ],
     );
@@ -93,7 +176,7 @@ class _Welcome extends StatelessWidget {
                     Flexible(
                       child: Text(
                         'Welcome to Run My AI',
-                        style: TextStyle(fontSize: 31, fontWeight: FontWeight.w600, color: c.text),
+                        style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text),
                       ),
                     ),
                   ],
@@ -102,7 +185,11 @@ class _Welcome extends StatelessWidget {
                 Text(
                   'Simple, private, fast and models beyond your memory. This is an early version, getting better every '
                   "week. We're here to provide you the best local AI experience. We'd love to hear from you anytime.",
-                  style: TextStyle(fontSize: 17, height: 1.5, color: Color.lerp(c.textSecondary, c.text, 0.6)),
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
                 ),
                 const SizedBox(height: 28),
                 MainButton(
@@ -112,9 +199,6 @@ class _Welcome extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 6),
                   onTap: onStart,
                 ),
-                // Low on the screen and small: a second choice, not the main one.
-                const SizedBox(height: 48),
-                const PrivacySection(firstStart: true),
               ],
             ),
           ),
@@ -124,9 +208,84 @@ class _Welcome extends StatelessWidget {
   }
 }
 
-/// The choice to share benchmark results and app stats (which models and engine builds are downloaded is part of the
-/// app stats).
-const shareBenchmarksLabel = 'Share benchmark results and app stats to help improve Run My AI';
+/// What may be shared: nothing until the user ticks it.
+class _Sharing extends ConsumerWidget {
+  const _Sharing({required this.onContinue});
 
-/// The small line under the choice to share benchmark results and app stats (here and in Settings).
-const shareBenchmarksNote = 'Anonymous, never your chats. You can turn this off anytime in Settings.';
+  final VoidCallback onContinue;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.colors;
+    final all = ref.watch(prefsProvider.select((p) => p.sharing.length == ShareChoice.values.length));
+    const padding = EdgeInsets.symmetric(horizontal: 22, vertical: 6);
+    return Material(
+      key: const Key('welcome-sharing'),
+      color: c.page,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 580),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  shareTitle,
+                  style: TextStyle(fontSize: FontSizes.display, fontWeight: FontWeight.w600, color: c.text),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  shareWhy,
+                  style: TextStyle(
+                    fontSize: FontSizes.heading,
+                    height: 1.5,
+                    color: Color.lerp(c.textSecondary, c.text, 0.6),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                const SharingChoices(large: true),
+                const SizedBox(height: 26),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    // (one click shares everything and goes on)
+                    if (!all) ...[
+                      MainButton(
+                        key: const Key('share-all'),
+                        label: 'Select all',
+                        padding: padding,
+                        onTap: () {
+                          ref.read(prefsProvider.notifier).shareAll();
+                          onContinue();
+                        },
+                      ),
+                      AppButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
+                    ] else
+                      MainButton(
+                        key: const Key('share-continue'),
+                        label: 'Continue',
+                        padding: padding,
+                        onTap: onContinue,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  shareLater,
+                  style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

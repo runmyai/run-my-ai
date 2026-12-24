@@ -88,7 +88,7 @@ void main() {
     for (var i = 1; i < tops.length; i++) {
       expect(tops[i], greaterThan(tops[i - 1]), reason: '${labels[i]} comes after ${labels[i - 1]}');
     }
-    expect(find.textContaining('Can be toggled on or off'), findsOneWidget, reason: 'Qwen');
+    expect(find.textContaining('Thinking: Off, Low, Medium, XHigh'), findsOneWidget, reason: 'Qwen, by its levels');
     expect(find.textContaining('Thinking: Always on'), findsOneWidget, reason: 'Flint');
     expect(find.textContaining('Thinking: None'), findsOneWidget, reason: 'the stand-in');
     expect(find.textContaining('Max context: 262k tokens'), findsNWidgets(2));

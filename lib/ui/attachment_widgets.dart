@@ -14,6 +14,8 @@ import '../state/providers.dart';
 import '../system/open_url.dart';
 import '../theme.dart';
 import 'buttons.dart';
+import 'markdown/md_view.dart';
+import 'preview_table.dart';
 
 /// Why images cannot be sent with [model] now, in a short sentence; null when they can.
 String? imageNote(ImageSupport support, CatalogEntry? model) => switch (support) {
@@ -33,7 +35,7 @@ ImageProvider? attachmentImage(AttachmentImagePart part, Directory? dir, {int? w
 }
 
 /// Pending attachments displayed above the message box before sending:
-/// - Image thumbnails with tile indicator and 1-click `Auto / High Text / Compact` toggle.
+/// - Image thumbnails with tile indicator and 1-click `Auto / High Text / Maximum / Compact` toggle.
 /// - PDF chips with page count and 1-click `Text / Images` toggle.
 /// - Text/code/Office chips with format label.
 class DraftAttachmentsStrip extends StatelessWidget {
@@ -92,7 +94,7 @@ class DraftAttachmentsStrip extends StatelessWidget {
                   Icon(Icons.error_outline_rounded, size: 15, color: c.textSecondary),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(error!, style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+                    child: Text(error!, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
                   ),
                   if (onDismissError != null)
                     AppIconButton(
@@ -122,7 +124,7 @@ class DraftAttachmentsStrip extends StatelessWidget {
                   Icon(Icons.info_outline_rounded, size: 15, color: c.textSecondary),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(visionNote, style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+                    child: Text(visionNote, style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary)),
                   ),
                 ],
               ),
@@ -155,7 +157,7 @@ class DraftAttachmentsStrip extends StatelessWidget {
                           child: CircularProgressIndicator(strokeWidth: 1.8, color: c.textMuted),
                         ),
                         const SizedBox(width: 6),
-                        Text('Preparing…', style: TextStyle(fontSize: 12, color: c.textMuted)),
+                        Text('Preparing…', style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
                       ],
                     ),
                   ),
@@ -236,7 +238,7 @@ class _DraftAttachmentChip extends StatelessWidget {
                         attachment.formatLabel.length > 4
                             ? attachment.formatLabel.substring(0, 4)
                             : attachment.formatLabel,
-                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: c.textSecondary),
+                        style: TextStyle(fontSize: FontSizes.tiny, fontWeight: FontWeight.w700, color: c.textSecondary),
                       ),
                     ),
                   const SizedBox(width: 8),
@@ -250,14 +252,14 @@ class _DraftAttachmentChip extends StatelessWidget {
                           attachment.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.text),
+                          style: TextStyle(fontSize: FontSizes.ui, fontWeight: FontWeight.w500, color: c.text),
                         ),
                         if (subParts.isNotEmpty)
                           Text(
                             subParts.join(' · '),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 11, color: c.textMuted),
+                            style: TextStyle(fontSize: FontSizes.tiny, color: c.textMuted),
                           ),
                       ],
                     ),
@@ -271,7 +273,7 @@ class _DraftAttachmentChip extends StatelessWidget {
             _ModePill(
               key: Key('attachment-mode-${attachment.id}'),
               label: attachment.modeBadge,
-              tooltip: 'Click to switch image resolution: Auto / High Text / Compact',
+              tooltip: 'Click to switch image resolution: Auto / High Text / Maximum / Compact',
               onTap: onCycleImageMode,
             )
           else if (attachment.kind == AttachmentKind.pdf && (modelSupportsVision || attachment.pdfAsImages))
@@ -324,7 +326,7 @@ class _ModePill extends StatelessWidget {
           ),
           child: Text(
             label,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: c.textSecondary),
+            style: TextStyle(fontSize: FontSizes.tiny, fontWeight: FontWeight.w500, color: c.textSecondary),
           ),
         ),
       ),
@@ -390,7 +392,7 @@ class MessageAttachmentsView extends StatelessWidget {
                                 a.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 12, color: c.text),
+                                style: TextStyle(fontSize: FontSizes.small, color: c.text),
                               ),
                             ),
                           ],
@@ -457,7 +459,7 @@ class _SentImageTile extends StatelessWidget {
                   attachment.imageParts.length > 1
                       ? '${attachment.imageParts.length} ${attachment.kind == AttachmentKind.pdf ? 'pages' : 'tiles'}'
                       : attachment.modeBadge,
-                  style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                  style: const TextStyle(fontSize: FontSizes.tiny, color: Colors.white),
                 ),
               ),
             ),
@@ -484,7 +486,8 @@ void showAttachmentPreview(BuildContext context, List<ChatAttachment> attachment
 
 /// The file on disk that [a] can be opened from in its own program: its stored image, else the file it was attached
 /// from; null when neither is there. Only images, PDFs and documents: the system's default for a script or a program
-/// is to run it, so text and code files are shown in the preview only.
+/// is to run it, so text and code files are shown in the preview only. Resolved off the build path by callers
+/// (initState/event time), never from build itself.
 File? attachmentFileOnDisk(ChatAttachment a, Directory? dataDir) {
   bool opens(File? f) =>
       f != null &&
@@ -512,10 +515,31 @@ class AttachmentPreview extends StatefulWidget {
 
 class _AttachmentPreviewState extends State<AttachmentPreview> {
   late int _index = widget.index;
+  File? _onDisk;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveDisk();
+  }
+
+  @override
+  void didUpdateWidget(AttachmentPreview old) {
+    super.didUpdateWidget(old);
+    if (old.index != widget.index) _index = widget.index;
+    _resolveDisk();
+  }
+
+  void _resolveDisk() {
+    _onDisk = attachmentFileOnDisk(widget.attachments[_index], widget.dataDir);
+  }
 
   void _go(int step) {
     final n = widget.attachments.length;
-    if (n > 1) setState(() => _index = (_index + step + n) % n);
+    if (n > 1) {
+      setState(() => _index = (_index + step + n) % n);
+      _resolveDisk();
+    }
   }
 
   @override
@@ -523,7 +547,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
     final c = context.colors;
     final all = widget.attachments;
     final a = all[_index];
-    final onDisk = attachmentFileOnDisk(a, widget.dataDir);
+    final onDisk = _onDisk;
     final several = all.length > 1;
     return Dialog(
       backgroundColor: c.inputFill,
@@ -557,12 +581,12 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
                                 key: const Key('preview-name'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.text),
+                                style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w600, color: c.text),
                               ),
                             ),
                             if (a.sizeBytes > 0) ...[
                               const SizedBox(width: 8),
-                              Text(formatBytes(a.sizeBytes), style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                              Text(formatBytes(a.sizeBytes), style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                             ],
                           ],
                         ),
@@ -657,7 +681,7 @@ class _AttachmentPreviewState extends State<AttachmentPreview> {
                         Text(
                           '${_index + 1} of ${all.length}',
                           key: const Key('preview-position'),
-                          style: TextStyle(fontSize: 12, color: c.textMuted),
+                          style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
                         ),
                       ],
                     ),
@@ -709,7 +733,7 @@ class _PreviewChip extends StatelessWidget {
                 attachment.name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: chosen ? c.text : c.textSecondary),
+                style: TextStyle(fontSize: FontSizes.small, color: chosen ? c.text : c.textSecondary),
               ),
             ),
           ],
@@ -739,11 +763,22 @@ class _PreviewBody extends StatelessWidget {
     }
     final text = a.extractedText;
     if (text == null || text.isEmpty) return const _PreviewNote('This file is no longer on the computer.');
-    return _PreviewText(
-      text: text,
-      code: SupportedFormats.classify(a.name) == SupportedFileCategory.plainText,
-      side: side,
-    );
+    final ext = SupportedFormats.extensionOf(a.name);
+    switch (SupportedFormats.classify(a.name)) {
+      // (A chat from before spreadsheets were kept as tables has other text: it is shown as a document.)
+      case SupportedFileCategory.officeXlsx || SupportedFileCategory.officeOdf when ext != 'odt' && ext != 'odp' && text.contains('\n| '):
+        return PreviewTables(text: text, extension: ext, side: side);
+      case SupportedFileCategory.officeXlsx ||
+          SupportedFileCategory.officeDocx ||
+          SupportedFileCategory.officePptx ||
+          SupportedFileCategory.officeOdf ||
+          SupportedFileCategory.ebookEpub:
+        return _PreviewDocument(text: text, side: side);
+      case SupportedFileCategory.plainText when ext == 'csv' || ext == 'tsv':
+        return PreviewTables(text: text, extension: ext, side: side);
+      case final category:
+        return _PreviewText(text: text, code: category == SupportedFileCategory.plainText, side: side);
+    }
   }
 }
 
@@ -754,7 +789,7 @@ class _PreviewNote extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-    child: Text(text, key: const Key('preview-note'), style: TextStyle(fontSize: 13, color: context.colors.textMuted)),
+    child: Text(text, key: const Key('preview-note'), style: TextStyle(fontSize: FontSizes.ui, color: context.colors.textMuted)),
   );
 }
 
@@ -788,7 +823,7 @@ class _PreviewImages extends StatelessWidget {
         for (var i = 0; i < parts.length; i++) ...[
           Padding(
             padding: const EdgeInsets.only(top: 6, bottom: 4),
-            child: Text('$label ${i + 1} of ${parts.length}', style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+            child: Text('$label ${i + 1} of ${parts.length}', style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
           ),
           ClipRRect(borderRadius: BorderRadius.circular(8), child: image(parts[i])),
         ],
@@ -869,7 +904,7 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
         for (var i = 0; i < pages.length; i++) ...[
           Padding(
             padding: const EdgeInsets.only(top: 6, bottom: 4),
-            child: Text('Page ${i + 1}', style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+            child: Text('Page ${i + 1}', style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
           ),
           AspectRatio(
             aspectRatio: pages[i].width / pages[i].height,
@@ -881,12 +916,33 @@ class _PreviewPdfPagesState extends State<_PreviewPdfPages> {
             padding: const EdgeInsets.only(top: 10),
             child: Text(
               'The first $_maxPages pages. Open it in its own app to see the rest.',
-              style: TextStyle(fontSize: 12, color: c.textMuted),
+              style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
             ),
           ),
       ],
     );
   }
+}
+
+/// A document's text with its headings, lists and tables.
+class _PreviewDocument extends StatelessWidget {
+  const _PreviewDocument({required this.text, required this.side});
+
+  final String text;
+  final double side;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    key: const Key('preview-document'),
+    padding: EdgeInsets.fromLTRB(side, 16, side, 16),
+    child: SizedBox(
+      width: double.infinity,
+      child: MarkdownView(
+        text: text,
+        style: TextStyle(fontSize: FontSizes.body, height: 1.5, color: context.colors.text),
+      ),
+    ),
+  );
 }
 
 class _PreviewText extends StatelessWidget {
@@ -906,7 +962,7 @@ class _PreviewText extends StatelessWidget {
       child: SelectableText(
         text,
         key: const Key('preview-text'),
-        style: TextStyle(fontSize: 13, height: 1.5, color: c.text, fontFamily: code ? 'monospace' : null),
+        style: TextStyle(fontSize: FontSizes.ui, height: 1.5, color: c.text, fontFamily: code ? codeFont : null),
       ),
     );
   }

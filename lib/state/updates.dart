@@ -6,11 +6,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
-import '../benchmark/share.dart' show installIdIn;
 import '../data/models.dart';
 import '../engine/engine_download.dart';
+import '../engine/runtime_install.dart';
+import '../engine/tools_list.dart';
 import '../system/downloads.dart';
-import '../system/folders.dart';
 import '../system/github.dart';
 import '../system/relaunch.dart';
 import '../system/signature.dart';
@@ -18,12 +18,16 @@ import '../system/updater.dart';
 import 'about.dart';
 import 'benchmark.dart';
 import 'chats.dart';
-import 'download_events.dart';
+import 'installed.dart';
 import 'library.dart';
 import 'prefs.dart';
 import 'providers.dart';
 import 'serve.dart';
+import 'sharing.dart';
+import 'store.dart' show StoreEntry;
 import 'tuning_runs.dart';
+
+export '../system/updater.dart' show modelNeedsUpdate;
 
 /// A newer version of the app: its releases newest first, and why it is not put in place by the app, if it is not
 /// (then the user downloads it from the website).
@@ -67,11 +71,30 @@ class ModelUpdate {
   int get size => files.values.fold(0, (sum, f) => sum + f.size);
 }
 
+/// The assistant's tools whose version we changed, and a Git that is too old.
+class RuntimeUpdate {
+  const RuntimeUpdate({required this.set, required this.tools, required this.have, this.git, this.gitHere = false});
+
+  final ToolsSet set;
+
+  /// The tools to replace, and the versions installed now.
+  final List<String> tools;
+  final Map<String, String> have;
+
+  /// The PC's Git when it is older than [ToolsSet.gitAtLeast]; [gitHere]: the app can install the newer one.
+  final String? git;
+  final bool gitHere;
+
+  int get size => tools.fold(0, (sum, t) => sum + set.tools[t]!.size);
+}
+
 class UpdatesState {
   const UpdatesState({
     this.app,
     this.engine,
     this.models = const [],
+    this.tools = const [],
+    this.runtime,
     this.updating = false,
     this.step,
     this.progress,
@@ -83,6 +106,12 @@ class UpdatesState {
   final EngineUpdate? engine;
   final List<ModelUpdate> models;
 
+  /// Installed skills the Store has newer versions of.
+  final List<({InstalledThing thing, StoreEntry entry})> tools;
+
+  /// Node, Python, uv, ripgrep and Git.
+  final RuntimeUpdate? runtime;
+
   /// An update is running: [step] says what it does, [progress] how far its download is.
   final bool updating;
   final String? step;
@@ -93,15 +122,22 @@ class UpdatesState {
   final bool failed;
 
   /// Something is newer than what this PC has.
-  bool get any => app != null || engine != null || models.isNotEmpty;
+  bool get any => app != null || engine != null || models.isNotEmpty || tools.isNotEmpty || runtime != null;
 
   /// Something the Update button puts in place.
-  bool get updatable => engine != null || models.isNotEmpty || (app != null && app!.manual == null);
+  bool get updatable =>
+      engine != null ||
+      models.isNotEmpty ||
+      tools.isNotEmpty ||
+      (runtime != null && (runtime!.tools.isNotEmpty || runtime!.gitHere)) ||
+      (app != null && app!.manual == null);
 
   UpdatesState copyWith({
     AppUpdate? Function()? app,
     EngineUpdate? Function()? engine,
     List<ModelUpdate>? models,
+    List<({InstalledThing thing, StoreEntry entry})>? tools,
+    RuntimeUpdate? Function()? runtime,
     bool? updating,
     String? Function()? step,
     DownloadProgress? Function()? progress,
@@ -111,6 +147,8 @@ class UpdatesState {
     app: app != null ? app() : this.app,
     engine: engine != null ? engine() : this.engine,
     models: models ?? this.models,
+    tools: tools ?? this.tools,
+    runtime: runtime != null ? runtime() : this.runtime,
     updating: updating ?? this.updating,
     step: step != null ? step() : this.step,
     progress: progress != null ? progress() : this.progress,
@@ -122,13 +160,15 @@ class UpdatesState {
 /// GitHub's API (tests use their own server).
 final gitHubApiProvider = Provider<Uri>((ref) => gitHubApi());
 
-/// Where the app asks for new versions first: the website answers with GitHub's list of releases and, for the app's own
-/// check, keeps one record a day per install (this install's random id, the app's version and system): that is how the
-/// daily users are counted. GitHub's API is asked when it does not answer. None when GitHub's address is replaced (a
-/// release tested from a local server).
+/// Where the app asks for new versions first: the website answers with GitHub's list of releases. GitHub's API is asked
+/// when it does not answer. None when GitHub's address is replaced (a release tested from a local server). (That the app
+/// was used today is told beside this look, see sharing.dart.)
 final websiteReleasesProvider = Provider<Uri?>(
   (ref) => Platform.environment.containsKey('RUNMYAI_GITHUB_API') ? null : Uri.parse('$websiteUrl/api/releases'),
 );
+
+/// Where the signed list of the assistant's tools is (tests give their own).
+final toolsListProvider = Provider<Uri>((ref) => toolsListAddress());
 
 /// Whether updates are looked for: with the real engine (tests that look for them say so).
 final updatesEnabledProvider = Provider<bool>((ref) => ref.read(backendProvider) is EngineBackend);
@@ -152,7 +192,13 @@ final fileHashesProvider = Provider<FileHashes>(
 class UpdatesNotifier extends Notifier<UpdatesState> {
   @override
   UpdatesState build() {
-    if (ref.read(updatesEnabledProvider)) unawaited(Future(check));
+    if (ref.read(updatesEnabledProvider)) {
+      unawaited(Future(check));
+      // what the Store has newer for installed tools, as soon as it is known (and whenever it changes)
+      ref.listen(storeUpdatesProvider, (_, next) {
+        if (next.value case final tools?) state = state.copyWith(tools: tools);
+      });
+    }
     return const UpdatesState();
   }
 
@@ -171,8 +217,9 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
       final app = await quietly(() => _checkApp(client));
       final engine = await quietly(() => _checkEngine(client));
       final models = await quietly(() => _checkModels(client)) ?? const <ModelUpdate>[];
+      final runtime = await quietly(() => _checkRuntime(client));
       if (!ref.mounted) return;
-      state = state.copyWith(app: () => app, engine: () => engine, models: models);
+      state = state.copyWith(app: () => app, engine: () => engine, models: models, runtime: () => runtime);
     } finally {
       client.close(force: true);
     }
@@ -181,19 +228,8 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
   /// The releases of [repo] (`run-my-ai` or `tokenwing`): from the website, else from GitHub at [path].
   Future<List<GitHubRelease>> _releases(HttpClient client, String repo, String path) async {
     if (ref.read(websiteReleasesProvider) case final site?) {
-      // the app's own check carries what the website counts (the engine's check would count app users as engine users);
-      // the website keeps one record a day per install, so every start may send it
-      final counted = repo == 'run-my-ai';
       try {
-        return await gitHubReleases(
-          client,
-          site.replace(
-            queryParameters: {
-              'repo': repo,
-              if (counted) ...{'v': appVersion, 'os': '$thisOs-$thisArch', 'id': installIdIn(ref.read(storageProvider).dir)},
-            },
-          ),
-        );
+        return await gitHubReleases(client, site.replace(queryParameters: {'repo': repo}));
       } on Object {
         // the website is down or changed: GitHub itself
       }
@@ -230,6 +266,51 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
     final asset = engineAsset(thisOs, thisArch, installed.build);
     if (releases.isEmpty || !releases.first.assets.containsKey(asset)) return null;
     return EngineUpdate(releases, installed.build, asset);
+  }
+
+  RuntimePaths get _paths => RuntimePaths(runtimeFolderOf(ref.read(storageProvider).dir), thisOs);
+
+  Future<RuntimeUpdate?> _checkRuntime(HttpClient client) async {
+    final paths = _paths;
+    // (what the setup has not installed yet is the setup's)
+    if (ref.read(harnessManagerProvider) == null || !paths.toolsReady || !paths.pythonReady) return null;
+    final set = await fetchTools(client, list: ref.read(toolsListProvider));
+    final tools = changedTools(paths, set);
+    final least = set.gitAtLeast, git = least == null ? null : await gitVersion();
+    final old = git != null && git.isNotEmpty && compareVersions(git, least!) < 0;
+    if (tools.isEmpty && !old) return null;
+    return RuntimeUpdate(
+      set: set,
+      tools: tools,
+      have: {for (final MapEntry(:key, :value) in installedTools(paths).entries) key: value.version},
+      git: old ? git : null,
+      gitHere: old && Platform.isLinux && await gitPackageManager() != null,
+    );
+  }
+
+  /// Replaces the tools (the harness stops for it) and updates Git. True when the new tools are in use; false when they
+  /// wait for the app's next start, as one of them is in use (Windows).
+  Future<bool> _updateRuntime(RuntimeUpdate runtime) async {
+    final paths = _paths, manager = ref.read(harnessManagerProvider)!;
+    if (runtime.gitHere) {
+      _step('Updating Git...');
+      if (!await installGit()) throw const DownloadFailure('Git was not updated.');
+    }
+    if (runtime.tools.isEmpty) return true;
+    _step("Updating the assistant's tools...");
+    if (!await ToolsDownload(paths, runtime.set, runtime.tools, onProgress: _show).run()) {
+      throw const DownloadFailure('The update of the tools stopped. Nothing was changed.');
+    }
+    await manager.stop();
+    try {
+      await putToolsInPlace(paths);
+      await finishTools(paths);
+      return !File(paths.pythonArchive).existsSync();
+    } on FileSystemException {
+      return false;
+    } finally {
+      unawaited(manager.start());
+    }
   }
 
   Future<List<ModelUpdate>> _checkModels(HttpClient client) async {
@@ -281,9 +362,12 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
     if (ref.read(chatsProvider).replyingId != null) return 'A reply is being written - update when it finishes.';
     if (ref.read(benchmarkProvider).running) return 'A benchmark is running - update when it finishes.';
     if (ref.read(serveProvider).busy) return 'A model is hosted - update when hosting ends.';
-    if (ref.read(tuningRunsProvider).tuning != null) {
+    final runs = ref.read(tuningRunsProvider);
+    if (runs.tuning != null || runs.preparing != null) {
       return 'The PC is being measured for a model - update when that finishes.';
     }
+    if (ref.read(skillInstallingProvider).isNotEmpty) return 'A skill is being installed - update when it finishes.';
+    if (ref.read(chatsProvider).idleCompacting != null) return 'A chat is being shortened - update when it finishes.';
     return null;
   }
 
@@ -317,7 +401,7 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
           onProgress: _show,
         ).run();
         if (!done) throw const DownloadFailure('The engine update stopped. Nothing was changed.');
-        unawaited(ref.read(downloadEventsProvider).engine(engine.asset, engine.newest.tag));
+        SharingWatch.current?.engineDownloaded(engine.asset, engine.newest.tag);
         state = state.copyWith(engine: () => null);
       }
       for (final model in state.models) {
@@ -337,6 +421,27 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
           ],
         );
       }
+      // installed tools (between messages: nothing updates while a reply is written, see busyReason)
+      final skipped = <String>[];
+      final failedTools = <String>[];
+      for (final t in [...state.tools]) {
+        _step('Updating ${t.thing.name}...');
+        try {
+          await ref.read(storeActionsProvider).update(t.thing, t.entry);
+        } on SkillEdited {
+          skipped.add(t.thing.name);
+        } catch (_) {
+          failedTools.add(t.thing.name);
+        }
+        state = state.copyWith(tools: [for (final x in state.tools) if (x.thing.key != t.thing.key) x]);
+      }
+      if (skipped.isNotEmpty || failedTools.isNotEmpty) ref.invalidate(installedStandingProvider);
+      if (state.tools.isEmpty) ref.invalidate(installedThingsProvider);
+      var toolsInUse = true;
+      if (state.runtime case final runtime? when runtime.tools.isNotEmpty || runtime.gitHere) {
+        toolsInUse = await _updateRuntime(runtime);
+        state = state.copyWith(runtime: () => null);
+      }
       final app = state.app, appFile = ref.read(appFileProvider);
       if (app != null && app.manual == null && appFile != null) {
         _step('Updating Run My AI to ${app.newest.tag}...');
@@ -345,7 +450,13 @@ class UpdatesNotifier extends Notifier<UpdatesState> {
         await ref.read(relaunchProvider)();
         return;
       }
-      state = state.copyWith(updating: false, step: () => null, progress: () => null, message: () => 'Updated.');
+      final notes = <String>[
+        if (!toolsInUse) "The assistant's new tools are used from the app's next start",
+        if (skipped.isNotEmpty) 'Skipped (edited by you — updates stopped): ${skipped.join(', ')}',
+        if (failedTools.isNotEmpty) 'Could not update: ${failedTools.join(', ')}',
+      ];
+      final message = notes.isEmpty ? 'Updated.' : 'Updated. ${notes.join('. ')}.';
+      state = state.copyWith(updating: false, step: () => null, progress: () => null, message: () => message);
     } on Exception catch (e) {
       if (!ref.mounted) return;
       state = state.copyWith(

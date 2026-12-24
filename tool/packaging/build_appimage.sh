@@ -59,6 +59,12 @@ cp -a "$BUNDLE"/. "$APPDIR/usr/bin/"
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+# Started as `runmyai` (the terminal command the app links to this AppImage; ARGV0 is set by the AppImage runtime), or
+# by the command line for its background part (RUNMYAI_CLI): the command line. Otherwise the app.
+if [ "${ARGV0##*/}" = runmyai ] || [ -n "${RUNMYAI_CLI:-}" ]; then
+  unset RUNMYAI_CLI
+  exec "$HERE/usr/bin/cli/bin/runmyai" "$@"
+fi
 exec "$HERE/usr/bin/runmyai" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
@@ -124,4 +130,9 @@ if [ "$SKIP_SMOKE" -eq 0 ]; then
     echo "AppImage exited unexpectedly with status $RC" >&2
     exit "$RC"
   fi
+  echo "=== Smoke testing the command line (started as runmyai) ==="
+  HOME="$SMOKE_HOME" APPIMAGE="$OUT_ABS" ARGV0=runmyai "$SMOKE_DIR/AppRun" version | tee "$WORK_DIR/cli.log"
+  grep -q '^Run My AI ' "$WORK_DIR/cli.log"
+  # the AppImage must also carry the command line's own library
+  [ -f "$SMOKE_DIR/usr/bin/cli/lib/libdartaotrunmyai.so" ]
 fi

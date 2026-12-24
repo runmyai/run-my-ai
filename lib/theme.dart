@@ -23,6 +23,14 @@ class AppColors extends ThemeExtension<AppColors> {
     required this.inputFill,
     required this.inputBorder,
     required this.danger,
+    required this.diffAdd,
+    required this.diffDel,
+    required this.outError,
+    required this.outPass,
+    required this.outWarn,
+    required this.outValue,
+    required this.outGrey,
+    required this.link,
     required this.shadow,
     required this.edge,
     required this.edgeInactive,
@@ -68,6 +76,22 @@ class AppColors extends ThemeExtension<AppColors> {
 
   /// Delete actions only.
   final Color danger;
+
+  /// Diff additions and deletions in the step block (the preview mock's values in light;
+  /// lighter variants of the same hues in dark).
+  final Color diffAdd;
+  final Color diffDel;
+
+  /// Command-output line colours (red errors, blue passed, brown
+  /// warnings, violet values, grey — green is reserved for diff additions above).
+  final Color outError;
+  final Color outPass;
+  final Color outWarn;
+  final Color outValue;
+  final Color outGrey;
+
+  /// Links in chat replies.
+  final Color link;
 
   /// Soft shadows (the message box, the chat area's edge on the sidebar, under the top row while scrolled).
   final Color shadow;
@@ -162,6 +186,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFFF1F2F4),
     inputBorder: Color(0xFFCACDD1),
     danger: Color(0xFFC42B1C),
+    diffAdd: Color(0xFF1F7A3A),
+    diffDel: Color(0xFFB3261E),
+    outError: Color(0xFFB3261E),
+    outPass: Color(0xFF2F62B5),
+    outWarn: Color(0xFF8A5A2B),
+    outValue: Color(0xFF5B5FA8),
+    outGrey: Color(0xFF6E7278),
+    link: Color(0xFF1A73E8),
     shadow: Color(0x1F000000),
     edge: Color(0xFFCACDD1),
     edgeInactive: Color(0xFFCACDD1),
@@ -207,6 +239,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFFF1F2F4),
     inputBorder: Color(0xFFCACDD1),
     danger: Color(0xFFC42B1C),
+    diffAdd: Color(0xFF1F7A3A),
+    diffDel: Color(0xFFB3261E),
+    outError: Color(0xFFB3261E),
+    outPass: Color(0xFF2F62B5),
+    outWarn: Color(0xFF8A5A2B),
+    outValue: Color(0xFF5B5FA8),
+    outGrey: Color(0xFF6E7278),
+    link: Color(0xFF1A73E8),
     shadow: Color(0x1F000000),
     edge: Color(0xFFCACDD1),
     edgeInactive: Color(0xFFCACDD1),
@@ -251,6 +291,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFFE8E6E2),
     inputBorder: Color(0xFFC2BDB4),
     danger: Color(0xFFC42B1C),
+    diffAdd: Color(0xFF1F7A3A),
+    diffDel: Color(0xFFB3261E),
+    outError: Color(0xFFB3261E),
+    outPass: Color(0xFF2F62B5),
+    outWarn: Color(0xFF8A5A2B),
+    outValue: Color(0xFF5B5FA8),
+    outGrey: Color(0xFF6E7278),
+    link: Color(0xFF1A73E8),
     shadow: Color(0x1F000000),
     edge: Color(0xFFC2BDB4),
     edgeInactive: Color(0xFFC2BDB4),
@@ -294,6 +342,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFF252320),
     inputBorder: Color(0xFF3A3733),
     danger: Color(0xFFF0766B),
+    diffAdd: Color(0xFF62C17A),
+    diffDel: Color(0xFFF2867C),
+    outError: Color(0xFFF2867C),
+    outPass: Color(0xFF8DB4F2),
+    outWarn: Color(0xFFD2A070),
+    outValue: Color(0xFFA9ACE6),
+    outGrey: Color(0xFF8A8D92),
+    link: Color(0xFF8AB4F8),
     shadow: Color(0x99000000),
     edge: Color(0xFF3A3733),
     edgeInactive: Color(0xFF2C2A26),
@@ -337,6 +393,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFF0E0E0E),
     inputBorder: Color(0xFF222222),
     danger: Color(0xFFF0766B),
+    diffAdd: Color(0xFF62C17A),
+    diffDel: Color(0xFFF2867C),
+    outError: Color(0xFFF2867C),
+    outPass: Color(0xFF8DB4F2),
+    outWarn: Color(0xFFD2A070),
+    outValue: Color(0xFFA9ACE6),
+    outGrey: Color(0xFF8A8D92),
+    link: Color(0xFF8AB4F8),
     shadow: Color(0xB3000000),
     edge: Color(0xFF222222),
     edgeInactive: Color(0xFF161616),
@@ -382,6 +446,14 @@ class AppColors extends ThemeExtension<AppColors> {
     inputFill: Color(0xFF0E0E0E),
     inputBorder: Color(0xFF222222),
     danger: Color(0xFFF0766B),
+    diffAdd: Color(0xFF62C17A),
+    diffDel: Color(0xFFF2867C),
+    outError: Color(0xFFF2867C),
+    outPass: Color(0xFF8DB4F2),
+    outWarn: Color(0xFFD2A070),
+    outValue: Color(0xFFA9ACE6),
+    outGrey: Color(0xFF8A8D92),
+    link: Color(0xFF8AB4F8),
     shadow: Color(0xB3000000),
     edge: Color(0xFF222222),
     edgeInactive: Color(0xFF161616),
@@ -425,6 +497,41 @@ extension AppColorsOf on BuildContext {
 }
 
 /// [lightColors] / [darkColors]: which light / dark theme.
+/// The app's text sizes, one per role: every text in the window takes one of them (the reply's own size follows the
+/// text size setting instead).
+abstract final class FontSizes {
+  /// Counters, badges, a diff's line numbers.
+  static const tiny = 11.0;
+
+  /// Notes under a setting, captions, the line under the message box.
+  static const small = 12.0;
+
+  /// Most of the window: lists, buttons, settings, the steps of a reply.
+  static const ui = 13.0;
+
+  /// Text to read or type: the message box, dialog text, inputs.
+  static const body = 14.0;
+
+  /// The chat's messages (replies and the user's own) and the message box.
+  static const chat = 14.0;
+
+  /// A dialog's or a card's title.
+  static const title = 16.0;
+
+  /// A section's heading.
+  static const heading = 18.0;
+
+  /// A page's title.
+  static const page = 22.0;
+
+  /// The welcome's greeting.
+  static const display = 31.0;
+}
+
+/// The app's text font and its code font (both shipped with the app, see pubspec.yaml).
+const textFont = 'Noto Sans';
+const codeFont = 'Noto Sans Mono';
+
 ThemeData buildTheme(
   Brightness brightness, {
   AppColors lightColors = AppColors.light,
@@ -433,8 +540,10 @@ ThemeData buildTheme(
   final c = brightness == Brightness.light ? lightColors : darkColors;
   final base = ThemeData(
     brightness: brightness,
-    // Flutter's usual fonts first, then the colour emoji fonts. They must come last: an emoji font also has a (very
-    // wide) space and digits, which it would give all the text if it came before the font the text is in.
+    // The app's own font; for characters it lacks (other scripts), the PC's usual fonts, then the colour emoji fonts.
+    // Those must come last: an emoji font also has a (very wide) space and digits, which it would give all the text if
+    // it came before the font the text is in.
+    fontFamily: textFont,
     fontFamilyFallback: const [
       'Ubuntu',
       'Cantarell',

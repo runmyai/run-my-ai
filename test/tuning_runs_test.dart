@@ -5,8 +5,8 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart' hide EnginePhase;
 import 'package:runmyai/backend/backend.dart';
@@ -15,6 +15,7 @@ import 'package:runmyai/data/chat_store.dart';
 import 'package:runmyai/data/models.dart';
 import 'package:runmyai/data/storage.dart';
 import 'package:runmyai/state/chats.dart';
+import 'package:runmyai/state/engine_setup.dart';
 import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/state/tuning_runs.dart';
@@ -23,6 +24,10 @@ import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/buttons.dart';
 import 'package:runmyai/ui/pages/store_page.dart';
+import 'package:runmyai/system/watch.dart';
+
+import 'fake_harness_client.dart';
+import 'store_models.dart';
 
 /// A backend whose tunes end when the test says, with an engine that only remembers what it was told.
 class _Backend implements Backend, EngineControl, TuneControl {
@@ -41,12 +46,12 @@ class _Backend implements Backend, EngineControl, TuneControl {
   final slow = <String, Completer<void>>{};
   final starts = <String, int>{};
 
-  final _tuning = ValueNotifier<String?>(null);
+  final _tuning = Watch<String?>(null);
 
   @override
-  ValueListenable<String?> get tuning => _tuning;
+  Watchable<String?> get tuning => _tuning;
 
-  final _engine = ValueNotifier(const EngineState(EnginePhase.stopped));
+  final _engine = Watch(const EngineState(EnginePhase.stopped));
 
   @override
   Map<String, dynamic>? savedTune(ModelFile file) => kept[file.id];
@@ -61,7 +66,7 @@ class _Backend implements Backend, EngineControl, TuneControl {
   }
 
   @override
-  ValueListenable<EngineState> get engineState => _engine;
+  Watchable<EngineState> get engineState => _engine;
 
   @override
   Future<void> startEngine(ModelFile file, EngineRun run, {bool restart = false}) async =>
@@ -80,11 +85,10 @@ class _Backend implements Backend, EngineControl, TuneControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
-  }) {
-    calls.add('reply');
-    return StreamController<ReplyEvent>().stream;
-  }
+  }) =>
+      throw StateError('the direct engine reply path must not be used');
 
   @override
   Future<List<CatalogModel>> loadCatalog() async => [_model];
@@ -103,7 +107,7 @@ class _Backend implements Backend, EngineControl, TuneControl {
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ValueNotifier(0);
+  Changes get logChanged => Signal();
   @override
   Future<void> eraseChatState(String chatId) async {}
   @override
@@ -137,6 +141,7 @@ const _model = CatalogModel(
 );
 
 void main() {
+  setUp(useTestStoreModels);
   late Directory dir;
   late ChatStore store;
   late _Backend backend;
@@ -147,11 +152,14 @@ void main() {
     dir = Directory.systemTemp.createTempSync('runmyai-tune-');
     store = await ChatStore.open(dir);
     backend = _Backend();
+    final client = FakeHarnessClient()..onPrompt = (_) => backend.calls.add('reply');
     container = ProviderContainer(
       overrides: [
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(client),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         chimeProvider.overrideWith(_Chime.new),
       ],
     );
@@ -179,12 +187,26 @@ void main() {
     expect(tuning().busy, isEmpty);
   });
 
+  test('the first chats are prepared after the tune of a download, not after a tune asked for by hand', () async {
+    final seen = <(String?, String?)>[];
+    container.listen(tuningRunsProvider, (_, t) => seen.add((t.tuning, t.preparing)));
+    container.read(libraryProvider.notifier).download(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isNotEmpty);
+    expect(seen.lastIndexWhere((s) => s.$1 != null), lessThan(seen.indexWhere((s) => s.$2 != null)), reason: 'the tune first');
+    expect(tuning().preparing, isNull);
+    seen.clear();
+    container.read(tuningRunsProvider.notifier).tuneAgain(_file);
+    await settle();
+    expect(seen.where((s) => s.$2 != null), isEmpty);
+  });
+
   test('a model with a kept result is not tuned after its download', () async {
     backend.kept['m/f'] = {'threads': 8};
     container.read(libraryProvider.notifier).download(_file);
     await settle();
     expect(container.read(libraryProvider).downloaded, contains('m/f'));
-    expect(backend.calls, isEmpty);
+    expect(backend.calls.where((c) => c.startsWith('tune')), isEmpty);
   });
 
   test('a tune waits while a reply is being written and goes when it ends', () async {
@@ -195,9 +217,26 @@ void main() {
     await settle();
     expect(backend.calls, ['reply']);
     expect(tuning().waiting, ['m/f']);
-    chats.stop();
+    chats.pause();
     await settle();
-    expect(backend.calls, ['reply', 'tune m/f']);
+    expect(backend.calls, ['reply', 'stop', 'tune m/f']);
+    expect(tuning().waiting, isEmpty);
+  });
+
+  test('while the setup goes on in the background nothing is sent, and a downloaded model waits for its tune', () async {
+    final setup = container.read(engineSetupProvider.notifier)..toBackground();
+    container.read(libraryProvider.notifier).download(_file);
+    await settle();
+    expect(container.read(libraryProvider).downloaded, contains('m/f'));
+    expect(await container.read(chatsProvider.notifier).send('hello', _file), isFalse);
+    // (also while the step shows its progress)
+    setup.foreground();
+    await settle();
+    expect(backend.calls, isEmpty);
+    expect(tuning().waiting, ['m/f']);
+    setup.close();
+    await settle();
+    expect(backend.calls.first, 'tune m/f');
     expect(tuning().waiting, isEmpty);
   });
 
@@ -333,6 +372,48 @@ void main() {
     expect(find.text('Downloaded'), findsOneWidget);
   });
 
+  testWidgets("a downloaded model's card is as tall as the others: its buttons stay on one line", (tester) async {
+    await tester.runAsync(() {
+      final font = FontLoader('Noto Sans');
+      for (final f in ['Regular', 'Medium']) {
+        font.addFont(Future.value(ByteData.sublistView(File('assets/fonts/NotoSans-$f.ttf').readAsBytesSync())));
+      }
+      return font.load();
+    });
+    CatalogModel model(String id, String quantization, int gb) => CatalogModel(
+      id: id, name: id, lab: id, parameters: '35B', activeParameters: '3B', madeBy: '', country: '', released: '',
+      type: '', input: '', output: '', maxContext: '',
+      files: [ModelFile(id: '$id/f', quantization: quantization, sizeBytes: gb * 1000000000)],
+    );
+    final models = [for (final on in ['on', 'off']) ...[
+      model('ling $on', 'MXFP4', 70), model('flint $on', 'UD-Q4_K_XL', 25),
+      model('qwen3.8 $on', 'WV-v5 3.5bpw', 85), model('qwen4 $on', 'UD-Q4_K_XL', 36),
+    ]];
+    Storage(dir).writeLibrary(LibraryData(downloaded: {for (final m in models) if (m.id.endsWith(' on')) m.files.first.id}));
+    final scope = ProviderContainer(
+      overrides: [
+        storageProvider.overrideWithValue(Storage(dir)),
+        chatStoreProvider.overrideWithValue(store),
+        backendProvider.overrideWithValue(backend),
+        catalogProvider.overrideWith((ref) => models),
+      ],
+    );
+    addTearDown(scope.dispose);
+    tester.view.physicalSize = const Size(1400, 4000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: scope,
+        child: MaterialApp(theme: buildTheme(Brightness.light), home: const Scaffold(body: StorePage())),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Delete'), findsNWidgets(4));
+    final heights = {for (final m in models) m.id: tester.getSize(find.byKey(Key('model-card-${m.id}'))).height};
+    expect(heights.values.toSet(), hasLength(1), reason: '$heights');
+  });
+
   testWidgets('Tune is off while a reply is being written', (tester) async {
     Storage(dir).writeLibrary(const LibraryData(downloaded: {'m/f'}, picked: 'm/f'));
     final scope = ProviderContainer(
@@ -340,6 +421,8 @@ void main() {
         storageProvider.overrideWithValue(Storage(dir)),
         chatStoreProvider.overrideWithValue(store),
         backendProvider.overrideWithValue(backend),
+        harnessChatClientProvider.overrideWithValue(FakeHarnessClient()),
+        foldersProvider.overrideWith(() => FakeFolders(dir.path)),
         catalogProvider.overrideWith((ref) => [_model]),
       ],
     );
@@ -354,12 +437,26 @@ void main() {
     final tune = find.descendant(of: find.byKey(const Key('tune-again-m/f')), matching: find.byType(AppButton));
     bool on() => tester.widget<AppButton>(tune).onTap != null;
     expect(on(), isTrue);
+    // Delete is off while the engine has the model, and says what to stop first.
+    final delete = find.widgetWithText(AppButton, 'Delete');
+    bool deleteOn() => tester.widget<AppButton>(delete).onTap != null;
+    expect(deleteOn(), isTrue);
+    await backend.startEngine(_file, const EngineRun(flags: '', contextLength: 4096));
+    await tester.pump();
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is loaded. Unload it in a chat first.'), findsOneWidget);
     scope.read(chatsProvider.notifier).send('hello', _file);
     await tester.pump();
     expect(on(), isFalse);
-    scope.read(chatsProvider.notifier).stop();
+    expect(deleteOn(), isFalse);
+    expect(find.byTooltip('The model is replying. Stop the reply first.'), findsOneWidget);
+    scope.read(chatsProvider.notifier).pause();
     await tester.pump();
     expect(on(), isTrue);
+    expect(deleteOn(), isFalse, reason: 'still loaded');
+    await backend.stopEngine();
+    await tester.pump();
+    expect(deleteOn(), isTrue);
   });
 
   group('the engine', () {

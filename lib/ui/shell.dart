@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../state/engine_setup.dart';
 import '../state/prefs.dart';
 import '../state/section.dart';
 import '../state/serve.dart';
 import '../theme.dart';
 import '../window/app_window.dart';
+import '../window/min_width.dart';
 import 'buttons.dart';
+import 'corner_card.dart';
+import 'jobs_panel.dart';
 import '../dev/dev_build.dart';
 import 'dev_speed_control.dart';
 import 'model_picker.dart';
@@ -14,13 +18,13 @@ import 'pages/chat_page.dart';
 import 'pages/community_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/engine_page.dart';
-import 'pages/simple_pages.dart';
 import 'pages/store_page.dart';
 import 'serve_panel.dart';
 import 'settings/feedback_section.dart';
 import 'shortcuts.dart';
 import 'sidebar.dart';
 import 'title_bar.dart';
+import 'engine_setup.dart';
 import 'update_page.dart';
 
 /// The whole window: the sidebar on the left, the chosen section on the right, and no system title bar. While the
@@ -37,13 +41,15 @@ class Shell extends ConsumerWidget {
     final section = ref.watch(sectionProvider);
     final page = switch (section) {
       Section.chat => const ChatPage(),
-      Section.code => const CodePage(),
+      Section.code => const ChatPage(),
       Section.store => const StorePage(),
       Section.engine => const EnginePage(),
       Section.community => const CommunityPage(),
       Section.settings => const SettingsPage(),
     };
-    if (ref.watch(serveProvider.select((s) => s.pageShown))) return const ServePage();
+    // (in a chat our message to everyone is above the message box: chat_page.dart)
+    const corner = Positioned(right: 24, bottom: 16, child: CornerCards());
+    if (ref.watch(serveProvider.select((s) => s.pageShown))) return const Stack(children: [ServePage(), corner]);
     return AppShortcuts(
       child: Scaffold(
         body: Stack(
@@ -82,13 +88,20 @@ class Shell extends ConsumerWidget {
                       },
                       boxShadow: [BoxShadow(color: c.shadow.withValues(alpha: c.shadow.a * 0.5), blurRadius: 10)],
                     ),
-                    child: Stack(
+                    // The top row across the whole width (the window buttons in its corner); below it the page and,
+                    // beside a chat, the right panel.
+                    child: Column(
                       children: [
-                        Column(
-                          children: [
-                            _PageTopRow(showPicker: section == Section.chat),
-                            Expanded(child: page),
-                          ],
+                        _PageTopRow(showPicker: section == Section.chat || section == Section.code),
+                        // A straight line under the top row; the right panel's left line meets it.
+                        Divider(height: 1, thickness: 1, color: c.border),
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Expanded(child: page),
+                              if (section == Section.chat || section == Section.code) const JobsPanelFrame(),
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -96,6 +109,7 @@ class Shell extends ConsumerWidget {
                 ),
               ],
             ),
+            if (section != Section.chat && section != Section.code) corner,
             if (isMacLook && lookIsPreview) const Positioned(left: 0, top: 0, child: MacButtonsPreview()),
           ],
         ),
@@ -104,39 +118,44 @@ class Shell extends ConsumerWidget {
   }
 }
 
-/// The page's part of the window's top row: the model picker and the search matches bar (in Chat), the feedback button,
-/// the bell and the window buttons.
-class _PageTopRow extends StatelessWidget {
+/// The page's part of the window's top row: the model picker, a Projects chat's folder and the search matches bar (in Chat and Projects), the
+/// feedback button, the bell and the window buttons.
+class _PageTopRow extends ConsumerWidget {
   const _PageTopRow({required this.showPicker});
 
   final bool showPicker;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return WindowDragArea(
       child: SizedBox(
         height: titleBarHeight,
         child: TitleRowFade(
-          child: Row(
-            children: [
+          // (the window is never narrower than this row with all of its parts)
+          child: NeedsFullWidth(
+            id: showPicker ? 'top-row-chat' : 'top-row',
+            child: Row(
+              children: [
               if (showPicker) const Padding(padding: EdgeInsets.only(left: 16), child: ModelPicker()),
-              // The stand-in backend's reply speed (a test control; not there with a real engine), in the free room.
-              if (showPicker && devBuild)
-                const Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(padding: EdgeInsets.only(left: 12), child: DevSpeedControl()),
-                  ),
-                )
-              else
-                const Spacer(),
+              // In the free room: the chat's folder and the stand-in backend's reply speed (a test control; not there with
+              // a real engine).
+              Expanded(
+                child: Row(
+                  children: [
+                    if (showPicker) const Flexible(child: WorkFolder()),
+                    if (showPicker && devBuild) const Padding(padding: EdgeInsets.only(left: 12), child: DevSpeedControl()),
+                  ],
+                ),
+              ),
               if (showPicker) const Padding(padding: EdgeInsets.only(right: 12), child: FindBar()),
-              const UpdateButton(),
+              // (while the setup goes on, nothing is updated)
+              if (ref.watch(settingUpProvider)) const SetupButton() else const UpdateButton(),
               const Padding(padding: EdgeInsets.only(right: 6), child: FeedbackButton()),
               const Padding(padding: EdgeInsets.only(right: 8), child: ServeButton()),
               const Padding(padding: EdgeInsets.only(right: 8), child: _Bell()),
               if (!isMacLook) const WindowButtons() else const SizedBox(width: 8),
-            ],
+              ],
+            ),
           ),
         ),
       ),

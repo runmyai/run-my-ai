@@ -87,10 +87,11 @@ class KvCache {
   String get label => '$name ($tag)';
 }
 
-/// The context length a setup runs with: the one it saved when the model's preset has it, otherwise the default one
-/// (or the closest the preset has below it).
+/// The context length a setup runs with: the one it saved when the model's preset has it, otherwise the smallest
+/// preset when the saved one is below them all, else the default one (or the closest the preset has below it).
 int contextChoice(List<int> presets, int saved) {
   if (presets.isEmpty || presets.contains(saved)) return saved;
+  if (saved < presets.first) return presets.first;
   return presets.lastWhere((n) => n <= defaultContextLength, orElse: () => presets.first);
 }
 

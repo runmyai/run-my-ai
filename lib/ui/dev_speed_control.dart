@@ -34,7 +34,7 @@ class DevSpeedControl extends ConsumerWidget {
         return ValueListenableBuilder<double>(
           valueListenable: backend.speed,
           builder: (context, speed, _) => Row(mainAxisSize: MainAxisSize.min, children: [
-            if (withLabel) Text('Test speed', style: TextStyle(fontSize: 12, color: c.textMuted)),
+            if (withLabel) Text('Test speed', style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
             SizedBox(
               width: slider,
               height: 30,
@@ -62,7 +62,7 @@ class DevSpeedControl extends ConsumerWidget {
                 key: const Key('dev-speed-value'),
                 maxLines: 1,
                 style:
-                    TextStyle(fontSize: 12, color: c.textSecondary, fontFeatures: const [FontFeature.tabularFigures()]),
+                    TextStyle(fontSize: FontSizes.small, color: c.textSecondary, fontFeatures: const [FontFeature.tabularFigures()]),
               ),
             ),
           ]),

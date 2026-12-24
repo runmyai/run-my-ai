@@ -3,12 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../backend/backend.dart';
 import '../backend/engine_backend.dart';
 import '../engine/engine_version.dart';
-import '../system/folders.dart';
 import 'prefs.dart';
 import 'providers.dart';
 
-/// The app's version: the one in pubspec.yaml, without the build number (a test keeps the two equal).
-const appVersion = '0.3.2';
+export '../system/app_version.dart';
+
 
 /// The engine's version for the About page: what the program in the engine folder says when asked, else what the
 /// running engine reports; null when neither is known.

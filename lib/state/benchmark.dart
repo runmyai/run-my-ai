@@ -21,7 +21,7 @@ import '../engine/tuning.dart' show topReadSpeed;
 import '../engine/engine_process.dart';
 import 'about.dart';
 import 'chats.dart';
-import 'prefs.dart';
+import 'engine_setup.dart';
 import 'profiles.dart';
 import 'providers.dart';
 import 'serve.dart';
@@ -218,6 +218,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
 
   /// What would stop the run from starting with the present setup at [contextLength]; null when it can start.
   String? problem({required int contextLength}) {
+    if (ref.read(settingUpProvider)) return 'You can start once the setup is finished.';
     final setup = state.setup;
     if (setup.tests.isEmpty) return 'Choose a test.';
     return setup.runnable(contextLength).isEmpty ? 'The chosen tests need a longer context length.' : null;
@@ -257,7 +258,8 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         state.running ||
         backend is! EngineControl ||
         ref.read(chatsProvider).replyingId != null ||
-        ref.read(serveProvider).busy) {
+        ref.read(serveProvider).busy ||
+        ref.read(settingUpProvider)) {
       return;
     }
     final control = backend as EngineControl;
@@ -375,6 +377,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       // (Stopped during the checks before it: no model is loaded.)
       if (stopped()) return;
       final loadClock = Stopwatch()..start();
+      await ref.read(chatsProvider.notifier).endOpenings();
       await control.startEngine(file, run);
       final loadMillis = loadClock.elapsedMilliseconds;
       if (stopped()) return;
@@ -391,11 +394,15 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
       }
 
       chatId = 'benchmark-${DateTime.now().microsecondsSinceEpoch}';
+      // The same for every run, whatever the chat uses: off where the model can turn it off, else on at its
+      // highest level (the speed of writing hardly depends on it).
+      final levels = ref.read(catalogFilesProvider)[file.id]?.model.thinkingLevels ?? const <String>[];
       final thinkingOn = switch (thinking) {
         null || ModelThinking.none => null,
         ModelThinking.always => true,
-        ModelThinking.optional => ref.read(prefsProvider).thinking,
+        ModelThinking.optional => false,
       };
+      final effort = thinkingOn == true && levels.isNotEmpty ? levels.last : null;
       final history = <ChatMessage>[];
       Future<String> say(String text, {required bool warmup, required int maxTokens, void Function(ReplyEvent)? onEvent}) {
         history.add(ChatMessage(Role.user, text));
@@ -420,6 +427,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
               messages: [...history],
               run: run,
               thinking: thinkingOn ?? false,
+              effort: effort,
               maxTokens: maxTokens,
             )
             .listen(
@@ -634,7 +642,7 @@ class BenchmarkNotifier extends Notifier<BenchmarkState> {
         disturbed: result.disturbed,
       );
       // Shared in the background when the user allows it; it never holds up the page.
-      unawaited(ref.read(benchmarkSharerProvider).share(saved, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
+      unawaited(ref.read(benchmarkSharerProvider).share(saved, model: ref.read(catalogFilesProvider)[file.id]?.model, file: file, kvCache: setup.kvCache.id, layout: end?.layout ?? const {}));
     } on EngineFailure catch (failure) {
       if (!stopped()) state = state.copyWith(error: () => failure.message);
     } on Exception catch (e) {

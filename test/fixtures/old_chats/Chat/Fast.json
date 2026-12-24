@@ -1,0 +1,27 @@
+{
+ "format": 1,
+ "id": "1004",
+ "title": "Fast chat",
+ "kind": "chat",
+ "created": "2026-01-01T13:00:00.000Z",
+ "updated": "2026-01-01T13:00:01.000Z",
+ "messages": [
+  {
+   "node": 0,
+   "role": "user",
+   "text": "one"
+  },
+  {
+   "node": 1,
+   "parent": 0,
+   "role": "assistant",
+   "text": "two"
+  },
+  {
+   "node": 2,
+   "parent": 1,
+   "role": "user",
+   "text": "three"
+  }
+ ]
+}

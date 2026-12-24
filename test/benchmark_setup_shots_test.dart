@@ -23,6 +23,7 @@ import 'package:runmyai/state/library.dart';
 import 'package:runmyai/state/providers.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/pages/engine_page.dart';
+import 'package:runmyai/system/watch.dart';
 
 const shots = String.fromEnvironment('SHOTS');
 
@@ -53,6 +54,7 @@ class _Backend implements Backend, EngineControl {
     required List<ChatMessage> messages,
     required EngineRun run,
     bool thinking = false,
+    String? effort,
     int? maxTokens,
   }) => const Stream.empty();
   @override
@@ -66,11 +68,11 @@ class _Backend implements Backend, EngineControl {
   @override
   Future<String?> reportedVersion() async => null;
   @override
-  ValueListenable<EngineState> get engineState => ValueNotifier(const EngineState(EnginePhase.stopped));
+  Watchable<EngineState> get engineState => Watch(const EngineState(EnginePhase.stopped));
   @override
   List<String> get logLines => const [];
   @override
-  Listenable get logChanged => ChangeNotifier();
+  Changes get logChanged => Signal();
   @override
   Map<int, String> autoCommands(ModelFile file) => {for (final n in [4096, 8192, 16384, 32768, 65536, 131072, 262144]) n: '-c $n --a 1'};
   @override
@@ -189,7 +191,7 @@ void main() {
     });
 
     shotTest('the setup with a test greyed for the context length, $name', (tester) async {
-      await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 16384)), brightness);
+      await pump(tester, const BenchmarkState(setup: BenchmarkSetup(contextLength: 32768)), brightness);
       await save(tester, 'setup-test-greyed-$name');
       expect(tester.takeException(), isNull);
     });
@@ -202,7 +204,7 @@ void main() {
     });
 
     shotTest('the setup with a problem line, $name', (tester) async {
-      await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 8192, tests: [BenchmarkTest.prompts[2]])), brightness);
+      await pump(tester, BenchmarkState(setup: BenchmarkSetup(contextLength: 32768, tests: [BenchmarkTest.prompts[2]])), brightness);
       await save(tester, 'setup-problem-$name');
       expect(tester.takeException(), isNull);
     });

@@ -14,10 +14,13 @@ import '../../theme.dart';
 import '../benchmark/fold.dart';
 import '../buttons.dart';
 import '../context_settings.dart';
+import '../settings/passwords_section.dart';
 import '../settings/privacy_section.dart';
 import '../menu_panel.dart';
 import '../settings/folders_section.dart';
+import '../settings/instructions_section.dart';
 import '../settings/setting_name.dart';
+import '../watch_listenable.dart';
 import 'about_page.dart';
 
 /// Settings: the theme (System, Light or Dark; the developer's build also has the other theme families, reply motion and
@@ -63,7 +66,7 @@ class _SettingsList extends ConsumerWidget {
       children: [
         Text(
           'Settings',
-          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
+          style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
         ),
         const SizedBox(height: 24),
         const SettingName('Theme'),
@@ -169,6 +172,8 @@ class _SettingsList extends ConsumerWidget {
           ),
         ],
         const SizedBox(height: 28),
+        const InstructionsSection(),
+        const SizedBox(height: 28),
         const SettingName(
           'Show live reply speed',
           description: 'How fast the model writes, in tokens per second, shown under the latest reply.',
@@ -182,12 +187,51 @@ class _SettingsList extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 28),
+        const SettingName('Notifications'),
+        const SizedBox(height: 12),
         const _Sound(),
+        const SizedBox(height: 28),
+        const SettingName(
+          'A dot on the chat',
+          description: 'A dot on the chat in the list when a reply finishes or needs you, while you are not looking at it.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(
+              id: 'background-notifications-off',
+              label: 'Off',
+              chosen: !prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(false),
+            ),
+            _Choice(
+              id: 'background-notifications-on',
+              label: 'On',
+              chosen: prefs.backgroundNotifications,
+              onTap: () => notifier.setBackgroundNotifications(true),
+            ),
+          ],
+        ),
         const SizedBox(height: 28),
         const _VramHeadroom(),
         Fold(title: 'Folders', titleStyle: settingsFoldTitle(c), tooltip: foldersAbout, child: const FoldersSection()),
         const SizedBox(height: 28),
         const _Context(),
+        const SizedBox(height: 28),
+        const SettingName(
+          'Keep the PC awake while the model works',
+          description:
+              'The screen may still turn off; closing the laptop lid still sleeps on most systems.',
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          children: [
+            _Choice(id: 'keep-awake-off', label: 'Off', chosen: !prefs.keepAwake, onTap: () => notifier.setKeepAwake(false)),
+            _Choice(id: 'keep-awake-on', label: 'On', chosen: prefs.keepAwake, onTap: () => notifier.setKeepAwake(true)),
+          ],
+        ),
         const SizedBox(height: 28),
         const SettingName('Credits'),
         const SizedBox(height: 12),
@@ -202,6 +246,8 @@ class _SettingsList extends ConsumerWidget {
         ),
         const SizedBox(height: 40),
         const PrivacySection(),
+        const SizedBox(height: 28),
+        Fold(title: 'Passwords & sign-ins', titleStyle: settingsFoldTitle(c), child: const PasswordsSection()),
       ],
     );
   }
@@ -219,7 +265,7 @@ class _VramHeadroom extends ConsumerWidget {
     final tune = backend as TuneControl;
     // (The cards are read again when a tune ends.)
     return ValueListenableBuilder<String?>(
-      valueListenable: tune.tuning,
+      valueListenable: listenableOf(tune.tuning),
       builder: (context, _, _) {
         final cards = tune.cards;
         return cards.isEmpty || tune.sharesRam ? const SizedBox.shrink() : _section(context.colors, cards);
@@ -251,7 +297,7 @@ class _VramHeadroom extends ConsumerWidget {
                 _gb(card.mib),
               ].join(', '),
               key: Key('vram-card-${card.key}'),
-              style: TextStyle(fontSize: 13, color: c.text),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.text),
             ),
             const SizedBox(height: 6),
             VramHeadroomInput(card: card.key),
@@ -279,10 +325,54 @@ class _Context extends ConsumerWidget {
         ),
         const SizedBox(height: 12),
         if (entry == null)
-          Text('Download a model from the Store first.', style: TextStyle(fontSize: 13, color: c.textMuted))
+          Text('Download a model from the Store first.', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted))
         else
           ContextSettings(entry: entry),
+        // Only a model whose KV cache can live partly on the drive has a share to set.
+        if (entry != null && entry.model.kvStore) const _KvCardShare(),
       ],
+    );
+  }
+}
+
+/// How much of the KV cache stays on the graphics card; the rest is on the SSD.
+class _KvCardShare extends ConsumerWidget {
+  const _KvCardShare();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.colors;
+    final share = ref.watch(prefsProvider.select((p) => p.kvCardShare));
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SettingName(
+            'KV cache on the graphics card',
+            description: "How much of the chat's memory stays on the graphics card. The rest is kept on the SSD. "
+                'Higher is faster in long chats but uses more graphics card memory.',
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Slider(
+                  key: const Key('kv-card-share'),
+                  value: share.toDouble(),
+                  min: 10,
+                  max: 100,
+                  divisions: 18,
+                  activeColor: c.text,
+                  inactiveColor: c.inputBorder,
+                  semanticFormatterCallback: (v) => '${v.round()}%',
+                  onChanged: (v) => ref.read(prefsProvider.notifier).setKvCardShare(v.round()),
+                ),
+              ),
+              Text('$share%', style: TextStyle(fontSize: FontSizes.ui, color: c.text)),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -320,7 +410,7 @@ class _SoundState extends ConsumerState<_Sound> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SettingName('Notification Sound', description: 'Plays a sound when a reply is finished.'),
+        const SettingName('Sound', description: 'Plays a sound when a reply is finished.'),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -351,7 +441,7 @@ class _SoundState extends ConsumerState<_Sound> {
                   ],
                 ),
                 key: const Key('sound-name'),
-                style: const TextStyle(fontSize: 13.5),
+                style: const TextStyle(fontSize: FontSizes.body),
               ),
             ),
             _Choice(id: 'sound-play', label: '▶  Play', chosen: false, onTap: chime.play),
@@ -374,7 +464,7 @@ class _SoundState extends ConsumerState<_Sound> {
             child: Text(
               _error!,
               key: const Key('sound-error'),
-              style: TextStyle(fontSize: 13, color: c.danger),
+              style: TextStyle(fontSize: FontSizes.ui, color: c.danger),
             ),
           ),
       ],
@@ -420,7 +510,7 @@ class _Menu extends StatelessWidget {
                 trailingIcon: item.chosen ? Icon(Icons.check, size: 16, color: c.text) : null,
                 child: SizedBox(
                   width: 110,
-                  child: Text(item.label, style: TextStyle(fontSize: 13, color: c.text)),
+                  child: Text(item.label, style: TextStyle(fontSize: FontSizes.ui, color: c.text)),
                 ),
               ),
           ],

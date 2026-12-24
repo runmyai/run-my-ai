@@ -52,7 +52,7 @@ class _ResultViewState extends State<ResultView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
-        children: [body, const SizedBox(height: 2), Text(name, style: TextStyle(fontSize: 12, color: c.textMuted))],
+        children: [body, const SizedBox(height: 2), Text(name, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted))],
       ),
     );
     const figures = [FontFeature.tabularFigures()];
@@ -62,7 +62,7 @@ class _ResultViewState extends State<ResultView> {
       children: [
         Text(
           '${r.modelName}  ·  ${contextLabel(r.contextLength)}  ·  ${r.profileName}  ·  ${r.promptLabel}',
-          style: TextStyle(fontSize: 13, color: c.textSecondary),
+          style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary),
         ),
         const SizedBox(height: 12),
         Wrap(
@@ -78,9 +78,9 @@ class _ResultViewState extends State<ResultView> {
                     children: [
                       TextSpan(
                         text: reply.turn.tokensPerSecond.toStringAsFixed(1),
-                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w500, color: c.text),
+                        style: TextStyle(fontSize: FontSizes.page, fontWeight: FontWeight.w500, color: c.text),
                       ),
-                      TextSpan(text: ' tokens/s', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                      TextSpan(text: ' tokens/s', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
                     ],
                   ),
                   style: const TextStyle(fontFeatures: figures),
@@ -102,11 +102,11 @@ class _ResultViewState extends State<ResultView> {
                             children: [
                               TextSpan(
                                 text: '${t.test.size} → ${formatNumber(t.turn.promptTokensPerSecond, 0)}',
-                                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: c.text),
+                                style: TextStyle(fontSize: FontSizes.title, fontWeight: FontWeight.w500, color: c.text),
                               ),
                               TextSpan(
                                 text: ' tokens/s  ·  TTFT ${(t.turn.firstTokenMillis / 1000).toStringAsFixed(2)} s',
-                                style: TextStyle(fontSize: 12.5, color: c.textMuted),
+                                style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
                               ),
                             ],
                           ),
@@ -145,7 +145,7 @@ class _ResultViewState extends State<ResultView> {
           const SectionLabel('The hardware during the test: averages, with the peak under each value'),
           _Readings(key: Key('readings-${shown.testId}'), readings: shown.readings, gpuNames: r.environment.hardware.gpus),
         ] else if (!split && tests.length > 1)
-          Text('No hardware readings were kept for this test.', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+          Text('No hardware readings were kept for this test.', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
       ],
     );
   }

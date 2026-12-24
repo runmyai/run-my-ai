@@ -20,6 +20,11 @@ class EngineStopped extends EngineFailure {
   const EngineStopped() : super('The engine was stopped while it loaded the model.');
 }
 
+/// The engine ended while it wrote a reply: the reply's words stay, as in a paused one.
+class EngineGone extends EngineFailure {
+  const EngineGone() : super('The engine stopped unexpectedly.');
+}
+
 /// Why the engine ended by itself, in words for the user, from its exit code and its last lines of output: out of memory
 /// when either says so, a crash, or [otherwise]. (Its last ordinary line is not the reason: it is only what came before.)
 String engineStopReason(int? exitCode, List<String> log, {String otherwise = 'The engine stopped unexpectedly.'}) {
@@ -68,6 +73,7 @@ class EngineProcess {
     required this.startedWith,
     this.onOutput,
     this._win32Job,
+    this._endsWithInput = false,
   }) {
     void read(Stream<List<int>> output) => output
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -111,6 +117,7 @@ class EngineProcess {
         startedWith: startedWith,
         onOutput: onOutput,
         win32Job: job,
+        endsWithInput: command.contains(exitWithInputFlag),
       );
     }
     final process = await Process.start(
@@ -128,6 +135,10 @@ class EngineProcess {
       onOutput: onOutput,
     );
   }
+
+  /// The engine option that makes it end properly when the app closes its input. Used on Windows; elsewhere the watcher
+  /// asks it with a signal.
+  static const exitWithInputFlag = '--exit-with-stdin';
 
   static const _graceSeconds = 5;
   static const _keptLines = 400;
@@ -154,6 +165,7 @@ exit "\$code"
 
   final Process _process;
   final Win32Job? _win32Job;
+  final bool _endsWithInput;
 
   /// Called after each new line of output.
   final void Function()? onOutput;
@@ -178,6 +190,9 @@ exit "\$code"
   int? exitCode;
 
   bool get running => _running;
+
+  /// Somebody asked for its end ([stop]); without that, an end is a failure.
+  bool stopAsked = false;
 
   /// Its output so far, the most recent lines only.
   List<String> get log => List.unmodifiable(_lines);
@@ -226,11 +241,18 @@ exit "\$code"
 
   /// Stops the engine and returns when it has ended, or soon after it was forced to.
   Future<void> stop() async {
+    stopAsked = true;
     if (Platform.isWindows) {
-      _process.kill();
+      if (_endsWithInput) {
+        // Windows has no polite kill: the engine ends itself, after it has saved the chat it is saving.
+        unawaited(_process.stdin.close().catchError((Object _) {}));
+      } else {
+        _process.kill();
+      }
       try {
         await exited.timeout(const Duration(seconds: _graceSeconds));
       } on TimeoutException {
+        _process.kill();
         _win32Job?.close();
         // as on Linux: stop waiting for an engine that does not end even then, so no later start waits forever
         await exited.timeout(const Duration(seconds: 2), onTimeout: () => -1);

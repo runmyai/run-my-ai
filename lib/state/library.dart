@@ -4,17 +4,17 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/model_records.dart';
 import '../data/models.dart';
 import '../data/storage.dart';
 import '../backend/backend.dart';
-import '../system/chime.dart';
+import '../engine/commands.dart';
 import '../system/downloads.dart';
-import '../system/folders.dart';
 import 'chats.dart';
-import 'download_events.dart';
 import 'prefs.dart';
 import 'profiles.dart';
 import 'providers.dart';
+import 'sharing.dart';
 import 'tuning_runs.dart';
 import 'updates.dart';
 
@@ -109,7 +109,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
     return LibraryState(
       downloaded: saved.downloaded,
       picked: saved.picked,
-      contextLength: saved.contextLength ?? defaultContextLength,
+      // (A length saved below the smallest offered one, by an older version, reads as that smallest.)
+      contextLength: saved.contextLength == null ? defaultContextLength : storedContextLength(saved.contextLength!),
     );
   }
 
@@ -157,10 +158,15 @@ class LibraryNotifier extends Notifier<LibraryState> {
         _queue.any((f) => f.id == file.id)) {
       return;
     }
+    // the model's details go next to its files from the start, so it starts offline once downloaded
+    if (ref.read(catalogFilesProvider)[file.id]?.model case final model?) {
+      writeModelRecord(ref.read(foldersProvider).models, model);
+    }
     _queue.add(file);
     _setStatus(
       file.id,
-      (state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.queued)).as(DownloadPhase.queued),
+      (state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.queued))
+          .as(DownloadPhase.queued),
     );
     _next();
   }
@@ -250,10 +256,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
       if (!ref.mounted) return;
       final status = state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.failed);
       _setStatus(file.id, status.as(DownloadPhase.failed, message: e.message, broken: e.broken));
+      SharingWatch.current?.crash('download', e.message, fileId: file.id);
     } on Exception catch (e) {
       if (!ref.mounted) return;
       final status = state.downloads[file.id] ?? const DownloadStatus(DownloadPhase.failed);
       _setStatus(file.id, status.as(DownloadPhase.failed, message: 'The download stopped: $e'));
+      SharingWatch.current?.crash('download', '$e', fileId: file.id);
     } finally {
       _active = null;
       _activeRun = null;
@@ -313,9 +321,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
       // The first downloaded model is picked, so the chat can start right away.
       picked: state.picked ?? file.id,
     );
-    // The notification sound, when the bell is on (as for a finished reply).
-    ref.read(chimeProvider).replyDone();
-    unawaited(ref.read(downloadEventsProvider).model(file.id));
+    SharingWatch.current?.downloaded(file.id);
     // The PC is measured for it right away, so its first load does not wait for that.
     ref.read(tuningRunsProvider.notifier).afterDownload(file);
   }

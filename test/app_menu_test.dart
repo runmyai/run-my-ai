@@ -1,3 +1,6 @@
+@TestOn('linux')
+library;
+
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +42,12 @@ void main() {
       isTrue,
       reason: 'the AppImage moved',
     );
+  });
+
+  test('a copy with its own data folder (a test copy) leaves the menu alone', () async {
+    final env = {'HOME': '${dir.path}/home', 'RUNMYAI_DATA_DIR': '${dir.path}/data'};
+    expect(await addToAppMenu(environment: env, executable: program()), isFalse);
+    expect(File('${dir.path}/home/.local/share/applications/$appMenuId.desktop').existsSync(), isFalse);
   });
 
   test('without an AppImage the program itself, in XDG_DATA_HOME when set', () async {

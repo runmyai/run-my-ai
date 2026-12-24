@@ -8,6 +8,7 @@ import '../state/prefs.dart';
 import '../system/open_url.dart';
 import '../theme.dart';
 import 'buttons.dart';
+import 'corner_card.dart';
 
 const starUsLabel = 'Star us on GitHub';
 const starUsUrl = 'https://github.com/runmyai/run-my-ai';
@@ -51,7 +52,7 @@ final starCardProvider = Provider<bool>((ref) {
   return !closed && count >= starCardAfter;
 });
 
-/// A small quiet card asking for a GitHub star, shown once (see [starCardProvider]); it fades in.
+/// A small quiet card asking for a GitHub star, shown once (see [starCardProvider]).
 class StarCard extends ConsumerWidget {
   const StarCard({super.key});
 
@@ -64,70 +65,19 @@ class StarCard extends ConsumerWidget {
       if (!ref.read(starCardForcedProvider)) ref.read(prefsProvider.notifier).closeStarCard();
     }
 
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 420),
-      curve: Curves.easeOutCubic,
-      // Rises into place from a little below while it fades in.
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.translate(offset: Offset(0, 28 * (1 - t)), child: child),
+    return CornerCard(
+      id: 'star-card',
+      onClose: close,
+      button: MainButton(
+        key: const Key('star-card-star'),
+        label: 'Star on GitHub',
+        dense: true,
+        onTap: () {
+          ref.read(linkOpenerProvider)(starUsUrl);
+          close();
+        },
       ),
-      child: Container(
-        key: const Key('star-card'),
-        width: 290,
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: c.inputFill,
-          border: Border.all(color: c.inputBorder),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Tooltip(
-                  message: 'Close',
-                  child: InkWell(
-                    key: const Key('star-card-close'),
-                    mouseCursor: SystemMouseCursors.click,
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: close,
-                    child: Padding(
-                      padding: const EdgeInsets.all(2),
-                      child: Icon(Icons.close, size: 15, semanticLabel: 'Close', color: c.textMuted),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(starCardText, style: TextStyle(fontSize: 13, height: 1.4, color: c.textSecondary)),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              alignment: WrapAlignment.end,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                MainButton(
-                  key: const Key('star-card-star'),
-                  label: 'Star on GitHub',
-                  dense: true,
-                  onTap: () {
-                    ref.read(linkOpenerProvider)(starUsUrl);
-                    close();
-                  },
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
+      child: Text(starCardText, style: TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary)),
     );
   }
 }

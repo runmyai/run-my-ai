@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../window/min_width.dart';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -19,6 +20,7 @@ import '../theme.dart';
 import 'buttons.dart';
 import 'chat_list.dart';
 import 'clicky.dart';
+import 'cut_text.dart';
 import 'look.dart';
 import 'marked_text.dart';
 import 'title_bar.dart';
@@ -36,6 +38,8 @@ class Sidebar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final hidden = ref.watch(prefsProvider.select((p) => p.sidebarHidden));
+    // A hidden sidebar's room still counts in the window's smallest width: showing it again never cuts anything off.
+    WindowMinWidth.extra = hidden ? width - railWidth : 0;
     return Container(
       width: hidden ? railWidth : width,
       decoration: BoxDecoration(
@@ -233,7 +237,7 @@ class StoreHint extends ConsumerWidget {
             decoration: BoxDecoration(color: c.mainFill, borderRadius: BorderRadius.circular(8)),
             child: Row(
               children: [
-                Expanded(child: Text('Download models here', style: TextStyle(fontSize: 13, color: c.mainText))),
+                Expanded(child: Text('Download models here', style: TextStyle(fontSize: FontSizes.ui, color: c.mainText))),
                 InkWell(
                   key: const Key('store-hint-close'),
                   borderRadius: BorderRadius.circular(12),
@@ -443,7 +447,7 @@ class _SearchBoxState extends ConsumerState<_SearchBox> {
                 focusNode: _focus,
                 autofocus: true,
                 onChanged: ref.read(searchProvider.notifier).setText,
-                style: TextStyle(fontSize: 14, color: c.text),
+                style: TextStyle(fontSize: FontSizes.body, color: c.text),
                 cursorColor: c.text,
                 decoration: InputDecoration(
                   hintText: 'Search chats',
@@ -548,7 +552,7 @@ class _SearchResults extends ConsumerWidget {
       child: Text(
         text,
         key: key,
-        style: TextStyle(fontSize: 13, color: c.sideMuted),
+        style: TextStyle(fontSize: FontSizes.ui, color: c.sideMuted),
       ),
     );
     if (hits.isEmpty) {
@@ -580,7 +584,7 @@ class _SearchResults extends ConsumerWidget {
             return Padding(
               key: const Key('archived-results'),
               padding: const EdgeInsets.fromLTRB(8, 14, 8, 4),
-              child: Text('Archived', style: TextStyle(fontSize: 12, color: c.sideMuted)),
+              child: Text('Archived', style: TextStyle(fontSize: FontSizes.small, color: c.sideMuted)),
             );
           }
           at--;
@@ -608,8 +612,8 @@ class _HitRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
-    final titleStyle = TextStyle(fontSize: 14, color: selected ? c.text : c.sideText);
-    final lineStyle = TextStyle(fontSize: 12.5, color: c.sideMuted);
+    final titleStyle = TextStyle(fontSize: FontSizes.body, color: selected ? c.text : c.sideText);
+    final lineStyle = TextStyle(fontSize: FontSizes.ui, color: c.sideMuted);
 
     return Material(
       color: selected ? c.rowSelected : Colors.transparent,
@@ -626,6 +630,7 @@ class _HitRow extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               CutTitle(
+                place: rightOfRow,
                 TextSpan(
                   style: titleStyle,
                   children: markedSpans(
@@ -690,7 +695,7 @@ class _SectionSwitch extends StatelessWidget {
             color: Colors.transparent,
             child: AnimatedDefaultTextStyle(
               duration: _slide,
-              style: TextStyle(fontSize: 13, color: on ? c.text : c.sideText),
+              style: TextStyle(fontFamily: textFont, fontSize: FontSizes.ui, color: on ? c.text : c.sideText),
               child: Text(label),
             ),
           ),
@@ -722,7 +727,7 @@ class _SectionSwitch extends StatelessWidget {
               ),
             ),
           ),
-          Row(children: [half(Section.chat, 'Chat'), half(Section.code, 'Code')]),
+          Row(children: [half(Section.chat, 'Chat'), half(Section.code, 'Projects')]),
         ],
       ),
     );
@@ -762,7 +767,7 @@ class _Row extends StatelessWidget {
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 14, color: selected ? c.text : c.sideText),
+                  style: TextStyle(fontSize: FontSizes.body, color: selected ? c.text : c.sideText),
                 ),
               ),
             ],

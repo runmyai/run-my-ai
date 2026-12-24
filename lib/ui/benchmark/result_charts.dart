@@ -15,7 +15,7 @@ class SectionLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
-    child: Text(text, style: TextStyle(fontSize: 12.5, color: context.colors.textMuted)),
+    child: Text(text, style: TextStyle(fontSize: FontSizes.ui, color: context.colors.textMuted)),
   );
 }
 
@@ -79,11 +79,11 @@ class TimePerToken extends StatelessWidget {
                   const SizedBox(width: 6),
                   Text(
                     '$name ${ms.toStringAsFixed(1)} ms (${(100 * ms / total).round()} %)',
-                    style: TextStyle(fontSize: 12.5, color: c.textSecondary, fontFeatures: const [FontFeature.tabularFigures()]),
+                    style: TextStyle(fontSize: FontSizes.ui, color: c.textSecondary, fontFeatures: const [FontFeature.tabularFigures()]),
                   ),
                 ],
               ),
-            Text('${total.toStringAsFixed(1)} ms in all', style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+            Text('${total.toStringAsFixed(1)} ms in all', style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted)),
           ],
         ),
         for (final e in beside.entries)
@@ -97,7 +97,7 @@ class TimePerToken extends StatelessWidget {
                 Flexible(
                   child: Text(
                     '${e.key} kernels ${e.value.toStringAsFixed(1)} ms/token, running beside the CPU work (not added to the bar)',
-                    style: TextStyle(fontSize: 12.5, color: c.textMuted),
+                    style: TextStyle(fontSize: FontSizes.ui, color: c.textMuted),
                   ),
                 ),
               ],

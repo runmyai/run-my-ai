@@ -100,11 +100,11 @@ class _MetricCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(row.title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.text)),
+              Text(row.title, style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w600, color: c.text)),
               if (subtitle != null) ...[
                 const SizedBox(width: 8),
                 Flexible(
-                  child: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+                  child: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
                 ),
               ],
             ],
@@ -207,17 +207,17 @@ class Meter extends StatelessWidget {
             label.toUpperCase(),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.5, color: c.textMuted),
+            style: TextStyle(fontSize: FontSizes.tiny, fontWeight: FontWeight.w600, letterSpacing: 0.5, color: c.textMuted),
           ),
           const SizedBox(height: 3),
           Text(
             text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: c.text, fontFeatures: const [FontFeature.tabularFigures()]),
+            style: TextStyle(fontSize: FontSizes.body, fontWeight: FontWeight.w600, color: c.text, fontFeatures: const [FontFeature.tabularFigures()]),
           ),
           if (note != null)
-            Text(note!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+            Text(note!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: FontSizes.small, color: c.textMuted)),
           if (share != null) ...[
             const SizedBox(height: 6),
             ClipRRect(

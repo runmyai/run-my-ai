@@ -1,0 +1,13 @@
+{"type":"session","version":3,"id":"chat-interleaved","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/chats/chat-interleaved/files"}
+{"type":"custom","id":"h1","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","customType":"runmyai-header","data":{"formatVersion":1,"pcId":"pc-1"}}
+{"type":"session_info","id":"n1","parentId":"h1","timestamp":"2026-01-01T10:00:02.000Z","name":"Interleaved"}
+{"type":"message","id":"u1","parentId":"n1","timestamp":"2026-01-01T10:00:03.000Z","message":{"role":"user","content":"question one","timestamp":1767266403000}}
+{"type":"model_change","id":"x1","parentId":"u1","timestamp":"2026-01-01T10:00:04.000Z","provider":"tokenwing","modelId":"some-model"}
+{"type":"custom","id":"x2","parentId":"x1","timestamp":"2026-01-01T10:00:05.000Z","customType":"runmyai-future-thing","data":{"whatever":true}}
+{not json at all
+{"type":"message","id":"a1","parentId":"x2","timestamp":"2026-01-01T10:00:06.000Z","message":{"role":"assistant","content":[{"type":"text","text":"answer one"}],"stopReason":"stop","timestamp":1767266406000}}
+{"type":"custom","id":"st1","parentId":"a1","timestamp":"2026-01-01T10:00:07.000Z","customType":"runmyai-reply-stats","data":{"entryId":"a1","stats":{"replyTokens":42},"thinkingMillis":900}}
+{"type":"message","id":"u2","parentId":"st1","timestamp":"2026-01-01T10:00:08.000Z","message":{"role":"user","content":"question two","timestamp":1767266408000}}
+{"type":"thinking_level_change","id":"x3","parentId":"u2","timestamp":"2026-01-01T10:00:09.000Z","thinkingLevel":"off"}
+{"type":"message","id":"a2","parentId":"x3","timestamp":"2026-01-01T10:00:10.000Z","message":{"role":"assistant","content":[{"type":"text","text":"answer two"}],"stopReason":"stop","timestamp":1767266410000}}
+{"type":"custom","id":"s9","parentId":"a2","timestamp":"2026-01-01T10:00:11.000Z","customType":"runmyai-chat","data":{"kind":"code","pin":5,"archivedAt":"2026-01-02T10:00:00.000Z","sort":null,"modelFileId":"model-y","contextLength":64000}}

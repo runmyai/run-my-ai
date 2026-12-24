@@ -33,7 +33,7 @@ final Map<int, LineWords> lineWords = {
   4: (before: 'How fast does your PC run this model? Find out in ', link: 'Benchmark', after: '.', icon: null),
   5: (before: 'Find more models in the ', link: 'Store', after: '.', icon: null),
   6: (before: 'Edit any message to start a new branch of the chat; the old branch is kept.', link: null, after: '', icon: null),
-  7: (before: 'Your conversations never leave your machine.', link: null, after: '', icon: null),
+  7: (before: 'Your chats are saved on your PC only.', link: null, after: '', icon: null),
   8: (before: 'Your privacy matters.', link: null, after: '', icon: null),
   9: (before: 'Watch us on ', link: 'YouTube', after: '', icon: 'youtube'),
   10: (before: 'Follow us on ', link: 'X', after: '', icon: 'x'),
@@ -52,6 +52,10 @@ final Map<int, LineWords> lineWords = {
     after: '',
     icon: null,
   ),
+  21: (before: 'Type / to pick a skill or a command.', link: null, after: '', icon: null),
+  22: (before: 'Type @ to add a file by name.', link: null, after: '', icon: null),
+  23: (before: 'Pause a reply to stop the model for now; Resume continues it where it stopped.', link: null, after: '', icon: null),
+  24: (before: 'Select words in a reply and click Ask about this to quote them in your message.', link: null, after: '', icon: null),
 };
 
 /// One small, quiet line under the message box at a time. A line comes in at once when its moment comes (slower
@@ -240,7 +244,7 @@ class _ChatLineStripState extends ConsumerState<ChatLineStrip> {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         textAlign: TextAlign.center,
-        style: TextStyle(fontSize: 12, color: c.textMuted),
+        style: TextStyle(fontSize: FontSizes.small, color: c.textMuted),
       );
       line = words.link == null
           ? text
