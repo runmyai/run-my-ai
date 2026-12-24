@@ -150,8 +150,16 @@ class ServePorts {
   }
 
   /// Run as root with the ports as its arguments: lets in each port no rule lets in from anywhere yet, and says
-  /// which it added.
+  /// which it added. Rules of ours that a crash or an unanswered prompt left behind count as added when they are for
+  /// one of the ports (so they are closed at Stop), and are removed otherwise.
   static const _ufwOpen = r"""
+ours=$(ufw status | sed -nE 's|^([0-9]+)/tcp[[:space:]]+ALLOW.*# Run My AI$|\1|p' | sort -u)
+for o in $ours; do
+  case " $* " in
+    *" $o "*) echo "added $o" ;;
+    *) ufw delete allow "$o/tcp" >/dev/null ;;
+  esac
+done
 for p; do
   if ufw status | grep -Eq "^$p(/tcp)?[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+Anywhere([[:space:]]|$)"; then
     continue

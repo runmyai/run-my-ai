@@ -123,7 +123,7 @@ Future<int> runCli(List<String> argv, {Map<String, String>? environment}) async 
       if (asked == null) return 1;
       return await _send(channel, 'host', asked.args, asked.options);
     }
-    final code = await _send(channel, command, rest, options);
+    final code = await _send(channel, command, absoluteFolders(command, rest), options);
     if (command == 'status') stdout.writeln('\n$_commands');
     return code;
   } finally {
@@ -216,6 +216,20 @@ Future<Channel?> _connect(Directory dir, Map<String, String> env) async {
   return channel;
 }
 
+/// The [args] of [command] with a folder named from the terminal's own folder made absolute: the background part that
+/// keeps it runs in another folder.
+List<String> absoluteFolders(String command, List<String> args) {
+  if (command != 'settings' || args.length < 2) return args;
+  final first = switch (args.first) {
+    'models-folder' || 'engine-folder' => 1,
+    'read-models-from' => 2,
+    _ => args.length,
+  };
+  final folder = args.skip(first).join(' ');
+  if (folder.isEmpty || (first == 1 && folder == 'default')) return args;
+  return [...args.take(first), Uri.directory(Directory(folder).absolute.path).normalizePath().toFilePath().replaceFirst(RegExp(r'(?<=[^/\\:])[/\\]$'), '')];
+}
+
 /// Sends one command and prints what comes back until it ends; its exit code.
 Future<int> _send(Channel channel, String command, List<String> args, Map<String, String> options) async {
   final tty = stdout.hasTerminal && (Platform.environment['TERM'] ?? '') != 'dumb';
@@ -227,7 +241,7 @@ Future<int> _send(Channel channel, String command, List<String> args, Map<String
 
   final ended = Completer<int>();
   StreamSubscription<ProcessSignal>? interrupt;
-  if (command == 'download' && args.isNotEmpty) {
+  if (command == 'download') {
     // Ctrl+C pauses the download (closing the terminal does not: it goes on in the background).
     interrupt = ProcessSignal.sigint.watch().listen((_) {
       clearProgress();

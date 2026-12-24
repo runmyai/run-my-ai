@@ -1428,6 +1428,45 @@ void main() {
       expect(await const ServePorts(linux: _no).allowLowPorts(), AdminAnswer.declined);
     });
 
+    test('ufw: a rule of ours left by a crash is closed at Stop, one for another port goes at once; the user\'s own stays', () async {
+      final dir = Directory.systemTemp.createTempSync('runmyai-ufw-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final rules = File('${dir.path}/rules')
+        ..writeAsStringSync(
+          'Status: active\n\n'
+          '8443/tcp                   ALLOW       Anywhere                   # Run My AI\n'
+          '31337/tcp                  ALLOW       Anywhere                   # Run My AI\n'
+          '22/tcp                     ALLOW       Anywhere\n'
+          '8443/tcp (v6)              ALLOW       Anywhere (v6)              # Run My AI\n',
+        );
+      File('${dir.path}/ufw').writeAsStringSync(
+        '#!/bin/sh\n'
+        'case "\$1" in\n'
+        '  status) cat "${rules.path}" ;;\n'
+        '  delete) sed -i "\\#^\$3 #d" "${rules.path}" ;;\n'
+        '  allow) echo "\$2                     ALLOW       Anywhere                   # Run My AI" >> "${rules.path}" ;;\n'
+        'esac\n',
+      );
+      Process.runSync('chmod', ['755', '${dir.path}/ufw']);
+      final ports = ServePorts(
+        linux: () => true,
+        read: (path) => path.contains('ufw.conf') ? 'ENABLED=yes' : null,
+        run: (exe, args) => exe == 'firewall-cmd'
+            ? throw const ProcessException('firewall-cmd', [])
+            : Process.run(args.first, args.sublist(1), environment: {'PATH': '${dir.path}:${Platform.environment['PATH']}'}),
+      );
+      final doors = await ports.openFirewall([8443, 80, 22]);
+      var now = rules.readAsStringSync();
+      expect(now, contains('8443/tcp '));
+      expect(now, contains('\n80/tcp '));
+      expect(now, isNot(contains('31337')), reason: 'left by an earlier session');
+      expect(doors.refused, isFalse);
+      await doors.close!();
+      now = rules.readAsStringSync();
+      expect(now, isNot(contains(RegExp(r'^(8443|80)/tcp ', multiLine: true))));
+      expect(now, contains('22/tcp'), reason: "the user's own rule");
+    }, skip: Platform.isLinux ? null : 'ufw is Linux only');
+
     test('hosting asks the firewall once for the whole session (the front door and the check\'s door), a renewal '
         'asks nothing, Stop closes them once; declined says why', () async {
       final port = await freePort(), check = await freePort();
@@ -1506,7 +1545,8 @@ void main() {
         run: (exe, args) async {
           if (exe == 'firewall-cmd') throw const ProcessException('firewall-cmd', []);
           asked.add('$exe ${args.first} ${args.skip(4).join(' ')}');
-          return ProcessResult(0, args[2].contains('delete') ? 0 : rc, args[2].contains('delete') ? '' : added, '');
+          final closing = args[2].startsWith('for p; do ufw delete');
+          return ProcessResult(0, closing ? 0 : rc, closing ? '' : added, '');
         },
       );
 

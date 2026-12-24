@@ -168,11 +168,14 @@ fn listening_ports_of(_members: &[u32]) -> Vec<u16> {
     vec![]
 }
 
-// Used by the Windows waiting-input path; the rule test exercises it everywhere.
-#[allow(dead_code)]
 fn has_password_keyword(fragment: &[u8]) -> bool {
     let text = String::from_utf8_lossy(fragment).to_lowercase();
-    text.contains("password") || text.contains("passphrase") || text.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin")
+    // (sudo and others ask in the system's language)
+    const WORDS: [&str; 16] = [
+        "password", "passphrase", "[sudo", "passwort", "mot de passe", "contraseña", "senha", "wachtwoord", "hasło",
+        "lösenord", "пароль", "parola", "密码", "密碼", "パスワード", "암호",
+    ];
+    WORDS.iter().any(|w| text.contains(w)) || text.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin")
 }
 
 /// How long a job must be silent behind [fragment] to count as waiting for an answer, where the system cannot tell
@@ -210,7 +213,14 @@ fn run(job: Arc<Job>, platform: Arc<Platform>, events: mpsc::Sender<String>, con
                 // Detectors never run for pipe jobs (see start), so a master is always here.
                 let master = job.master.as_ref().expect("pty master on a detected job").lock().unwrap();
                 match master.get_termios() {
-                    Some(t) => (t.local_flags.bits() & 0o10) != 0, // ECHO
+                    Some(t) => {
+                        let bits = t.local_flags.bits();
+                        let line_mode = (bits & if cfg!(target_os = "macos") { 0x100 } else { 0o2 }) != 0; // ICANON
+                        // (a program that reads key by key - a line editor, a menu - hides them all the time: it asks
+                        // for a password only when it says so)
+                        (bits & 0o10) != 0 // ECHO
+                            || (!line_mode && !has_password_keyword(&pending_fragment(&job.shared.tail.lock().unwrap())))
+                    }
                     None => echo_on,
                 }
             };
