@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SessionEntry } from "../../src/core/session-manager.ts";
 import {
@@ -75,7 +75,7 @@ describe("SessionManager.createAtPath", () => {
 			.trim()
 			.split("\n")
 			.map((l) => JSON.parse(l));
-		expect(lines[0]).toMatchObject({ type: "session", version: 3, id: "chat-123", cwd: "/project/work" });
+		expect(lines[0]).toMatchObject({ type: "session", version: 3, id: "chat-123", cwd: resolve("/project/work") });
 		expect(lines[1]).toMatchObject({
 			type: "custom",
 			customType: "runmyai-header",

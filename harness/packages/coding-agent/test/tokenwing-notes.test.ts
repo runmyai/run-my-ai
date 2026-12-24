@@ -112,21 +112,25 @@ describe("project notes assembly", () => {
 		expect(text).not.toContain("above-marker");
 	});
 
-	it("falls back to CLAUDE.md, exact AGENTS.md wins a case tie, and the override file never loads", () => {
-		const main = join(root, "proj");
-		mkdirSync(main, { recursive: true });
-		writeFileSync(join(main, "CLAUDE.md"), "claude-marker\n");
-		expect(assemble(main, [], main)).toContain("claude-marker");
+	// (Windows: names that differ only in case are one file)
+	it.skipIf(process.platform === "win32")(
+		"falls back to CLAUDE.md, exact AGENTS.md wins a case tie, and the override file never loads",
+		() => {
+			const main = join(root, "proj");
+			mkdirSync(main, { recursive: true });
+			writeFileSync(join(main, "CLAUDE.md"), "claude-marker\n");
+			expect(assemble(main, [], main)).toContain("claude-marker");
 
-		writeFileSync(join(main, "AGENTS.md"), "exact-agents-marker\n");
-		writeFileSync(join(main, "agents.md"), "lower-agents-marker\n");
-		writeFileSync(join(main, "AGENTS.override.md"), "override-marker\n");
-		const text = assemble(main, [], main);
-		expect(text).toContain("exact-agents-marker");
-		expect(text).not.toContain("lower-agents-marker");
-		expect(text).not.toContain("override-marker");
-		expect(text).not.toContain("claude-marker");
-	});
+			writeFileSync(join(main, "AGENTS.md"), "exact-agents-marker\n");
+			writeFileSync(join(main, "agents.md"), "lower-agents-marker\n");
+			writeFileSync(join(main, "AGENTS.override.md"), "override-marker\n");
+			const text = assemble(main, [], main);
+			expect(text).toContain("exact-agents-marker");
+			expect(text).not.toContain("lower-agents-marker");
+			expect(text).not.toContain("override-marker");
+			expect(text).not.toContain("claude-marker");
+		},
+	);
 
 	it("never loads AGENTS.override.md on its own", () => {
 		const main = join(root, "proj");

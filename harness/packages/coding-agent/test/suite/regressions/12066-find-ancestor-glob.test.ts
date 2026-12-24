@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFindToolDefinition } from "../../../src/core/tools/find.ts";
+import { getToolPath } from "../../../src/utils/tools-manager.ts";
 
 /**
  * Regression test for https://github.com/earendil-works/pi/issues/12066
@@ -12,7 +13,8 @@ import { createFindToolDefinition } from "../../../src/core/tools/find.ts";
  * in `.../src/app`, `src/**\/*.ts` returned every `.ts` file in the project. Path patterns are now
  * anchored at the search path, like grep's glob.
  */
-describe("issue #12066 find path globs do not match above the search path", () => {
+// (fd may not be on this PC: the app does not use this tool)
+describe.skipIf(!getToolPath("fd"))("issue #12066 find path globs do not match above the search path", () => {
 	let tempRoot: string;
 
 	beforeEach(() => {

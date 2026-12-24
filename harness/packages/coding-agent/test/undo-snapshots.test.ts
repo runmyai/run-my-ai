@@ -202,17 +202,19 @@ describe("ShadowSnapshots", { timeout: 30000 }, () => {
 		"snapshots complete when thousands of files grow oversized at once (no pathspec overflow)",
 		{ timeout: 120000 },
 		() => {
+			// (Windows gives a grown file real disk space, and its command lines are full sooner)
+			const count = process.platform === "win32" ? 300 : 12000;
 			// Long directory names inflate argv per path: the excluded pathspecs
 			// must go out in batches, not one giant git invocation.
 			const deep = join(work, "d".repeat(240), "e".repeat(240), "f".repeat(240));
 			mkdirSync(deep, { recursive: true });
 			writeFileSync(join(work, "small.txt"), "small\n");
-			for (let i = 0; i < 12000; i++) writeFileSync(join(deep, `grow-${i}.bin`), "x");
+			for (let i = 0; i < count; i++) writeFileSync(join(deep, `grow-${i}.bin`), "x");
 			const shadows = new ShadowSnapshots(repo, work);
 			const first = shadows.snapshot("before");
-			expect(shadows.treeFiles(first.commit).size).toBe(12001);
+			expect(shadows.treeFiles(first.commit).size).toBe(count + 1);
 
-			for (let i = 0; i < 12000; i++) truncateSync(join(deep, `grow-${i}.bin`), 6 * 1024 * 1024);
+			for (let i = 0; i < count; i++) truncateSync(join(deep, `grow-${i}.bin`), 6 * 1024 * 1024);
 			const second = shadows.snapshot("after");
 			expect([...shadows.treeFiles(second.commit).keys()]).toEqual(["small.txt"]);
 		},
@@ -250,7 +252,8 @@ describe("ShadowSnapshots", { timeout: 30000 }, () => {
 		expect(keys).toEqual(["keep.txt"]);
 	});
 
-	it.skipIf(!undoGitAvailable())(
+	// (Windows allows no "*" in a name)
+	it.skipIf(!undoGitAvailable() || process.platform === "win32")(
 		"an oversized file with glob characters in its name stays out without excluding lookalikes",
 		() => {
 			const shadows = new ShadowSnapshots(repo, work);

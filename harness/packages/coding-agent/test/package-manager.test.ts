@@ -1770,7 +1770,8 @@ Content`,
 
 	describe("pattern filtering in top-level arrays", () => {
 		// #10765
-		it("should expand ~ in exclusion and exact patterns", async () => {
+		// (Windows: HOME is not where "~" is taken from)
+		it.skipIf(process.platform === "win32")("should expand ~ in exclusion and exact patterns", async () => {
 			const previousHome = process.env.HOME;
 			process.env.HOME = tempDir;
 

@@ -3,12 +3,12 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HelperClient } from "../src/core/jobs/helper-client.ts";
 import { JobRegistry, type SessionHandle } from "../src/core/jobs/registry.ts";
 import { setExtractTextHandler } from "../src/core/tools/extract-text.ts";
-import { FakeHelper } from "./fake-helper.ts";
+import { FakeHelper, helperAddress } from "./fake-helper.ts";
 
 interface SentNotice {
 	content: string;
@@ -35,7 +35,7 @@ describe("job registry", () => {
 		tmp = mkdtempSync(join(tmpdir(), "runmyai-jobs-"));
 		agentDir = join(tmp, "agent");
 		mkdirSync(agentDir, { recursive: true });
-		socketPath = join(tmp, "h.sock");
+		socketPath = helperAddress(tmp, "h.sock");
 		fake = new FakeHelper();
 		await fake.listen(socketPath);
 		streaming = false;
@@ -703,9 +703,10 @@ describe("job registry", () => {
 	});
 
 	it("a command job's PATH gets the shipped ripgrep's folder first; a user job's does not", async () => {
+		const path = ["/usr/bin", "/bin"].join(delimiter);
 		const rgDir = join(tmp, "runtime-ripgrep");
 		mkdirSync(rgDir, { recursive: true });
-		writeFileSync(join(rgDir, "rg"), "");
+		writeFileSync(join(rgDir, process.platform === "win32" ? "rg.exe" : "rg"), "");
 		const previous = process.env.RUNMYAI_RUNTIME_BIN;
 		process.env.RUNMYAI_RUNTIME_BIN = rgDir;
 		try {
@@ -717,21 +718,23 @@ describe("job registry", () => {
 				kind: "command",
 				command: "rg -n x .",
 				argv: ["rg", "-n", "x", "."],
-				env: { PATH: "/usr/bin:/bin" },
+				env: { PATH: path },
 				cwd: tmp,
 			});
 			// (the user's own program folders may follow)
-			expect(String(fake.spawnEnvs.get(commandJob.jobId)?.PATH).startsWith(`${rgDir}:/usr/bin:/bin`)).toBe(true);
+			expect(String(fake.spawnEnvs.get(commandJob.jobId)?.PATH).startsWith(`${rgDir}${delimiter}${path}`)).toBe(
+				true,
+			);
 
 			const userJob = await registry.spawnJob({
 				sessionId: "user",
 				kind: "user",
 				command: "rg -n x .",
 				argv: ["rg", "-n", "x", "."],
-				env: { PATH: "/usr/bin:/bin" },
+				env: { PATH: path },
 				cwd: tmp,
 			});
-			expect(String(fake.spawnEnvs.get(userJob.jobId)?.PATH)).toBe("/usr/bin:/bin");
+			expect(String(fake.spawnEnvs.get(userJob.jobId)?.PATH)).toBe(path);
 		} finally {
 			if (previous === undefined) delete process.env.RUNMYAI_RUNTIME_BIN;
 			else process.env.RUNMYAI_RUNTIME_BIN = previous;

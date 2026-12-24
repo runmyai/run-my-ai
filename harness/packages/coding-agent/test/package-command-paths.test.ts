@@ -412,7 +412,8 @@ describe("package commands", () => {
 		}
 	});
 
-	it("cycles project package overrides in config local mode", async () => {
+	// (Windows: the patterns have its own separators)
+	it.skipIf(process.platform === "win32")("cycles project package overrides in config local mode", async () => {
 		const storage = new InMemorySettingsStorage();
 		storage.withLock("global", () => JSON.stringify({ packages: ["npm:pi-tools"] }));
 		const settingsManager = SettingsManager.fromStorage(storage, { projectTrusted: true });

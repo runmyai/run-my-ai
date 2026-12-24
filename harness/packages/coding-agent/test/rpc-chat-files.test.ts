@@ -30,7 +30,7 @@ import { resetTokenWingEngineState, setTokenWingEngine } from "../src/extensions
 import tokenWingExtension from "../src/extensions/tokenwing/index.ts";
 import { createTokenWingProvider } from "../src/extensions/tokenwing/provider.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
-import { FakeHelper } from "./fake-helper.ts";
+import { FakeHelper, helperAddress } from "./fake-helper.ts";
 import { inMemoryCredentialStore } from "./model-runtime-test-utils.ts";
 import { changesOfWhatWasRead, WENT_BACK } from "./prefix-check.ts";
 
@@ -1872,7 +1872,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 		send({ id: "se1", type: "set_engine", baseUrl: "http://engine.test", conversationId: "chat-1" });
 		await waitResponse("se1");
 		const at = await toolTurn("p1", "both", "bash", {
-			command: `printf a1 > ${join(projectDir, "a.txt")}; printf b1 > ${join(extraDir, "b.txt")}`,
+			command: `printf a1 > '${join(projectDir, "a.txt")}'; printf b1 > '${join(extraDir, "b.txt")}'`,
 		});
 		expect(readFileSync(join(extraDir, "b.txt"), "utf8")).toBe("b1");
 		// The extra folder's snapshot store vanishes (pruned away).
@@ -2577,7 +2577,7 @@ describe("RPC chat files surface", { timeout: 30000 }, () => {
 
 		it("a paused chat on screen is not woken by finished news; the news goes with the next message", async () => {
 			const fake = new FakeHelper();
-			const sockPath = join(tempDir, "h.sock");
+			const sockPath = helperAddress(tempDir, "h.sock");
 			await fake.listen(sockPath);
 			const registry = new JobRegistry({
 				client: new HelperClient(sockPath),
