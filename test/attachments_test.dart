@@ -28,6 +28,7 @@ import 'package:runmyai/system/folders.dart';
 import 'package:runmyai/theme.dart';
 import 'package:runmyai/ui/attachment_widgets.dart';
 import 'store_models.dart';
+import 'system_paths.dart';
 
 Uint8List _makeSyntheticTextImage(int w, int h) {
   // White background with crisp black horizontal/vertical glyph strokes -> textbook text screenshot.
@@ -276,7 +277,7 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('runmyai-cache-');
       addTearDown(() => dir.deleteSync(recursive: true));
       final cacheDir = FileAttachmentExtractor.extractCacheDirIn(dir.path);
-      expect(cacheDir.path, '${dir.path}/extract-cache');
+      expect(cacheDir.path, samePath('${dir.path}/extract-cache'));
       final k1 = FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3]));
       expect(k1, FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 3])));
       expect(k1, isNot(FileAttachmentExtractor.extractCacheKeyForBytes(Uint8List.fromList([1, 2, 4]))));

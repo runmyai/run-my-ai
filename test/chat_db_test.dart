@@ -80,7 +80,7 @@ void main() {
     expect(File('${dir.path}/chats/a.json').existsSync(), isFalse);
     expect(File('${dir.path}/pins.json').existsSync(), isFalse);
     // They are chat files of today now.
-    expect([for (final f in Directory('${dir.path}/chats/Chat').listSync()) f.path.split('/').last]..sort(),
+    expect([for (final f in Directory('${dir.path}/chats/Chat').listSync()) f.path.split(RegExp(r'[/\\]')).last]..sort(),
         ['Alpha.json', 'Bravo.json']);
 
     // Changes are saved: rename, a new message, pins, delete; the index forgets a deleted chat's words.

@@ -218,7 +218,7 @@ class _Server {
 }
 
 List<int> _engineTar(String text) {
-  final archive = Archive()..add(ArchiveFile.string('tokenwing/llama-server', text)..mode = 0x1ed);
+  final archive = Archive()..add(ArchiveFile.string('tokenwing/$engineProgram', text)..mode = 0x1ed);
   return GZipEncoder().encodeBytes(TarEncoder().encodeBytes(archive));
 }
 
@@ -387,6 +387,7 @@ void main() {
     late _Backend backend;
     late _Server hub;
     late String appImage;
+    final appFile = appAsset(thisOs, thisArch)!;
     var relaunched = 0;
     final oldWeights = utf8.encode('weights v1'),
         newWeights = utf8.encode('weights v2, larger'),
@@ -424,16 +425,16 @@ void main() {
       await hub.start();
 
       // the app: this version and two newer ones (and a draft, never offered)
-      appImage = '${dir.path}/apps/RunMyAI-linux-x64.AppImage';
+      appImage = '${dir.path}/apps/$appFile';
       File(appImage)
         ..createSync(recursive: true)
         ..writeAsStringSync('old app');
-      hub.files['RunMyAI-linux-x64.AppImage'] = utf8.encode('new app');
+      hub.files[appFile] = utf8.encode('new app');
       hub.files['SHA256SUMS'] = utf8.encode(
-        '${_sha(hub.files['RunMyAI-linux-x64.AppImage']!)}  RunMyAI-linux-x64.AppImage\n',
+        '${_sha(hub.files[appFile]!)}  $appFile\n',
       );
       hub.files['SHA256SUMS.sig'] = utf8.encode(testSign(hub.files['SHA256SUMS']!));
-      const appFiles = ['RunMyAI-linux-x64.AppImage', 'SHA256SUMS', 'SHA256SUMS.sig'];
+      final appFiles = [appFile, 'SHA256SUMS', 'SHA256SUMS.sig'];
       hub.appReleases.addAll([
         hub.release('v$appVersion', 'this one', appFiles),
         hub.release('v9.1.0', '**first** new', appFiles),
@@ -455,7 +456,7 @@ void main() {
         hub.release('v0.1.0', 'first engine', [asset]),
         engineRelease,
       ]);
-      File('$main/engine/llama-server')
+      File('$main/engine/$engineProgram')
         ..createSync(recursive: true)
         ..writeAsStringSync('old engine');
       File('$main/engine/build.json').writeAsStringSync(jsonEncode({'build': 'cuda13', 'version': 'v0.1.0'}));
@@ -542,7 +543,7 @@ void main() {
         final s = c.read(updatesProvider);
         expect(s.models, isEmpty);
         expect(s.engine, isNull);
-        expect(s.app!.manual, contains('not started from its AppImage'));
+        expect(s.app!.manual, contains('not started from its ${Platform.isWindows ? 'download' : 'AppImage'}'));
         expect(s.updatable, isFalse);
 
         Storage(Directory('${dir.path}/data')).writePrefs(const PrefsData());
@@ -635,13 +636,13 @@ void main() {
       final s = c.read(updatesProvider);
       expect(s.message, isNull, reason: '${s.message}');
       expect(backend.calls, ['stop']);
-      expect(File('$main/engine/llama-server').readAsStringSync(), 'new engine');
+      expect(File('$main/engine/$engineProgram').readAsStringSync(), 'new engine');
       expect(installedEngine('$main/engine')!.version, 'v0.2.0');
       expect(File('$main/models/m.gguf').readAsBytesSync(), newWeights);
       expect(File('$main/models/m.vram.json').readAsBytesSync(), vram);
       expect(Directory('$main/models/$updateFolderName').existsSync(), isFalse);
       expect(File(appImage).readAsStringSync(), 'new app');
-      expect(File(appImage).statSync().mode & 0x49, 0x49, reason: 'runnable');
+      if (!Platform.isWindows) expect(File(appImage).statSync().mode & 0x49, 0x49, reason: 'runnable');
       expect(Directory('${dir.path}/apps').listSync().length, 1, reason: 'no download left beside it');
       expect(relaunched, 1);
       expect(s.any, isFalse);
@@ -752,7 +753,7 @@ void main() {
 
       // and an AppImage that does not match SHA256SUMS
       hub.modelList = null;
-      hub.files['SHA256SUMS'] = utf8.encode('${_sha(utf8.encode('other'))}  RunMyAI-linux-x64.AppImage\n');
+      hub.files['SHA256SUMS'] = utf8.encode('${_sha(utf8.encode('other'))}  $appFile\n');
       hub.files['SHA256SUMS.sig'] = utf8.encode(testSign(hub.files['SHA256SUMS']!));
       final again = make();
       await again.read(updatesProvider.notifier).check();

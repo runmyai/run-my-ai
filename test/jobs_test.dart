@@ -14,6 +14,7 @@ import 'package:runmyai/state/serve.dart';
 import 'package:runmyai/state/providers.dart';
 
 import 'fake_harness_client.dart' show FakeFolders;
+import 'system_paths.dart';
 
 class _FakeChats extends ChatsNotifier {
   @override
@@ -66,7 +67,8 @@ void main() {
 
     setUp(() async {
       tmp = await Directory.systemTemp.createTemp('runmyai-jobs-state-');
-      spool = File('${tmp.path}/j1.out')
+      // (it stands in JSON and in a shell script below: no backslashes)
+      spool = File('${tmp.path}/j1.out'.replaceAll(r'\', '/'))
         ..writeAsStringSync('first line\n\x1b[31msecond \x1b[0mline\nthird line\n');
       sentLog = File('${tmp.path}/sent.log')..writeAsStringSync('');
       final jobsJson =
@@ -112,7 +114,7 @@ done
         agentDir: '${tmp.path}/agent',
         homeDir: '${tmp.path}/home',
         starter: (exe, args, {environment, workingDirectory}) =>
-            Process.start('/bin/sh', ['-c', script], environment: environment, workingDirectory: workingDirectory),
+            startSh(['-c', script], environment: environment, workingDirectory: workingDirectory),
       );
       container = ProviderContainer(
         overrides: [

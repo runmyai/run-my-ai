@@ -819,7 +819,7 @@ void main() {
       expect(box.hasFocus, isTrue);
       expect(tester.testTextInput.log.any((c) => c.method == 'TextInput.show'), isTrue,
           reason: 'linked again, as a click would (Linux: the engine does not on its own)');
-    });
+    }, skip: !Platform.isLinux);
 
     testWidgets('Tab onto a menu button (menu closed), then typing: the letters and the cursor go to the box', (tester) async {
       await pumpApp(tester);

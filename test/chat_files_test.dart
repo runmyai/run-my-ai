@@ -12,12 +12,14 @@ import 'package:runmyai/data/reply_stats.dart';
 import 'package:runmyai/search/chat_search.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import 'system_paths.dart';
+
 late Directory dir;
 Directory get folder => Directory('${dir.path}/chats');
 ChatDb open() => ChatDb.open(dir, folder);
 File chatFile(String name, {String kind = 'Chat'}) => File('${folder.path}/$kind/$name');
 List<String> names([String kind = 'Chat']) =>
-    [for (final f in Directory('${folder.path}/$kind').listSync()) f.path.split('/').last]..sort();
+    [for (final f in Directory('${folder.path}/$kind').listSync()) f.path.split(RegExp(r'[/\\]')).last]..sort();
 
 final t0 = DateTime(2026, 11, 1, 9, 30);
 ChatInfo info(String id, String title, {ChatKind kind = ChatKind.chat}) =>
@@ -364,10 +366,10 @@ void main() {
     final db = open();
     expect([for (final c in db.chats()) c.id], ['chat-partial']);
     db.delete('chat-partial');
-    expect([for (final e in chatDir.listSync(recursive: true)) e.path], [
+    expect([for (final e in chatDir.listSync(recursive: true)) e.path], samePath([
       '${chatDir.path}/files',
       '${chatDir.path}/files/a.txt',
-    ]);
+    ]));
     db.close();
   });
 

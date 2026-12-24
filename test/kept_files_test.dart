@@ -8,6 +8,8 @@ import 'package:runmyai/data/kept_files.dart';
 import 'package:runmyai/system/open_files.dart';
 import 'package:runmyai/ui/chat_list.dart' show keepFilesProblemText;
 
+import 'system_paths.dart';
+
 void main() {
   late Directory chats;
   late Directory files;
@@ -35,7 +37,7 @@ void main() {
     for (final name in ['Invoice', 'Invoice (2)', 'Invoice (3)']) {
       fill();
       final kept = keepFiles(files, chatsFolder: chats.path, title: 'Invoice');
-      expect(kept.path, '${chats.path}/Kept files/$name');
+      expect(kept.path, samePath('${chats.path}/Kept files/$name'));
       expect(File('${kept.path}/web/a.txt').readAsStringSync(), 'a');
       expect(Directory('${kept.path}/web/empty').existsSync(), isTrue);
       expect(files.existsSync(), isFalse);
@@ -56,7 +58,7 @@ void main() {
     Directory('${folder.path}/jobs').createSync();
     fill();
     removeChatFolder(folder);
-    expect(folder.listSync().map((e) => e.path), [files.path]);
+    expect(folder.listSync().map((e) => e.path), samePath([files.path]));
     files.deleteSync(recursive: true);
     files.createSync();
     removeChatFolder(folder);

@@ -16,6 +16,7 @@ import '../harness/skill_analysis.dart' show RepoFileMapping, pythonPackageSpecs
 import '../harness/skill_automation.dart';
 import '../harness/skill_collection.dart';
 import '../harness/skills_env.dart';
+import '../system/updater.dart' show pathKey;
 import '../ui/settings/skills_section.dart' show deleteSkillFolder, installSkillFromGitHub;
 import 'add_from_link.dart' show isValidGitHubSegment, sanitizeGitRef;
 import 'chats.dart';
@@ -528,7 +529,7 @@ class SkillPrints {
 
   static String _norm(String folder) {
     final sep = Platform.pathSeparator;
-    var p = Directory(folder).path;
+    var p = pathKey(folder);
     while (p.length > 1 && p.endsWith(sep)) {
       p = p.substring(0, p.length - sep.length);
     }

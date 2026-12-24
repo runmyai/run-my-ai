@@ -10,6 +10,8 @@ import 'package:runmyai/harness/harness_process.dart';
 import 'package:runmyai/harness/harness_setup.dart';
 import 'package:runmyai/harness/setup_progress.dart';
 
+import 'system_paths.dart';
+
 void main() {
   late Directory dir;
 
@@ -39,7 +41,7 @@ void main() {
     final env = folder('env').path;
     final besideExe = folder('harness').path;
     expect(bundle(environment: {'RUNMYAI_HARNESS_BUNDLE': env}), env);
-    expect(bundle(setting: '', environment: {'RUNMYAI_HARNESS_BUNDLE': ''}), besideExe);
+    expect(bundle(setting: '', environment: {'RUNMYAI_HARNESS_BUNDLE': ''}), samePath(besideExe));
   });
 
   test('none of them there: no bundle', () {
@@ -49,10 +51,11 @@ void main() {
 
   test('the terminal helper shipped in the bundle is used; without it, the runtime folder\'s', () {
     final harness = folder('app/harness'), runtime = folder('data/runtime');
-    expect(termHelperPath(harness.path, runtime.path), '${runtime.path}/term-helper');
-    expect(termHelperPath(null, runtime.path), '${runtime.path}/term-helper');
-    File('${harness.path}/term-helper').writeAsStringSync('');
-    expect(termHelperPath(harness.path, runtime.path), '${harness.path}/term-helper');
+    final exe = Platform.isWindows ? '.exe' : '';
+    expect(termHelperPath(harness.path, runtime.path), samePath('${runtime.path}/term-helper$exe'));
+    expect(termHelperPath(null, runtime.path), samePath('${runtime.path}/term-helper$exe'));
+    File('${harness.path}/term-helper$exe').writeAsStringSync('');
+    expect(termHelperPath(harness.path, runtime.path), samePath('${harness.path}/term-helper$exe'));
   });
 
   test('with no bundle the manager reports the error and starts nothing', () async {
