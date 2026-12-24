@@ -203,13 +203,16 @@ void main() {
     await turn;
   }
 
-  /// The job's spool for [chatId] (jobs keep their output there; the
-  /// masked spool is what the model/notice reads).
-  String spoolOf(String chatId) {
-    final dir = Directory('${tmp.path}/chats/Chat/$chatId/jobs');
-    if (!dir.existsSync()) return '';
-    final outs = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.out')).toList();
-    return outs.isEmpty ? '' : outs.first.readAsStringSync();
+  /// What [chatId]'s command printed: its output file while it is there (a finished command's is cleaned up), and the
+  /// chat, whose tool result is what the model reads.
+  String outputOf(String chatId) {
+    final chat = Directory('${tmp.path}/chats/Chat/$chatId'), jobs = Directory('${chat.path}/jobs');
+    return [
+      if (jobs.existsSync())
+        for (final f in jobs.listSync().whereType<File>())
+          if (f.path.endsWith('.out')) f,
+      File('${chat.path}/chat.jsonl'),
+    ].map((f) => f.existsSync() ? f.readAsStringSync() : '').join('\n');
   }
 
   /// A quiet follow-up prompt: the background-finished notice (with the
@@ -226,8 +229,8 @@ void main() {
     await runStandin('cA');
 
     // ignore: avoid_print
-    await until('the stand-in printed the masked output to the spool', () => spoolOf('cA').contains('pw:[hidden]'));
-    expect(spoolOf('cA'), isNot(contains(_secret)), reason: 'the value itself never reaches the spool');
+    await until("the stand-in's output is there, masked", () => outputOf('cA').contains('pw:[hidden]'));
+    expect(outputOf('cA'), isNot(contains(_secret)), reason: 'the value itself is never written down');
     // (the news that it has finished can come a moment after its last words)
     for (var i = 0; i < 20 && !engineRequests().contains('pw:[hidden]'); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -263,8 +266,8 @@ void main() {
     final turnC = c.sendPrompt(message: 'runbash: $pythonProgram pwstandin.py', content: [HarnessTextPart('runbash: $pythonProgram pwstandin.py')]).toList();
     await turnC;
     expect(container.read(secretsProvider).askForChat('cF'), isNull);
-    await until('cF spool masked', () => spoolOf('cF').contains('pw:[hidden]'));
-    expect(spoolOf('cF'), isNot(contains(_secret)));
+    await until('cF output masked', () => outputOf('cF').contains('pw:[hidden]'));
+    expect(outputOf('cF'), isNot(contains(_secret)));
     await followUp();
     expect(engineRequests(), isNot(contains(_secret)));
   }, skip: _skip, timeout: const Timeout(Duration(minutes: 3)));

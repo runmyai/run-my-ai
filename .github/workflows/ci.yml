@@ -116,6 +116,21 @@ jobs:
         if: matrix.platform == 'windows'
         run: python tool/packaging/build_windows_sfx.py --arch "${{ matrix.arch }}" --out "dist/${{ matrix.artifact }}"
 
+      - name: Start the Windows executable
+        # it unpacks the app into the user's folder, starts it and ends; the app must still be open a while later
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $start = Start-Process "dist/${{ matrix.artifact }}" -PassThru
+          if (-not $start.WaitForExit(120000)) { throw 'the executable did not end' }
+          if ($start.ExitCode -ne 0) { throw "the executable ended with $($start.ExitCode)" }
+          Start-Sleep 15
+          $app = Get-Process runmyai -ErrorAction SilentlyContinue | Where-Object Path -like "$env:LOCALAPPDATA\RunMyAI\app\*"
+          if (-not $app) { throw 'the app is not running' }
+          "running: $($app.Path)"
+          $app | Stop-Process -Force
+          & "$(Split-Path $app[0].Path)\cli\bin\runmyai.exe" version
+
       - name: Upload CI build artifact
         uses: actions/upload-artifact@v4
         with:

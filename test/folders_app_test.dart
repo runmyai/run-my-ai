@@ -163,7 +163,8 @@ void main() {
     }
 
     setUp(() async {
-      dir = Directory.systemTemp.createTempSync('runmyai-folders-');
+      // (by its long name: Windows can give the short one, C:\Users\SOMEBO~1)
+      dir = Directory(Directory.systemTemp.createTempSync('runmyai-folders-').resolveSymbolicLinksSync());
       store = await ChatStore.open(dir);
       client = FakeHarnessClient();
       backend = _Backend();
