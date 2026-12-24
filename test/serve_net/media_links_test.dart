@@ -64,6 +64,28 @@ void main() {
       ],
     };
 
+    test('a type beside the content hides no link: the engine reads the content whatever stands there', () async {
+      final link = {
+        'type': 'image_url',
+        'image_url': {'url': 'http://example.com/a.png'},
+      };
+      for (final type in ['document', 'tool_use', 'image_url', 'image', 'input_audio']) {
+        asked.clear();
+        await inlined({'type': type, ...chat([link])});
+        expect(asked, hasLength(1), reason: 'on the request: $type');
+        asked.clear();
+        await inlined({
+          'messages': [
+            {'role': 'user', 'type': type, 'content': [link]},
+          ],
+        });
+        expect(asked, hasLength(1), reason: 'on the message: $type');
+        asked.clear();
+        await inlined({'type': type, 'input': [chat([link])['messages']]});
+        expect(asked, hasLength(1), reason: 'in the input of a request: $type');
+      }
+    });
+
     test('every form the engine reads a link from gets the file itself', () async {
       final (out, refusal) = await inlined({
         ...chat([

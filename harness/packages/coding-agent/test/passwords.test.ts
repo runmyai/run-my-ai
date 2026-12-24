@@ -193,6 +193,20 @@ describe("passwords and secrets over the fake helper", () => {
 		expect(registry.pendingNotices("sess-1").some((n) => n.text.includes("Part of the app restarted"))).toBe(false);
 	}, 15_000);
 
+	it("a pick for a command still in its call lets the call go on: the model reads the question after its reply", async () => {
+		const record = await spawnCommand();
+		const waiting = registry.waitForJob(record.jobId, 60_000);
+		fake.emitEchoOff(record.jobId, "Password: ");
+		await waitFor(() => expect(events.some((e) => e.type === "job_password_wait")).toBe(true));
+		await registry.requestSecretPick({
+			jobId: record.jobId,
+			promptTail: "Password: ",
+			commandLabel: record.command,
+			entries: [{ id: "e1", name: "One", uses: [] }],
+		});
+		expect(await waiting).toMatchObject({ status: "background", reason: "waiting" });
+	});
+
 	it("job_password_wait and job_waiting_input carry their session", async () => {
 		const record = await spawnCommand();
 		fake.emitEchoOff(record.jobId, "Password: ");

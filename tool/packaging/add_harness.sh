@@ -23,7 +23,8 @@ if [ ! -f "$BUNDLE/$EXE" ]; then
   exit 1
 fi
 
-(cd "$REPO_DIR/harness" && npm ci && npm run build)
+# (no install steps: only packages of the tests and examples have any, and they need a compiler where no ready-made file is)
+(cd "$REPO_DIR/harness" && npm ci --ignore-scripts && npm run build)
 DIST="$REPO_DIR/harness/packages/coding-agent/dist/bundle"
 [ -f "$DIST/cli.js" ] || { echo "The harness build made no $DIST/cli.js" >&2; exit 1; }
 rm -rf "$BUNDLE/harness"

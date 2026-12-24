@@ -61,6 +61,7 @@ class UpdatePage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.colors;
     final s = ref.watch(updatesProvider);
+    final busy = ref.watch(updateBusyProvider);
     final small = TextStyle(fontSize: FontSizes.ui, height: 1.4, color: c.textSecondary);
     final notesStyle = TextStyle(fontSize: FontSizes.body, height: 1.5, color: c.text);
 
@@ -202,6 +203,10 @@ class UpdatePage extends ConsumerWidget {
               const SizedBox(height: 10),
               ...body,
               if (!s.updating) ...[
+                if (s.updatable && busy != null) ...[
+                  const SizedBox(height: 14),
+                  Text(busy, key: const Key('update-busy'), style: small),
+                ],
                 const SizedBox(height: 18),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
@@ -213,7 +218,7 @@ class UpdatePage extends ConsumerWidget {
                         key: const Key('update-now'),
                         label: 'Update',
                         autofocus: true,
-                        onTap: ref.read(updatesProvider.notifier).update,
+                        onTap: busy == null ? ref.read(updatesProvider.notifier).update : null,
                       ),
                   ],
                 ),

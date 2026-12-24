@@ -139,7 +139,8 @@ String _dataUri(Media file, String kind) =>
 
 /// Finds the links the engine would fetch: only in the content parts it loads a file for, told apart by their
 /// `type` as the engine tells them apart (the same field name elsewhere, such as in a tool call's input, is data
-/// the engine never opens).
+/// the engine never opens). Everything else is looked through whatever `type` stands beside it: the engine reads a
+/// message's content without looking at the message's own type.
 void _collect(Object? json, List<_Slot> slots) {
   if (json is List) {
     for (final one in json) {
@@ -155,13 +156,11 @@ void _collect(Object? json, List<_Slot> slots) {
       if (part is Map && _isLink(part['url'])) {
         slots.add((link: part['url'] as String, put: (file) => part['url'] = _dataUri(file, 'image')));
       }
-      return;
     case 'input_image':
       // Responses: {"type": "input_image", "image_url": ...} with the link itself.
       if (_isLink(json['image_url'])) {
         slots.add((link: json['image_url'] as String, put: (file) => json['image_url'] = _dataUri(file, 'image')));
       }
-      return;
     case final String type when type == 'input_audio' || type == 'input_video' || type == 'video_url':
       // Sound and video: the engine reads "data" when there is one, else "url"; the file goes into "data".
       final part = json[type];
@@ -176,7 +175,6 @@ void _collect(Object? json, List<_Slot> slots) {
           ));
         }
       }
-      return;
     case 'image':
       // Messages: {"type": "image", "source": {"type": "url", "url": ...}} becomes {"type": "base64", ...}.
       final source = json['source'];
@@ -190,12 +188,10 @@ void _collect(Object? json, List<_Slot> slots) {
             ..['data'] = base64.encode(file.bytes),
         ));
       }
-      return;
-    case 'tool_use' || 'document':
-      // A tool call's input reaches the model as text, and a document block is not read at all.
-      return;
   }
-  for (final value in json.values) {
+  for (final MapEntry(:key, :value) in json.entries) {
+    // A tool call's input reaches the model as text.
+    if (json['type'] == 'tool_use' && key == 'input' && value is Map) continue;
     _collect(value, slots);
   }
 }

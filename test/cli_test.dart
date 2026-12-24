@@ -15,6 +15,18 @@ import 'package:runmyai/serve_net/serve_session.dart';
 import 'store_models.dart';
 
 void main() {
+  test('a folder named from the terminal is sent whole; other words stay as typed', () {
+    final here = Directory.current.path, sep = Platform.pathSeparator;
+    expect(absoluteFolders('settings', ['models-folder', 'my', 'models']), ['models-folder', '$here${sep}my models']);
+    expect(absoluteFolders('settings', ['models-folder', '..${sep}m$sep']), ['models-folder', '${Directory.current.parent.path}${sep}m']);
+    expect(absoluteFolders('settings', ['read-models-from', 'add', 'm']), ['read-models-from', 'add', '$here${sep}m']);
+    expect(absoluteFolders('settings', ['models-folder', '$here${sep}x']), ['models-folder', '$here${sep}x']);
+    for (final same in [['engine-folder', 'default'], ['share-usage-data', 'off'], ['models-folder'], <String>[]]) {
+      expect(absoluteFolders('settings', same), same);
+    }
+    expect(absoluteFolders('download', ['qwen']), ['qwen']);
+  });
+
   setUp(useTestStoreModels);
   test('the command-line program never needs the window kit: nothing it imports reaches Flutter', () {
     final seen = <String>{};
