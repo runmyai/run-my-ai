@@ -3,6 +3,8 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter_svg/flutter_svg.dart';
+
 import '../data/attachments.dart';
 import 'run_tool.dart';
 
@@ -369,6 +371,7 @@ class SmartImageProcessor {
       final converted = await _transcodeToPngViaOs(sourcePath);
       if (converted != null) decoded = await _decode(converted);
     }
+    if (decoded == null && (mimeType == 'image/svg+xml' || name.toLowerCase().endsWith('.svg'))) decoded = await _drawSvg(bytes);
     if (decoded == null) {
       throw FormatException('Could not decode image "$name". Try PNG, JPEG, WebP, GIF, or BMP.');
     }
@@ -490,6 +493,32 @@ class SmartImageProcessor {
       return analyzeRgba(rgba: rgba.buffer.asUint8List(), width: sw, height: sh, losslessSourceHint: losslessHint);
     } finally {
       small.dispose();
+    }
+  }
+
+  /// The SVG in [bytes] drawn by the app itself, for a PC without a program that can; a small one (an icon) larger, so
+  /// its shapes can be seen. Null when it cannot be drawn.
+  static Future<(ui.Image, int, int)?> _drawSvg(Uint8List bytes) async {
+    PictureInfo? svg;
+    try {
+      svg = await vg.loadPicture(SvgBytesLoader(bytes), null);
+      final w = svg.size.width, h = svg.size.height;
+      final scale = min(max(1.0, 1024 / max(w, h)), sqrt(maxDecodePixels / (w * h)));
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder)
+        ..scale(scale)
+        ..drawPicture(svg.picture);
+      final drawn = recorder.endRecording();
+      try {
+        final image = await drawn.toImage(max(1, (w * scale).round()), max(1, (h * scale).round()));
+        return (image, image.width, image.height);
+      } finally {
+        drawn.dispose();
+      }
+    } catch (_) {
+      return null;
+    } finally {
+      svg?.picture.dispose();
     }
   }
 

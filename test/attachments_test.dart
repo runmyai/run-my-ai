@@ -819,6 +819,20 @@ void main() {
           throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('did not finish within'))));
     });
 
+    testWidgets('an SVG is drawn by the app where no program can, an icon large enough to see', (tester) async {
+      await tester.runAsync(() async {
+        Future<ChatAttachment> read(String svg) => SmartImageProcessor.processImageBytes(
+          id: 's', name: 'shapes.svg', mimeType: 'image/svg+xml', bytes: Uint8List.fromList(utf8.encode(svg)));
+        final a = await read('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="24" height="12" fill="#ff0000"/></svg>');
+        expect((a.originalWidth, a.originalHeight), (1024, 512));
+        final image = await decodeImageFromList(a.imageParts.single.data!);
+        final pixels = (await image.toByteData())!;
+        expect(pixels.getUint32(pixels.lengthInBytes ~/ 8 * 4), 0xff0000ff, reason: 'red, not empty');
+        image.dispose();
+        await expectLater(read('<svg'), throwsFormatException);
+      });
+    });
+
     testWidgets('PDF pages are drawn by the PDFium that comes with the app', (tester) async {
       final tmp = Directory.systemTemp.createTempSync('runmyai-pdf-');
       addTearDown(() => tmp.deleteSync(recursive: true));
