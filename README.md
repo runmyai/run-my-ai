@@ -78,6 +78,7 @@ Pick something from the [checklists](https://runmyai.org/roadmap#run-my-ai) or b
 | [Features](https://runmyai.org/features) | Everything in the app, part by part |
 | [How it works](https://runmyai.org/developers) | How TokenWing runs models larger than your memory |
 | [FAQ](https://runmyai.org/faq) | Memory, SSDs, quality and other common questions |
+| [What people say](https://runmyai.org/what-people-say) | Tests, articles and projects by others |
 | [What's shared](https://runmyai.org/data) | What the app sends, and what you can choose |
 | [Terms of use](https://runmyai.org/terms) | What we do, what's up to you, and what we're not responsible for |
 | [Building](docs/building.md) | Build it yourself |
