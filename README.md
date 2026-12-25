@@ -69,7 +69,7 @@ We want to provide the best local AI experience with Run My AI: simple, fast, pr
 
 ## Contributing
 
-Pick something from the [checklists](https://runmyai.org/roadmap#run-my-ai) or build your own idea, and send a PR to [TokenWing](https://github.com/runmyai/tokenwing/blob/main/CONTRIBUTING.md#how-a-change-gets-in) or [Run My AI](.github/CONTRIBUTING.md#how-a-change-gets-in) on GitHub. The checklists show what we'd love to have next, and with your help, we'll get there sooner. If there's something you think Run My AI should have, you're welcome to build it. Good work that fits our direction gets accepted, and we continue building on it.
+Pick something from the [checklists](https://runmyai.org/roadmap#run-my-ai) or build your own idea, and send a PR to [TokenWing](https://github.com/runmyai/tokenwing/blob/main/.github/CONTRIBUTING.md#how-a-change-gets-in) or [Run My AI](.github/CONTRIBUTING.md#how-a-change-gets-in) on GitHub. The checklists show what we'd love to have next, and with your help, we'll get there sooner. If there's something you think Run My AI should have, you're welcome to build it. Good work that fits our direction gets accepted, and we continue building on it.
 
 ## Learn more
 
