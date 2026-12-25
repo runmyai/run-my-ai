@@ -21,13 +21,9 @@
 
 <p align="center"><b>Download:</b> <a href="https://github.com/runmyai/run-my-ai/releases/latest/download/RunMyAI-windows-x64.exe">Windows</a> · <a href="https://github.com/runmyai/run-my-ai/releases/latest/download/RunMyAI-windows-arm64.exe">Windows on ARM</a> · <a href="https://github.com/runmyai/run-my-ai/releases/latest/download/RunMyAI-linux-x64.AppImage">Linux</a> · <a href="https://github.com/runmyai/run-my-ai/releases/latest/download/RunMyAI-linux-arm64.AppImage">Linux on ARM</a> · macOS coming soon</p>
 
-<p align="center"><img src="docs/images/demo-ling.gif" alt="Run My AI running Ling 3.0 Flash on a laptop" width="960" height="600"></p>
-
-<p align="center"><b>Ling 3.0 Flash on a laptop</b><br>124B parameters, MXFP4 and 262k context, on a laptop with a 12 GB GPU and 32 GB of RAM. The model file is 70 GB.</p>
-
 ## What is Run My AI?
 
-A simple desktop app that has everything you need to use AI on your own PC: a store to download models from, our fast TokenWing engine, an autotuner and a harness. Open the app, download a model, and just start using it. Private, free and unlimited.
+Run My AI is a simple desktop app that aims to give you the best local AI experience. It's easy to use, fast and nice to look at, with a lightweight harness you can personalize. A model store, our TokenWing engine and an autotuner are built in, so you just open the app, download a model and start using it. Private, free and unlimited.
 
 - **Fast enough to use.** Speeds you can work with every day.
 - **Private.** Everything runs on your machine. Nothing you type leaves it.
@@ -47,6 +43,10 @@ Inside is [TokenWing](https://github.com/runmyai/tokenwing), the inference engin
 - **Hosting.** Use your model in your apps and on your other devices. Host it on localhost, over Wi-Fi or over the internet, in a few clicks.
 
 [See everything in the app →](https://runmyai.org/features)
+
+<p align="center"><img src="docs/images/demo-ling.gif" alt="Run My AI running Ling 3.0 Flash on a laptop" width="960" height="600"></p>
+
+<p align="center"><b>Ling 3.0 Flash on a laptop</b><br>124B parameters, MXFP4 and 262k context, on a laptop with a 12 GB GPU and 32 GB of RAM. The model file is 70 GB.</p>
 
 ## How to use it
 
