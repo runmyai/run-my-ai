@@ -12,7 +12,7 @@ Code, ideas, design, docs: improve or add whatever you'd like. Your own ideas ar
 
 ## How a change gets in
 
-Bug fixes and small changes can go straight to a pull request. For a new feature or a big change, open a short issue first.
+Send a pull request, no issue needed. If you're working on something big, tell us on [Discord](https://runmyai.org/discord), so we're aware of it.
 
 - One topic per pull request.
 - Fill in the pull request form: what changes, why, the impact (a screenshot for anything you can see), and how you tested it. Write n/a where a box doesn't apply.
@@ -30,4 +30,4 @@ By sending a pull request you agree that your work is under the [MIT licence](LI
 
 Open an [issue](https://github.com/runmyai/run-my-ai/issues/new/choose) and fill in the bug form. Speed, memory and model output usually belong to the engine, but if you're not sure, report it here and we'll move it.
 
-For a question or an idea, use [Discussions](https://github.com/runmyai/run-my-ai/discussions) or [Discord](https://discord.gg/BfpvUFp58).
+For a question or an idea, use [Discussions](https://github.com/runmyai/run-my-ai/discussions) or [Discord](https://runmyai.org/discord).
