@@ -22,9 +22,9 @@ Send a pull request, no issue needed. If you're working on something big, tell u
 
 Right now one person reviews everything, so a review can take a while and not everything can be accepted. Please don't take it personally.
 
-By sending a pull request you agree that your work is under the [MIT licence](LICENSE).
+By sending a pull request you agree that your work is under the [MIT licence](../LICENSE).
 
-[App design](docs/app-design.md) explains how the code is put together.
+[App design](../docs/app-design.md) explains how the code is put together.
 
 ## Reporting a bug
 
